@@ -5,10 +5,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 #
+from functools import partial
 from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmPass
+from executorch.backends.transforms.utils import inherit_decomposition_provenance
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._decomp import get_decompositions
 from torch._ops import OpOverload
@@ -82,7 +84,7 @@ class GetDecompositionPass(ArmPass):
 
             # refer to pytorch/test/test_decomp.py
             decomposed_module = make_fx(
-                node.target,
+                partial(node.target, **node.kwargs),
                 decomposition_table=decomposition,  # type: ignore[arg-type]
                 tracing_mode="fake",
                 _allow_non_fake_inputs=False,
@@ -112,9 +114,6 @@ class GetDecompositionPass(ArmPass):
 
                 # Copy node from decompose graph module
                 for decomposed_node in decomposed_module.graph.nodes:
-                    decomposed_node.meta["nn_module_stack"] = node.meta.get(
-                        "nn_module_stack"
-                    )
                     if decomposed_node.op == "placeholder":
                         continue
 
@@ -135,9 +134,7 @@ class GetDecompositionPass(ArmPass):
                             x
                         ],
                     )
-                    subgraph_node.meta["source_fn_stack"] = [
-                        (subgraph_node, subgraph_node.target)
-                    ]
+                    inherit_decomposition_provenance(node, subgraph_node)
                     decomposed_node_to_subgraph_node[decomposed_node] = subgraph_node
 
                 graph_module.graph.erase_node(node)

@@ -157,13 +157,15 @@ def emit_stop_position(
 def emit_lifted_constant(P: "MLXProgramBuilder", value, dtype: torch.dtype) -> Slot:
     """Lift a scalar to a 0-D tensor.
 
-    Concrete scalars (int/float/bool) become deduplicated constants.
-    Dynamic values (SymInt Slots) emit a FullNode at runtime.
+    Concrete scalars (int/float/bool) become constants, deduplicated by value
+    and dtype. Dynamic values (SymInt Slots) emit a FullNode at runtime.
     """
 
+    # Fail in the support check, not at build, for a dtype MLX cannot hold.
+    scalar_type = torch_dtype_to_scalar_type(dtype)
     if isinstance(value, (int, float, bool)):
         return P.make_or_get_constant(
-            f"_scalar_{value}",
+            f"_scalar_{value}_{dtype}",
             torch.tensor(value, dtype=dtype),  # 0-D
         )
 
@@ -174,7 +176,7 @@ def emit_lifted_constant(P: "MLXProgramBuilder", value, dtype: torch.dtype) -> S
         FullNode(
             shape=[],
             v=P.to_float_or_vid(value),
-            scalar_type=torch_dtype_to_scalar_type(dtype),
+            scalar_type=scalar_type,
             out=P.slot_to_tid(slot),
         )
     )
@@ -869,6 +871,7 @@ _TORCH_DTYPE_TO_SCALAR_TYPE: Dict[torch.dtype, int] = {
     torch.float16: ScalarType.HALF,
     torch.float32: ScalarType.FLOAT,
     torch.bfloat16: ScalarType.BFLOAT16,
+    torch.int16: ScalarType.SHORT,
     torch.int32: ScalarType.INT,
     torch.int64: ScalarType.LONG,
     torch.uint32: ScalarType.UINT32,

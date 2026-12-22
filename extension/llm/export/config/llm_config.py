@@ -21,45 +21,29 @@ for more information.
 import argparse
 import math
 import re
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import ClassVar, List, Optional
 
+from executorch.extension.llm.export.config.model_identity import (
+    ModelFamily,
+    ModelIdentity,
+    ModelType,
+    normalize_model_identity,
+    resolve_model_identity,
+)
 
-################################################################################
-################################## BaseConfig ##################################
-################################################################################
+_MODEL_CLASS_DEPRECATION_MESSAGE = (
+    "base.model_class is deprecated and will be removed in a future release. "
+    "Use base.model_id, or base.model_family with base.checkpoint for local models."
+)
 
 
-class ModelType(str, Enum):
-    stories110m = "stories110m"
-    llama2 = "llama2"
-    llama3 = "llama3"
-    llama3_1 = "llama3_1"
-    llama3_2 = "llama3_2"
-    llama3_2_vision = "llama3_2_vision"
-    static_llama = "static_llama"
-    qwen2_5_0_5b = "qwen2_5_0_5b"
-    qwen2_5_1_5b = "qwen2_5_1_5b"
-    qwen2_5_coder_32b = "qwen2_5_coder_32b"
-    qwen3_0_6b = "qwen3_0_6b"
-    qwen3_1_7b = "qwen3_1_7b"
-    qwen3_4b = "qwen3_4b"
-    qwen3_5_0_8b = "qwen3_5_0_8b"
-    qwen3_5_2b = "qwen3_5_2b"
-    qwen3_5_4b = "qwen3_5_4b"
-    phi_4_mini = "phi_4_mini"
-    smollm2 = "smollm2"
-    smollm2_360m = "smollm2_360m"
-    lfm2_350m = "lfm2_350m"
-    lfm2_700m = "lfm2_700m"
-    lfm2_1_2b = "lfm2_1_2b"
-    lfm2_5_350m = "lfm2_5_350m"
-    lfm2_5_1_2b = "lfm2_5_1_2b"
-    spark_x2_5_1_7b = "spark_x2_5_1_7b"
-    spark_x2_5_4b = "spark_x2_5_4b"
-    spark_x2_6_1_7b = "spark_x2_6_1_7b"
-    spark_x2_6_4b = "spark_x2_6_4b"
+def _warn_model_class_deprecated(stacklevel: int = 2) -> None:
+    warnings.warn(
+        _MODEL_CLASS_DEPRECATION_MESSAGE, FutureWarning, stacklevel=stacklevel
+    )
 
 
 class PreqMode(str, Enum):
@@ -107,6 +91,11 @@ class LoraConfig:
     adapter_quant: Optional[str] = None
 
 
+################################################################################
+################################## BaseConfig ##################################
+################################################################################
+
+
 @dataclass
 class BaseConfig:
     """
@@ -115,13 +104,19 @@ class BaseConfig:
     eager model and its weights.
 
     Attributes:
-        model_class: Which model to to export.
+        model_class: Deprecated legacy field; supported during migration.
+        model_family: Explicit architecture to use for the model implementation.
+            Mutually exclusive with model_id, which infers the family.
+        model_id: Specific registered model id. If it has a linked Hugging Face
+            checkpoint source, weights download unless checkpoint selects a local
+            override. Otherwise, checkpoint is required. Requires matching params
+            to construct the model.
         params: Model parameters, such as n_layers, hidden_size, etc.
-            If left empty will use defaults specified in model_args.py.
+            Required to construct a registered model selected by model_id. If left
+            empty otherwise, uses defaults specified in model_args.py.
         checkpoint: Path to the checkpoint file.
             If left empty, the model will either be initialized with random weights
-            if it is a Llama model or the weights will be downloaded from HuggingFace
-            if it is a non-Llama model.
+            or downloaded from Hugging Face when model_id has a linked source.
         lora_config: LoRA adapter configuration.
         tokenizer_path: Path to the tokenizer file.
         metadata: Json string containing metadata information.
@@ -136,7 +131,9 @@ class BaseConfig:
             are loaded.
     """
 
-    model_class: ModelType = ModelType.llama3
+    model_class: Optional[ModelType] = None
+    model_family: Optional[ModelFamily] = None
+    model_id: Optional[str] = None
     params: Optional[str] = None
     checkpoint: Optional[str] = None
     lora_config: Optional[LoraConfig] = None
@@ -146,6 +143,17 @@ class BaseConfig:
     preq_mode: Optional[PreqMode] = None
     preq_group_size: int = 32
     preq_embedding_quantize: str = "8,0"
+
+    def __post_init__(self) -> None:
+        identity = normalize_model_identity(
+            model_class=self.model_class,
+            model_family=self.model_family,
+            model_id=self.model_id,
+        )
+        if self.model_family is not None:
+            self.model_family = identity.family
+        if self.model_class is not None:
+            _warn_model_class_deprecated(stacklevel=4)
 
 
 ################################################################################
@@ -195,6 +203,15 @@ class ModelConfig:
         use_kv_cache: Whether to use KV cache.
         quantize_kv_cache: Whether to perform int8 per token quantization on the KV cache.
         static_quantize_kv_cache: Whether to use static-qparams int8 KV cache storage.
+        static_quantize_kv_cache_per_channel: Whether cache scales vary by
+            channel. Disable for native Ethos-U ``linear_attention`` scope.
+        int16_kv_cache: Whether to use experimental Vela-specific INT16
+            EXT-VARIABLE cache storage with A16W8 attention. Configure through
+            Hydra with ``model.int16_kv_cache=True``; the legacy CLI does not
+            expose the required Ethos-U backend settings. Requires Vela
+            5.3.0 or a compatible development build; the default dependency
+            pins do not provide this experimental feature.
+        int16_kv_cache_scale: Fixed symmetric per-tensor INT16 cache scale.
         local_global_attention: List of integers specifying local and global attention pattern.
             e.g., [0, 16, 0, 16] to specify that every other layer is sliding window of 16.
             [0, 16, 32] pattern specifies 2nd and 3rd layers have sliding windows of 16 and 32.
@@ -212,7 +229,10 @@ class ModelConfig:
     use_kv_cache: bool = False
     quantize_kv_cache: bool = False
     static_quantize_kv_cache: bool = False
+    static_quantize_kv_cache_per_channel: bool = True
     static_quantize_kv_cache_scale: float = 1.0 / 127.0
+    int16_kv_cache: bool = False
+    int16_kv_cache_scale: float = 1.0 / 32767.0
     local_global_attention: Optional[List[int]] = None
     # Replace eager MOEFeedForward modules with the
     # `llama::quantized_moe_ffn` portable-runtime custom op.
@@ -220,7 +240,10 @@ class ModelConfig:
 
     def __post_init__(self):
         self._validate_attention_sink()
+        self.validate_kv_cache()
 
+    def validate_kv_cache(self):  # noqa: C901
+        """Validate cache settings after construction or CLI configuration."""
         if self.quantize_kv_cache and not self.use_kv_cache:
             raise ValueError(
                 "Cannot quantize the KV cache (quantize_kv_cache) without enabling the KV cache (use_kv_cache)"
@@ -230,6 +253,26 @@ class ModelConfig:
             raise ValueError(
                 "Cannot statically quantize the KV cache (static_quantize_kv_cache) without enabling the KV cache (use_kv_cache)"
             )
+
+        if self.int16_kv_cache and not self.use_kv_cache:
+            raise ValueError("int16_kv_cache requires use_kv_cache")
+
+        if self.int16_kv_cache and (
+            self.quantize_kv_cache or self.static_quantize_kv_cache
+        ):
+            raise ValueError("int16_kv_cache cannot be combined with an INT8 KV cache")
+
+        if self.int16_kv_cache and self.enable_dynamic_shape:
+            raise ValueError("int16_kv_cache requires static export shapes")
+
+        if self.int16_kv_cache and self.use_sdpa_with_kv_cache:
+            raise ValueError("int16_kv_cache requires standard tensor cache updates")
+
+        if self.int16_kv_cache and self.local_global_attention:
+            raise ValueError("int16_kv_cache does not support local_global_attention")
+
+        if self.int16_kv_cache and self.use_attention_sink:
+            raise ValueError("int16_kv_cache does not support use_attention_sink")
 
         if self.quantize_kv_cache and self.static_quantize_kv_cache:
             raise ValueError(
@@ -259,6 +302,12 @@ class ModelConfig:
                 "static_quantize_kv_cache_scale must be finite and positive"
             )
 
+        if (
+            not math.isfinite(self.int16_kv_cache_scale)
+            or self.int16_kv_cache_scale <= 0
+        ):
+            raise ValueError("int16_kv_cache_scale must be finite and positive")
+
         if self.local_global_attention and not self.use_kv_cache:
             raise ValueError(
                 "Cannot use local_global_attention without enabling the KV cache (use_kv_cache)"
@@ -271,6 +320,8 @@ class ModelConfig:
                 raise ValueError(
                     "The value of use_attention_sink must be structured like '<sink_size>,<window_size>'"
                 )
+            if self.quantize_kv_cache and int(attention_sink_params[0]) > 0:
+                raise ValueError("quantize_kv_cache needs an attention sink size of 0")
 
 
 ################################################################################
@@ -284,7 +335,7 @@ class ExportConfig:
     Configures properties relevant to the export process.
 
     Attributes:
-        max_seq_length: Maximum length of sequence to evaluate.
+        max_seq_length: Maximum number of tokens in one call.
         max_context_length: Maximum of context for the model to remember.
         output_dir: Output dir to save the exported .pte file to.
         output_name: File name to override the exported .pte file.
@@ -438,6 +489,7 @@ class SpinQuant(str, Enum):
 class QuantizeScope(str, Enum):
     full = "full"
     linear = "linear"
+    linear_attention = "linear_attention"
 
 
 @dataclass
@@ -459,7 +511,12 @@ class QuantizationConfig:
         use_qat: Whether the checkpoint is quantization-awarely trained.
         quantize_scope: Scope for Arm PT2E quantization. "full" quantizes the
             full supported graph, while "linear" limits quantization to
-            torch.nn.Linear modules.
+            torch.nn.Linear modules. "linear_attention" also quantizes
+            native Ethos-U SDPA through node-finder policies and is configured
+            through Hydra, not the legacy CLI.
+        attention_activation_bits: Optional native Ethos-U attention override
+            for linear_attention scope, configured through Hydra. Linear
+            layers retain the main recipe.
         calibration_tasks: Tasks for GPTQ calibration from lm_eval.
         calibration_limit: Number of samples used for calibration from lm_eval.
         calibration_seq_length: Sequence length for GPTQ calibration from lm_eval.
@@ -485,6 +542,7 @@ class QuantizationConfig:
     use_spin_quant: Optional[SpinQuant] = None
     use_qat: bool = False
     quantize_scope: QuantizeScope = QuantizeScope.full
+    attention_activation_bits: Optional[int] = None
     calibration_tasks: Optional[List[str]] = None
     calibration_limit: Optional[int] = None
     calibration_seq_length: Optional[int] = None
@@ -492,6 +550,11 @@ class QuantizationConfig:
     use_hqq: bool = True
 
     def __post_init__(self):
+        if self.attention_activation_bits is not None and (
+            type(self.attention_activation_bits) is not int
+            or self.attention_activation_bits not in (8, 16)
+        ):
+            raise ValueError("attention_activation_bits must be 8, 16, or None")
         if self.qmode:
             self._validate_qmode()
 
@@ -633,7 +696,11 @@ class TosaConfig:
 @dataclass
 class EthosUConfig:
     """
-    Configures the Ethos-U backend.
+    Configures the Ethos-U backend through Hydra.
+
+    Experimental delegate_mutable_buffers requires Vela 5.3.0 or a compatible
+    development build and firmware built with ETHOSU_PERSISTENT_REGION.
+    The default Vela dependency pin does not provide this feature.
     """
 
     enabled: bool = False
@@ -641,6 +708,7 @@ class EthosUConfig:
     memory_mode: str = "default"
     system_config: str = "default"
     extra_flags: List[str] = field(default_factory=list)
+    delegate_mutable_buffers: bool = False
 
 
 class VgfQuantizeScope(str, Enum):
@@ -681,6 +749,19 @@ class SamsungConfig:
 
 
 @dataclass
+class CudaConfig:
+    """Experimental CUDA AOTI export for unquantized FP32/BF16 models.
+
+    Unset tuning options retain the backend's platform-specific defaults.
+    """
+
+    enabled: bool = False
+    max_autotune: Optional[bool] = None
+    autotune_at_compile_time: Optional[bool] = None
+    cuda_graph_autotune_timing: Optional[bool] = None
+
+
+@dataclass
 class BackendConfig:
     """
     Configures which backends should be used and how the backends
@@ -698,6 +779,7 @@ class BackendConfig:
     vgf: VgfConfig = field(default_factory=VgfConfig)
     mlx: MLXConfig = field(default_factory=MLXConfig)
     samsung: SamsungConfig = field(default_factory=SamsungConfig)
+    cuda: CudaConfig = field(default_factory=CudaConfig)
 
 
 ################################################################################
@@ -719,17 +801,32 @@ class LlmConfig:
     quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
     backend: BackendConfig = field(default_factory=BackendConfig)
 
+    @property
+    def model_identity(self) -> ModelIdentity:
+        """Effective model identity derived from the current base selectors."""
+        return resolve_model_identity(self.base)
+
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "LlmConfig":  # noqa: C901
         """
         To support legacy purposes, this function converts CLI args from
         argparse to an LlmConfig, which is used by the LLM export process.
         """
-        llm_config = LlmConfig()
-
-        # BaseConfig
-        if hasattr(args, "model"):
-            llm_config.base.model_class = ModelType(args.model)
+        llm_config = LlmConfig(
+            base=BaseConfig(
+                model_class=(
+                    ModelType(args.model)
+                    if hasattr(args, "model") and args.model
+                    else None
+                ),
+                model_family=(
+                    ModelFamily(args.model_family)
+                    if hasattr(args, "model_family") and args.model_family
+                    else None
+                ),
+                model_id=args.model_id if hasattr(args, "model_id") else None,
+            )
+        )
         if hasattr(args, "params"):
             llm_config.base.params = args.params
         if hasattr(args, "checkpoint"):
@@ -779,6 +876,14 @@ class LlmConfig:
             llm_config.model.quantize_kv_cache = args.quantize_kv_cache
         if hasattr(args, "static_quantize_kv_cache"):
             llm_config.model.static_quantize_kv_cache = args.static_quantize_kv_cache
+        if hasattr(args, "static_quantize_kv_cache_per_channel"):
+            llm_config.model.static_quantize_kv_cache_per_channel = (
+                args.static_quantize_kv_cache_per_channel
+            )
+        if hasattr(args, "int16_kv_cache"):
+            llm_config.model.int16_kv_cache = args.int16_kv_cache
+        if hasattr(args, "int16_kv_cache_scale"):
+            llm_config.model.int16_kv_cache_scale = args.int16_kv_cache_scale
         if hasattr(args, "static_quantize_kv_cache_scale"):
             llm_config.model.static_quantize_kv_cache_scale = (
                 args.static_quantize_kv_cache_scale
@@ -813,6 +918,16 @@ class LlmConfig:
             llm_config.quantization.embedding_quantize = args.embedding_quantize
         if hasattr(args, "pt2e_quantize") and args.pt2e_quantize:
             llm_config.quantization.pt2e_quantize = Pt2eQuantize(args.pt2e_quantize)
+            if llm_config.quantization.pt2e_quantize in (
+                Pt2eQuantize.ethosu_8a8w,
+                Pt2eQuantize.ethosu_16a8w,
+            ):
+                raise ValueError("Ethos-U export requires Hydra configuration")
+        if (
+            hasattr(args, "attention_activation_bits")
+            and args.attention_activation_bits is not None
+        ):
+            raise ValueError("Native Ethos-U attention requires Hydra configuration")
         if hasattr(args, "group_size"):
             llm_config.quantization.group_size = args.group_size
         if hasattr(args, "use_spin_quant") and args.use_spin_quant:
@@ -906,6 +1021,22 @@ class LlmConfig:
             llm_config.quantization.quantize_scope = QuantizeScope(
                 args.vgf_quantize_scope
             )
+        if hasattr(args, "quantize_scope") and args.quantize_scope:
+            if hasattr(args, "vgf_quantize_scope") and args.vgf_quantize_scope not in (
+                None,
+                "full",
+                args.quantize_scope,
+            ):
+                raise ValueError("quantize_scope conflicts with vgf_quantize_scope")
+            llm_config.quantization.quantize_scope = QuantizeScope(args.quantize_scope)
+            if llm_config.backend.vgf.enabled:
+                if args.quantize_scope == "linear_attention":
+                    raise ValueError(
+                        "VGF does not support linear_attention quantization"
+                    )
+                llm_config.backend.vgf.quantize_scope = VgfQuantizeScope(
+                    args.quantize_scope
+                )
 
         # Samsung
         if hasattr(args, "samsung"):

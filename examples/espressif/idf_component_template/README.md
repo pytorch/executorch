@@ -40,8 +40,7 @@ cover this in more depth.
   operators), quantized, and the Cadence backend's generic kernels.
 - The ESP-NN delegate, `EspNNBackend`, which runs the int8 parts of a
   model lowered for it with Espressif's
-  [ESP-NN](https://github.com/espressif/esp-nn) kernels. ESP-NN has SIMD
-  kernels for the ESP32-S3 and portable C kernels for the other chips.
+  [ESP-NN](https://github.com/espressif/esp-nn) kernels.
   The delegate is a prototype under active development.
 - `tools/gen_kernels.py`, which makes the kernel bundle that registers
   the kernels your models use.
@@ -93,6 +92,7 @@ The component depends on `espressif/esp-nn`, which the component manager
 fetches from the production registry, components.espressif.com, even
 for a project that names another registry. A project that builds
 without the component manager provides it as `components/esp-nn`.
+The local copy must match the ESP-NN version pinned in `idf_component.yml`.
 
 ### Set up Python
 

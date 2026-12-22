@@ -17,6 +17,7 @@ from executorch.backends.transforms.fused_quant.optimization_passes.to_channels_
     ToChannelsFirst,
 )
 from executorch.backends.transforms.fused_quant.passes import get_fused_quant_passes
+from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir import ExportedProgram
 from executorch.exir._warnings import ExperimentalWarning
 from executorch.exir.pass_manager import PassType
@@ -27,13 +28,16 @@ from executorch.export import (
     LoweringRecipe,
     StageType,
 )
+from executorch.frontends.fused_quant.quantizer import presets
 from executorch.frontends.fused_quant.quantizer.quantizer import (
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     OpQuantizer,
     QuantizerBase,
 )
+from executorch.frontends.fused_quant.quantizer.scheme import QuantizationScheme
 from executorch.frontends.fused_quant.recipe import (
+    get_fused_quant_aten_transform_passes,
     get_fused_quant_edge_compile_config,
     get_fused_quant_portable_recipe,
     get_fused_quant_quantization_recipe,
@@ -176,6 +180,7 @@ def _backend_recipe(quantizer: FusedQuantQuantizer) -> ExportRecipe:
         name="backend",
         strict=False,
         quantization_recipe=get_fused_quant_quantization_recipe(quantizer),
+        aten_transform_passes=get_fused_quant_aten_transform_passes(quantizer),
         lowering_recipe=LoweringRecipe(
             edge_transform_passes=[edge_passes],
             edge_compile_config=get_fused_quant_edge_compile_config(
@@ -205,6 +210,7 @@ def _flagged_recipe(quantizer: FusedQuantQuantizer, **flags: bool) -> ExportReci
         name="flagged",
         strict=False,
         quantization_recipe=get_fused_quant_quantization_recipe(quantizer),
+        aten_transform_passes=get_fused_quant_aten_transform_passes(quantizer),
         lowering_recipe=LoweringRecipe(
             edge_transform_passes=[edge_passes],
             edge_compile_config=get_fused_quant_edge_compile_config(()),
@@ -230,8 +236,8 @@ class PortableRecipeTest(unittest.TestCase):
     def test_quantizes_into_fused_quant_ops(self) -> None:
         session = _export(ConvReluLinear(), _calibration_inputs())
 
-        quantized = session.get_stage_artifacts()[StageType.QUANTIZE].data["forward"]
-        targets = _targets(quantized.graph)
+        program = session.get_stage_artifacts()[StageType.TORCH_EXPORT].data["forward"]
+        targets = _targets(program.graph)
         self.assertTrue(
             any("fused_quant" in target for target in targets),
             f"expected fused_quant ops, got {targets}",
@@ -287,12 +293,42 @@ class PortableRecipeTest(unittest.TestCase):
 
         session = _export(model, inputs, _quantizer(_linear_quantizer()))
 
-        quantized = session.get_stage_artifacts()[StageType.QUANTIZE].data["forward"]
-        self.assertIn("fused_quant.linear.default", _targets(quantized.graph))
+        program = session.get_stage_artifacts()[StageType.TORCH_EXPORT].data["forward"]
+        self.assertIn("fused_quant.linear.default", _targets(program.graph))
         self.assertNotIn(
             "aten.linear.default",
             _targets(session.get_executorch_program_manager().exported_program().graph),
         )
+        (example,) = inputs[0]
+        with torch.no_grad():
+            expected = model(example)
+        (actual,) = session.run_method("forward", (example,))
+        tolerance = 0.1 * expected.abs().max().item()
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=0.0)
+
+    def test_quantizes_a_scoped_scheme(self) -> None:
+        model = ConvReluLinear()
+        inputs = _calibration_inputs()
+        scheme = (
+            QuantizationScheme(presets.A8W8)
+            .set_module_name("^conv$", presets.A16W8)
+            .set_module_type(nn.ReLU, presets.FP)
+        )
+
+        session = export(
+            model=model,
+            example_inputs=inputs,
+            export_recipe=get_fused_quant_portable_recipe(scheme),
+        )
+
+        graph = (
+            session.get_stage_artifacts()[StageType.TORCH_EXPORT].data["forward"].graph
+        )
+        (conv,) = graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.convolution.default
+        )
+        self.assertEqual(get_arg(conv, "out_dtype"), torch.int16)
+        self.assertIn("aten.relu.default", _targets(graph))
         (example,) = inputs[0]
         with torch.no_grad():
             expected = model(example)
@@ -385,7 +421,7 @@ class _KeepsSafeSoftmax(QuantizerBase):
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
         return model
 
-    def fuse(self, gm: torch.fx.GraphModule) -> bool:
+    def fuse(self, exported_program: ExportedProgram) -> bool:
         return False
 
     def preserved_ops(self) -> list[torch._ops.OpOverload]:
@@ -437,7 +473,7 @@ class CoreAtenQuantizersTest(unittest.TestCase):
     def test_every_quantized_op_is_core_aten(self) -> None:
         """Core ATen ops survive decomposition, so the capture never has to
         preserve them."""
-        ops = _quantizer().preserved_ops()
+        ops = [op for q in _quantizer().child_quantizers for op in q.preserved_ops()]
 
         self.assertTrue(ops)
         for op in ops:

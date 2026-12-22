@@ -29,11 +29,13 @@ import triton.language as tl
 import triton.testing
 from executorch.backends.cuda.autotune.cuda_graph_timing import (
     graph_timing_active,
+    ParkedTensorsNotRestored,
     time_with_cuda_graph_us_counted,
 )
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import wrap_triton
+from torch.utils._sympy.numbers import int_oo
 from triton.language.extra import libdevice
 
 # Fixed when this module is imported, never by querying the driver while a
@@ -351,6 +353,22 @@ def check_split_k(split_k: int, k: int, k_per_split_unit: int = Q8_TILE) -> None
         )
 
 
+def _max_rows(m) -> Optional[int]:
+    """M, or the upper bound of a dynamic M (None when unbounded)."""
+    if m is None or isinstance(m, int):
+        return m
+    upper = m.node.shape_env.bound_sympy(m.node.expr).upper
+    return None if upper == int_oo else int(upper)
+
+
+def _split_workspace_limit() -> int:
+    """The largest FP32 split-K workspace autotuning may pick: half the device
+    memory."""
+    return (
+        torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory // 2
+    )
+
+
 # The window triton.autotune times each config with. Triton's default (25 ms of
 # warmup and 100 ms of timing, whatever the kernel's length) runs these
 # 20-100 us kernels thousands of times per config; this still runs each a few
@@ -375,7 +393,7 @@ def _warn_graph_timing_fallback(error: RuntimeError) -> None:
         )
 
 
-def autotune_do_bench(kernel_call, quantiles):
+def autotune_do_bench(kernel_call, quantiles, *, statistic="min", replays=1):
     """``do_bench`` for the quantized GEMM kernels' ``triton.autotune``.
 
     Inside ``cuda_graph_timing()`` on a capturable stream (the launch-parameter
@@ -384,11 +402,19 @@ def autotune_do_bench(kernel_call, quantiles):
     saturated CPU makes event-timed readings of these short kernels bimodal and
     their picks up to several times slower (see autotune/cuda_graph_timing.py).
     Otherwise, on the legacy default stream, or if the capture fails, it falls
-    back to Triton's timing.
+    back to Triton's timing. ``statistic`` / ``replays`` select the CUDA-graph
+    reading (see ``time_with_cuda_graph_us``).
     """
     if graph_timing_active() and torch.cuda.current_stream().cuda_stream != 0:
         try:
-            ms = time_with_cuda_graph_us_counted(kernel_call) / 1000.0
+            ms = (
+                time_with_cuda_graph_us_counted(
+                    kernel_call, statistic=statistic, replays=replays
+                )
+                / 1000.0
+            )
+        except ParkedTensorsNotRestored:
+            raise
         except RuntimeError as error:
             _warn_graph_timing_fallback(error)
         else:

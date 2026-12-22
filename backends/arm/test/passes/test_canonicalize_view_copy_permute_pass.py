@@ -11,6 +11,7 @@ import sympy  # type: ignore[import-untyped]
 import torch
 
 from executorch.backends.arm._passes import CanonicalizeViewCopyPermutePass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
@@ -852,3 +853,18 @@ def test_canonicalize_does_not_swap_affine_views_without_symbol_producer(
             second.meta["val"] = torch.empty((2, 1, batch + 1))
 
         assert CanonicalizeViewCopyPermutePass()._maybe_swap_args(first, second) is None
+
+
+def test_canonicalize_singleton_permute_pipeline() -> None:
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return x.permute(1, 0)
+
+    permute = "executorch_exir_dialects_edge__ops_aten_permute_copy_default"
+    PassPipeline(
+        Model(),
+        (torch.randn(1, 2),),
+        ops_before_pass={permute: 1},
+        ops_not_after_pass=[permute],
+        pass_list=[CanonicalizeViewCopyPermutePass],
+    ).run()

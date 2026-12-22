@@ -83,7 +83,8 @@ ATen graph
   |  prepare_pt2e (folds batch norms, annotates) -> calibrate -> convert_pt2e
   v
 q/dq graph
-  |  FusedQuantQuantizer.fuse: each annotated dq -> op -> q becomes one fused_quant op
+  |  torch.export, then FusedQuantQuantizer.fuse: each annotated dq -> op -> q
+  |  becomes one fused_quant op
   v
 fused_quant graph
   |  to_edge (same ops kept whole), then get_fused_quant_passes()
@@ -97,7 +98,7 @@ to_executorch: delegated ops + q/dq and portable kernels for the rest
 ```
 
 The quantizer is a torchao PT2E quantizer, so annotation, calibration and conversion are
-the standard PT2E flow. What `fused_quant` adds is the fuse step after `convert_pt2e`, the
+the standard PT2E flow. What `fused_quant` adds is the fuse step on the exported program, the
 passes on the fused graph, and the contract (claims, decomposition) between that graph
 and a backend.
 
@@ -351,14 +352,15 @@ rest of the package:
   `fused_quant` op. Takes a `QuantizationConfig` plus the schema names of its quantized
   activations, weights, and passthrough operands (such as `bias`), and an optional
   `node_filter`. Most quantizers are instances of this rather than subclasses; subclass
-  it only when an op needs custom annotation or fusion. Its `config_for`,
-  `activation_names_for` and `fused_op_for` hooks vary those per node.
-- `BinaryQuantizer` — `add`, `sub` and `mul`, whose second operand is a tensor or a
-  Python scalar. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`, so a node
-  with a scalar quantizes only `input` and fuses into the `.Scalar` fused op.
-- `ConvolutionQuantizer` — puts a transposed convolution's per-channel weight scales on
-  axis 1, where its output channels are; a grouped transposed convolution gets
-  per-tensor weights instead.
+  it only when an op needs custom annotation or fusion.
+- `ScalarBinaryQuantizer` — `add`, `sub`, `mul` and `div` with a Python scalar second
+  operand. `x + 1e-5` traces to `aten.add.Tensor` with a scalar `other`;
+  `transform_for_annotation` rewrites it to `aten.add.Scalar` before annotation so it is
+  annotated and fused as a plain single-activation op into the `.Scalar` fused op.
+- `ConvolutionQuantizer` / `TransposedConvolutionQuantizer` /
+  `GroupedTransposedConvolutionQuantizer` — splits `aten.convolution` into regular
+  convolutions, ungrouped transposed convolutions (per-channel weight scales on axis 1),
+  and grouped transposed convolutions (per-tensor weights).
 - `MaxPoolQuantizer` — `max_pool2d_with_indices`, whose pooled values share the input's
   observer.
 - `NoopQuantizer` — claims nodes with an empty annotation so a later quantizer skips them,
@@ -367,15 +369,30 @@ rest of the package:
   quantizer must be listed before the general one it overrides. Before annotation, its
   `transform_for_annotation` runs each child's own, in order. Its `fuse` runs after
   `convert_pt2e` and first repairs two gaps in torchao's output that fusion trips on.
-- `get_core_aten_quantizers(config, weighted_config)` — op quantizers every backend can
-  share: the binary ops, `bmm`, the activations, the pools, `convolution` and
+- `get_core_aten_quantizers(config, weighted_config=None)` — op quantizers every backend
+  can share: the binary ops, `bmm`, the activations, the pools, `convolution` and
   `native_layer_norm`. Convolution uses `weighted_config`; everything else uses
-  `config`. Every op they quantize is core ATen, so each one sees its op after
-  decomposition and anything left unclaimed decomposes to portable kernels. It is not
-  every core ATen op. A backend adds its own quantizers for the non-core ops it wants to
-  keep whole.
-- `module_fqn_filter(pattern)` — a `node_filter` that matches nodes by module name, for
-  quantizing part of a model differently.
+  `config`. Without `weighted_config`, convolution uses `config` and a grouped
+  transposed convolution, which cannot have per-channel weights, gets the same weight
+  dtype and range per tensor. Every op they quantize is core ATen, so each one sees its
+  op after decomposition and anything left unclaimed decomposes to portable kernels. It
+  is not every core ATen op. A backend adds its own quantizers for the non-core ops it
+  wants to keep whole.
+- `module_fqn_filter(pattern)` and `module_type_filter(module_type)` — `node_filter`s
+  that match nodes by module name or by module type, for quantizing part of a model
+  differently.
+- `with_node_filter(quantizers, node_filter)` — shallow copies of a list of
+  `OpQuantizer`s that own only the nodes `node_filter` accepts, as well as their own
+  `node_filter` does. The inputs are left as they are.
+- `keep_in_float(quantizers, node_filter)` — one `NoopQuantizer` per distinct op of a list
+  of `OpQuantizer`s, claiming the nodes `node_filter` accepts so that they stay in float.
+
+`quantizer/qspecs.py` builds the `QuantizationSpec`s a `QuantizationConfig` is made of:
+`make_per_tensor_qspec`, `make_per_channel_qspec` (optionally sharing qparams across
+groups of consecutive channels) and `make_blockwise_qspec`, which `convert_pt2e` turns
+into torchao `quantize_affine`/`dequantize_affine` with a `block_size`. Their `eps` floors
+the scale: a tensor with a small range can otherwise get a scale too small for an
+integer kernel to requantize with.
 
 `preserved_ops()` reports the ops the quantizer matches. The recipe building blocks keep
 them intact through `run_decompositions` (`QuantizationRecipe.preserve_ops`) and `to_edge`
@@ -390,6 +407,129 @@ convolution followed by a batch norm is quantized as one convolution. Folding in
 `aten.convolution` needs a torchao that includes pytorch/ao#5102; with an older one,
 the batch norm stays in float between the fused convolution and its consumer, unless the
 backend's quantizer runs `FoldBatchNorm`.
+
+### Scoped configs
+
+A backend's quantizer factory takes two keyword arguments for quantizing part of a model
+differently: `overrides`, quantizers prepended to the defaults, and `node_filter`, which
+restricts the defaults to the nodes it accepts. The first quantizer to claim a node wins,
+so an override takes the nodes it accepts and the defaults take the rest. Quantizers that
+are not per-op, such as rewrites ahead of annotation, apply to the whole model and are
+added once, outside any scope, so the backend builds its per-op quantizers in a function
+of their own:
+
+```python
+def get_my_backend_op_quantizers(config, *, node_filter=None):
+    quantizers = [*my_backend_quantizers(config), *get_core_aten_quantizers(config, config)]
+    return quantizers if node_filter is None else with_node_filter(quantizers, node_filter)
+
+
+def get_my_backend_quantizer(config, *, overrides=(), node_filter=None):
+    return FusedQuantQuantizer(
+        [
+            MyRewrites(),
+            *overrides,
+            *get_my_backend_op_quantizers(config, node_filter=node_filter),
+        ]
+    )
+```
+
+Quantizing every node under an `attention` module with another config and keeping
+everything under `head` in float is then:
+
+```python
+quantizer = get_my_backend_quantizer(
+    default_config,
+    overrides=[
+        *get_my_backend_op_quantizers(
+            attention_config, node_filter=module_fqn_filter("attention")
+        ),
+        *keep_in_float(get_my_backend_op_quantizers(default_config), module_fqn_filter("head")),
+    ],
+)
+```
+
+A scope can also stay in float by leaving it out of everything: no override for it, and a
+`node_filter` on the defaults that rejects it. `keep_in_float` is the simpler way when the
+defaults cover the whole model.
+
+A scope has to keep together the ops a backend lowers as one. An activation that a later
+pass folds into the op before it needs that op's output qparams as its input qparams, so
+the backend's `node_filter` should put the activation wherever that op goes.
+
+An op kept in float needs a kernel at runtime. A `NoopQuantizer` still reports its op in
+`preserved_ops()`, so a non-core op is kept whole through decomposition: a float
+`aten.linear` kept whole has no portable kernel, and a backend has to run it or the
+recipe has to let `to_edge` decompose it. Blockwise qspecs need a backend too:
+`DecomposeFusedQuant` rejects blockwise qparams, so a blockwise op that no backend claims
+fails the compile.
+
+### Quantization schemes
+
+`quantizer/scheme.py` lets the user say how to quantize a model without naming a
+backend's quantizers. A `QuantizationScheme` holds a default `QuantizationConfig` and
+scoped rules over it, and each backend resolves it into its own quantizer:
+
+```python
+import torch
+from executorch.export import export
+from executorch.frontends.fused_quant.quantizer import presets
+from executorch.frontends.fused_quant.quantizer.scheme import QuantizationScheme
+from executorch.frontends.fused_quant.recipe import get_fused_quant_portable_recipe
+
+scheme = (
+    QuantizationScheme(presets.A8W8)
+    .set_module_name(r"layers\.\d+\.attention", presets.A16W8)
+    .set_module_type(torch.nn.LayerNorm, presets.FP)
+    .set_node_target(torch.ops.aten._softmax.default, presets.FP)
+)
+session = export(
+    model=model,
+    example_inputs=calibration_inputs,
+    export_recipe=get_fused_quant_portable_recipe(scheme),
+)
+```
+
+- `QuantizationScheme(default)` — `default` quantizes every node no rule covers; None
+  leaves them in float.
+- `set_module_name(pattern, config)`, `set_module_type(module_type, config)`,
+  `set_node_target(op, config)` and `set_node_filter(node_filter, config)` add a rule for
+  the nodes under a module whose name matches the regex `pattern`, under a module of
+  exactly `module_type`, calling `op`, or accepted by `node_filter`. Each returns the
+  scheme. A rule set later takes precedence over one set earlier, and a config of None
+  keeps the nodes in float.
+- `rules` — the rules in the order they were set, each a `QuantizationRule` with its
+  `node_filter`, `config` and a readable `description`.
+
+A rule matches nodes of the graph the quantizer annotates, core ATen plus the ops the
+backend keeps whole: `set_node_target(torch.ops.aten.linear.default, ...)` only matches
+on a backend that keeps `aten.linear`.
+
+`presets.py` holds backend-neutral configs: `A8W8` (int8 per-tensor affine activations
+from a histogram observer, int8 symmetric per-channel weights on axis 0), `A16W8` (int16
+symmetric activations over -32767..32767, the same weights) and `FP`, which is None.
+Weights only apply to ops that have them, and bias stays in float.
+
+A backend resolves a scheme with
+`build_fused_quant_quantizer(scheme, op_quantizers_for, *, prefix=(), suffix=())`, where
+`op_quantizers_for(config)` returns the backend's `OpQuantizer`s for one config. Each
+rule, latest first, becomes those for its config restricted to its scope, followed by
+those for the default, so the scoped-config convention above is built for it. A rule
+whose config is None becomes `keep_in_float` of the quantizers it takes precedence over,
+so `op_quantizers_for` is never called with None. `prefix` and `suffix` hold the
+backend's quantizers that are not per op, added once:
+
+```python
+def get_my_backend_quantizer(scheme):
+    return build_fused_quant_quantizer(
+        scheme,
+        lambda config: [*my_backend_quantizers(config), *get_core_aten_quantizers(config)],
+        prefix=[MyRewrites()],
+    )
+```
+
+The portable recipe takes a scheme in place of a quantizer and resolves it with
+`get_core_aten_quantizers`.
 
 ## Coloring
 

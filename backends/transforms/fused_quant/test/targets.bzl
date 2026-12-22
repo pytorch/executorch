@@ -46,16 +46,6 @@ def define_common_targets():
         ],
     )
 
-    runtime.python_test(
-        name = "test_fold_batch_norm",
-        srcs = ["test_fold_batch_norm.py"],
-        deps = [
-            ":test_helpers",
-            "fbsource//third-party/pypi/parameterized:parameterized",
-            "//executorch/backends/transforms/fused_quant:fold_batch_norm",
-            "//caffe2:torch",
-        ],
-    )
 
     runtime.python_test(
         name = "test_tensor_constants",
@@ -89,6 +79,36 @@ def define_common_targets():
             "//executorch/backends/transforms/fused_quant:hoist_activations",
             "//executorch/exir/dialects/fused_quant:ops",
             ":test_helpers",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_cascaded_upsample_nearest",
+        srcs = ["test_fuse_cascaded_upsample_nearest.py"],
+        deps = [
+            "//executorch/exir/dialects/fused_quant:ops",
+            ":test_helpers",
+            "//executorch/backends/transforms/fused_quant:decompose_fused_quant",
+            "//executorch/backends/transforms/fused_quant:fuse_cascaded_upsample_nearest",
+            "//executorch/backends/transforms/fused_quant:to_channels_first",
+            "//executorch/backends/transforms/fused_quant:to_channels_last",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_remove_nop_upsample",
+        srcs = ["test_remove_nop_upsample.py"],
+        deps = [
+            "//executorch/exir/dialects/fused_quant:ops",
+            ":test_helpers",
+            "//executorch/backends/transforms/fused_quant:remove_nop_upsample",
             "//caffe2:torch",
             "//executorch/backends/test:program_builder",
             "//executorch/exir/dialects:lib",
@@ -241,6 +261,8 @@ def define_common_targets():
             ":test_helpers",
             "//executorch/exir/dialects/fused_quant:ops",
             "//executorch/backends/transforms/fused_quant:fold_scalar_mul",
+            "//executorch/backends/transforms/fused_quant:quant_absorption",
+            "//executorch/backends/transforms:utils",
             "//caffe2:torch",
             "//executorch/backends/test:program_builder",
             "//executorch/exir:lib",

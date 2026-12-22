@@ -36,10 +36,18 @@ from executorch.backends.cuda.cuda_weight_collector import (
     CudaWeightCollector,
     trim_host_memory,
 )
+from executorch.backends.cuda.helion import helion_attention_swap, q4_zpf16_a8_swap
+from executorch.backends.cuda.passes import helion_cute
+from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
+    InlineCondScalarConstantsPass,
+)
+from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
+from executorch.backends.cuda.passes.lower_nvfp4_kv import LowerNVFP4KVWritePass
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
     OFFGRAPH_KV_COMPILE_SPEC,
+    OFFGRAPH_KV_FQN_PREFIX,
     OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     PACKED_LAYOUTS,
     parse_offgraph_kv_manifest,
@@ -59,6 +67,7 @@ from executorch.backends.cuda.passes.replace_masked_copy_with_where import (
 )
 from executorch.backends.cuda.target_smem import target_smem_context
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.sdpa import AUTOTUNE_MAX_KV_LEN
 from executorch.backends.cuda.triton.measured_routing import (
     ApplyChoicesPass,
     MeasureChoicesPass,
@@ -71,13 +80,21 @@ from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._warnings import experimental
 from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
 )
 from torch._decomp import decomposition_table
+from torch._inductor.custom_graph_pass import (
+    CustomGraphPass,
+    get_custom_graph_passes,
+    get_hash_for_files,
+)
 from torch._inductor.decomposition import conv1d_to_conv2d
 from torch._prims_common import suggest_memory_format
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.attention import SDPBackend
 
 logger = logging.getLogger(__name__)
@@ -290,6 +307,63 @@ def _install_as_needed_links(active):
     return remove
 
 
+def _install_helion_cute_links(active):
+    from torch._inductor import cpp_builder
+
+    original = cpp_builder.get_cpp_torch_device_options
+
+    def device_options(device_type, aot_mode=False, *args, **kwargs):
+        result = original(device_type, aot_mode, *args, **kwargs)
+        if not (
+            aot_mode
+            and active()
+            and sys.platform.startswith("linux")
+            and torch._inductor.config.aot_inductor.cross_target_platform is None
+        ):
+            return result
+        # Link the archives of the Helion CuTe launches this thread's program
+        # compiled. Reading them per calling thread keeps the link free of
+        # process-wide state (no LIBRARY_PATH or custom_op_libs mutation)
+        # while other threads lower.
+        directories, libraries = helion_cute.program_link_options()
+        if not libraries:
+            return result
+        definitions, include_dirs, cflags, ldflags, lib_dirs, libs, *rest = result
+        # Inductor emits fbcode's passthrough cudart before its -l options.
+        # Rescan the same static archive after the CuTe runtime, even when
+        # the model object itself did not pull in its member.
+        if rest and any("-lcudart_static" in arg.split() for arg in rest[0]):
+            libraries = [*libraries, ":libcudart_static.a"]
+        return (
+            definitions,
+            include_dirs,
+            cflags,
+            ldflags,
+            [*lib_dirs, *directories],
+            [*libs, *libraries],
+            *rest,
+        )
+
+    cpp_builder.get_cpp_torch_device_options = device_options
+
+    def remove() -> None:
+        cpp_builder.get_cpp_torch_device_options = original
+
+    return remove
+
+
+_HELION_CUTE_LINKS = _CompilePatch(_install_helion_cute_links)
+
+
+def _link_helion_cute_libraries() -> typing.ContextManager[None]:
+    """Link this thread's Helion CuTe launch archives into the AOTI `.so`.
+
+    Only threads inside this context get the libraries; see
+    `helion_cute.program_link_options`.
+    """
+    return _HELION_CUTE_LINKS.scope()
+
+
 _AS_NEEDED_LINKS = _CompilePatch(_install_as_needed_links)
 
 
@@ -468,6 +542,28 @@ def _hint_matmul_contiguity_only_for_full_blocks() -> typing.ContextManager[None
     return _FULL_BLOCK_CONTIGUITY_HINTS.scope()
 
 
+def _pin_triton_libdevice(emulate_precision_casts: bool) -> None:
+    """Choose Triton's libdevice before any kernel compiles, as Inductor does.
+
+    With ``emulate_precision_casts`` Inductor points Triton at the CUDA
+    toolkit's libdevice the first time it compiles one of its own kernels,
+    process-wide. A kernel compiled before that uses Triton's bundled
+    libdevice, and since the libdevice is part of Triton's cache key, the
+    same kernel compiled before and after gets two cache entries and two
+    builds. Making the same choice up front, with Inductor's own setter, gives
+    every kernel of the process the libdevice Inductor would use. The setter
+    also exports ``TRITON_LIBDEVICE_PATH`` for the processes this one starts,
+    and does nothing once the path is set.
+    """
+    from torch._inductor.runtime import compile_tasks
+
+    set_path = getattr(compile_tasks, "_set_triton_libdevice_path", None)
+    if set_path is None:
+        return
+    with torch._inductor.config.patch(emulate_precision_casts=emulate_precision_casts):
+        set_path()
+
+
 def _full_zeros_preserving_strides(x: torch.Tensor, device) -> torch.Tensor:
     """Allocate a zero-filled tensor matching ``x``'s size/stride/dtype on ``device``.
 
@@ -594,13 +690,22 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         # `triton_heuristics.py` (clones for benchmark — must stay on GPU for
         # Triton). Discriminate by caller frame so we only force CPU clones for
         # the buffer-lifting path.
-        caller = sys._getframe(1).f_code.co_name
-        if caller == "_unlift_graph":
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "_unlift_graph":
             # KV-cache buffers are emptied (storage resize_(0)) by the low-memory
             # device move so they never occupy GPU memory during compile. Their
             # content is all zeros, so re-synthesize zeros (on CPU, strides
-            # preserved) instead of cloning the now-empty storage.
+            # preserved) instead of cloning the now-empty storage. Off-graph
+            # KV storage is the runtime's: never serialized nor read, only its
+            # size, which the program records. So it gets an allocation that
+            # is never touched, which costs no memory at its declared capacity.
             if _is_emptied(x):
+                if caller.f_locals.get("buffer_name", "").startswith(
+                    OFFGRAPH_KV_FQN_PREFIX
+                ):
+                    return torch.empty_strided(
+                        x.shape, x.stride(), dtype=x.dtype, device="cpu"
+                    )
                 return _full_zeros_preserving_strides(x, "cpu")
             return orig_clone(x).cpu()
         return orig_clone(x)
@@ -665,6 +770,346 @@ def _compile_time_cpu_clones(target_device: torch.device):  # noqa: C901
         _codecache.TensorProperties = orig_tensor_properties
         _codecache.determine_aoti_mmap_flags = orig_determine_aoti_mmap_flags
         _Autotuner.run = orig_autotuner_run
+
+
+class _SetOffGraphKVFakeStorageSize(CustomGraphPass):
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        for node in graph.find_nodes(op="get_attr"):
+            if not isinstance(node.target, str) or not node.target.startswith(
+                OFFGRAPH_KV_FQN_PREFIX
+            ):
+                continue
+            value = node.meta.get("val")
+            if not (
+                isinstance(value, FakeTensor)
+                and value.layout == torch.strided
+                and value.is_contiguous()
+                and value.storage_offset() == 0
+            ):
+                continue
+            storage = value.untyped_storage()
+            nbytes = value.numel() * value.element_size()
+            if (
+                storage.device.type == "meta"
+                and storage.nbytes() == 0
+                and isinstance(nbytes, int)
+                and nbytes > 0
+            ):
+                # Reinplacing compares the storage spans of the input and its
+                # functional result. Declare the logical span on meta storage
+                # only, preserving alias identity without allocating KV bytes.
+                storage.resize_(nbytes)
+
+    def uuid(self) -> bytes:
+        return get_hash_for_files((__file__,))
+
+
+def _is_offgraph_kv_storage(value, fqn: str) -> bool:
+    """A [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes."""
+    return (
+        value is not None
+        and fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+        and value.untyped_storage().nbytes() == 0
+        and value.dim() > 1
+        and value.shape[0] == 1
+    )
+
+
+# A compile's index of torch.cond branch inputs (_branch_inputs), per root graph:
+# (its operation count when indexed, {id(branch input buffer): (operand, owning
+# graph)}). _bounded_offgraph_kv_autotune_storage keeps one for its compile and
+# drops it on exit.
+_BranchInputs = dict[int, tuple[Any, int, dict[int, tuple[Any, Any]]]]
+
+
+def _unboxed(node):
+    from torch._inductor import ir
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    return node
+
+
+def _branch_inputs(root, index: _BranchInputs) -> dict[int, tuple[Any, Any]]:
+    """Every torch.cond branch input buffer under the graph ``root``, by
+    identity, with the operand it binds and the graph that operand belongs to:
+    each ``ir.Switch`` of a graph binds its branches' inputs, in their order
+    (``graph_input_names``), to its operands, and a branch may hold Switches of
+    its own. A graph without a Switch has none, and is not walked. ``index``,
+    the compile's, keeps them per root graph."""
+    from torch._inductor import ir
+
+    cached = index.get(id(root))
+    if cached is not None and cached[0] is root and cached[1] == len(root.operations):
+        return cached[2]
+    inputs: dict[int, tuple[Any, Any]] = {}
+    kinds = tuple(
+        kind
+        for kind in (getattr(ir, "Switch", None), getattr(ir, "Conditional", None))
+        if kind is not None
+    )
+    conds = any(isinstance(op, kinds) for op in (*root.operations, *root.buffers))
+    pending, seen = [root] if conds else [], set()
+    while pending:
+        graph = pending.pop()
+        if id(graph) in seen:
+            continue
+        seen.add(id(graph))
+        for op in (*graph.operations, *graph.buffers):
+            switch = getattr(ir, "Switch", None)
+            conditional = getattr(ir, "Conditional", None)
+            if switch is not None and isinstance(op, switch):
+                branches = list(op.branches or ())
+            elif conditional is not None and isinstance(op, conditional):
+                # (torch releases that lower torch.cond to ir.Conditional)
+                branches = [op.true_subgraph, op.false_subgraph]
+            else:
+                continue
+            operands = list(op.operands or ())
+            for branch in branches:
+                sub = getattr(branch, "graph", None)
+                if sub is None:
+                    continue
+                pending.append(sub)
+                for i, name in enumerate(sub.graph_input_names):
+                    box = sub.graph_inputs.get(name)
+                    if box is not None and i < len(operands):
+                        inputs[id(_unboxed(box))] = (operands[i], graph)
+    index[id(root)] = (root, len(root.operations), inputs)
+    return inputs
+
+
+def _branch_input_storage(node, branch_inputs: _BranchInputs) -> Optional[torch.Tensor]:
+    """The off-graph KV storage a torch.cond branch's input ``node`` binds, if
+    any. A branch is lowered as a subgraph whose inputs are buffers of its own
+    (``<branch>_argN_1``), bound to the operands its ``ir.Switch`` passes, so
+    a kernel in the branch reads the storage through such an input, not
+    through the constant (the CUDA backend's Helion attention swap passes a
+    layer's K and V storage to both branches of its torch.cond on the step
+    length). The input is followed by identity to its operand
+    (``_branch_inputs``), which must itself view the storage
+    (``_offgraph_kv_storage`` in the operand's graph: a branch nested in a
+    branch follows its parent's inputs in turn); its dtype and byte size must
+    then be the storage's. An input whose operand is anything else, a copy of
+    the storage among them, binds no storage. (The compile writes the
+    branches' kernel calls with the root graph as the current graph.)"""
+    from torch._inductor import ir
+    from torch._inductor.graph import SubgraphLowering
+    from torch._inductor.virtualized import V
+
+    if not isinstance(node, ir.InputBuffer) or isinstance(node, ir.ConstantBuffer):
+        return None
+    root = V.graph
+    while isinstance(root, SubgraphLowering):
+        root = root.parent
+    bound = _branch_inputs(root, branch_inputs).get(id(node))
+    if bound is None:
+        return None
+    operand, owner = bound
+    with V.set_graph_handler(owner):
+        storage = _offgraph_kv_storage(operand, branch_inputs)
+    if storage is None:
+        return None
+    nbytes = (
+        root.sizevars.optimization_hint(node.get_numel()) * node.get_dtype().itemsize
+    )
+    if (
+        storage.dtype != node.get_dtype()
+        or storage.numel() * storage.element_size() != nbytes
+    ):
+        raise RuntimeError(
+            f"the torch.cond branch input {node.get_name()} binds an off-graph "
+            f"KV storage of {storage.dtype} {list(storage.shape)} but is "
+            f"{node.get_dtype()} of {nbytes} bytes"
+        )
+    return storage
+
+
+def _offgraph_kv_storage(node, branch_inputs: _BranchInputs) -> Optional[torch.Tensor]:
+    """The runtime-owned off-graph KV storage a kernel argument views, if any:
+    a [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes, or
+    a torch.cond branch's input bound to one (``_branch_input_storage``, over
+    the compile's ``branch_inputs``)."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    while True:
+        if isinstance(node, (ir.MutableBox, ir.BaseView)):
+            node = node.data
+        elif isinstance(node, ir.Buffer) and isinstance(
+            node.layout, ir.MutationLayoutSHOULDREMOVE
+        ):
+            node = node.layout.target
+        elif isinstance(node, ir.Buffer) and isinstance(
+            node.layout, ir.NonOwningLayout
+        ):
+            node = node.layout.view
+        else:
+            break
+    if not isinstance(node, ir.ConstantBuffer):
+        # (a ConstantBuffer is an InputBuffer too)
+        return _branch_input_storage(node, branch_inputs)
+    name = node.get_name()
+    value = V.graph.constants.get(name)
+    if not _is_offgraph_kv_storage(
+        value, V.graph.allocated_constant_name.get(name, "")
+    ):
+        return None
+    return value
+
+
+def _bounded_example_size(size, stride, offset, itemsize, storage) -> list[int]:
+    """``size`` with the outermost (largest-stride) dimension cut so the view
+    stays within the first AUTOTUNE_MAX_KV_LEN rows of ``storage``. The rows are
+    storage rows: in the batched-sequence layout those are slots (positions x
+    columns), so each column's view holds fewer positions. Batched-sequence
+    attention (``triton::sdpa_varlen``) never reads such a view at a KV length
+    from the scenarios below: it times its tiles on tensors of its own
+    (``_timing_step`` in sdpa_varlen.py) and otherwise runs on zero-length
+    segments."""
+    rows = min(storage.shape[1], AUTOTUNE_MAX_KV_LEN)
+    elements = rows * storage.stride(1) * storage.element_size() // itemsize
+    dims = [d for d, s in enumerate(size) if s > 1 and stride[d] > 0]
+    if not dims:
+        return list(size)
+    outer = max(dims, key=lambda d: stride[d])
+    inner_extent = offset + sum(
+        (s - 1) * t for d, (s, t) in enumerate(zip(size, stride)) if d != outer
+    )
+    fit = max(1, (elements - 1 - inner_extent) // stride[outer] + 1)
+    return [min(s, fit) if d == outer else s for d, s in enumerate(size)]
+
+
+def _reject_offgraph_kv_storage_copy(
+    node, bounded_storages, branch_inputs: _BranchInputs
+) -> None:
+    """Raise when the kernel argument ``node`` is a buffer of an off-graph KV
+    storage's declared byte size that does not view the storage itself
+    (``_offgraph_kv_storage``, a torch.cond branch's input bound to it
+    included): a copy of it."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    if _offgraph_kv_storage(node, branch_inputs) is not None:
+        return
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    if not isinstance(node, ir.Buffer) or isinstance(node, ir.ConstantBuffer):
+        return
+    from torch._inductor.graph import SubgraphLowering
+
+    graph = V.graph
+    cached = bounded_storages.get(id(graph))
+    if cached is None or cached[0] is not graph:
+        # the storages are the root graph's constants; a torch.cond branch's
+        # subgraph reads them through its inputs (``_branch_input_storage``)
+        graphs = [graph]
+        while isinstance(graphs[-1], SubgraphLowering):
+            graphs.append(graphs[-1].parent)
+        fqns = {}
+        for g in graphs:
+            for name, value in g.constants.items():
+                fqn = g.allocated_constant_name.get(name, "")
+                if (
+                    fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+                    and value.untyped_storage().nbytes() == 0
+                    and value.dim() > 1
+                    and value.shape[1] > AUTOTUNE_MAX_KV_LEN
+                ):
+                    fqns[value.numel() * value.element_size()] = fqn
+        cached = bounded_storages[id(graph)] = (graph, fqns)
+    numel = graph.sizevars.optimization_hint(node.get_numel())
+    fqn = cached[1].get(numel * node.get_dtype().itemsize)
+    if fqn is not None:
+        raise RuntimeError(
+            f"Inductor copies the off-graph KV storage {fqn} into "
+            f"{node.get_name()}. The runtime binds only the rows written so "
+            "far, so the program must write the storage in place."
+        )
+
+
+@contextlib.contextmanager
+def _bounded_offgraph_kv_autotune_storage():
+    """Autotune over the first rows of the off-graph KV storage, not all of it.
+
+    ``LowerOffGraphKVPass`` declares each layer's storage at its maximum
+    capacity (up to a million rows) and the runtime backs it with only the rows
+    written so far. AOTI's compile-time autotune fabricates a random tensor of
+    the declared size for every kernel argument viewing a constant (and copies
+    of the ones a kernel writes), so the compile's memory grew with the declared
+    capacity. No kernel reads past the KV length it is given, the autotune
+    scenarios stop that length at AUTOTUNE_MAX_KV_LEN (sdpa.py), and
+    autotuning's integer inputs are zeros, so every write lands in the first
+    rows. The example tensors of the storage therefore keep its strides and
+    stop at AUTOTUNE_MAX_KV_LEN rows; the generated program is unchanged.
+
+    That holds only while the program writes the storage in place, which the
+    runtime requires anyway. A buffer of the storage's declared byte size is a
+    copy of it, which would read past the bounded example (an illegal memory
+    access), so it is rejected with an error instead.
+    """
+    from torch._inductor import ir
+    from torch._inductor.codegen import wrapper
+    from torch._inductor.virtualized import V
+
+    codegen = wrapper.PythonWrapperCodegen
+    orig_storage_arg = codegen._get_autotune_storage_arg
+    orig_example = codegen.generate_example_arg_value
+    bounded_storages = {}
+    branch_inputs: _BranchInputs = {}
+
+    def storage_arg(buf, raw_arg):
+        # A view of the storage gets its own bounded tensor below rather than
+        # an as_strided view of a fabricated full-size one.
+        if _offgraph_kv_storage(buf, branch_inputs) is not None:
+            return None
+        return orig_storage_arg(buf, raw_arg)
+
+    def example_arg_value(self, arg, arg_type, raw_arg=None, **kwargs):
+        node = None
+        if isinstance(arg_type, torch.dtype) and not isinstance(
+            raw_arg, ir.TMADescriptor
+        ):
+            node = self._get_tensor_arg_ir_node(arg, raw_arg)
+        storage = None if node is None else _offgraph_kv_storage(node, branch_inputs)
+        if storage is None:
+            if node is not None:
+                _reject_offgraph_kv_storage_copy(node, bounded_storages, branch_inputs)
+            return orig_example(self, arg, arg_type, raw_arg, **kwargs)
+        if self.args_to_buffers.get(arg):
+            name = arg
+        else:
+            name = f"tmp_arg_{self.kernel_autotune_tmp_arg_idx}"
+            self.kernel_autotune_tmp_arg_idx += 1
+        sizevars = V.graph.sizevars
+        stride = sizevars.optimization_hints(node.get_stride())
+        offset = sizevars.optimization_hint(node.get_layout().offset)
+        dtype = node.get_dtype()
+        size = _bounded_example_size(
+            sizevars.optimization_hints(node.get_size()),
+            stride,
+            offset,
+            dtype.itemsize,
+            storage,
+        )
+        device = wrapper.coor_device_str(node.get_device())
+        self.kernel_autotune_calls.writeline(
+            f"{name} = generate_example_value({size}, {list(stride)}, "
+            f"'{device}', {dtype}, {offset})"
+        )
+        return name
+
+    codegen._get_autotune_storage_arg = staticmethod(storage_arg)
+    codegen.generate_example_arg_value = example_arg_value
+    try:
+        yield
+    finally:
+        codegen._get_autotune_storage_arg = staticmethod(orig_storage_arg)
+        codegen.generate_example_arg_value = orig_example
+        # the indexes hold the compile's graphs, which go with it
+        bounded_storages.clear()
+        branch_inputs.clear()
 
 
 def _is_kv_buffer(name, v) -> bool:
@@ -766,6 +1211,14 @@ def _move_to_device_resize_kv(ep, location):
     return ep
 
 
+def _target_platform(compile_specs: List[CompileSpec]) -> str:
+    platform = "linux"
+    for spec in compile_specs:
+        if spec.key == "platform":
+            platform = spec.value.decode("utf-8")
+    return platform
+
+
 def _on_off_compile_spec_value(spec: CompileSpec) -> bool:
     value = spec.value.decode("utf-8").upper()
     if value not in ["ON", "OFF"]:
@@ -778,6 +1231,8 @@ MEASURED_ROUTING_COMPILE_SPEC = "measured_routing"
 MEASURED_ROUTING_MARGIN_COMPILE_SPEC = "measured_routing_margin"
 MEASURED_ROUTING_CACHE_DIR_COMPILE_SPEC = "measured_routing_cache_dir"
 MEASURED_ROUTING_WORKERS_COMPILE_SPEC = "measured_routing_workers"
+SHARE_WEIGHTS_COMPILE_SPEC = "share_weights"
+PORTABLE_X86_64_MARCH = "x86-64-v3"
 
 
 def _measured_routing_config(
@@ -812,19 +1267,38 @@ def _measured_routing_config(
     return config if enabled else None
 
 
-# The CUDA tensors `move_program_to_device` placed on the GPU for the compile on
-# this thread: they can be parked on the CPU when an autotune capture runs out
-# of memory, since AOTI autotunes on random inputs rather than on them. Held
-# weakly, so they live exactly as long as the program (or a decomposed copy
-# sharing them) does.
+# The CUDA tensors `move_program_to_device` created for the compile on this
+# thread, leaving out GPU tensors shared with the caller, which stay the
+# caller's. An export that shares its tensors frees only these at the end of
+# preprocess. They can also be parked on the CPU when an autotune timing runs
+# out of memory. That is safe while the timed kernels read random stand-ins
+# instead of them, which holds for Inductor's autotune only with
+# autotune_at_compile_time on.
+# Held weakly, so they live exactly as long as the program (or a decomposed
+# copy sharing them) does.
 _MOVED_TENSORS = threading.local()
 
 
-def _track_moved_tensors(program) -> None:
+def _program_cuda_tensors(program) -> List[torch.Tensor]:
     tensors = list(getattr(program, "state_dict", {}).values())
     tensors += list(getattr(program, "constants", {}).values())
+    return [t for t in tensors if isinstance(t, torch.Tensor) and t.is_cuda]
+
+
+def _tensor_storages(program) -> set:
+    tensors = (*program.state_dict.values(), *program.constants.values())
+    return {
+        StorageWeakRef(t.untyped_storage())
+        for t in tensors
+        if isinstance(t, torch.Tensor)
+    }
+
+
+def _track_moved_tensors(program, shared_storages) -> None:
     _MOVED_TENSORS.refs = [
-        weakref.ref(t) for t in tensors if isinstance(t, torch.Tensor) and t.is_cuda
+        weakref.ref(t)
+        for t in _program_cuda_tensors(program)
+        if StorageWeakRef(t.untyped_storage()) not in shared_storages
     ]
 
 
@@ -1244,7 +1718,19 @@ class CudaBackend(AotiBackend, BackendDetails):
         compile_specs: List[CompileSpec],
         collector: CudaWeightCollector,
     ) -> PreprocessResult:
-        with collector.capture(_aoti_device_type_for_weight) as capture:
+        # Use the partition's buffer FQNs; AOTI may retrace the graph and lose
+        # the placeholder metadata, and user buffers can have the same spelling.
+        inputs_to_buffers = edge_program.graph_signature.inputs_to_buffers
+        edge_lifted_constants = frozenset(
+            inputs_to_buffers[node.name]
+            for node in edge_program.graph.nodes
+            if node.op == "placeholder"
+            and node.meta.get(EDGE_LIFTED_TENSOR_CONSTANT_META)
+            and node.name in inputs_to_buffers
+        )
+        with collector.capture(
+            _aoti_device_type_for_weight, edge_lifted_constants=edge_lifted_constants
+        ) as capture:
             result = super().preprocess(edge_program, compile_specs)
         if capture.artifact is None:
             raise RuntimeError("CUDA AOTI did not return a structured Weights output")
@@ -1261,8 +1747,14 @@ class CudaBackend(AotiBackend, BackendDetails):
                 raise RuntimeError(f"Unsupported CUDA architecture: {compiled_arch}")
             target_sm = int(target_arch)
             # Architecture-accelerated PTX targets such as compute_90a and
-            # compute_120a are not forward-compatible fallback images.
-            if cls._should_include_ptx(compile_specs) and compiled_arch.isdigit():
+            # compute_120a are not forward-compatible fallback images. Helion
+            # CuTe kernels are compiled for the export GPU only, so a program
+            # containing them must not be picked as a PTX fallback either.
+            if (
+                cls._should_include_ptx(compile_specs)
+                and compiled_arch.isdigit()
+                and not helion_cute.last_program_had_launches()
+            ):
                 ptx_compute = int(compiled_arch)
         collector.add_preprocess_result(
             result,
@@ -1391,14 +1883,21 @@ class CudaBackend(AotiBackend, BackendDetails):
     def copy_exported_program_for_preprocess(
         cls, edge_program, compile_specs: List[CompileSpec]
     ):
-        """Copy graph structure while sharing immutable tensor storage.
+        """Copy the program, sharing its tensors with the caller when asked.
 
-        CUDA preprocessing replaces state-dict entries when moving them to the
-        target device; it does not mutate the source tensors.  Memoizing those
-        tensors therefore avoids a model-sized host copy for every delegated
-        method while preserving an independent graph and state-dict mapping.
+        By default the copy is deep, so preprocess cannot change the caller's
+        tensors. With ``share_weights`` (or ``low_memory_mode``) the copy keeps
+        an independent graph and state-dict mapping but shares the tensors,
+        which avoids a model-sized copy for every delegated method, on the GPU
+        when the weights already live there. Preprocess then must only replace
+        state-dict entries, never write the tensors: it never frees or parks a
+        shared GPU tensor (see ``_MOVED_TENSORS``), and without compile-time
+        autotune a shared GPU tensor that the graph writes gets its own copy in
+        ``move_program_to_device``. Only low-memory mode lets Inductor move
+        shared GPU weights to disk while it autotunes; they come back with the
+        same values at new addresses (see ``get_aoti_compile_options``).
         """
-        if not cls._is_low_memory_mode(compile_specs):
+        if not cls._shares_weights(compile_specs):
             return copy.deepcopy(edge_program)
 
         tensor_memo = {
@@ -1427,6 +1926,8 @@ class CudaBackend(AotiBackend, BackendDetails):
             "aoti_torch_cuda_scatter_src_out": None,
             "aoti_torch_cuda_masked_select": None,
             "aoti_torch_cuda_nonzero": None,
+            # The Helion CuTe launches LowerHelionPass compiled into C shims.
+            **helion_cute.exported_fallback_kernels(),
         }
 
     @classmethod
@@ -1456,15 +1957,21 @@ class CudaBackend(AotiBackend, BackendDetails):
         return table
 
     @classmethod
-    def get_custom_passes(cls, compile_specs: List[CompileSpec]) -> List[typing.Any]:
+    def get_custom_passes(  # noqa: C901
+        cls, compile_specs: List[CompileSpec]
+    ) -> List[typing.Any]:
         """
         Return CUDA-specific passes, ending with ReplaceEdgeOpWithTritonOpPass
         and, with measured routing on, the passes that measure the
-        implementations of the calls several can run and apply the choice.
+        implementations of the calls several can run and apply the choice,
+        followed by LowerHelionPass.
 
         The replacement pass uses Triton kernels for the calls they support and
         leaves other calls to the regular lowering. The triton_kernel_mode
         compile spec is deprecated: "OFF" is treated as "ON".
+
+        LowerHelionPass runs last: it emits ATen, Triton and custom op nodes for
+        AOTI rather than Edge IR.
         """
         for spec in compile_specs:
             if spec.key == "triton_kernel_mode":
@@ -1487,9 +1994,11 @@ class CudaBackend(AotiBackend, BackendDetails):
             RemoveAssertAsyncPass(),
             ReplaceComplexWithRealPass(),
             MoveCondPredicateToCpuPass(),
+            InlineCondScalarConstantsPass(),
             ReplaceInt64FloorDivWithFloatPass(),
             ReplaceFusedSdpaWithSdpaPass(),
             ReplaceMaskedCopyWithWherePass(),
+            LowerNVFP4KVWritePass(),
         ]
         layout = next(
             (
@@ -1502,10 +2011,21 @@ class CudaBackend(AotiBackend, BackendDetails):
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC:
                 passes.append(CheckOffGraphKVStepWidthPass(spec.value, layout=layout))
+        # helion_attention_mode
+        # ON: the off-graph KV lowering emits dynamic prefill steps'
+        # attention as native Helion calls of the SM120 BF16-KV attention plan
+        # behind a torch.cond on the step length, which LowerHelionPass lowers
+        # (helion_attention_swap).
+        attention = helion_attention_swap.HelionPrefillAttention.from_compile_specs(
+            compile_specs, _target_platform(compile_specs)
+        )
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_COMPILE_SPEC:
                 passes.append(
-                    LowerOffGraphKVPass(parse_offgraph_kv_manifest(spec.value))
+                    LowerOffGraphKVPass(
+                        parse_offgraph_kv_manifest(spec.value),
+                        prefill_attention=attention,
+                    )
                 )
         config = _measured_routing_config(compile_specs)
         passes.append(
@@ -1518,6 +2038,16 @@ class CudaBackend(AotiBackend, BackendDetails):
                 method_name = "method"
             passes.append(MeasureChoicesPass(cls, compile_specs, config))
             passes.append(ApplyChoicesPass(method_name, config))
+        # helion_q4_zpf16_a8_kernel_mode ON: the q4_zpf16_a8 prefill calls the CuTe kernels serve (a static M, or
+        # a bounded dynamic M at group size 256) become native Helion calls of
+        # those kernels, which LowerHelionPass lowers next.
+        if q4_zpf16_a8_swap.kernel_mode(compile_specs) != "OFF":
+            passes.append(q4_zpf16_a8_swap.ReplaceQ4Zpf16A8PrefillWithHelionPass())
+        if attention is not None:
+            passes.append(
+                helion_attention_swap.FinishHelionPrefillAttentionPass(attention)
+            )
+        passes.append(LowerHelionPass(target_platform=_target_platform(compile_specs)))
         return passes
 
     @classmethod
@@ -1563,32 +2093,32 @@ class CudaBackend(AotiBackend, BackendDetails):
 
         # Parse compile_specs to check for platform
 
-        platform = "linux"
+        platform = _target_platform(compile_specs)
         emulate_precision_casts = True
         max_autotune = True
-        autotune_at_compile_time = None
         shim_library_path = None
         for spec in compile_specs:
-            if spec.key == "platform":
-                platform = spec.value.decode("utf-8")
-            elif spec.key == "emulate_precision_casts":
+            if spec.key == "emulate_precision_casts":
                 emulate_precision_casts = _on_off_compile_spec_value(spec)
             elif spec.key == "max_autotune":
                 max_autotune = _on_off_compile_spec_value(spec)
-            elif spec.key == "autotune_at_compile_time":
-                autotune_at_compile_time = _on_off_compile_spec_value(spec)
             elif spec.key == "shim_library_path":
                 shim_library_path = spec.value.decode("utf-8")
         options["emulate_precision_casts"] = emulate_precision_casts
         options["max_autotune"] = max_autotune
-        if autotune_at_compile_time is not None:
-            options["triton.autotune_at_compile_time"] = autotune_at_compile_time
+        # Set even without a spec, so the compile uses the same value that
+        # move_program_to_device used to decide what to copy.
+        options["triton.autotune_at_compile_time"] = cls._autotunes_at_compile_time(
+            compile_specs
+        )
         # The final autotuning pass picks each kernel's launch settings by
         # running it on random tensors shaped like its inputs, weights included,
         # so in low-memory mode the real weights wait in a file meanwhile instead
         # of taking GPU memory next to their random stand-ins. The threshold of
         # 0.0 moves them for every model, because low-memory mode is for models
         # that are short of GPU memory, and moving a small model costs little.
+        # Weights the caller already keeps on the GPU are moved too: they come
+        # back with the same values but at new addresses.
         # TODO: drop the hasattr once every torch the repo installs has the option.
         if cls._is_low_memory_mode(compile_specs) and hasattr(
             torch._inductor.config.aot_inductor,
@@ -1627,6 +2157,15 @@ class CudaBackend(AotiBackend, BackendDetails):
             assert (
                 shim_library_path is None
             ), "shim_library_path should not be set for Linux"
+            # Inductor builds the host code with -march=native by default, which
+            # ties the program to the exporting CPU's instruction set (e.g.
+            # AVX-512). Target a baseline x86-64 CPU unless TORCHINDUCTOR_CPP_MARCH
+            # picks one.
+            if (
+                os.uname().machine == "x86_64"
+                and getattr(torch._inductor.config.cpp, "march", "") is None
+            ):
+                options["cpp.march"] = PORTABLE_X86_64_MARCH
         return options
 
     @classmethod
@@ -1653,8 +2192,11 @@ class CudaBackend(AotiBackend, BackendDetails):
         # On ROCm a failed capture invalidates the stream the rest of the
         # compile runs on (hipErrorStreamCaptureInvalidated).
         cuda_graph_autotune_timing = torch.version.hip is None
+        emulate_precision_casts = True
         for spec in compile_specs or []:
-            if spec.key == "low_memory_mode":
+            if spec.key == "emulate_precision_casts":
+                emulate_precision_casts = _on_off_compile_spec_value(spec)
+            elif spec.key == "low_memory_mode":
                 mode = spec.value.decode("utf-8").upper()
                 if mode not in ["ON", "OFF"]:
                     raise ValueError(
@@ -1663,14 +2205,19 @@ class CudaBackend(AotiBackend, BackendDetails):
                 low_memory_mode = mode
             elif spec.key == CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC:
                 cuda_graph_autotune_timing = _on_off_compile_spec_value(spec)
-        packed_layout = any(
-            spec.key == OFFGRAPH_KV_COMPILE_SPEC
-            and parse_offgraph_kv_manifest(spec.value)["layout"] in PACKED_LAYOUTS
+        layouts = [
+            parse_offgraph_kv_manifest(spec.value)["layout"]
             for spec in compile_specs or []
-        )
+            if spec.key == OFFGRAPH_KV_COMPILE_SPEC
+        ]
+        packed_layout = any(layout in PACKED_LAYOUTS for layout in layouts)
 
         @contextlib.contextmanager
         def _combined():
+            # Every compile of this backend (the export's, the measurement
+            # worker's and its warm-up processes') runs in this context; pin
+            # the libdevice before any of them compiles a kernel.
+            _pin_triton_libdevice(emulate_precision_casts)
             with contextlib.ExitStack() as stack:
                 # Force any remaining PyTorch SDPA ops to use the MATH
                 # backend during compilation so AOTI can lower / decompose
@@ -1685,6 +2232,11 @@ class CudaBackend(AotiBackend, BackendDetails):
                 stack.enter_context(_pass_float_scalars_to_triton_as_floats())
                 stack.enter_context(_offer_only_cpp_callable_conv_choices())
                 stack.enter_context(_hint_matmul_contiguity_only_for_full_blocks())
+                # Let AOTI call and link the Helion CuTe launches LowerHelionPass
+                # compiled: the first declares their C shims, the second links
+                # their archives for this thread only.
+                stack.enter_context(helion_cute.link_exported_launches())
+                stack.enter_context(_link_helion_cute_libraries())
                 # On ROCm, is_big_gpu gates on architecture, not SM count.
                 if torch.version.hip is None:
                     stack.enter_context(_allow_triton_templates_on_small_gpus())
@@ -1722,6 +2274,20 @@ class CudaBackend(AotiBackend, BackendDetails):
                     stack.enter_context(
                         cuda_graph_timing(offload=_moved_program_tensors)
                     )
+                if layouts:
+                    config = torch._inductor.config
+                    pre_passes = get_custom_graph_passes(
+                        config.post_grad_custom_pre_pass
+                    )
+                    stack.enter_context(
+                        config.patch(
+                            post_grad_custom_pre_pass=(
+                                _SetOffGraphKVFakeStorageSize(),
+                                *pre_passes,
+                            )
+                        )
+                    )
+                    stack.enter_context(_bounded_offgraph_kv_autotune_storage())
                 if packed_layout:
                     # A packed layout's step buffers are constants the graph
                     # only reads, while the runtime rewrites them before every
@@ -1748,6 +2314,33 @@ class CudaBackend(AotiBackend, BackendDetails):
         return False
 
     @classmethod
+    def _shares_weights(cls, compile_specs: List[CompileSpec]) -> bool:
+        """Return True if preprocess shares the program's tensors with the caller."""
+        share_weights = None
+        for spec in compile_specs:
+            if spec.key == SHARE_WEIGHTS_COMPILE_SPEC:
+                share_weights = _on_off_compile_spec_value(spec)
+        if cls._is_low_memory_mode(compile_specs):
+            if share_weights is False:
+                raise ValueError(
+                    "low_memory_mode always shares the weights, so it cannot be "
+                    "combined with share_weights=OFF."
+                )
+            return True
+        return bool(share_weights)
+
+    @staticmethod
+    def _autotunes_at_compile_time(compile_specs: List[CompileSpec]) -> bool:
+        autotune = None
+        for spec in compile_specs:
+            if spec.key == "autotune_at_compile_time":
+                autotune = _on_off_compile_spec_value(spec)
+        if autotune is not None:
+            return autotune
+        # Inductor's default (None) turns it on for AOT compiles.
+        return torch._inductor.config.triton.autotune_at_compile_time is not False
+
+    @classmethod
     def _weights_format(cls, compile_specs: List[CompileSpec]) -> str:
         # CUDA consumes the structured AOTI output directly and emits a
         # versioned per-FQN metadata payload. This is backend-wide rather than a
@@ -1769,7 +2362,11 @@ class CudaBackend(AotiBackend, BackendDetails):
         the autotune / cpp_wrapper compile while still satisfying the device-match
         check on the cache update. They are re-synthesized as zeros for the lifted
         graph and the serialized blob. This activates automatically with low-memory
-        mode. Other (non-low-memory) exports use the stock pass.
+        mode. Other (non-low-memory) exports use the stock pass. When the
+        program shares its tensors with the caller, only the CUDA tensors the
+        move creates are tracked for parking and release, and without
+        compile-time autotune a shared GPU tensor that the graph writes gets
+        its own copy.
 
         Low-memory methods share their CPU weights, so the CPU source of each
         moved tensor is recorded on the active weight capture. ``materialize``
@@ -1779,21 +2376,45 @@ class CudaBackend(AotiBackend, BackendDetails):
         """
         from torch.export.passes import move_to_device_pass
 
+        shared = (
+            _tensor_storages(edge_program)
+            if cls._shares_weights(compile_specs)
+            else set()
+        )
         if not cls._is_low_memory_mode(compile_specs):
             moved = move_to_device_pass(edge_program, device)
-            _track_moved_tensors(moved)
-            return moved
-        # Only parameters are recorded: low-memory compilation can hand AOTI CPU
-        # clones of buffers (_compile_time_cpu_clones).
-        sources = {
-            name: edge_program.state_dict[name]
-            for name in edge_program.graph_signature.parameters
-        }
-        moved = _move_to_device_resize_kv(edge_program, device)
-        _track_moved_tensors(moved)
-        CudaWeightCollector.current_capture().record_moved_sources(
-            sources, dict(moved.state_dict)
-        )
+        else:
+            # Only parameters are recorded: low-memory compilation can hand AOTI
+            # CPU clones of buffers (_compile_time_cpu_clones).
+            sources = {
+                name: edge_program.state_dict[name]
+                for name in edge_program.graph_signature.parameters
+            }
+            moved = _move_to_device_resize_kv(edge_program, device)
+            CudaWeightCollector.current_capture().record_moved_sources(
+                sources, dict(moved.state_dict)
+            )
+        if shared and not cls._autotunes_at_compile_time(compile_specs):
+            # Then Inductor runs the graph on the real tensors once, so a tensor
+            # the graph writes must not be the caller's.
+            signature = moved.graph_signature
+            written = {
+                *signature.buffers_to_mutate.values(),
+                *signature.parameters_to_mutate.values(),
+            }
+            for values in (moved._state_dict, moved._constants):
+                for name, tensor in values.items():
+                    if (
+                        name in written
+                        and isinstance(tensor, torch.Tensor)
+                        and StorageWeakRef(tensor.untyped_storage()) in shared
+                    ):
+                        values[name] = (
+                            torch.nn.Parameter(tensor.clone(), tensor.requires_grad)
+                            if isinstance(tensor, torch.nn.Parameter)
+                            else tensor.clone()
+                        )
+        _track_moved_tensors(moved, shared)
         return moved
 
     @classmethod
@@ -1805,29 +2426,30 @@ class CudaBackend(AotiBackend, BackendDetails):
         """
         Free GPU memory held by tensors that ``move_to_device_pass`` placed
         on CUDA (params, buffers, and constants of ``device_edge_program``).
+        When the program shares its tensors with the caller, only the tensors
+        ``move_program_to_device`` created are freed, so the caller's GPU
+        tensors are kept.
 
-        Resizing the underlying storage to 0 returns those bytes to PyTorch's
-        caching allocator, so the next ``preprocess`` call (e.g. for the
-        next method in a multi-method export) can reuse them when its own
-        ``move_to_device_pass`` runs.
+        The freed blocks are then returned to the device. While
+        ``cuda_graph_timing`` is active the compile runs on its stream, so
+        storages reallocated there (e.g. the constants Inductor restores after
+        its autotune offload) are cached for that stream, where the next
+        method's ``move_program_to_device`` on the caller's stream cannot reuse
+        them.
         """
         if not torch.cuda.is_available():
             return
 
-        pools = []
-        state_dict = getattr(device_edge_program, "state_dict", None)
-        if state_dict:
-            pools.append(state_dict.values())
-        constants = getattr(device_edge_program, "constants", None)
-        if constants:
-            pools.append(constants.values())
-
-        for pool in pools:
-            for tensor in pool:
-                if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
-                    try:
-                        tensor.untyped_storage().resize_(0)
-                    except Exception:
-                        # Some storages may be shared / non-resizable; skip
-                        # them rather than failing the export.
-                        pass
+        tensors = (
+            _moved_program_tensors()
+            if cls._shares_weights(compile_specs)
+            else _program_cuda_tensors(device_edge_program)
+        )
+        for tensor in tensors:
+            try:
+                tensor.untyped_storage().resize_(0)
+            except Exception:
+                # Some storages may be shared / non-resizable; skip
+                # them rather than failing the export.
+                pass
+        torch.cuda.empty_cache()

@@ -49,32 +49,23 @@ class DecomposeLog1pPass(ArmOpTargetedPass):
         return result
 
     def _poly(self, x, meta):
-        # 6-term Taylor: x - x^2/2 + x^3/3 - x^4/4 + x^5/5 - x^6/6
+        # Horner form: x * (1 + x * (-1/2 + x * (1/3 + x * (-1/4
+        #              + x * (1/5 - x/6))))), avoiding explicit powers.
         op_mul = exir_ops.edge.aten.mul.Tensor
         op_mul_scalar = exir_ops.edge.aten.mul.Scalar
-        op_add = exir_ops.edge.aten.add.Tensor
 
-        x2 = super().call_operator(op_mul, (x, x), {}, meta, updated=True)
-        x3 = super().call_operator(op_mul, (x2, x), {}, meta, updated=True)
-        x4 = super().call_operator(op_mul, (x3, x), {}, meta, updated=True)
-        x5 = super().call_operator(op_mul, (x4, x), {}, meta, updated=True)
-        x6 = super().call_operator(op_mul, (x5, x), {}, meta, updated=True)
-
-        t2 = super().call_operator(op_mul_scalar, (x2, -0.5), {}, meta, updated=True)
-        t3 = super().call_operator(
-            op_mul_scalar, (x3, 1.0 / 3.0), {}, meta, updated=True
+        acc = super().call_operator(
+            op_mul_scalar, (x, -1.0 / 6.0), {}, meta, updated=True
         )
-        t4 = super().call_operator(op_mul_scalar, (x4, -0.25), {}, meta, updated=True)
-        t5 = super().call_operator(op_mul_scalar, (x5, 0.2), {}, meta, updated=True)
-        t6 = super().call_operator(
-            op_mul_scalar, (x6, -1.0 / 6.0), {}, meta, updated=True
-        )
-
-        acc = super().call_operator(op_add, (x, t2), {}, meta, updated=True)
-        acc = super().call_operator(op_add, (acc, t3), {}, meta, updated=True)
-        acc = super().call_operator(op_add, (acc, t4), {}, meta, updated=True)
-        acc = super().call_operator(op_add, (acc, t5), {}, meta, updated=True)
-        acc = super().call_operator(op_add, (acc, t6), {}, meta, updated=True)
+        for coefficient in (0.2, -0.25, 1.0 / 3.0, -0.5, 1.0):
+            acc = super().call_operator(
+                exir_ops.edge.aten.add.Scalar,
+                (acc, coefficient),
+                {},
+                meta,
+                updated=True,
+            )
+            acc = super().call_operator(op_mul, (x, acc), {}, meta, updated=True)
         return acc
 
     def call_operator(self, op, args, kwargs, meta):

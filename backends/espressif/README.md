@@ -3,10 +3,9 @@
 This backend is a **prototype under active development**.
 
 This backend runs int8-quantized PyTorch models on Espressif microcontrollers.
-It is tuned for the **ESP32-S3** and also runs on the original ESP32. It
-delegates quantized subgraphs to [ESP-NN](https://github.com/espressif/esp-nn),
-Espressif's kernel library. ESP-NN has SIMD kernels for the ESP32-S3 and
-portable C kernels for the other chips.
+It runs on the **ESP32-S3**, **ESP32-P4** and **ESP32-S31**, and on the
+original ESP32. It delegates quantized subgraphs to
+[ESP-NN](https://github.com/espressif/esp-nn), Espressif's kernel library.
 
 A lowered model is a normal `.pte` program. `EspNNBackend` runs the int8
 partitions with ESP-NN, and ExecuTorch's portable and quantized kernels run
@@ -15,14 +14,79 @@ Each delegate payload is a compact int8 graph (XTS3) that the delegate's
 interpreter executes. A host reference interpreter reproduces the device
 arithmetic, so fully delegated programs are checked bit-exactly.
 
+The full documentation, including the operator constraints, quantization,
+troubleshooting and a tutorial, is in
+[`docs/source/backends/espressif`](../../docs/source/backends/espressif/espressif-overview.md).
+
+The Fused Quant **operator-library flow is under development** alongside the
+delegate. Its experimental recipe is a standalone factory, following the shared
+Fused Quant frontend convention. The two flows have distinct quantizers:
+
+| Quantizer | Export flow |
+|---|---|
+| `EspNNQuantizer` | Existing delegate: PT2E Q/DQ graphs partitioned by `EspNNPartitioner` into `EspNNBackend` delegates |
+| `get_esp_fused_quant_quantizer` | Operator library: shared Fused Quant annotation and fusion, followed by `EspPassManager` lowering to direct ESP-NN operators or portable fallback |
+
+See the operator-library
+[lowering code](passes/lower_to_esp.py) and [operator tests](test/ops/)
+for supported configurations. Shared quantization rules also cover
+operators that retain portable execution. The delegate's supported
+operators and export example are described below.
+
+Spatial operators use contiguous NHWC tensors; model inputs and outputs
+retain their original layout. Layout copies remain visible in the
+operator-library report.
+
+Set the recipe's `EspTarget` and `EspKernelMode` to match the device's ESP-NN
+configuration when planning scratch:
+
+```python
+recipe = get_esp_fused_quant_recipe(
+    target=EspTarget.ESP32P4, kernel_mode=EspKernelMode.OPTIMIZED
+)
+```
+
+The defaults are `EspTarget.ESP32S3` and `EspKernelMode.OPTIMIZED`.
+Operator-library export requires the selected [scratch-size bindings](#scratch-size-queries).
+Missing bindings and unexpected query failures stop export. Unsupported sizing
+bounds retain portable execution, subject to `allow_cpu_fallback`.
+
+Scratch storage uses the planned arena. Applications must serialize
+operator-library inference, delegate inference, and other ESP-NN calls.
+
+## Scratch-size queries
+
+The `ScratchQuery` API exposes ESP-NN's scratch-size queries. Its native bindings
+are included by default in Linux and macOS Python builds. Windows is not supported.
+
+CMake shares the delegate's ESP-NN source pin; `ESPNN_LOCAL_PATH` selects a
+checkout or ESP-IDF managed component. The bindings retain only sizing code
+and currently require a GNU-style toolchain.
+
+Select the device's `EspTarget` and `EspKernelMode` to match its ESP-NN build:
+
+```python
+from executorch.backends.espressif import EspKernelMode, EspTarget
+from executorch.backends.espressif.scratch import get_scratch_queries
+
+queries = get_scratch_queries(EspTarget.ESP32P4, EspKernelMode.OPTIMIZED)
+scratch_bytes = queries.conv2d_scratch_size(
+    input_dims=(8, 8, 16),
+    filter_dims=(3, 3, 16),
+    output_dims=(8, 8, 32),
+    stride=(1, 1),
+    padding=(1, 1),
+)
+```
+
 ## Contents
 
 ```
 backends/espressif/
   espnn_preprocess.py        EspNNBackend: BackendDetails.preprocess -> XTS3 graph
   partition/                 EspNNPartitioner: int8 regions -> delegate, rest -> CPU
-  quantizer/                 EspNNQuantizer: PT2E int8 annotations ESP-NN can execute
-  lowering.py                to_espnn_edge(): export -> edge -> lowered program + report
+  quantizer/                 EspNNQuantizer (delegate), get_esp_fused_quant_quantizer (operator library)
+  lowering.py                delegate lowering, Fused Quant operator-library recipe + report
   serialization/             XTS3 format writer and parser, op lowering rules
   reference/                 bit-exact host model of the ESP-NN kernels and the CPU fallback
   espnn_runtime/             ESP-IDF component: XTS3 interpreter + ExecuTorch BackendInterface
@@ -34,7 +98,7 @@ examples/espressif/
   camera_stream/                  live camera classification on the ExecuTorch runtime
 ```
 
-Programs run on the board with the existing
+Delegate programs run on the board with the existing
 [`examples/espressif/project`](../../examples/espressif/project) runner, built
 with `-DET_ESPNN_BACKEND=ON`.
 
@@ -45,9 +109,9 @@ symmetric weights, as annotated by `EspNNQuantizer`.
 
 | Group | Operators |
 |---|---|
-| Convolution | `conv2d` (any stride and padding, groups 1 or depthwise, dilation through phase decomposition), `conv_transpose2d`, `linear` |
+| Convolution | `conv2d` (stride, padding and dilation at most 255, groups 1, grouped or depthwise, dilation through phase decomposition), `conv_transpose2d` (groups 1), `linear` |
 | Activations | `relu`, `relu6`, `hardtanh`, plus table lookups for `hardswish`, `hardsigmoid`, `sigmoid`, `silu`, `tanh`, `gelu`, `elu`, `leaky_relu` |
-| Elementwise | `add`, `mul` (with broadcasting), `softmax` (last dim) |
+| Elementwise | `add`, `mul` (with broadcasting), `softmax` (dim 1 of batch-1 rank-2 or rank-4 tensors) |
 | Pooling | `max_pool2d`, `avg_pool2d`, `adaptive_avg_pool2d`, `mean` over H and W |
 | Resize | `upsample_nearest2d`, `upsample_bilinear2d` (`align_corners` either way) |
 | Data movement | `reshape`, `view`, `flatten`, `unflatten`, `permute`, `transpose`, `squeeze`, `unsqueeze`, `slice`, `select`, `expand`, `pad`, `cat`, `stack`, `split`, `chunk`, `unbind` |
@@ -60,7 +124,7 @@ program and runs on the CPU, including float ops, LSTM, layer norm and
 attention matmuls. The partitioner reports what it delegated and what it left
 behind. Pass `allow_cpu_fallback=False` to make leftover operators an error.
 
-## Quantize and lower a model
+## Quantize and lower with the delegate
 
 [`examples/espressif/quantize_and_lower.py`](../../examples/espressif/quantize_and_lower.py)
 contains the whole flow:
@@ -89,8 +153,9 @@ edge, report = to_espnn_edge(torch.export.export(quantized, example_inputs))
 print(report["partitions"], report["delegated_ops"], report["cpu_ops"])
 
 # 4. Serialize the ExecuTorch program
+program = edge.to_executorch()
 with open("mobilenet_v2_espnn.pte", "wb") as f:
-    f.write(edge.to_executorch().buffer)
+    f.write(program.buffer)
 ```
 
 ```
@@ -247,7 +312,69 @@ for (;;) {
 }
 ```
 
-## Running on the ESP32-S3
+## Export with the Fused Quant operator library
+
+Use the shared export API with `get_esp_fused_quant_recipe()`. The recipe
+configures `get_esp_fused_quant_quantizer`, calibrates the model, fuses Q/DQ into Fused
+Quant operators, and runs `EspPassManager`. Unsupported operators decompose
+to portable kernels before serialization. No delegate partitions are created.
+
+```python
+from executorch.backends.espressif import (
+    get_esp_fused_quant_recipe,
+    get_operator_library_report,
+)
+from executorch.export import export
+
+session = export(
+    model.eval(),
+    example_inputs=[example_inputs],
+    export_recipe=get_esp_fused_quant_recipe(
+        calibration_inputs_fn=lambda: calibration_samples,
+    ),
+)
+edge = session.get_edge_program_manager()
+print(get_operator_library_report(edge))
+program = session.get_executorch_program_manager()
+with open("model_esp_ops.pte", "wb") as f:
+    f.write(program.buffer)
+```
+
+Each calibration sample is a tuple matching the model's inputs. Pass
+`allow_cpu_fallback=False` to the recipe to reject remaining portable compute;
+Q/DQ and layout copies are allowed. The report lists portable compute in
+`cpu_ops`, Q/DQ in `quantization_ops`, and permutes, transposes, reshapes,
+squeezes/unsqueezes and identity copies in `layout_ops`. It counts accelerated
+operators in `esp_nn_ops` across all methods. Layout reporting is independent
+of whether copies came from the model or compiler and where graph rewrites
+place them.
+Reports also accept the graph after `to_executorch()`: memory views appear as
+layout operations, allocation nodes are omitted, and operator targets include
+their lowered `.out` overloads.
+
+`EspPassManager` expects Fused Quant Edge programs. Legacy PT2E Q/DQ graphs
+passed directly to it retain portable execution; export float models with
+`get_esp_fused_quant_recipe()` to use the operator library. The recipe uses
+explicit layout operations rather than dim-order operators, matching the
+ESP-IDF runtime and the operator implementation tests.
+When checking supported int8 operators, lowering rejects malformed per-tensor
+qparams, such as non-positive scales or out-of-range zero points. Valid
+unsupported configurations remain portable.
+ESP-NN pooling requires matching input and output qparams. A shared optimization
+that absorbs a following requantization can change the output qparams and leave
+that pool on the portable path.
+
+For this flow, build the existing runner with `-DET_ESPRESSIF_OPS=ON` and
+`-DET_ESPNN_BACKEND=OFF`, using `model_esp_ops.pte` as the model. The component
+registers all Espressif kernels together with a default set of portable and
+Q/DQ kernels for boundaries and fallback. The default set is listed in
+[`CMakeLists.txt`](CMakeLists.txt). `EXECUTORCH_SELECT_OPS_MODEL` optionally
+replaces that selection with the operators used by one or more PTE files,
+including portable operators outside the default set.
+`to_espnn_edge()` is the separate delegate entry point; its former
+`use_operator_library` option is replaced by this recipe.
+
+## Running on the ESP32-S3, ESP32-P4 and ESP32-S31
 
 You need ESP-IDF and an activated ESP-IDF shell.
 [`examples/espressif/setup.sh`](../../examples/espressif/setup.sh) installs a
@@ -255,17 +382,19 @@ matching ESP-IDF and the emulator.
 
 ### 1. Cross-compile ExecuTorch
 
-Build the runtime with the `esp-baremetal` preset. Select the portable CPU
-operators your program needs. The quantized kernels provide the
-quantize/dequantize operators at the delegate boundaries. The program lists
-its operators:
+Build the runtime with the `esp-baremetal` preset. For the delegate flow,
+select the portable CPU operators your program needs. The quantized kernels
+provide the quantize/dequantize operators, and the ESP-IDF component provides
+the ESP-NN operators. Use the exported program to collect portable operators
+across all methods:
 
 ```python
-plan = edge.to_executorch().executorch_program.execution_plan[0]
-print(",".join(sorted(
-    f"{op.name}.{op.overload}" for op in plan.operators
-    if not op.name.startswith("quantized_decomposed::")
-)))
+print(",".join(sorted({
+    f"{op.name}.{op.overload}"
+    for plan in program.executorch_program.execution_plan
+    for op in plan.operators
+    if not op.name.startswith(("quantized_decomposed::", "esp_nn::"))
+})))
 ```
 
 ```bash
@@ -280,16 +409,41 @@ cmake --preset esp-baremetal -G Ninja -B cmake-out-esp \
 cmake --build cmake-out-esp --target install
 ```
 
-- `quantized_ops_lib` registers kernels beyond the selected list, so
-  `MAX_KERNEL_NUM` is set explicitly instead of being sized from the
+For the ESP32-P4 and ESP32-S31, use the toolchain file that ESP-IDF writes
+when a project configures for the target, as described in
+[Cross-Compiling ExecuTorch](../../examples/espressif/README.md#cross-compiling-executorch).
+
+- In the delegate flow, `quantized_ops_lib` registers kernels beyond the selected
+  list, so `MAX_KERNEL_NUM` is set explicitly instead of being sized from the
   selection.
 - pthreadpool needs POSIX calls that ESP-IDF doesn't provide. With it off,
   the quantized kernels run single-threaded.
-- The runner links `executorch_selected_kernels`, which only exists when a
-  selection is given. A fully delegated program with no CPU operators
+- The delegate runner links `executorch_selected_kernels`, which only exists
+  when a selection is given. A program with no portable CPU operators
   still needs at least one selected operator, such as `aten::add.out`.
 
-### 2. Build the runner with the ESP-NN backend
+For the operator-library flow, no operator list is required:
+
+```bash
+cmake --preset esp-baremetal -G Ninja -B cmake-out-esp-ops \
+    -DCMAKE_TOOLCHAIN_FILE="${IDF_PATH}/tools/cmake/toolchain-esp32s3.cmake" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DEXECUTORCH_BUILD_DEVTOOLS=ON \
+    -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON \
+    -DMAX_KERNEL_NUM=256 \
+    -DEXECUTORCH_BUILD_PTHREADPOOL=OFF -DEXECUTORCH_BUILD_CPUINFO=OFF
+cmake --build cmake-out-esp-ops --target install
+```
+
+To size the registry for a model, replace `-DMAX_KERNEL_NUM=256` with
+`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` and pass the same
+selection when building the firmware. Multiple PTE paths can be separated by
+semicolons inside the quoted value. A runtime built for a selection must cover
+all operators registered by the firmware.
+
+### 2. Build the runner
+
+For a delegate program:
 
 ```bash
 idf.py -C examples/espressif/project -B build-espnn \
@@ -307,9 +461,28 @@ against the ExecuTorch targets that `executor_runner` imports, and registers
 `EspNNBackend` at startup. It defines no platform layer; the runner's
 `esp_pal.cpp` provides it.
 
-ESP-NN defaults to `CONFIG_NN_OPTIMIZED=y` and selects its implementation from
-ESP-IDF's `IDF_TARGET`. For `esp32s3`, this enables the S3 assembly kernels.
-`CONFIG_NN_ANSI_C=y` selects reference C kernels for verification and debugging.
+For an operator-library program:
+
+```bash
+idf.py -C examples/espressif/project -B build-esp-ops \
+    -DIDF_TARGET=esp32s3 \
+    -DET_ESPRESSIF_OPS=ON -DET_ESPNN_BACKEND=OFF \
+    -DET_BUILD_DIR_PATH=$PWD/cmake-out-esp-ops \
+    -DET_PTE_FILE_PATH=$PWD/model_esp_ops.pte \
+    build flash monitor
+```
+
+This registers all Espressif operators and the default portable/Q/DQ subset. Add
+`-DEXECUTORCH_SELECT_OPS_MODEL="$PWD/model_esp_ops.pte"` to register only that
+program's operators, including any portable operators it needs outside the
+default set. Firmware selection also works with the reusable runtime above;
+rebuilding the runtime is only needed to reduce its registry capacity.
+The operator-library runner does not link the separate
+`executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
+
+ESP-NN selects its implementation using ESP-IDF's `IDF_TARGET` and its
+kernel configuration. `CONFIG_NN_OPTIMIZED=y` (the default) selects optimized
+kernels; `CONFIG_NN_ANSI_C=y` selects reference C kernels.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` and the tolerances
 `-DET_ATOL=... -DET_RTOL=...`. The runner then checks the outputs against the
@@ -324,18 +497,16 @@ Other options, in menuconfig under *ExecuTorch ESP-NN backend*:
 | `ESPNN_DELEGATE_SCRATCH_IN_ARENA` | n | Plans each operator's ESP-NN scratch in the activation arena instead of a separate buffer sized for the largest operator. Saves internal RAM when the arena fits there; for a large model it moves the scratch to PSRAM with the arena |
 | `ESPNN_DELEGATE_PROFILE` | n | Times every operator and prints a per-operator time table after a delegate's first run. The timer reads cost about 1 µs per operator on the ESP32-S3, so leave it off in production |
 
-### The original ESP32
-
-The delegate also runs on the ESP32. ESP-NN has no SIMD kernels for it and
-uses portable C, about 13 million int8 multiply-accumulates per second at
-240 MHz, roughly an order of magnitude slower than the S3. Most ESP32 modules
-have no PSRAM, so activations must fit in about 280 KB of internal RAM.
-
 ## Testing
 
+With the scratch bindings built, run the host tests:
+
 ```bash
-pytest backends/espressif/test
+pytest backends/espressif/test -k 'not implementation'
 ```
+
+Implementation tests also require ESP-IDF, `esp-emu`, and `ESPRESSIF_BUILD_DIR`
+pointing to the ESP build directory, as configured by `.ci/scripts/test_espressif.sh`.
 
 The tests export small models for every operator group, lower them, run the
 XTS3 graphs through the reference interpreter and compare the result against
@@ -343,15 +514,15 @@ the quantized PyTorch model. `test_xts3_parser_host.py` builds the device
 parser for the host and feeds it corrupted graphs.
 
 End to end, `.ci/scripts/test_espressif.sh` runs the same models through the
-ExecuTorch runtime on an emulated ESP32-S3.
+ExecuTorch runtime on an emulated ESP32-S3, ESP32-P4 or ESP32-S31.
 `examples/espressif/export_espnn_test_programs.py` exports each one as a
 BundleIO program with the host reference's outputs. CI builds the runner with
 `-DET_ESPNN_BACKEND=ON` for each program and runs it in `esp-emu`. Fully
 delegated programs must match to float precision, which means bit-exact int8
 results. Programs with CPU regions get a tolerance for the portable kernels'
-float rounding. Separate CI jobs run ESP-NN's optimized S3 kernels and its
-ANSI C reference kernels against the same bundled outputs. Both jobs target
-ESP32-S3. Logs include the kernel configuration in their filenames; artifacts
+float rounding. Separate CI jobs run ESP-NN's optimized kernels on each
+chip, and its ANSI C reference kernels on ESP32-S3, against the same bundled
+outputs. Logs include the kernel configuration in their filenames; artifacts
 retain the bundled fixtures, SDK configuration, and resolved component versions.
 
 ### On the host

@@ -1,6 +1,7 @@
 #
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from executorch.backends.mlx.builder.op_helpers import (
+    emit_add_int,
     emit_floordiv,
     emit_if_else,
     emit_lifted_constant,
@@ -817,8 +819,8 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, scalar b values are lifted to 0-D constant tensors
-    via emit_lifted_constant, using a's dtype.
+    When lift_b is True, a scalar b is lifted to a 0-D tensor in eager's
+    promoted dtype, or in float32 to multiply or divide float16 or bfloat16.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -826,12 +828,34 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
         require_args(args, 2, 2, op_name)
         require_kwargs(P.kwargs(n), set(), op_name)
         a, b = args[0], args[1]
+        cast_back = None
         if lift_b and (not isinstance(b, Slot) or b.id_type != IdType.Tensor):
             input_meta = n.args[0].meta.get("val")
-            dtype = input_meta.dtype if input_meta is not None else torch.float32
+            dtype = torch.float32
+            if input_meta is not None:
+                # An int tensor compares with 0.5 as a float, so 0 >= 0.5 is False.
+                dtype = torch.result_type(
+                    input_meta, n.args[1].meta["val"] if isinstance(b, Slot) else b
+                )
+            if dtype == torch.float64 and n.meta["val"].dtype == torch.bool:
+                # MLX has no float64. int64 compares a whole b like eager up to 2^53.
+                if isinstance(b, float) and b.is_integer():
+                    dtype = torch.int64
+            if node_cls in (MultiplyNode, DivideNode):
+                if dtype in (torch.float16, torch.bfloat16):
+                    # Like eager, use a float32 scalar and round the result once.
+                    cast_back, dtype = dtype, torch.float32
             b = emit_lifted_constant(P, b, dtype)
         out = P.make_or_get_slot(n)
         P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
+        if cast_back is not None:
+            P.emit(
+                AsTypeNode(
+                    x=P.slot_to_tid(out),
+                    out=P.slot_to_tid(out),
+                    scalar_type=torch_dtype_to_scalar_type(cast_back),
+                )
+            )
         return out
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
@@ -954,7 +978,7 @@ _FULL_OPS: List[Tuple[List[Any], str, Optional[float]]] = [
 
 
 def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
-    """Create a handler for full/zeros/ones: shape -> FullNode(shape, v, dtype)."""
+    """Create a handler for full/zeros/ones: shape -> a tensor of v in dtype."""
 
     has_fill_arg = fixed_fill is None
     n_args = 2 if has_fill_arg else 1
@@ -968,24 +992,30 @@ def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
 
         shape = args[0]
         shape_iovs = [P.to_int_or_vid(d) for d in shape]
-        v = (
-            P.to_float_or_vid(args[1])
-            if has_fill_arg
-            else FloatOrVid.from_literal(fixed_fill)
-        )
-        dtype = n.kwargs.get("dtype")
-        if dtype is None:
-            dtype = torch.float32
-
+        v = args[1] if has_fill_arg else fixed_fill
+        dtype = n.meta["val"].dtype
         out = P.make_or_get_slot(n)
+        # Of the dtypes MLX takes, only int64 holds ints a double cannot. Add such
+        # a fill to zeros as a constant: unlike a broadcast, FullNode checks the size.
+        big = isinstance(v, int) and dtype == torch.int64 and float(v) != v
+        full_out = P.make_tmp_slot()[1] if big else out
         P.emit(
             FullNode(
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(full_out),
                 shape=shape_iovs,
-                v=v,
+                v=P.to_float_or_vid(0 if big else v),
                 scalar_type=torch_dtype_to_scalar_type(dtype),
             )
         )
+        if big:
+            fill = emit_lifted_constant(P, v, dtype)
+            P.emit(
+                AddNode(
+                    a=P.slot_to_tid(full_out),
+                    b=P.slot_to_tid(fill),
+                    out=P.slot_to_tid(out),
+                )
+            )
         return out
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
@@ -1027,7 +1057,7 @@ def _make_full_like_handler(op_name: str, fixed_fill: Optional[float]):
 
         x = args[0]
         v = (
-            P.to_float_or_vid(args[1])
+            P.to_float_or_vid(args[1], n.meta["val"].dtype)
             if has_fill_arg
             else FloatOrVid.from_literal(fixed_fill)
         )
@@ -1384,6 +1414,9 @@ def _embedding_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     )
     w, x = args[0], args[1]
     # padding_idx (args[2] if present) is ignored - only affects gradients
+    # Unlike eager, a bad id does not raise: TakeNode clamps it on the device,
+    # so a negative id counts from the end. Non-empty ids into a table without
+    # rows still raise.
     out = P.make_or_get_slot(n)
     P.emit(
         TakeNode(
@@ -1403,8 +1436,9 @@ def _add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.add.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.add.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 + 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -2496,6 +2530,12 @@ def _constant_mask_as_positions(
 
 @REGISTRY.register(target=[torch.ops.aten.index.Tensor])
 def _index_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.index.Tensor - x[idx] and x[i, j] with index tensors.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1]. A negative index counts from the end, as in eager. An
+    empty indexed axis still raises unless an index is empty.
+    """
     args = P.args(n)
     require_args(args, 2, 2, "aten.index.Tensor")
     require_kwargs(P.kwargs(n), set(), "aten.index.Tensor")
@@ -2626,6 +2666,10 @@ def _index_select_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     index_select(input, dim, index) returns input.take(index, axis=dim).
     Unlike select (which takes a scalar index and removes the dim),
     index_select takes a tensor of indices and preserves the dim.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end. A non-empty
+    index on an empty axis still raises.
     """
     args = P.args(n)
     require_args(args, 3, 3, "aten.index_select")
@@ -2749,6 +2793,11 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scatter_add(self, dim, index, src) -> Tensor
 
     Maps to mlx::scatter_add_axis(a, indices, updates, axis).
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end. A 0-d index
+    raises, even where eager accepts one. Otherwise, if the axis is empty, the
+    runtime returns self unchanged.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter_add")
@@ -4072,8 +4121,9 @@ def _sub_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.sub.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.sub.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 - 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4152,9 +4202,11 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     if x_meta is None:
         raise ValueError("Input tensor metadata not found for leaky_relu")
     dtype = x_meta.dtype
+    # Like eager, multiply float16 and bfloat16 by a float32 slope and round once.
+    slope_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
 
     zero_slot = emit_lifted_constant(P, 0.0, dtype)
-    slope_slot = emit_lifted_constant(P, negative_slope, dtype)
+    slope_slot = emit_lifted_constant(P, negative_slope, slope_dtype)
 
     _, cond_slot = P.make_tmp_slot()
     P.emit(
@@ -4173,6 +4225,14 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             out=P.slot_to_tid(scaled_slot),
         )
     )
+    if slope_dtype != dtype:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(scaled_slot),
+                out=P.slot_to_tid(scaled_slot),
+                scalar_type=torch_dtype_to_scalar_type(dtype),
+            )
+        )
 
     out = P.make_or_get_slot(n)
     P.emit(
@@ -4183,6 +4243,113 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             out=P.slot_to_tid(out),
         )
     )
+    return out
+
+
+@REGISTRY.register(target=[torch.ops.aten.elu.default])
+def _elu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.elu.default - exponential linear unit.
+
+    elu(x) = scale * x                                   if x >= 0
+           = scale * alpha * (exp(input_scale * x) - 1)  otherwise
+    """
+    args = P.args(n)
+    require_args(args, 1, 4, "aten.elu")
+    require_kwargs(P.kwargs(n), set(), "aten.elu")
+    x = args[0]
+    dtype = n.args[0].meta["val"].dtype
+    if not dtype.is_floating_point:
+        raise NotImplementedError(f"aten.elu on {dtype} is not supported")
+    # Like eager, compute float16 and bfloat16 in float32 and round the result
+    # once, and round each parameter to the compute dtype before alpha * scale.
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    alpha = torch.tensor(float(args[1]) if len(args) > 1 else 1.0, dtype=compute_dtype)
+    scale = torch.tensor(float(args[2]) if len(args) > 2 else 1.0, dtype=compute_dtype)
+    input_scale = torch.tensor(
+        float(args[3]) if len(args) > 3 else 1.0, dtype=compute_dtype
+    )
+    neg_coef = (alpha * scale).item()
+    pos_coef = scale.item()
+    neg_input_coef = input_scale.item()
+
+    if compute_dtype != dtype:
+        _, x_compute = P.make_tmp_slot()
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(x_compute),
+                scalar_type=torch_dtype_to_scalar_type(compute_dtype),
+            )
+        )
+        x = x_compute
+
+    zero_slot = emit_lifted_constant(P, 0.0, compute_dtype)
+    _, cond_slot = P.make_tmp_slot()
+    # Like eager, take the linear branch at 0. That gives eager's sign of a
+    # zero and keeps the NaN of 0 * inf out when alpha or input_scale is inf.
+    P.emit(
+        GreaterEqualNode(
+            a=P.slot_to_tid(x),
+            b=P.slot_to_tid(zero_slot),
+            out=P.slot_to_tid(cond_slot),
+        )
+    )
+
+    neg_in = x
+    if neg_input_coef != 1.0:
+        neg_input_coef_slot = emit_lifted_constant(P, neg_input_coef, compute_dtype)
+        _, neg_in = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(neg_input_coef_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(neg_in),
+            )
+        )
+    _, neg_slot = P.make_tmp_slot()
+    P.emit(Expm1Node(x=P.slot_to_tid(neg_in), out=P.slot_to_tid(neg_slot)))
+    if neg_coef != 1.0:
+        neg_coef_slot = emit_lifted_constant(P, neg_coef, compute_dtype)
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(neg_coef_slot),
+                b=P.slot_to_tid(neg_slot),
+                out=P.slot_to_tid(neg_slot),
+            )
+        )
+
+    pos = x
+    if pos_coef != 1.0:
+        pos_coef_slot = emit_lifted_constant(P, pos_coef, compute_dtype)
+        _, pos = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(pos_coef_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(pos),
+            )
+        )
+
+    out = P.make_or_get_slot(n)
+    result = out
+    if compute_dtype != dtype:
+        _, result = P.make_tmp_slot()
+    P.emit(
+        WhereNode(
+            condition=P.slot_to_tid(cond_slot),
+            x=P.slot_to_tid(pos),
+            y=P.slot_to_tid(neg_slot),
+            out=P.slot_to_tid(result),
+        )
+    )
+    if compute_dtype != dtype:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(result),
+                out=P.slot_to_tid(out),
+                scalar_type=torch_dtype_to_scalar_type(dtype),
+            )
+        )
     return out
 
 
@@ -4308,10 +4475,12 @@ def _clamp_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     min_val = args[1] if len(args) > 1 else None
     max_val = args[2] if len(args) > 2 else None
 
-    x_meta = n.args[0].meta.get("val")
-    if x_meta is None:
-        raise ValueError("Input tensor metadata not found for clamp")
-    dtype = x_meta.dtype
+    out_meta = n.meta.get("val")
+    if out_meta is None:
+        raise ValueError("Output tensor metadata not found for clamp")
+    # The bounds take the output dtype, since eager clamps an int tensor with
+    # min=0.5 as a float.
+    dtype = out_meta.dtype
 
     out = P.make_or_get_slot(n)
 
@@ -4595,7 +4764,7 @@ def _bitwise_not_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
 @REGISTRY.register(target=[torch.ops.aten.scalar_tensor.default])
 def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
-    """This is equivalent to torch.full([], scalar, dtype=dtype)."""
+    """Fill a 0-D tensor with the scalar in the output dtype."""
     args = P.args(n)
     kwargs = P.kwargs(n)
     require_args(args, 1, 1, "aten.scalar_tensor")
@@ -4609,23 +4778,12 @@ def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scalar_value = args[0]
 
     out = P.make_or_get_slot(n)
-
-    # Get dtype from kwargs, default to float32
-    dtype = n.kwargs.get("dtype")
-    if dtype is None:
-        # Infer dtype from scalar type
-        if isinstance(scalar_value, bool):
-            dtype = torch.bool
-        elif isinstance(scalar_value, int):
-            dtype = torch.int64
-        else:
-            dtype = torch.float32
-
+    dtype = n.meta["val"].dtype
     P.emit(
         FullNode(
             out=P.slot_to_tid(out),
             shape=[],  # 0-D tensor (scalar)
-            v=P.to_float_or_vid(scalar_value),
+            v=P.to_float_or_vid(scalar_value, dtype),
             scalar_type=torch_dtype_to_scalar_type(dtype),
         )
     )
@@ -4807,6 +4965,57 @@ def _min_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return out
 
 
+def _make_max_min_dim_handler(reduce_cls: Any, arg_cls: Any, op_name: str):
+    """Create a handler for aten.max.dim / aten.min.dim: (values, indices) along dim."""
+
+    def handler(P: MLXProgramBuilder, n: Node) -> Tuple[Slot, ...]:
+        args = P.args(n)
+        require_args(args, 2, 3, op_name)
+        require_kwargs(P.kwargs(n), set(), op_name)
+        x, dim = args[0], args[1]
+        keepdim = args[2] if len(args) > 2 else False
+        if n.args[0].meta["val"].dim() == 0:
+            # MLX rejects any axis on a 0-D array.
+            raise ValueError(f"{op_name} on a 0-D input is not supported")
+        values, indices = P.make_or_get_slots(n)
+        used = used_getitem_indices(n)
+        if 0 in used:
+            # On a tie of -0.0 and 0.0, MLX can return the other zero, while
+            # eager returns x[indices].
+            P.emit(
+                reduce_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(values),
+                    axes=[dim],
+                    keepdims=keepdim,
+                )
+            )
+        if 1 in used:
+            _, positions = P.make_tmp_slot()
+            P.emit(
+                arg_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(positions),
+                    axis=dim,
+                    keepdims=keepdim,
+                )
+            )
+            _emit_index_output(P, positions, indices, n.meta["val"][1].dtype)
+        return values, indices
+
+    handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
+    handler.__doc__ = f"Handle {op_name} (values and indices along a dim)."
+    return handler
+
+
+REGISTRY.register(target=[torch.ops.aten.max.dim])(
+    _make_max_min_dim_handler(MaxNode, ArgmaxNode, "aten.max.dim")
+)
+REGISTRY.register(target=[torch.ops.aten.min.dim])(
+    _make_max_min_dim_handler(MinNode, ArgminNode, "aten.min.dim")
+)
+
+
 @REGISTRY.register(target=[torch.ops.aten.argmax.default])
 def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.argmax - index of max element along axis."""
@@ -4816,8 +5025,10 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
+    if dim is not None and n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argmax with a dim on a 0-D input is not supported")
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     if dim is None:
         # argmax without dim: flatten tensor to 1D, then argmax over axis 0
@@ -4840,18 +5051,51 @@ def _argmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         P.emit(
             ArgmaxNode(
                 x=P.slot_to_tid(flat_slot),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=0,
                 keepdims=False,
             )
         )
+        if keepdim:
+            # PyTorch keeps every input dim as size 1.
+            _, kept = P.make_tmp_slot()
+            P.emit(
+                ReshapeNode(
+                    x=P.slot_to_tid(positions),
+                    out=P.slot_to_tid(kept),
+                    shape=[P.to_int_or_vid(1)] * x_meta.dim(),
+                )
+            )
+            positions = kept
     else:
         P.emit(
             ArgmaxNode(
-                x=P.slot_to_tid(x), out=P.slot_to_tid(out), axis=dim, keepdims=keepdim
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(positions),
+                axis=dim,
+                keepdims=keepdim,
             )
         )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
+
+
+def _emit_index_output(
+    P: MLXProgramBuilder, positions: Slot, out: Slot, dtype: torch.dtype
+) -> None:
+    """Cast MLX's uint32 positions to PyTorch's index dtype.
+
+    Without the cast, index math after the op (for example a subtraction)
+    wraps around instead of going negative.
+    """
+    P.emit(
+        AsTypeNode(
+            x=P.slot_to_tid(positions),
+            out=P.slot_to_tid(out),
+            scalar_type=torch_dtype_to_scalar_type(dtype),
+        )
+    )
 
 
 @REGISTRY.register(target=[torch.ops.mlx.sample.default])
@@ -4872,13 +5116,13 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     seed = args[4] if len(args) > 4 and args[4] is not None else None
 
     temp_dt = n.args[1].meta["val"].dtype
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     def emit_greedy():
         P.emit(
             ArgmaxNode(
                 x=P.slot_to_tid(logits),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=-1,
                 keepdims=False,
             )
@@ -5103,7 +5347,10 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         )
         P.emit(
             ArgmaxNode(
-                x=P.slot_to_tid(masked), out=P.slot_to_tid(out), axis=-1, keepdims=False
+                x=P.slot_to_tid(masked),
+                out=P.slot_to_tid(positions),
+                axis=-1,
+                keepdims=False,
             )
         )
 
@@ -5120,6 +5367,8 @@ def _sample_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     _, cond_val = P.make_tmp_value_slot()
     P.emit(ItemIntNode(x=P.slot_to_tid(is_sampling), out=P.slot_to_vid(cond_val)))
     emit_if_else(P, P.to_int_or_vid(cond_val), emit_sample, emit_greedy)
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5132,8 +5381,10 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     dim = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else False
+    if dim is not None and n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argmin with a dim on a 0-D input is not supported")
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
 
     if dim is None:
         # argmin without dim: flatten tensor to 1D, then argmin over axis 0
@@ -5156,17 +5407,33 @@ def _argmin_handler(P: MLXProgramBuilder, n: Node) -> Slot:
         P.emit(
             ArgminNode(
                 x=P.slot_to_tid(flat_slot),
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(positions),
                 axis=0,
                 keepdims=False,
             )
         )
+        if keepdim:
+            # PyTorch keeps every input dim as size 1.
+            _, kept = P.make_tmp_slot()
+            P.emit(
+                ReshapeNode(
+                    x=P.slot_to_tid(positions),
+                    out=P.slot_to_tid(kept),
+                    shape=[P.to_int_or_vid(1)] * x_meta.dim(),
+                )
+            )
+            positions = kept
     else:
         P.emit(
             ArgminNode(
-                x=P.slot_to_tid(x), out=P.slot_to_tid(out), axis=dim, keepdims=keepdim
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(positions),
+                axis=dim,
+                keepdims=keepdim,
             )
         )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5266,12 +5533,11 @@ def _emit_pool_nd(
     """
     x_node = P.args(n)[0]
     (x,) = P.slot_map([x_node])
-    x_meta = n.args[0].meta["val"]
-    shape = list(x_meta.shape)  # [N, C, *spatial]
-
-    N = shape[0]
-    C = shape[1]
-    spatial = shape[2:]  # length == ndim
+    meta_spatial = n.args[0].meta["val"].shape[2:]
+    if len(meta_spatial) != ndim:
+        raise ValueError(f"MLX pooling requires a batched rank-{ndim + 2} input.")
+    batch, channels, *spatial = emit_shape(P, n.args[0], x)
+    lit = IntOrVid.from_literal
 
     # 1. Transpose: channels-first [N, C, *spatial] -> channels-last [N, *spatial, C]
     to_cl = [0] + list(range(2, ndim + 2)) + [1]
@@ -5285,7 +5551,10 @@ def _emit_pool_nd(
     )
 
     # 2. Pad spatial dims if needed
-    spatial_padded = [s + 2 * p for s, p in zip(spatial, padding)]
+    spatial_padded = [
+        emit_add_int(P, size, lit(2 * pad)) if pad else size
+        for size, pad in zip(spatial, padding)
+    ]
     if any(p > 0 for p in padding):
         pad_width = [0, 0]  # batch dim: no pad
         for p in padding:
@@ -5302,12 +5571,9 @@ def _emit_pool_nd(
         )
 
     # 3. Sliding windows -> [N, *out_spatial, *kernel_size, C]
-    out_spatial = [
-        (sp - k) // s + 1 for sp, k, s in zip(spatial_padded, kernel_size, stride)
-    ]
-
     can_fast_path = all(
-        k == s and sp % k == 0 for k, s, sp in zip(kernel_size, stride, spatial_padded)
+        k == s and statically_known_true((size + 2 * pad) % k == 0)
+        for size, pad, k, s in zip(meta_spatial, padding, kernel_size, stride)
     )
 
     if can_fast_path:
@@ -5315,16 +5581,16 @@ def _emit_pool_nd(
         # [N, *spatial_padded, C]
         #   -> reshape [N, sp0//k0, k0, sp1//k1, k1, ..., C]
         #   -> transpose to gather output-spatial dims, then kernel dims, then C
-        reshape_shape = [N]
-        for sp, k in zip(spatial_padded, kernel_size):
-            reshape_shape += [sp // k, k]
-        reshape_shape += [C]
+        reshape_shape = [batch]
+        for size, k in zip(spatial_padded, kernel_size):
+            reshape_shape.extend((emit_floordiv(P, size, lit(k)), lit(k)))
+        reshape_shape.append(channels)
 
         P.emit(
             ReshapeNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in reshape_shape],
+                shape=reshape_shape,
             )
         )
 
@@ -5345,35 +5611,40 @@ def _emit_pool_nd(
     else:
         # General path: as_strided to create sliding window view.
         # Input layout: [N, *spatial_padded, C] (channels-last, row-major)
-        dims = [N] + spatial_padded + [C]
-        elem_strides = []
-        acc = 1
-        for d in reversed(dims):
-            elem_strides.append(acc)
-            acc *= d
+        elem_strides = [lit(1)]
+        for size in reversed([*spatial_padded, channels]):
+            elem_strides.append(emit_product(P, [elem_strides[-1], size]))
         elem_strides.reverse()
 
         # as_strided shape: [N, *out_spatial, *kernel_size, C]
-        as_shape = [N] + out_spatial + kernel_size + [C]
+        out_spatial = [
+            emit_add_int(
+                P,
+                emit_floordiv(P, emit_sub_int(P, size, lit(k)), lit(s)),
+                lit(1),
+            )
+            for size, k, s in zip(spatial_padded, kernel_size, stride)
+        ]
+        as_shape = [batch, *out_spatial, *map(lit, kernel_size), channels]
 
         # as_strided strides:
         #   batch:          elem_strides[0]
         #   out_spatial[i]: elem_strides[i+1] * stride[i]  (skip by pool stride)
         #   kernel[i]:      elem_strides[i+1]               (consecutive rows/cols)
         #   channel:        1
-        as_strides = [elem_strides[0]]
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1] * stride[i])
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1])
-        as_strides.append(1)
+        spatial_strides = elem_strides[1:-1]
+        output_strides = [
+            emit_product(P, [elem_stride, lit(s)])
+            for elem_stride, s in zip(spatial_strides, stride)
+        ]
+        as_strides = [elem_strides[0], *output_strides, *spatial_strides, lit(1)]
 
         P.emit(
             AsStridedNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in as_shape],
-                strides=[IntOrVid.from_literal(d) for d in as_strides],
+                shape=as_shape,
+                strides=as_strides,
                 offset=0,
             )
         )
@@ -5671,7 +5942,20 @@ def _repeat_interleave_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_kwargs(P.kwargs(n), {"output_size"}, "aten.repeat_interleave")
     x = args[0]
     repeats = args[1]
-    dim = args[2] if len(args) > 2 else 0
+    dim = args[2] if len(args) > 2 else None
+
+    if dim is None:
+        # Without dim, PyTorch repeats the elements of the flattened input.
+        _, flat_slot = P.make_tmp_slot()
+        P.emit(
+            ReshapeNode(
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(flat_slot),
+                shape=[IntOrVid.from_literal(-1)],
+            )
+        )
+        x = flat_slot
+        dim = 0
 
     out = P.make_or_get_slot(n)
     P.emit(
@@ -5696,6 +5980,11 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_kwargs(P.kwargs(n), set(), "aten.sort")
     x = args[0]
     dim = args[1] if len(args) > 1 else -1
+    if len(args) > 2 and args[2]:
+        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
+        raise NotImplementedError("aten.sort with descending=True is not supported")
+    if n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.sort on a 0-D input is not supported")
 
     # torch.sort returns (values, indices) - 2 outputs
     output_slots = P.make_or_get_slots(n)
@@ -5712,13 +6001,15 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             )
         )
     if 1 in used:
+        _, positions = P.make_tmp_slot()
         P.emit(
             ArgsortNode(
                 x=P.slot_to_tid(x),
-                out=P.slot_to_tid(indices_slot),
+                out=P.slot_to_tid(positions),
                 axis=dim,
             )
         )
+        _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
 
     return output_slots
 
@@ -5731,15 +6022,22 @@ def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_kwargs(P.kwargs(n), set(), "aten.argsort")
     x = args[0]
     dim = args[1] if len(args) > 1 else -1
+    if len(args) > 2 and args[2]:
+        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
+        raise NotImplementedError("aten.argsort with descending=True is not supported")
+    if n.args[0].meta["val"].dim() == 0:
+        raise ValueError("aten.argsort on a 0-D input is not supported")
 
-    out = P.make_or_get_slot(n)
+    _, positions = P.make_tmp_slot()
     P.emit(
         ArgsortNode(
             x=P.slot_to_tid(x),
-            out=P.slot_to_tid(out),
+            out=P.slot_to_tid(positions),
             axis=dim,
         )
     )
+    out = P.make_or_get_slot(n)
+    _emit_index_output(P, positions, out, n.meta["val"].dtype)
     return out
 
 
@@ -5750,7 +6048,7 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     Decomposes into: partition → slice → sort → reverse (for values)
                      argpartition → slice → gather → argsort → reverse → reorder (for indices)
 
-    torch.topk returns (values, indices) sorted descending.
+    The reverse is skipped for largest=False, which returns ascending order.
     """
     args = P.args(n)
     require_args(args, 2, 5, "aten.topk")
@@ -5758,6 +6056,7 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     x = args[0]
     k = args[1]
     dim = args[2] if len(args) > 2 else -1
+    largest = args[3] if len(args) > 3 else True
 
     output_slots = P.make_or_get_slots(n)
     values_slot, indices_slot = output_slots
@@ -5771,54 +6070,26 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     norm_axis = dim if dim >= 0 else dim + len(x_meta.shape)
     dim_size = x_meta.shape[norm_axis]
 
-    # Compute -k for partition index and forward slice start
-    if isinstance(k, int):
-        neg_k = P.to_int_or_vid(-k)
+    k_val = P.to_int_or_vid(k)
+    k_minus_one = emit_sub_int(P, k_val, IntOrVid.from_literal(1))
+    if largest:
+        # Partition at -k and keep the last k elements.
+        neg_k = emit_sub_int(P, IntOrVid.from_literal(0), k_val)
+        kth, start, stop = neg_k, neg_k, P.to_int_or_vid(dim_size)
         # Reverse slice: start=k-1, stop=-(k+1) on the k-sized sliced tensor
-        rev_start = P.to_int_or_vid(k - 1)
-        rev_stop = P.to_int_or_vid(-(k + 1))
+        rev_stop = emit_sub_int(P, neg_k, IntOrVid.from_literal(1))
     else:
-        # k is dynamic — emit neg_k = k * -1 at runtime
-        _, neg_k_slot = P.make_tmp_value_slot()
-        P.emit(
-            MultiplyIntNode(
-                a=P.to_int_or_vid(k),
-                b=IntOrVid.from_literal(-1),
-                out=P.slot_to_vid(neg_k_slot),
-            )
-        )
-        neg_k = P.to_int_or_vid(neg_k_slot)
-        # rev_start = k - 1
-        _, rev_start_slot = P.make_tmp_value_slot()
-        P.emit(
-            AddIntNode(
-                a=P.to_int_or_vid(k),
-                b=IntOrVid.from_literal(-1),
-                out=P.slot_to_vid(rev_start_slot),
-            )
-        )
-        rev_start = P.to_int_or_vid(rev_start_slot)
-        # rev_stop = -(k + 1) = neg_k - 1
-        _, rev_stop_slot = P.make_tmp_value_slot()
-        P.emit(
-            AddIntNode(
-                a=neg_k,
-                b=IntOrVid.from_literal(-1),
-                out=P.slot_to_vid(rev_stop_slot),
-            )
-        )
-        rev_stop = P.to_int_or_vid(rev_stop_slot)
-
-    stop_val = P.to_int_or_vid(dim_size)
+        # Partition at k-1 and keep the first k elements.
+        kth, start, stop = k_minus_one, IntOrVid.from_literal(0), k_val
 
     def emit_partition_and_slice(node_cls):
-        """Emit partition/argpartition → slice last k elements."""
+        """Emit partition/argpartition → slice the selected k elements."""
         _, part_tmp = P.make_tmp_slot()
         P.emit(
             node_cls(
                 x=P.slot_to_tid(x),
                 out=P.slot_to_tid(part_tmp),
-                kth=neg_k,
+                kth=kth,
                 axis=dim,
             )
         )
@@ -5828,8 +6099,8 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 x=P.slot_to_tid(part_tmp),
                 out=P.slot_to_tid(slice_tmp),
                 axis=P.to_int_or_vid(dim),
-                start=neg_k,
-                stop=stop_val,
+                start=start,
+                stop=stop,
                 step=1,
             )
         )
@@ -5842,16 +6113,16 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 x=P.slot_to_tid(in_slot),
                 out=P.slot_to_tid(out_slot),
                 axis=P.to_int_or_vid(dim),
-                start=rev_start,
+                start=k_minus_one,
                 stop=rev_stop,
                 step=-1,
             )
         )
 
     if 0 in used:
-        # partition → slice last k → sort ascending → reverse to descending
+        # partition → slice k → sort ascending → reverse to descending
         slice_tmp = emit_partition_and_slice(PartitionNode)
-        _, sort_tmp = P.make_tmp_slot()
+        sort_tmp = P.make_tmp_slot()[1] if largest else values_slot
         P.emit(
             SortNode(
                 x=P.slot_to_tid(slice_tmp),
@@ -5859,10 +6130,11 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 axis=dim,
             )
         )
-        emit_reverse(sort_tmp, values_slot)
+        if largest:
+            emit_reverse(sort_tmp, values_slot)
 
     if 1 in used:
-        # argpartition → slice last k → gather values → argsort → reverse → reorder
+        # argpartition → slice k → gather values → argsort → reverse → reorder
         idx_slice_tmp = emit_partition_and_slice(ArgPartitionNode)
         # Gather original values at the partitioned indices
         _, gathered_tmp = P.make_tmp_slot()
@@ -5883,17 +6155,21 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 axis=dim,
             )
         )
-        _, rev_order_tmp = P.make_tmp_slot()
-        emit_reverse(order_tmp, rev_order_tmp)
-        # Apply descending order to indices
+        if largest:
+            _, rev_order_tmp = P.make_tmp_slot()
+            emit_reverse(order_tmp, rev_order_tmp)
+            order_tmp = rev_order_tmp
+        # Apply the sorted order to indices
+        _, positions = P.make_tmp_slot()
         P.emit(
             TakeAlongAxisNode(
                 x=P.slot_to_tid(idx_slice_tmp),
-                indices=P.slot_to_tid(rev_order_tmp),
-                out=P.slot_to_tid(indices_slot),
+                indices=P.slot_to_tid(order_tmp),
+                out=P.slot_to_tid(positions),
                 axis=dim,
             )
         )
+        _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
 
     return output_slots
 
@@ -5926,6 +6202,10 @@ def _flip_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 # aliases out == self when self is a dead temp (see
 # _make_inplace_passthrough_handler). Registered last, after every functional
 # handler above is defined. REINPLACEABLE_EXTRA_BASE_OVERLOADS feeds passes.py.
+# elu is left out on purpose. The reinplace pass does not check what the
+# delegate takes, so a reinplaceable op left on the CPU, such as a float64
+# relu or exp, becomes relu_ or exp_, and the program fails to load because
+# the CPU has no kernel for it.
 # ---------------------------------------------------------------------------
 REINPLACEABLE_EXTRA_BASE_OVERLOADS: List[Tuple[str, str]] = []
 for _base, _overload in (
