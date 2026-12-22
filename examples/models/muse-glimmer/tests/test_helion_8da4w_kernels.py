@@ -127,9 +127,10 @@ class M5Max8da4wTargetTest(unittest.TestCase):
             args = argparse.Namespace(
                 torchao_helion_kernels="auto", backend="cuda", output_dir=d
             )
-            with mock.patch.object(
-                parser, "error", side_effect=SystemExit
-            ) as error, mock.patch.dict(sys.modules, {"mlx": None, "mlx.core": None}):
+            with (
+                mock.patch.object(parser, "error", side_effect=SystemExit) as error,
+                mock.patch.dict(sys.modules, {"mlx": None, "mlx.core": None}),
+            ):
                 with self.assertRaises(SystemExit):
                     common.load_torchao_helion_kernels(parser, args, d)
             error.assert_called_once_with(
@@ -186,11 +187,11 @@ class M5Max8da4wTargetTest(unittest.TestCase):
             self.skipTest(f"pinned for an Apple M5 Max, not {capture_gpu()}")
         for (n, k), rows_checked in (
             ((6656, 4096), None),
-            # Reach split-K, whole-K (M=16), and centered INT8 NAX pipelines across all five shapes.
+            # Reach centered INT8 NAX fragment (M=5..16) and MPP (M=24,32,48) across all five shapes.
             ((8704, 6656), (2, 8, 12, 16, 24, 32, 48)),
-            ((6656, 19968), (2, 12, 16, 24, 32, 48)),
-            ((39936, 6656), (12, 16, 24, 32, 48)),
-            ((202048, 6656), (12, 16, 24, 32, 48)),
+            ((6656, 19968), (2, 8, 12, 16, 24, 32, 48)),
+            ((39936, 6656), (8, 12, 16, 24, 32, 48)),
+            ((202048, 6656), (8, 12, 16, 24, 32, 48)),
         ):
             calls = [
                 (gen.pipeline_spec(f"probe_n{n}_m{rows}", pipeline), rows)
