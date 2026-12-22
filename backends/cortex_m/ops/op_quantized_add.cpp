@@ -39,6 +39,20 @@ Tensor& quantized_add_out(
       ScalarType::Char,
       /*require_channels_last=*/channel_broadcast,
       /*require_same_sizes=*/!channel_broadcast);
+  if (channel_broadcast) {
+    Tensor::SizesType expected_sizes[4];
+    size_t expected_dim;
+    ET_CHECK_MSG(
+        torch::executor::get_broadcast_target_size(
+            input1_int8, input2_int8, expected_sizes, 4, &expected_dim) ==
+            Error::Ok,
+        "Inputs must be broadcastable");
+    ET_CHECK_MSG(
+        out.sizes() ==
+            executorch::aten::ArrayRef<Tensor::SizesType>(
+                expected_sizes, expected_dim),
+        "Output must have the same sizes as the broadcast result");
+  }
 
   // Validate quantization parameters
   validate_quantization_params(

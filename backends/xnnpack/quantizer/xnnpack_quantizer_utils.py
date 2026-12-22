@@ -5,6 +5,7 @@
 
 # mypy: allow-untyped-defs
 import itertools
+import operator
 from typing import Callable, Optional
 
 import torch
@@ -42,6 +43,20 @@ from torchao.quantization.pt2e.utils import (
     _is_conv_transpose_node,
     get_new_attr_name_with_prefix,
 )
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 __all__ = [
     "OperatorConfig",
@@ -1159,8 +1174,12 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.t_copy.default,
         torch.ops.aten.swapaxes.default,
         torch.ops.aten.swapdims.default,
+        torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze_copy.default,
         torch.ops.aten.squeeze_copy.dim,
+        torch.ops.aten.squeeze_copy.dims,
         # TODO: remove?
         torch.ops.aten.adaptive_avg_pool2d.default,
         torch.ops.aten.view_copy.default,
@@ -1168,6 +1187,9 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.reshape.default,
         torch.ops.aten.slice.Tensor,
         torch.ops.aten.slice_copy.Tensor,
+        torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
+        torch.ops.aten.split_with_sizes_copy.default,
         torch.ops.aten.flatten.using_ints,
         # Identity once not training, which is how a quantized model is deployed.
         torch.ops.aten.dropout.default,
@@ -1218,6 +1240,11 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             output_qspec=shared_qspec,
             _annotated=True,
         )
+        for user in n.users:
+            if user.target == operator.getitem:
+                user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                    output_qspec=shared_qspec, _annotated=True
+                )
 
 
 # TODO: make the list of ops customizable
@@ -1244,7 +1271,7 @@ def _convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModu
             tensor_constant_name = get_new_attr_name(model)
             scalar_tensor = torch.tensor(args[i], dtype=n.meta["val"].dtype)
             model.register_buffer(tensor_constant_name, scalar_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node(
                     "get_attr", tensor_constant_name, (), {}

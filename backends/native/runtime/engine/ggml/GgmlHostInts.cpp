@@ -329,6 +329,48 @@ std::optional<HostInts> HostIntEvaluator::compute(ValueId id) {
     }
     return out;
   }
+  if (op == "aten.index.Tensor") {
+    // x[rows]: one index tensor, on dim 0.
+    const HostInts* self = arg_tensor(node, "self", 0);
+    const NamedArgument* indices = find_arg(node, "indices", 1);
+    if (self == nullptr || self->sizes.empty() || self->sizes[0] <= 0 ||
+        indices == nullptr || checked_numel(self->sizes) != self->data.size()) {
+      return std::nullopt;
+    }
+    std::vector<ValueId> ids;
+    if (indices->arg.kind() == ArgKind::OptionalTensorList) {
+      ids = indices->arg.as_optional_tensor_list().ids;
+    } else if (indices->arg.kind() == ArgKind::TensorList) {
+      ids = indices->arg.as_tensor_list().ids;
+    }
+    if (ids.size() != 1 || !valid(ids[0])) {
+      return std::nullopt;
+    }
+    const HostInts* rows = tensor(ids[0]);
+    if (rows == nullptr) {
+      return std::nullopt;
+    }
+    const int64_t extent = self->sizes[0];
+    const size_t inner = self->data.size() / static_cast<size_t>(extent);
+    if (inner != 0 && rows->data.size() > max_elements_ / inner) {
+      return std::nullopt;
+    }
+    HostInts out{rows->sizes, {}};
+    out.sizes.insert(
+        out.sizes.end(), self->sizes.begin() + 1, self->sizes.end());
+    out.data.reserve(rows->data.size() * inner);
+    // Like the graph's gather, which refuses rows outside [0, extent).
+    for (const int64_t row : rows->data) {
+      if (row < 0 || row >= extent) {
+        return std::nullopt;
+      }
+      const auto first =
+          self->data.begin() + static_cast<std::ptrdiff_t>(row * inner);
+      out.data.insert(
+          out.data.end(), first, first + static_cast<std::ptrdiff_t>(inner));
+    }
+    return out;
+  }
   if (op == "aten.unsqueeze.default" || op == "aten.unsqueeze_copy.default") {
     const HostInts* self = arg_tensor(node, "self", 0);
     std::optional<int64_t> dim = arg_int(node, "dim", 1);
@@ -474,8 +516,9 @@ std::optional<int64_t> HostIntEvaluator::bound(
     // Every value lies between start and end.
     return std::max(magnitude(*start), magnitude(*end));
   }
-  if (op == "aten.full.default" || op == "aten.full_like.default") {
-    const std::optional<int64_t> fill = arg_int(node, "fill_value", 1);
+  if (const auto param = fill_parameter(op)) {
+    const std::optional<int64_t> fill =
+        arg_int(node, param->name, param->position);
     return fill ? std::optional(magnitude(*fill)) : std::nullopt;
   }
   const NamedArgument* self = find_arg(node, "self", 0);
@@ -506,7 +549,9 @@ std::optional<int64_t> HostIntEvaluator::bound(
         ? std::numeric_limits<int64_t>::max()
         : sum;
   }
-  return keeps_integer_values(op) ? self_bound : std::nullopt;
+  // A gather's values are some of its source's.
+  return (keeps_integer_values(op) || op == "aten.index.Tensor") ? self_bound
+                                                                 : std::nullopt;
 }
 
 std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
@@ -551,9 +596,10 @@ std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
          (is_int("step", 2) && literal("step", 2).value_or(1) > 0));
     return bounded ? std::optional<int64_t>(0) : std::nullopt;
   }
-  if (op == "aten.full.default" || op == "aten.full_like.default") {
-    return is_int("fill_value", 1)
-        ? std::optional(magnitude(literal("fill_value", 1).value_or(0)))
+  if (const auto param = fill_parameter(op)) {
+    return is_int(param->name, param->position)
+        ? std::optional(
+              magnitude(literal(param->name, param->position).value_or(0)))
         : std::nullopt;
   }
   const NamedArgument* self = find_arg(node, "self", 0);
@@ -583,7 +629,8 @@ std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
     }
     return std::max(*self_peak, *other_peak);
   }
-  return keeps_integer_values(op) ? self_peak : std::nullopt;
+  return (keeps_integer_values(op) || op == "aten.index.Tensor") ? self_peak
+                                                                 : std::nullopt;
 }
 
 } // namespace ptn::ggml_detail

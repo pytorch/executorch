@@ -342,11 +342,16 @@ GlobalWorkGrid reduce_per_row_gwg(
   (void)shader;
   (void)resize_args;
 
+  // One workgroup per output row, with 64 cooperating workers along z. The
+  // linear dispatch wraps into x/y when the row count exceeds a device limit.
   const ValueRef out = args.at(0).refs.at(0);
-  return GlobalWorkGrid(
-      {1u, utils::safe_downcast<uint32_t>(graph->numel_of(out)), 1u},
-      kTiledWorkGrid,
-      LocalWorkGroup(64u, 1u, 1u));
+  const LocalWorkGroup lwg(1u, 1u, 64u);
+  GlobalWorkGrid gwg(
+      {utils::safe_downcast<uint32_t>(graph->numel_of(out)), 1u, 1u},
+      kLinearWorkGrid);
+  gwg.wrap_linear_dispatch(
+      graph->context()->adapter_ptr()->max_compute_workgroup_count(), lwg);
+  return gwg;
 }
 
 void add_reduce_per_row_node(

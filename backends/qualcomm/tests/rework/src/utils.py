@@ -380,12 +380,13 @@ class DrawGraph:
     @staticmethod
     def _build_op_wrapper_list(module, inputs):
         delegated_program = capture_program(module, inputs)
-        graph_module = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
+        edge_program = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
             delegated_program.exported_program
         )
+        graph_module = edge_program.graph_module
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program,
+            edge_program,
             enable_tensor_dump=False,
             backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )
@@ -822,6 +823,27 @@ class QAT:
             weight_fqs = [m for m in fq_modules if m.quant_max == 7]
             assert len(act_fqs) > 0, "no uint16-range activation FQ found for 16a4w"
             assert len(weight_fqs) > 0, "no int4-range weight FQ found for 16a4w"
+            # should complete without error
+            __class__._get_converted_module(module, prepared, inputs)
+
+        with subtests.test(msg="16a2w_pcq"):
+            # activation: FusedMovingAvgObsFakeQuantize (uint16 range, per-tensor)
+            # weight: FakeQuantize (int2 range [-2,1], per-channel)
+            quantizer = __class__._make_qat_quantizer(QuantDtype.use_16a2w)
+            exported = torch.export.export(module, inputs, strict=True).module()
+            prepared = prepare_qat_pt2e(exported, quantizer)
+            fq_modules = [
+                m for m in prepared.modules() if isinstance(m, FakeQuantizeBase)
+            ]
+            act_fqs = [m for m in fq_modules if m.quant_max == 65535]
+            weight_fqs = [
+                m
+                for m in fq_modules
+                if (m.quant_min, m.quant_max) == (-2, 1)
+                and m.qscheme == torch.per_channel_symmetric
+            ]
+            assert len(act_fqs) > 0, "no uint16-range activation FQ found for 16a2w"
+            assert len(weight_fqs) > 0, "no per-channel int2 weight FQ found for 16a2w"
             # should complete without error
             __class__._get_converted_module(module, prepared, inputs)
 

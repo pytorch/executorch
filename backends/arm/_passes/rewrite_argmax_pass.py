@@ -6,26 +6,27 @@
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule
 
 
-class RewriteArgmaxPass(ArmPass):
+class RewriteArgmaxPass(ArmOpTargetedPass):
     """Lower argmax/argmin and their INT32 narrowing users to TOSA."""
 
+    target_ops = (
+        exir_ops.edge.aten.argmax.default,
+        exir_ops.edge.aten.argmin.default,
+    )
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
         graph = graph_module.graph
         modified = False
         for node in list(graph.nodes):
-            if node.target not in (
-                exir_ops.edge.aten.argmax.default,
-                exir_ops.edge.aten.argmin.default,
-            ):
+            if node.target not in self.target_ops:
                 continue
             casts = list(node.users)
             if not casts or not all(
@@ -54,7 +55,7 @@ class RewriteArgmaxPass(ArmPass):
                         graph,
                         exir_ops.backend.tosa.NEGATE.default,
                         (input_node, 0, 0),
-                        from_node=input_node,
+                        from_node=node,
                     )
                 replacement = create_node(
                     graph,

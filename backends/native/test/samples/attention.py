@@ -420,4 +420,9 @@ def lt_cases() -> list[Case]:
 
 
 def ge_cases() -> list[Case]:
-    return _comparison(torch.ge)()
+    values = torch.tensor(
+        [[-float("inf"), -1.0, -0.0, 0.0, 0.25, 1.0, float("inf"), float("nan")]]
+    )
+    return _comparison(torch.ge)() + [
+        Case("scalar", _Fn(lambda x: (x >= 0.25).to(x.dtype)), [(values,)]),
+    ]

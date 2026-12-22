@@ -388,13 +388,15 @@ void GraphBuilder::lower_matmul(const Node& node) {
   if (left.sizes.back() != right.sizes[right.sizes.size() - 2]) {
     throw std::runtime_error("ggml: matmul contracted dims differ");
   }
-  // mul_mat broadcasts only its first operand, here the right batch.
+  // mul_mat broadcasts only its first operand, here the right batch. Right
+  // batch dims beyond the left's rank must be 1; they prepend ones.
   const size_t left_batch = left.sizes.size() - 2;
   const size_t right_batch = right.sizes.size() - 2;
-  bool broadcastable = right_batch <= left_batch;
+  bool broadcastable = true;
   for (size_t i = 1; broadcastable && i <= right_batch; ++i) {
     const int64_t dim = right.sizes[right_batch - i];
-    broadcastable = dim == 1 || dim == left.sizes[left_batch - i];
+    broadcastable =
+        dim == 1 || (i <= left_batch && dim == left.sizes[left_batch - i]);
   }
   if (!broadcastable) {
     throw std::runtime_error("ggml: matmul cannot broadcast the left batch");
@@ -411,6 +413,9 @@ void GraphBuilder::lower_matmul(const Node& node) {
   ggml_tensor* result = mul_mat(right_t, left.tensor);
   std::vector<int64_t> sizes = left.sizes;
   sizes.back() = right.sizes.back();
+  if (right_batch > left_batch) {
+    sizes.insert(sizes.begin(), right_batch - left_batch, 1);
+  }
   set_single_output(node, TensorRef{result, std::move(sizes)});
 }
 

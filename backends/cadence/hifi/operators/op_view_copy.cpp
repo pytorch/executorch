@@ -15,7 +15,7 @@
 using executorch::runtime::resize_tensor;
 using executorch::runtime::tensor_is_default_dim_order;
 using executorch::runtime::tensors_have_same_dim_order;
-using torch::executor::check_view_copy_args;
+using executorch::runtime::tensors_have_same_dtype;
 using torch::executor::Error;
 using torch::executor::get_view_copy_target_size;
 using torch::executor::KernelRuntimeContext;
@@ -32,9 +32,11 @@ Tensor& view_copy_out(
     const Tensor& self,
     exec_aten::ArrayRef<int64_t> size_int64_t,
     Tensor& out) {
-  (void)ctx;
+  ET_KERNEL_CHECK(
+      ctx, tensors_have_same_dtype(self, out), InvalidArgument, out);
 
-  Tensor::SizesType expected_output_size[16];
+  Tensor::SizesType
+      expected_output_size[executorch::runtime::kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
       get_view_copy_target_size(
@@ -56,9 +58,6 @@ Tensor& view_copy_out(
       ctx, tensors_have_same_dim_order(self, out), InvalidArgument, out);
 
   ET_KERNEL_CHECK(ctx, tensor_is_default_dim_order(self), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, check_view_copy_args(self, size_int64_t, out), InvalidArgument, out);
 
   if (self.nbytes() > 0) {
     memcpy(out.mutable_data_ptr(), self.const_data_ptr(), self.nbytes());

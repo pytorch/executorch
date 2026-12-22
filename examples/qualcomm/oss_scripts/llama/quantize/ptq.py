@@ -9,9 +9,7 @@ from typing import Dict, Optional
 import torch
 from executorch.backends.qualcomm._passes import SeqMSE
 from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
-    AUDIO_ENCODER,
     TEXT_DECODER,
-    VISION_ENCODER,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.inference import ModelInference
 from executorch.examples.qualcomm.oss_scripts.llama.quantize.strategy import (
@@ -38,23 +36,22 @@ class PTQStrategy(QuantizationStrategy):
         self._seq_mse_candidates = seq_mse_candidates
 
     def _calibrate(self, calib_loader: Dict[str, DataLoader]) -> None:
-        audio_dataloader = calib_loader.get(AUDIO_ENCODER)
-        vision_dataloader = calib_loader.get(VISION_ENCODER)
         text_dataloader = calib_loader[TEXT_DECODER]
+        modality_iters = {
+            modality: safe_dataloader_iter(loader)
+            for modality, loader in calib_loader.items()
+            if modality != TEXT_DECODER and loader is not None
+        }
 
-        for batch_idx, (audio_batch, vision_batch, text_batch) in tqdm(
-            enumerate(
-                zip(
-                    safe_dataloader_iter(audio_dataloader),
-                    safe_dataloader_iter(vision_dataloader),
-                    text_dataloader,
-                )
-            ),
-            total=len(text_dataloader),
-        ):
+        for batch_idx, text_batch in enumerate(tqdm(text_dataloader)):
             input_ids = text_batch["input_ids"]
             attn_mask = text_batch["attention_mask"]
-            hidden_states = (*audio_batch, *vision_batch)
+            hidden_states = {
+                modality: [
+                    state for _ in range(input_ids.shape[0]) for state in next(batches)
+                ]
+                for modality, batches in modality_iters.items()
+            }
             self._inference.predict_step(
                 self._module,
                 input_ids=input_ids,
