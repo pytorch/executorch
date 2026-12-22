@@ -238,6 +238,26 @@ class TestQuantFusionPass(unittest.TestCase):
             m.exported_program().graph_module.code
         )
 
+    def test_cat_with_float_user(self) -> None:
+        quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        qparams = (0.1, 0, -128, 127, torch.int8)
+
+        class M(torch.nn.Module):
+            def forward(self, x, y):
+                x = dequantize(quantize(x, *qparams), *qparams)
+                y = dequantize(quantize(y, *qparams), *qparams)
+                cat = torch.cat([x, y])
+                return dequantize(quantize(cat, *qparams), *qparams), cat * 2
+
+        example_inputs = (torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0]))
+        m = to_edge(export(M(), example_inputs, strict=True))
+        m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
+        for expected, actual in zip(
+            M()(*example_inputs), m.exported_program().module()(*example_inputs)
+        ):
+            self.assertTrue(torch.allclose(expected, actual))
+
     def test_embedding_byte(self) -> None:
         class M(torch.nn.Module):
             def __init__(self):
