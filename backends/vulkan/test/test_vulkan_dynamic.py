@@ -55,6 +55,18 @@ def _vulkan_graphs(edge):
     ]
 
 
+def _bool_buffers(edge):
+    return [
+        value.value
+        for graph in _vulkan_graphs(edge)
+        for value in graph.values
+        if isinstance(value.value, VkTensor)
+        and value.value.constant_id < 0
+        and value.value.datatype == VkDataType.BOOL
+        and value.value.storage_type == VkStorageType.BUFFER
+    ]
+
+
 class TransformerBlock(torch.nn.Module):
     def __init__(self, sdpa):
         super().__init__()
@@ -139,14 +151,7 @@ class TestVulkanDynamic(unittest.TestCase):
             _load_for_executorch_from_buffer,
         )
 
-        if USING_SWIFTSHADER and any(
-            isinstance(value.value, VkTensor)
-            and value.value.constant_id < 0
-            and value.value.datatype == VkDataType.BOOL
-            and value.value.storage_type == VkStorageType.BUFFER
-            for graph in _vulkan_graphs(edge)
-            for value in graph.values
-        ):
+        if USING_SWIFTSHADER and _bool_buffers(edge):
             self.skipTest("SwiftShader does not support 8-bit storage buffers")
 
         program_buffer = edge.to_executorch().buffer
@@ -179,16 +184,30 @@ class TestVulkanDynamic(unittest.TestCase):
                     (torch.randn(1, 16, 64), torch.tensor([16])),
                     ({1: Dim("s", min=2, max=1000)}, {}),
                 )
-                self.assertFalse(
-                    any(
-                        isinstance(value.value, VkTensor)
-                        and value.value.constant_id < 0
-                        and value.value.datatype == VkDataType.BOOL
-                        and value.value.storage_type == VkStorageType.BUFFER
-                        for graph in _vulkan_graphs(edge)
-                        for value in graph.values
-                    )
-                )
+                self.assertEqual(_bool_buffers(edge), [])
+
+    def test_bool_cast_with_buffer_only_op_adds_no_clone(self):
+        class BoolCast(torch.nn.Module):
+            def forward(self, x, y):
+                return (x > y).float() * x
+
+        class BoolWhere(torch.nn.Module):
+            def forward(self, mask, x):
+                return torch.where(mask.bool(), x, -x)
+
+        x = torch.randn(3, 7)
+        for model, inputs in (
+            (BoolCast(), (x, torch.zeros(3, 7))),
+            (BoolWhere(), (torch.ones(3, 7, dtype=torch.int32), x)),
+        ):
+            with self.subTest(model=type(model).__name__):
+                edge = self._lower(model, inputs)
+                operators = [
+                    op.name
+                    for graph in _vulkan_graphs(edge)
+                    for op in graph.chain
+                ]
+                self.assertNotIn("aten.clone.default", operators)
 
     def _run_dynamic_transformer(self, sdpa):
         torch.manual_seed(0)
