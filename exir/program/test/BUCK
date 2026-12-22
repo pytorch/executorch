@@ -28,3 +28,16 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/extension/pybindings:portable_lib",  # @manual
     ],
 )
+
+fbcode_target(_kind = runtime.python_test,
+    name = "test_consume",
+    srcs = [
+        "test_consume.py",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir:lib",
+        "//executorch/exir/backend/test:backend_with_named_data_map",
+        "//executorch/exir/program:lib",
+    ],
+)
