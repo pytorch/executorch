@@ -21,6 +21,7 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
 )
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.export import export
+from torchao.quantization.pt2e.quantize_pt2e import prepare_pt2e
 from torchao.quantization.pt2e.quantizer import (
     FixedQParamsQuantizationSpec,
     QuantizationAnnotation,
@@ -44,6 +45,191 @@ def _quantize(model, inputs):
     interpreter = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
     interpreter.run(*inputs)
     return interpreter
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        torch.ops.aten.cat.default,
+        torch.ops.aten.slice.Tensor,
+        torch.ops.aten.copy_.default,
+    ],
+    ids=["concat", "update", "mutation"],
+)
+def test_state_updates_preserve_existing_annotations(owner):
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2))
+
+        def forward(self, frame):
+            window = torch.cat((self.state, frame))
+            self.state.copy_(window[1:])
+            return window
+
+    module = torch.export.export(History(), (torch.ones(1),)).module()
+    (node,) = module.graph.find_nodes(op="call_function", target=owner)
+    annotation = QuantizationAnnotation()
+    node.meta[Q_ANNOTATION_KEY] = annotation
+    get_esp_fused_quant_quantizer().annotate(module)
+    assert node.meta[Q_ANNOTATION_KEY] is annotation
+    assert annotation.input_qspec_map == {}
+    assert annotation.output_qspec is None
+    assert all(
+        Q_ANNOTATION_KEY not in other.meta
+        for other in module.graph.nodes
+        if other is not node
+    )
+
+
+def test_stateless_cat_is_unannotated():
+    class Concat(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.cat((x, y))
+
+    module = torch.export.export(Concat(), (torch.ones(2), torch.ones(2))).module()
+    get_esp_fused_quant_quantizer().annotate(module)
+    (cat,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.cat.default
+    )
+    assert Q_ANNOTATION_KEY not in cat.meta
+
+
+@torch.no_grad()
+def test_state_updates_preserve_integer_writes():
+    class IntegerState(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2, dtype=torch.int64))
+
+        def forward(self, frame):
+            before = self.state.clone()
+            self.state.copy_(torch.cat((frame, frame))[:2])
+            return before
+
+    model = IntegerState()
+    inputs = (torch.tensor([1.01, 100.0]),)
+    module = torch.export.export(model, inputs).module()
+    get_esp_fused_quant_quantizer().annotate(module)
+    (cat,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.cat.default
+    )
+    assert Q_ANNOTATION_KEY not in cat.meta
+    quantized = (
+        EspTester(copy.deepcopy(model), inputs)
+        .export_fused_quant()
+        .get_artifact()
+        .module()
+    )
+    for _ in range(3):
+        torch.testing.assert_close(quantized(*inputs), model(*inputs), atol=0, rtol=0)
+        torch.testing.assert_close(quantized.state, model.state, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("update", ["concat", "shift_register", "producer"])
+@torch.no_grad()
+def test_state_write_patterns(update):
+    class State(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(4))
+
+        def forward(self, frame):
+            previous = self.state.relu()
+            if update == "concat":
+                value = torch.cat((frame, frame))
+            elif update == "shift_register":
+                value = torch.cat((self.state[2:], frame))
+            else:
+                value = (frame * frame).flatten()
+            self.state.copy_(value)
+            return previous
+
+    model = State()
+    frame = (
+        torch.tensor([[0.0, 0.25], [0.5, 1.0]])
+        if update == "producer"
+        else torch.tensor([0.0, 1.0])
+    )
+    samples = [(frame,), (frame.flip(-1),), (torch.zeros_like(frame),)]
+    program = (
+        EspTester(copy.deepcopy(model), (frame,), calibration_samples=samples)
+        .export_fused_quant()
+        .get_artifact()
+    )
+    quantized = program.module()
+    assert quantized.state.dtype == (
+        torch.float32 if update == "shift_register" else torch.int8
+    )
+    output = next(node for node in program.graph.nodes if node.op == "output")
+    dequantize = output.args[0][-1]
+    assert (
+        dequantize.target
+        == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+    )
+    assert torch.all(
+        quantized.state == (0 if update == "shift_register" else dequantize.args[2])
+    )
+    for sample in samples:
+        torch.testing.assert_close(
+            quantized(*sample), model(*sample), atol=dequantize.args[1], rtol=0
+        )
+
+
+@torch.no_grad()
+def test_state_updates_preserve_per_channel_owner_through_transpose():
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2, 3))
+
+        def forward(self, frame):
+            value = frame.relu()
+            self.state.copy_(value.t())
+            return value
+
+    inputs = (torch.arange(6.0).reshape(3, 2),)
+    module = torch.export.export(History(), inputs).module()
+    (relu,) = module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.relu.default
+    )
+    relu.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+        output_qspec=get_symmetric_quantization_config(is_per_channel=True).weight,
+        _annotated=True,
+    )
+    prepared = prepare_pt2e(module, get_esp_fused_quant_quantizer())
+    torch.testing.assert_close(prepared(*inputs), inputs[0].relu())
+    torch.testing.assert_close(prepared.state, inputs[0].relu().t())
+
+
+@pytest.mark.parametrize("softmax_first", [False, True])
+@torch.no_grad()
+def test_state_cat_observes_values_outside_fixed_producer_grid(softmax_first):
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.tensor([-5.0, 5.0]))
+
+        def forward(self, frame):
+            value = torch.softmax(frame, dim=-1).flatten()
+            inputs = (value, self.state) if softmax_first else (self.state, value)
+            window = torch.cat(inputs)
+            self.state.copy_(window[1:])
+            return window
+
+    model = History()
+    inputs = (torch.ones(1, 1),)
+    quantized = (
+        EspTester(copy.deepcopy(model), inputs)
+        .export_fused_quant()
+        .get_artifact()
+        .module()
+    )
+    assert quantized.state.dtype == torch.int8
+    for _ in range(3):
+        torch.testing.assert_close(
+            quantized(*inputs), model(*inputs), atol=10 / 255, rtol=0
+        )
 
 
 @pytest.mark.parametrize(

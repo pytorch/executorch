@@ -132,6 +132,7 @@ install(
 )
 install(
   FILES ../runtime/engine/ggml/GgmlEngine.h
+        ../runtime/engine/ggml/GgmlBackendReportJson.h
   DESTINATION include/executorch/backends/native/runtime/engine/ggml
   COMPONENT executorch_native
 )
