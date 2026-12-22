@@ -5,7 +5,9 @@ import os
 import shutil
 import tarfile
 import tempfile
+from contextlib import nullcontext
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 import torchaudio
@@ -214,7 +216,13 @@ def transcribe_eager(audio_path: str, model) -> str:
 
 
 def load_model():
-    import nemo.collections.asr as nemo_asr
+    # NeMo 2.7.3 decorates ASR helpers at import time. PyTorch 2.16 retired jit.script.
+    with (
+        nullcontext()
+        if hasattr(torch.jit, "script")
+        else patch.object(torch.jit, "script", torch.jit.script_if_tracing, create=True)
+    ):
+        import nemo.collections.asr as nemo_asr
 
     model = nemo_asr.models.ASRModel.from_pretrained(
         "nvidia/parakeet-tdt-0.6b-v3", map_location="cpu"
