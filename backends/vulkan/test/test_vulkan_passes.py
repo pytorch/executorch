@@ -1223,6 +1223,12 @@ class TestVulkanPasses(unittest.TestCase):
             def forward(self, x):
                 return rms_norm(x, (hidden,), 1.0 + self.weight, 1e-6)
 
+        class RoundedWeight(ComputedWeight):
+            # Vulkan has no bf16, so these casts stay outside the partition.
+            def forward(self, x):
+                weight = self.weight.to(torch.bfloat16).to(self.weight.dtype)
+                return rms_norm(x, (hidden,), weight, 1e-6)
+
         class InputWeight(torch.nn.Module):
             def forward(self, x, weight):
                 return rms_norm(x, (hidden,), weight, 1e-6)
@@ -1235,6 +1241,7 @@ class TestVulkanPasses(unittest.TestCase):
             (torch.float32, torch.float16),
             (
                 (ComputedWeight(), ()),
+                (RoundedWeight(), ()),
                 (InputWeight(), (torch.rand(hidden),)),
                 (ChainedWeightless(), ()),
             ),

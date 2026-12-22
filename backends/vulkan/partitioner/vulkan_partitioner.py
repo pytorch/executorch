@@ -122,6 +122,9 @@ class VulkanSupportedOperators(OperatorSupportBase):
             nodes = {
                 node for node in match.all_nodes if isinstance(node, torch.fx.Node)
             }
+            # Nodes with an unsupported dtype stay on the CPU, so the rest cannot fuse.
+            if not all(utils.io_dtypes_are_supported(node) for node in nodes):
+                continue
             self.fusable_nodes.update(nodes)
             inputs = {arg for node in nodes for arg in node.all_input_nodes}
             if self.unsupported_dtypes and any(
