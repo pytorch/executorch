@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 from torch import nn
 
+from .gemma4_attention import Gemma4Attention
 from .gemma4_config import Gemma4Config
 from .gemma4_cross_decoder import Gemma4CrossDecoder
 from .gemma4_self_decoder import Gemma4SelfDecoder
@@ -73,6 +74,14 @@ class Gemma4TextModel(nn.Module):
         # Create shared masks (one copy each, referenced by all attention layers)
         self._share_masks(config)
 
+    def materialize_buffers(self, device: torch.device) -> None:
+        """Initialize runtime buffers after loading weights into a meta model."""
+        for module in self.modules():
+            if isinstance(module, Gemma4Attention):
+                module.materialize_buffers(device)
+        with torch.device(device):
+            self._share_masks(self.config)
+
     def _share_masks(self, config: Gemma4Config) -> None:
         """Create causal and sliding window masks once, share across all attention layers.
 
@@ -93,12 +102,9 @@ class Gemma4TextModel(nn.Module):
 
         # Assign shared tensors to all attention layers
         for module in self.modules():
-            if hasattr(module, "causal_mask"):
+            if isinstance(module, Gemma4Attention):
                 module.causal_mask = causal_mask
-                if (
-                    hasattr(module, "sliding_window")
-                    and module.sliding_window is not None
-                ):
+                if module.sliding_window is not None:
                     module.sliding_window_mask = sw_mask
 
     def forward(
