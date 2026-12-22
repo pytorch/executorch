@@ -4492,13 +4492,15 @@ class TestPasses(unittest.TestCase):
         # The quantizer also annotates select, so observers used to split the
         # view chain and copy_ wrote into a dequantized copy of the buffer.
         class M(torch.nn.Module):
-            def __init__(self):
+            def __init__(self, scale=None):
                 super().__init__()
                 self.conv = torch.nn.Conv2d(3, 3, 3)
+                self.scale = scale
 
             def forward(self, x):
                 buf = x.new_zeros(1, 3, 8, 8)
-                buf.select(0, 0).copy_(x)
+                # A value computed after the buffer makes observers see the zeros first.
+                buf.select(0, 0).copy_(x if self.scale is None else x * self.scale)
                 return self.conv(buf)
 
         def is_dequantize(node):
@@ -4507,10 +4509,16 @@ class TestPasses(unittest.TestCase):
                 torch.ops.quantized_decomposed.dequantize_per_tensor.tensor,
             )
 
-        for act_observer in (MinMaxObserver, MovingAverageMinMaxObserver):
-            with self.subTest(act_observer=act_observer.__name__):
+        # The default moving-average observer must not be pulled toward the zeros.
+        cases = [
+            (scale, observer)
+            for scale in (None, 3)
+            for observer in (MinMaxObserver, MovingAverageMinMaxObserver)
+        ]
+        for scale, act_observer in cases:
+            with self.subTest(scale=scale, act_observer=act_observer.__name__):
                 torch.manual_seed(0)
-                eager = M().eval()
+                eager = M(scale).eval()
                 x = torch.randn(3, 8, 8)
                 m = torch.export.export(eager, (x,), strict=True).module()
                 quantizer = QnnQuantizer()
