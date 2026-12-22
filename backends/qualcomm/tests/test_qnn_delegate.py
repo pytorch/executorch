@@ -1813,6 +1813,21 @@ class TestQNNFloatingPointOperator(TestQNN):
         )
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_index_with_sum(self):
+        # The int64 sum runs on the CPU and the lookup on the HTP. Table rows
+        # differ by 4, so atol=1 still catches a wrong row.
+        self.atol, self.rtol = 1, 0
+        sample_input = (
+            torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]]),
+        )
+        for select in (False, True):
+            with self.subTest(select=select):
+                self.lower_module_and_test_output(
+                    IndexWithSum(select),  # noqa: F405
+                    sample_input,
+                    expected_partitions=2,
+                )
+
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405
         sample_input = (torch.randn([4, 32, 16, 16]),)
@@ -5438,6 +5453,20 @@ class TestQNNQuantizedOperator(TestQNN):
         )
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_index_with_sum(self):
+        # The class rtol of 1 would accept a wrong table row.
+        self.atol, self.rtol = 1, 0
+        sample_input = (
+            torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]]),
+        )
+        for select in (False, True):
+            with self.subTest(select=select):
+                module = IndexWithSum(select)  # noqa: F405
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=2
+                )
 
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405

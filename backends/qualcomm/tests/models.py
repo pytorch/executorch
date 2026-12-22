@@ -1780,6 +1780,19 @@ class IndexSelect(torch.nn.Module):
         return torch.index_select(x, self.dim, indices)
 
 
+class IndexWithSum(torch.nn.Module):
+    def __init__(self, select):
+        super().__init__()
+        self.select = select
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x):
+        count = (x > 0.5).sum(-1)
+        if self.select:
+            return torch.index_select(self.rows, 0, count)
+        return self.rows[count]
+
+
 class InstanceNorm2d(torch.nn.Module):
     def __init__(self, n_features, affine=True):
         super().__init__()

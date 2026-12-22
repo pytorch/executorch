@@ -76,6 +76,7 @@ from executorch.backends.qualcomm.tests.models import (
     ConvBackward,
     FullLikeShapeOnly,
     HardSigmoid,
+    IndexWithSum,
     Reciprocal,
     ScaledRmsNorm,
     TopKandIndex,
@@ -2074,6 +2075,41 @@ class TestPasses(unittest.TestCase):
             if "Failed to initialize QNN backend" in str(e):
                 skip_without_qnn_sdk(self, e)
             raise
+
+    def test_i64_to_i32_casts_an_int64_index_to_int32(self):
+        # The pass keeps the sum int64, so the index needs its own cast.
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        ops = {
+            False: (exir_ops.edge.aten.index.Tensor, "indices"),
+            True: (exir_ops.edge.aten.index_select.default, "index"),
+        }
+        for select, keyword in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            with self.subTest(select=select, keyword=keyword):
+                target, name = ops[select]
+                module = IndexWithSum(select)
+                edge_program = to_edge(
+                    torch.export.export(module, (x,), strict=True)
+                ).exported_program()
+                (op,) = edge_program.graph.find_nodes(op="call_function", target=target)
+                if keyword:
+                    # A custom pass can pass the index as a keyword; it is left as is.
+                    op.kwargs = {name: op.args[-1]}
+                    op.args = op.args[:-1]
+                graph_module = I64toI32(edge_program)(
+                    edge_program.graph_module
+                ).graph_module
+                torch.testing.assert_close(graph_module(module.rows, x)[0], module(x))
+                if not keyword:
+                    (op,) = graph_module.graph.find_nodes(
+                        op="call_function", target=target
+                    )
+                    index = op.args[2] if select else op.args[1][0]
+                    self.assertEqual(index.meta["val"].dtype, torch.int32)
 
     def test_cast_to_float_adds_int32_step_and_quantize(self):
         quant_attrs = {
