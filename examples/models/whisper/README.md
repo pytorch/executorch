@@ -79,7 +79,7 @@ Export a preprocessor to convert raw audio to mel-spectrograms:
 
 ```bash
 # Use --feature_size 128 for whisper-large-v3 and whisper-large-v3-turbo
-python -m executorch.extension.audio.mel_spectrogram \
+python -m executorch.extension.audio.frontend.whisper_log_mel \
     --feature_size 80 \
     --stack_output \
     --max_audio_len 300 \

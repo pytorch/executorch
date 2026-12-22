@@ -127,6 +127,8 @@ def define_arm_tests():
         "misc/test_debug_hook.py",
         "misc/test_mxfp_conv2d_ao.py",
         "misc/test_mxfp_linear_ao.py",
+        "misc/test_mxfp_conversion.py",
+        "misc/test_mxfp_scaling.py",
         "misc/test_post_quant_device_switch.py",
         "misc/test_vgf_check_env.py",
         "misc/test_vulkan_validation_layer.py",
