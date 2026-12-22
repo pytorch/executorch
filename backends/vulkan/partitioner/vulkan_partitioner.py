@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
-import operator
 from typing import (
     Any,
     Callable,
@@ -36,8 +35,7 @@ from executorch.backends.vulkan.op_registry import (
 
 from executorch.backends.vulkan.patterns import PatternMatch
 from executorch.backends.vulkan.patterns.quantized_linear import (
-    linear_anchor_nodes,
-    QuantizedLinearMatch,
+    find_quantized_linears_without_kernel,
 )
 
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
@@ -88,6 +86,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
         constant_nodes: Optional[Set[torch.fx.Node]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
         unsupported_dtypes: Optional[Set[torch.dtype]] = None,
+        quantized_linears_without_kernel: Optional[Set[torch.fx.Node]] = None,
     ) -> None:
         super().__init__()
         # Backends that consume the Vulkan serialization but implement less of an
@@ -147,6 +146,11 @@ class VulkanSupportedOperators(OperatorSupportBase):
                 # Keep the whole pattern outside Vulkan instead of splitting a fusion.
                 # Constant quantization parameters may disappear during fusion.
                 self.unsupported_fusable_nodes.update(nodes)
+        # Keep quantized linears that Vulkan cannot run whole outside Vulkan, so
+        # that another backend can take them.
+        self.quantized_linears_without_kernel: Set[torch.fx.Node] = (
+            set(quantized_linears_without_kernel or ()) - self.fusable_nodes
+        )
 
         self.nn_module_blocklist = nn_module_blocklist
         self.nn_module_allowlist = nn_module_allowlist
@@ -219,42 +223,6 @@ class VulkanSupportedOperators(OperatorSupportBase):
 
         return False, f"Unsupported node type: {node.format_node()}"
 
-    def is_unfused_quantized_linear(self, node: torch.fx.Node) -> bool:
-        """A linear with quantized weights that no fusable pattern covers. Its
-        dequantize ops have no Vulkan kernel, so delegating the linear alone would
-        split the pattern: another backend could no longer take it whole, and the
-        torchao ops left on CPU have no kernel there either."""
-        if node.target not in linear_anchor_nodes or node in self.fusable_nodes:
-            return False
-        dequantize_weight_node = getattr(
-            QuantizedLinearMatch(node), "dequantize_weight_node", None
-        )
-        return dequantize_weight_node is not None and not self._is_node_supported(
-            dequantize_weight_node
-        )
-
-    def is_unused_choose_qparams(self, node: torch.fx.Node) -> bool:
-        """A choose_qparams op, or one of its outputs, whose results are only
-        consumed by ops outside Vulkan, such as the dynamic input quantization of
-        a linear that is not delegated."""
-        if node.target == operator.getitem:
-            source = node.args[0]
-            return (
-                isinstance(source, torch.fx.Node)
-                and utils.is_choose_qparams_node(source)
-                and not self._is_node_supported(source)
-            )
-        if not utils.is_choose_qparams_node(node):
-            return False
-        consumers = [
-            consumer
-            for user in node.users
-            for consumer in (user.users if user.target == operator.getitem else [user])
-        ]
-        return len(consumers) > 0 and not any(
-            self._is_node_supported(consumer) for consumer in consumers
-        )
-
     def is_linear_permute(self, node: torch.fx.Node) -> Tuple[bool, bool]:
         """
         Detect if a node is a permute/transpose that precedes a call to a `mm` or
@@ -282,9 +250,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
             exir_ops.edge.aten.addmm.default,
         ]:
             # Only mark this node if the target linear op is valid
-            if self.node_is_compatible(first_user)[
-                0
-            ] and not self.is_unfused_quantized_linear(first_user):
+            if self.node_is_compatible(first_user)[0]:
                 return True, True
             else:
                 return True, False
@@ -371,14 +337,8 @@ class VulkanSupportedOperators(OperatorSupportBase):
             if node in self.fusable_nodes:
                 return True
 
-            if self.is_unfused_quantized_linear(node):
-                self.log_skip(node, "quantized linear has no Vulkan kernel")
-                return False
-
-            if self.is_unused_choose_qparams(node):
-                self.log_skip(
-                    node, "quantization parameters are only used outside Vulkan"
-                )
+            if node in self.quantized_linears_without_kernel:
+                self.log_skip(node, "part of a quantized linear with no Vulkan kernel")
                 return False
 
         if not self.downcast_64_bit:
@@ -609,6 +569,7 @@ class VulkanPartitioner(Partitioner):
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
         operator_allowlist: Optional[Set[OpKey]] = None,
         operator_blocklist: Optional[Set[OpKey]] = None,
+        quantized_linears_without_kernel: Optional[Set[torch.fx.Node]] = None,
     ) -> VulkanSupportedOperators:
         """The node support checker partition() uses, built from this
         partitioner's options. The optional arguments replace the
@@ -649,6 +610,7 @@ class VulkanPartitioner(Partitioner):
             ),
             constant_nodes=constant_nodes,
             unsupported_dtypes=self.unsupported_dtypes,
+            quantized_linears_without_kernel=quantized_linears_without_kernel,
         )
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
@@ -657,14 +619,21 @@ class VulkanPartitioner(Partitioner):
         partition_tags = {}
 
         # Get all fusable subgraphs from fuse_patterns
+        skip_fusion_patterns = self.options.get("skip_fusion_patterns", ())
         fusable_subgraphs = vk_patterns.get_all_fusable_subgraphs(
-            exported_program.graph_module,
-            self.options.get("skip_fusion_patterns", ()),
+            exported_program.graph_module, skip_fusion_patterns
         )
 
         operator_support = self.make_supported_operators(
             fusable_subgraphs=fusable_subgraphs,
             constant_nodes=utils.get_constant_nodes(exported_program),
+            quantized_linears_without_kernel=(
+                set()
+                if "quantized_linear" in skip_fusion_patterns
+                else find_quantized_linears_without_kernel(
+                    exported_program.graph_module
+                )
+            ),
         )
         capability_partitioner = CapabilityBasedPartitioner(
             exported_program.graph_module,
