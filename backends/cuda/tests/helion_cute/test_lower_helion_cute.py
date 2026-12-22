@@ -98,6 +98,7 @@ def _nibble_rows(
     return out
 
 
+@unittest.skipIf(_UNAVAILABLE_REASON is not None, _UNAVAILABLE_REASON or "")
 class LowerHelionCuteTest(helion_tests.LowerHelionTest):
     BACKEND = "cute"
     LAUNCH_MARKER = "helion_cute"

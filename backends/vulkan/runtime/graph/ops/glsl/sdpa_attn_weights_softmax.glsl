@@ -41,6 +41,8 @@ $if MODE == "llm":
   ${layout_declare_ubo(B, "int", "input_pos")}
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+$if MODE == "llm":
+  ${layout_declare_spec_const(C, "int", "is_causal", "1")}
 
 SOFTMAX_IN_VEC4_T load_attn_weights_c4(
     const int c4,
@@ -71,10 +73,7 @@ void store_attn_weights_softmax_c4(
 #endif
 }
 
-#ifndef HAS_INPUT_POS
-// ATen's safe softmax returns zero for rows masked entirely with -inf.
 #define SOFTMAX_ZERO_FULLY_MASKED_ROWS
-#endif
 
 #include "sdpa_attn_weights_softmax_row.glslh"
 
@@ -85,7 +84,7 @@ void store_attn_weights_softmax_c4(
  * LLM SDPA (HAS_INPUT_POS):
  *   reads VEC4_T (input dtype), reduces in T, writes VEC4_T.
  *   attn_weights S dim is padded to S_aligned.
- *   current context_len = input_pos + S.
+ *   context_len = input_pos + S for causal attention, otherwise k_sizes.z.
  *
  * Fused SDPA (!HAS_INPUT_POS):
  *   reads vec4 (fp32 from QK), reduces in fp32, writes VEC4_T (input dtype).
@@ -117,7 +116,7 @@ void main() {
   // manually determine size of the context_len dim of the attention weight.
   // The "actual" tensor sizes may have been aligned to a multiple of 4 to allow
   // memory loads to be aligned to texel boundaries.
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : k_sizes.z;
 #else
   const int context_len = k_sizes.y;
 #endif

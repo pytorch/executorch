@@ -18,7 +18,10 @@ from executorch.backends.arm.common.debug import get_node_debug_info
 from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
-from executorch.backends.transforms.utils import create_constant_placeholder
+from executorch.backends.transforms.utils import (
+    create_constant_placeholder,
+    get_constant,
+)
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -216,7 +219,9 @@ def create_node(
         raise ValueError("inherit_qparams is only valid when from_node is given")
 
     old_stack_trace = new_meta.get("stack_trace", "")
-    new_meta["stack_trace"] = f"{old_stack_trace}\n{traceback.format_stack()[-2]}"
+    new_meta["stack_trace"] = (
+        f"{old_stack_trace}\n{traceback.format_stack(limit=2)[-2]}"
+    )
     node.meta = new_meta
 
     if quantize and q_params:
@@ -359,6 +364,28 @@ def _get_attr_value(node: torch.fx.Node):
     except AttributeError:
         return None
 
+    return value
+
+
+def get_constant_tensor(
+    node: torch.fx.Node, exported_program: ExportedProgram | None
+) -> torch.Tensor | None:
+    """Resolve a nonempty, immutable tensor without using example values."""
+    if node.op == "get_attr":
+        value = _get_attr_value(node)
+    elif node.op == "placeholder" and exported_program is not None:
+        if is_mutable_buffer(exported_program, node):
+            return None
+        value = get_constant(exported_program, node)
+    else:
+        return None
+    if (
+        not isinstance(value, torch.Tensor)
+        or isinstance(value, FakeTensor)
+        or value.is_meta
+        or value.numel() == 0
+    ):
+        return None
     return value
 
 
@@ -527,64 +554,37 @@ def _is_positive_scaled_scalar(value, scale: float, dtype: torch.dtype | None) -
     return cast_product is not None and cast_product > 0.0
 
 
-def _get_lower_bound(node: torch.fx.Node):
-    """Return the lower bound argument of a clamp-like node, if present."""
-    if len(node.args) > 1:
-        return node.args[1]
-    return node.kwargs.get("min")
-
-
-def _get_upper_bound(node: torch.fx.Node):
-    """Return the upper bound argument of aten.clamp, if present."""
-    if len(node.args) > 2:
-        return node.args[2]
-    return node.kwargs.get("max")
-
-
-def _is_clamp_min_target(target) -> bool:
-    return target == torch.ops.aten.clamp_min.default
+def get_clamp_bounds(node: torch.fx.Node) -> tuple[Any, Any]:
+    """Read positional or keyword bounds without resolving tensor operands."""
+    lower = node.args[1] if len(node.args) > 1 else node.kwargs.get("min")
+    upper = node.args[2] if len(node.args) > 2 else node.kwargs.get("max")
+    return lower, upper
 
 
 def _is_clamp_target(target) -> bool:
-    return target == torch.ops.aten.clamp.default
+    return target in (torch.ops.aten.clamp_min.default, torch.ops.aten.clamp.default)
 
 
-def _clamp_proves_non_negative(node: torch.fx.Node) -> bool:
-    """Return True only when every effective clamp bound preserves >= 0."""
-    target = _get_aten_target(node)
+def get_unexpanded_clamp(value: object) -> torch.fx.Node | None:
+    """Find a scalar clamp through explicit broadcasts."""
+    aten = torch.ops.aten
+    while isinstance(value, torch.fx.Node) and _get_aten_target(value) in (
+        aten.expand_as.default,
+        aten.expand.default,
+        aten.expand_copy.default,
+    ):
+        value = value.args[0]
+    if isinstance(value, torch.fx.Node) and _is_clamp_target(_get_aten_target(value)):
+        return value
+    return None
+
+
+def _clamp_proves_positive(node: torch.fx.Node, *, allow_zero: bool) -> bool:
+    # When min > max, clamp returns max. Both bounds must preserve the sign.
+    lower, upper = get_clamp_bounds(node)
     dtype = _get_tensor_dtype(node.args[0]) if node.args else None
-    lower = _get_lower_bound(node)
-
-    if _is_clamp_min_target(target):
-        return _is_non_negative_scalar(lower, dtype)
-
-    if not _is_clamp_target(target) or not _is_non_negative_scalar(lower, dtype):
-        return False
-
-    upper = _get_upper_bound(node)
-    # max=None means there is no upper bound. A dynamic/unresolved upper bound is
-    # rejected because it could force the result negative.
-    if upper is None:
-        return True
-    return _is_non_negative_scalar(upper, dtype)
-
-
-def _clamp_proves_strictly_positive(node: torch.fx.Node) -> bool:
-    """Return True only when every effective clamp bound preserves > 0."""
-    target = _get_aten_target(node)
-    dtype = _get_tensor_dtype(node.args[0]) if node.args else None
-    lower = _get_lower_bound(node)
-
-    if _is_clamp_min_target(target):
-        return _is_positive_scalar(lower, dtype)
-
-    if not _is_clamp_target(target) or not _is_positive_scalar(lower, dtype):
-        return False
-
-    upper = _get_upper_bound(node)
-    if upper is None:
-        return True
-    return _is_positive_scalar(upper, dtype)
+    check = _is_non_negative_scalar if allow_zero else _is_positive_scalar
+    return check(lower, dtype) and (upper is None or check(upper, dtype))
 
 
 def _is_non_negative_tensor_node(node) -> bool:
@@ -603,8 +603,8 @@ def _is_non_negative_tensor_node(node) -> bool:
     ):
         return True
 
-    if _is_clamp_min_target(target) or _is_clamp_target(target):
-        return _clamp_proves_non_negative(node)
+    if _is_clamp_target(target):
+        return _clamp_proves_positive(node, allow_zero=True)
 
     return False
 
@@ -681,22 +681,19 @@ def get_strictly_positive_lower_bound(  # noqa: C901
 
     target = _get_aten_target(node)
 
-    if _is_clamp_min_target(target) or _is_clamp_target(target):
+    if _is_clamp_target(target):
         if not node.args:
             return None
 
         dtype = _get_tensor_dtype(node.args[0])
-        lower_scalar = _get_constant_scalar_value(_get_lower_bound(node))
+        lower_arg, upper_arg = get_clamp_bounds(node)
+        lower_scalar = _get_constant_scalar_value(lower_arg)
         if lower_scalar is None:
             return None
         lower = _cast_finite_scalar_to_dtype(lower_scalar, dtype)
         if lower is None or lower <= 0.0:
             return None
 
-        if _is_clamp_min_target(target):
-            return lower
-
-        upper_arg = _get_upper_bound(node)
         if upper_arg is None:
             return lower
 
@@ -764,8 +761,8 @@ def is_strictly_positive_tensor_node(node: torch.fx.Node) -> bool:
 
     target = _get_aten_target(node)
 
-    if _is_clamp_min_target(target) or _is_clamp_target(target):
-        return _clamp_proves_strictly_positive(node)
+    if _is_clamp_target(target):
+        return _clamp_proves_positive(node, allow_zero=False)
 
     # nonnegative_tensor + positive_scalar > 0, including constant-only scalar
     # expressions introduced by TFA canonicalization.

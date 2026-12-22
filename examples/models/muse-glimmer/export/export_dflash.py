@@ -8,8 +8,9 @@
 
 The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
 NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
-layout. The draft accepts GGUF or MLX-affine weights and shares the target
-embeddings and output head. ``--mmproj`` adds vision to any target.
+layout. The draft accepts GGUF, MLX-affine or (CUDA) ModelOpt W4A16 NVFP4
+weights and shares the target embeddings and output head. ``--mmproj`` adds
+vision to any target.
 """
 
 from __future__ import annotations
@@ -309,6 +310,54 @@ def _check_nvfp4_target(
     common.check_nvfp4_prefill_output()
 
 
+def _draft_loader(
+    draft_gguf, draft_mlx, draft_modelopt, backend, use_offgraph_kv_cache
+):
+    """The one draft checkpoint's loader, its path, and a check of its config
+    to run before any weights load."""
+    from executorch.examples.models.muse_glimmer.loaders import dflash_loader
+
+    drafts = [
+        (path, load, read)
+        for path, load, read in (
+            (
+                draft_gguf,
+                dflash_loader.load_dflash_gguf,
+                dflash_loader.read_dflash_gguf_config,
+            ),
+            (
+                draft_mlx,
+                dflash_loader.load_dflash_mlx,
+                dflash_loader.read_dflash_mlx_config,
+            ),
+            (
+                draft_modelopt,
+                dflash_loader.load_dflash_modelopt,
+                dflash_loader.read_dflash_modelopt_config,
+            ),
+        )
+        if path is not None
+    ]
+    if len(drafts) != 1:
+        raise ValueError("Choose exactly one draft checkpoint")
+    if draft_modelopt is not None:
+        if not (backend == "cuda" and use_offgraph_kv_cache):
+            raise ValueError(
+                "A ModelOpt NVFP4 draft requires the CUDA backend with an off-graph "
+                "KV cache"
+            )
+        # The draft's NVFP4 K/V feed the off-graph cache whatever the target.
+        common.check_nvfp4_prefill_output()
+    path, load, read = drafts[0]
+
+    def check_config():
+        config = read(path)
+        if draft_mlx is None:
+            validate_dflash_export_options(backend, use_offgraph_kv_cache, config)
+
+    return load, path, check_config
+
+
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
@@ -330,16 +379,20 @@ def export_dflash(
     max_kv_seqs: int = 4,
     *,
     target_torchao: str | None = None,
+    draft_modelopt: str | None = None,
     kv_cache_dtype: str = "bf16",
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     helion_capability: tuple[int, int] | None = None,
     nvfp4_attn_act: str | None = None,
+    vision_pos_emb_ij: bool = False,
+    vision_video: bool = False,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
-    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets require BF16 activations and an off-graph KV cache;
+    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF, MLX-affine or
+    (CUDA) ModelOpt W4A16 NVFP4 draft, whose NVFP4 linears take BF16
+    activations. TorchAO targets require BF16 activations and an off-graph KV cache;
     NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
     Supplying ``mmproj`` adds the ordinary target vision encoder.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
@@ -366,8 +419,15 @@ def export_dflash(
     if helion_capability is not None and not helion_attention:
         raise ValueError(_HELION_CAPABILITY_ERROR)
     check_nvfp4_attn_act(backend, nvfp4_attn_act)
-    if (draft_gguf is None) == (draft_mlx is None):
-        raise ValueError("Choose exactly one draft checkpoint")
+    if vision_video:
+        if not mmproj:
+            raise ValueError("vision_video requires an mmproj")
+        common.validate_video_vision_export(
+            backend, use_offgraph_kv_cache, max_vision_patches
+        )
+    load_draft, draft_path, check_draft_config = _draft_loader(
+        draft_gguf, draft_mlx, draft_modelopt, backend, use_offgraph_kv_cache
+    )
     _check_target_kv_cache_dtype(
         kv_cache_dtype, backend, use_offgraph_kv_cache, kv_layout
     )
@@ -384,18 +444,8 @@ def export_dflash(
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
-    from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
-        load_dflash_gguf,
-        load_dflash_mlx,
-        read_dflash_gguf_config,
-        read_dflash_mlx_config,
-    )
 
-    if draft_gguf is not None:
-        draft_config = read_dflash_gguf_config(draft_gguf)
-        validate_dflash_export_options(backend, use_offgraph_kv_cache, draft_config)
-    if draft_mlx is not None:
-        read_dflash_mlx_config(draft_mlx, max_seq_len)
+    check_draft_config()
 
     # -- Load target model --
     print("=" * 60)
@@ -426,20 +476,12 @@ def export_dflash(
     print("=" * 60)
     print("Loading draft model...")
     print("=" * 60)
-    if draft_mlx is not None:
-        draft_model, draft_config = load_dflash_mlx(
-            draft_mlx,
-            backend=backend,
-            max_seq_len=max_seq_len,
-            activation_dtype=activation_dtype,
-        )
-    else:
-        draft_model, draft_config = load_dflash_gguf(
-            draft_gguf,
-            backend=backend,
-            max_seq_len=max_seq_len,
-            activation_dtype=activation_dtype,
-        )
+    draft_model, draft_config = load_draft(
+        draft_path,
+        backend=backend,
+        max_seq_len=max_seq_len,
+        activation_dtype=activation_dtype,
+    )
 
     vision_model = None
     pos_embed_table = None
@@ -451,8 +493,16 @@ def export_dflash(
         print("=" * 60)
         print("Loading vision encoder...")
         print("=" * 60)
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
+        )
+
         vision_model, pos_embed_table, _ = load_mmproj_vision_model(
             mmproj,
+            config=MuseGlimmerVisionConfig(
+                pos_emb_ij=vision_pos_emb_ij or vision_video,
+                enable_video=vision_video,
+            ),
             backend=backend,
             activation_dtype=activation_dtype,
         )
@@ -586,8 +636,14 @@ def prepare_cuda_packed_draft(
         raise ValueError("draft and target hidden dimensions must agree")
     if target_model.activation_dtype != torch.bfloat16:
         raise ValueError("CUDA packed DFlash requires bfloat16 activations")
-    if not 0 <= config.mask_token_id < target_config.vocab_size:
-        raise ValueError("draft mask_token_id must be in the target vocabulary")
+    if not 0 <= config.mask_token_id < target_config.vocab_size or (
+        config.selector_top_k and config.vocab_size != target_config.vocab_size
+    ):
+        raise ValueError(
+            "draft mask_token_id must be in the target vocabulary, whose "
+            f"{target_config.vocab_size} tokens a DFlash2 selector must cover "
+            f"(draft vocabulary {config.vocab_size})"
+        )
     add_dflash_hidden_tapping(target_model, list(config.target_layers))
     from executorch.examples.models.gemma4_31b.cuda_packers import (
         convert_quantized_tensors_for_cuda,
@@ -699,6 +755,7 @@ def _dflash_constant_methods(
     exported_block_size: int,
     has_vision: bool,
     max_vision_patches: int,
+    vision_pos_emb_ij: bool = False,
 ) -> dict[str, object]:
     """Constant methods baked into the .pte and read back by the runners.
 
@@ -730,6 +787,9 @@ def _dflash_constant_methods(
     if has_vision:
         constant_methods["get_vision_hidden_size"] = target_config.dim
         constant_methods["get_max_vision_patches"] = int(max_vision_patches)
+        # Absent means the legacy xy position grid, so older exports keep it.
+        if vision_pos_emb_ij:
+            constant_methods["get_vision_pos_emb_ij"] = True
     return constant_methods
 
 
@@ -820,8 +880,8 @@ def _export_dflash_mlx(
 
     # The draft always needs matching activation and weight-scale dtypes.
     # Retain checkpoint metadata, FP32 norm gains and FP32 runtime constants
-    # on a TorchAO target, as in the solo exporter.
-    if torchao_target:
+    # on a TorchAO target or one with FP32 norm gains, as in the solo exporter.
+    if torchao_target or target_config.fp32_norm_gains:
         draft_model.to(activation_dtype)
     else:
         combined.to(activation_dtype)
@@ -870,6 +930,7 @@ def _export_dflash_mlx(
         )
 
     vision_ep = None
+    vision_pos_emb_ij = vision_model is not None and vision_model.config.pos_emb_ij
     if vision_model is not None:
         print("=" * 60)
         vision_ep = common.export_vision_encoder(
@@ -971,6 +1032,7 @@ def _export_dflash_mlx(
         exported_block_size=exported_block_size,
         has_vision=vision_ep is not None,
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
 
     if use_offgraph_kv_cache:
@@ -989,6 +1051,7 @@ def _export_dflash_mlx(
                 has_vision=vision_ep is not None,
                 max_vision_patches=max_vision_patches,
                 use_offgraph_kv_cache=True,
+                vision_pos_emb_ij=vision_pos_emb_ij,
             )
         )
         draft_geometry = write_cache_geometry(
@@ -1012,7 +1075,9 @@ def _export_dflash_mlx(
     et_prog = to_edge_transform_and_lower(
         methods,
         transform_passes=get_default_passes(
-            allow_lossy_rms_norm_weight_casts=not torchao_target
+            allow_lossy_rms_norm_weight_casts=not (
+                torchao_target or target_config.fp32_norm_gains
+            )
         ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
@@ -1090,6 +1155,7 @@ def _export_dflash_cuda(
 
     max_prefill = 512
     has_vision = vision_model is not None
+    vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
 
     print("Applying target CUDA source transforms (with hidden tapping)...")
     cuda_source_transformations(target_model)
@@ -1299,6 +1365,7 @@ def _export_dflash_cuda(
         exported_block_size=exported_block_size,
         has_vision=has_vision,
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
     constant_methods.update(
         {
@@ -1370,8 +1437,9 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
-        "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
+        help="8da4w or NVFP4 target directory written by _quantize_ptq.py, or by "
+        "loaders/convert_hf_checkpoint.py from the official INT4 checkpoint "
+        "(model.pt and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
         "NVFP4 also requires --backend cuda and --kv-layout sequence.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
@@ -1385,6 +1453,13 @@ def main() -> None:
         default=None,
         help="Path to an MLX affine-quantized DFlash draft dir "
         "(e.g. dflash-3l_wind2048-mlx-q5). Already quantized.",
+    )
+    draft_src.add_argument(
+        "--draft-modelopt",
+        metavar="DIR",
+        default=None,
+        help="CUDA: a ModelOpt W4A16_NVFP4 DFlash2 draft directory (config.json "
+        "and model.safetensors). Its NVFP4 linears take BF16 activations.",
     )
     parser.add_argument(
         "--backend",
@@ -1411,6 +1486,17 @@ def main() -> None:
         help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder "
         "(NVFP4 targets need --backend cuda --use-offgraph-kv-cache "
         "--kv-layout sequence).",
+    )
+    parser.add_argument(
+        "--vision-video",
+        action="store_true",
+        help="Share vision_encoder across images and Glimmer 1.5 video (off-graph MLX or CUDA).",
+    )
+    parser.add_argument(
+        "--vision-pos-emb-ij",
+        action="store_true",
+        help="The mmproj encoder samples its position grid with ij coordinates "
+        "(Muse Glimmer 1.5); the default is the 1.0 xy grid.",
     )
     parser.add_argument(
         "--max-vision-patches",
@@ -1479,6 +1565,12 @@ def main() -> None:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    if args.draft_modelopt and not (
+        args.backend == "cuda" and args.use_offgraph_kv_cache
+    ):
+        parser.error(
+            "--draft-modelopt requires --backend cuda --use-offgraph-kv-cache."
+        )
     validate_nvfp4_attn_act_args(parser, args)
     activation_dtype = common.activation_dtype_for_cli(
         parser,
@@ -1513,11 +1605,14 @@ def main() -> None:
         target_torchao=args.target_torchao,
         draft_gguf=args.draft_gguf,
         draft_mlx=args.draft_mlx,
+        draft_modelopt=args.draft_modelopt,
         output_dir=args.output_dir,
         max_seq_len=args.max_seq_len,
         activation_dtype=activation_dtype,
         backend=args.backend,
         mmproj=args.mmproj,
+        vision_pos_emb_ij=args.vision_pos_emb_ij,
+        vision_video=args.vision_video,
         max_vision_patches=args.max_vision_patches,
         use_offgraph_kv_cache=args.use_offgraph_kv_cache,
         max_step_tokens=args.max_step_tokens,

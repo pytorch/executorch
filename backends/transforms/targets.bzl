@@ -159,6 +159,22 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "fuse_consecutive_linears",
+        srcs = ["fuse_consecutive_linears.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_consecutive_linears",
+        srcs = ["test/test_fuse_consecutive_linears.py"],
+        deps = [
+            ":fuse_consecutive_linears",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
         name = "fuse_batch_norm_with_linear",
         srcs = ["fuse_batch_norm_with_linear.py"],
         visibility = [

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.partitioner import MLXPartitioner
 from executorch.backends.mlx.passes import get_default_passes
@@ -90,10 +91,11 @@ class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
         self.assertIn("to_edge_transform_and_lower", str(ctx.exception))
 
 
-def _lower(model, inputs, transform_passes=None):
+def _lower(model, inputs, transform_passes=None, compile_config=None):
     return to_edge_transform_and_lower(
         export(model, inputs, strict=False),
         transform_passes=transform_passes,
+        compile_config=compile_config,
         partitioner=[MLXPartitioner()],
     ).to_executorch()
 
@@ -115,7 +117,21 @@ def _cpu_ops(program) -> set:
     }
 
 
-def _run(model, inputs, transform_passes=None):
+def _cast_targets(program) -> list:
+    """The scalar_type of every AsTypeNode in the program, in order."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "model.pte"
+        path.write_bytes(program.buffer)
+        chains = inspect_pte_file(path)["graph"]["instruction_chains"]
+    return [
+        instr["scalar_type"]
+        for chain in chains
+        for instr in chain["instructions"]
+        if instr["op_name"] == "AsTypeNode"
+    ]
+
+
+def _run(model, inputs, transform_passes=None, compile_config=None):
     """Lower, execute, and return the node counts, the delegate count and the error.
 
     The delegate count is returned so a test can tell "decomposed onto this backend"
@@ -123,7 +139,7 @@ def _run(model, inputs, transform_passes=None):
     """
     with torch.no_grad():
         ref = model(*inputs)
-    program = _lower(model, inputs, transform_passes)
+    program = _lower(model, inputs, transform_passes, compile_config)
     delegates = _delegate_count(program)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
@@ -240,6 +256,23 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertEqual(counts.get("ScatterAddNode", 0), scatters)
                 self.assertGreater(delegates, 0)
                 self.assertEqual(err, 0)
+
+    def test_float64_elu_stays_functional_on_the_cpu(self):
+        # The MLX delegate has no float64, and the CPU has no in-place elu, so
+        # elu must not be reinplaced. The passes and config match the MLX
+        # export scripts. x * 2 gives elu a temporary input, because
+        # reinplacing never writes into an immutable program input such as x.
+        class Model(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.elu(x * 2)
+
+        x = torch.linspace(-4.0, 4.0, 32, dtype=torch.float64)
+        config = EdgeCompileConfig(_check_ir_validity=False, _skip_dim_order=True)
+        _, delegates, err = _run(
+            Model(), (x,), transform_passes=get_default_passes(), compile_config=config
+        )
+        self.assertEqual(delegates, 0)
+        self.assertLess(err, 1e-12)
 
 
 class TestMLXPartitionerIntFill(unittest.TestCase):
@@ -601,8 +634,9 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
 
 
 class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
-    def test_empty_input_gives_empty_indices(self):
-        # MLX rejects argmax and argmin on an empty array. Every dynamic dim
+    def test_empty_input_gives_empty_results(self):
+        # MLX rejects argmax and argmin on an empty array. The max.dim and
+        # min.dim results check MaxNode and MinNode too. Every dynamic dim
         # here accepts 0 at run time, even though export records a min of 2
         # for Dim.AUTO and Dim.DYNAMIC. argmin uses keepdim and a negative dim,
         # which each take their own path in empty_arg_reduce. The reductions of
@@ -614,6 +648,8 @@ class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
                     x.argmin(-1, keepdim=True),
                     x.t().argmax(0),
                     x.t().argmin(0, keepdim=True),
+                    *torch.max(x, 1),
+                    *torch.min(x, 1),
                 )
 
         model = ArgMaxMin()
@@ -639,7 +675,7 @@ class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
                 )
                 for run_size in sorted({(0, 3), size}):
                     x = torch.randn(run_size)
-                    # One output per op, so a wrong shape from any op fails.
+                    # Each result is its own output, so a wrong shape from any op fails.
                     for out, ref in zip(method.execute([x]), model(x), strict=True):
                         self.assertTrue(torch.equal(out, ref))
 
@@ -657,6 +693,8 @@ class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
         for name, op_fn in (
             ("argmax", lambda x: x.argmax(1)),
             ("argmin", lambda x: x.argmin(-1, keepdim=True)),
+            ("max.dim", lambda x: torch.max(x, 1)[0]),
+            ("min.dim", lambda x: torch.min(x, -1, keepdim=True)[0]),
         ):
             with self.subTest(op=name):
                 model = Op(op_fn)
@@ -680,6 +718,33 @@ class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
                     method.execute([torch.randn(4, 0)])
 
 
+class TestMLXPartitionerCasts(unittest.TestCase):
+    def test_indices_are_cast_to_int64(self):
+        # Small indices give the same results with a narrower cast, so check it.
+        class MaxMin(nn.Module):
+            def forward(self, x):
+                return torch.max(x, 1)[1], torch.min(x, 1)[1]
+
+        program = _lower(MaxMin(), (torch.randn(4, 6),))
+        self.assertEqual(
+            _cast_targets(program), [torch_dtype_to_scalar_type(torch.int64)] * 2
+        )
+
+    def test_half_elu_casts_back_to_the_input_dtype(self):
+        # The output conversion would hide a final cast to float32, so check it.
+        class Elu(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.elu(x)
+
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                program = _lower(Elu(), (torch.randn(4, 6, dtype=dtype),))
+                self.assertEqual(
+                    _cast_targets(program),
+                    [torch_dtype_to_scalar_type(t) for t in (torch.float32, dtype)],
+                )
+
+
 class TestMLXPartitionerCpuFallback(unittest.TestCase):
     def test_descending_sort_runs_on_the_cpu(self):
         class Sort(nn.Module):
@@ -700,16 +765,35 @@ class TestMLXPartitionerCpuFallback(unittest.TestCase):
             def forward(self, x):
                 x = x + 1
                 indices = torch.argmax(x, 0) + torch.argmin(x, 0, True)
-                return indices + torch.sort(x)[1] + torch.argsort(x) + torch.sort(x)[0]
+                indices = indices + torch.max(x, 0)[1] + torch.min(x, 0)[1]
+                values = torch.max(x, 0)[0] + torch.min(x, 0)[0] + torch.sort(x)[0]
+                return indices + torch.sort(x)[1] + torch.argsort(x) + values
 
         model, inputs = ArgAndSort(), (torch.tensor(2.0),)
         program = _lower(model, inputs)
         self.assertEqual(
             _cpu_ops(program),
-            {"aten.argmax.out", "aten.argmin.out", "aten.sort.values"},
+            {
+                "aten.argmax.out",
+                "aten.argmin.out",
+                "aten.max.dim_max",
+                "aten.min.dim_min",
+                "aten.sort.values",
+            },
         )
         method = Runtime.get().load_program(program.buffer).load_method("forward")
         self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+    def test_int_elu_stays_on_the_cpu(self):
+        # Eager rejects an integer ELU. aten.elu with integer parameters still
+        # exports, and reaches the partitioner when the IR check is off.
+        class Elu(nn.Module):
+            def forward(self, x):
+                return torch.ops.aten.elu.default(x + 1, 2, 2, 2)
+
+        config = EdgeCompileConfig(_check_ir_validity=False)
+        program = _lower(Elu(), (torch.arange(-2, 3),), compile_config=config)
+        self.assertEqual(_cpu_ops(program), {"aten.elu.out"})
 
 
 class MoeDispatch(nn.Module):
@@ -1206,8 +1290,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
 
             def forward(self, x):
                 y = self.linear(x) + self.linear(x * 2)
-                # elu is not lowered, so the last use lands in a second delegate.
-                return self.linear(torch.nn.functional.elu(y))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the last use lands in a second delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(y.double().float())
 
         _, delegates, err = _run(SharedLinear().eval(), (torch.randn(2, 4),))
         self.assertGreater(delegates, 1)
@@ -1249,8 +1335,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
                 self.linear = nn.Linear(4, 4)
 
             def forward(self, x):
-                # elu is not lowered, so the second use lands in another delegate.
-                return self.linear(torch.nn.functional.elu(self.linear(x)))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the second use lands in another delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(self.linear(x).double().float())
 
         model = SharedLinear().eval()
         weight = model.linear.weight.detach().clone()
