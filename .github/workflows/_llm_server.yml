@@ -26,6 +26,7 @@ jobs:
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 60
+      upload-test-run-reports: ${{ inputs.docker-image == 'ci-image:executorch-ubuntu-22.04-clang12' }}
       script: |
         set -eux
 
@@ -47,6 +48,7 @@ jobs:
           examples/llm_server/python/tests \
           examples/models/muse-glimmer/tests/test_serve.py \
           examples/models/muse-glimmer/tests/test_serve_batching.py \
+          examples/models/muse-glimmer/tests/test_serve_image_history.py \
           examples/models/muse-glimmer/tests/test_stream_parser.py \
           examples/models/muse-glimmer/tests/test_migration_contracts.py \
           examples/models/muse-glimmer/tests/test_atem_tool_parser.py \

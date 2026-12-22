@@ -23,6 +23,10 @@ from executorch.backends.transforms.fuse_cascaded_view_ops import FuseCascadedVi
 from executorch.backends.transforms.fuse_transpose_or_permute_op_pairs_pass import (
     FuseTransposeOrPermuteOpPairsPass,
 )
+from executorch.backends.transforms.fused_quant.graph_utils import (
+    has_only_per_tensor_qparams,
+)
+from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.backends.transforms.postpone_permute_below_squeeze_view import (
     PostponePermuteOpBelowSqueezeOrUnsqueezeLikeView,
 )
@@ -1177,7 +1181,8 @@ class RemovePermutesAcrossViewTest(unittest.TestCase):
             "permute_view_add_sub_mul_view_permute",
         )
 
-    def test_permute_constant_pad_nd_permute(self) -> None:
+    @parameterized.expand([("positional", False), ("keyword", True)])
+    def test_permute_constant_pad_nd_permute(self, _name, use_kwargs) -> None:
         builder = GraphBuilder()
         x_data = torch.randn(1, 64, 64, 3)
         x = builder.placeholder("x", x_data)
@@ -1186,7 +1191,8 @@ class RemovePermutesAcrossViewTest(unittest.TestCase):
         )
         pad = builder.call_operator(
             op=exir_ops.edge.aten.constant_pad_nd.default,
-            args=(p1, [0, 0, 0, 0, 0, 1], 0.0),
+            args=(p1,) if use_kwargs else (p1, [0, 0, 0, 0, 0, 1], 0.0),
+            kwargs={"pad": [0, 0, 0, 0, 0, 1], "value": 0.0} if use_kwargs else {},
         )
         p2 = builder.call_operator(
             op=exir_ops.edge.aten.permute_copy.default, args=(pad, [0, 2, 3, 1])
@@ -1211,12 +1217,72 @@ class RemovePermutesAcrossViewTest(unittest.TestCase):
             for node in result.graph_module.graph.nodes
             if node.target == exir_ops.edge.aten.constant_pad_nd.default
         ]
-        self.assertEqual(pad_nodes[0].args[1], [0, 1])
+        self.assertEqual(get_arg(pad_nodes[0], "pad"), [0, 1])
         validate_numerics(
             gm_before,
             result.graph_module,
             [x_data],
             "permute_constant_pad_nd_permute",
+        )
+
+    def test_permute_fused_quant_pad_permute(self) -> None:
+        builder = GraphBuilder()
+        x_data = torch.arange(-128, 128, dtype=torch.int8).reshape(2, 4, 8, 4)
+        scale_data = torch.tensor(0.25)
+        zero_point_data = torch.tensor(-7)
+        x = builder.placeholder("x", x_data)
+        scale = builder.placeholder("scale", scale_data)
+        zero_point = builder.placeholder("zero_point", zero_point_data)
+        nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(x, [0, 3, 1, 2])
+        )
+        pad_op = exir_ops.edge.fused_quant.constant_pad_nd.default
+        pad = builder.call_operator(
+            op=pad_op,
+            args=(
+                nchw,
+                scale,
+                zero_point,
+                torch.float32,
+                -128,
+                127,
+                scale,
+                zero_point,
+                torch.int8,
+                -128,
+                127,
+                [1, 2, 3, 4],
+            ),
+        )
+        nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(pad, [0, 2, 3, 1])
+        )
+        builder.output([nhwc])
+        original = builder.get_graph_module()
+        before = copy.deepcopy(original)
+
+        result = cast(
+            PassResult,
+            RemovePermutesAroundElementwiseOps(
+                extra_pad_ops={pad_op},
+                target_filters={pad_op: has_only_per_tensor_qparams},
+            )(original),
+        )
+        self.assertTrue(result.modified)
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.permute_copy.default), 0
+        )
+        (pad_node,) = result.graph_module.graph.find_nodes(
+            op="call_function", target=pad_op
+        )
+        self.assertEqual(get_arg(pad_node, "pad"), [0, 0, 1, 2, 3, 4])
+        validate_numerics(
+            before,
+            result.graph_module,
+            [x_data, scale_data, zero_point_data],
+            "permute_fused_quant_pad_permute",
+            rtol=0,
+            atol=0,
         )
 
     def test_permute_aten_pad_permute(self) -> None:

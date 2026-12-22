@@ -4,10 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 import unittest
-from typing import List
+from typing import List, Tuple
 
 import torch
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
@@ -19,6 +17,24 @@ from executorch.backends.webgpu.partitioner import WebGPUPartitioner
 from executorch.backends.webgpu.partitioner.partitioner import (
     _WEBGPU_SKIP_FUSION_PATTERNS,
 )
+from executorch.backends.webgpu.test.ops.test_bool_reduce import (
+    AnyDimModule,
+    bool_pattern,
+    BoolSumModule,
+)
+from executorch.backends.webgpu.test.ops.test_conv_transpose1d import (
+    CLAMP_CONFIGS as CONV_TRANSPOSE1D_CLAMP_CONFIGS,
+    CONFIGS as CONV_TRANSPOSE1D_CONFIGS,
+    ConvTranspose1dModule,
+)
+from executorch.backends.webgpu.test.ops.test_elu_silu import (
+    EluModule,
+    SiluCondModule,
+    SiluModule,
+    SiluMulModule,
+)
+from executorch.backends.webgpu.test.ops.test_erf import ErfGeluModule, ErfModule
+from executorch.backends.webgpu.test.ops.test_mul import MulScalarModule
 from executorch.backends.webgpu.test.tester import Partition, ToEdgeTransformAndLower
 from executorch.exir import (
     ExecutorchProgramManager,
@@ -26,7 +42,9 @@ from executorch.exir import (
     to_edge_transform_and_lower,
 )
 from executorch.exir.backend.partitioner import Partitioner, PartitionResult
+from executorch.exir.backend.utils import get_non_lowered_nodes
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.lowered_backend_module import get_lowered_submodules
 from torch.export import ExportedProgram
 
 
@@ -56,6 +74,29 @@ class ArangeModule(torch.nn.Module):
 class DynamicArangeModule(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + torch.arange(0, x.shape[0], 1, dtype=torch.float32)
+
+
+class DynamicStartArangeModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + torch.arange(64 - x.shape[0], 64, 1, dtype=torch.float32)
+
+
+class LeakyReluModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.leaky_relu(x, 0.1) + x
+
+
+class SplitModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = torch.split(x, [3, 5], dim=-1)
+        return a.sum(-1, keepdim=True) + b
+
+
+class DivBySizeModule(torch.nn.Module):
+    """x / x.shape[-1]: the SymInt divisor becomes scalar_tensor(sym_size)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x / x.shape[-1]
 
 
 class TestWebGPUPartitioner(unittest.TestCase):
@@ -200,7 +241,7 @@ class TestWebGPUPartitioner(unittest.TestCase):
             exported_program
         )
 
-        self.assertEqual(webgpu_ops, vulkan_ops)
+        self.assertEqual(webgpu_ops, vulkan_ops + [torch.ops.aten.silu.default])
         self.assertIsNotNone(webgpu_filter)
         self.assertIsNotNone(vulkan_filter)
         assert webgpu_filter is not None
@@ -247,9 +288,18 @@ class TestWebGPUPartitioner(unittest.TestCase):
                         WebGPUPartitioner(), ArangeModule(dtype), torch.zeros(8)
                     )
                 )
+        with self.subTest(case="dynamic_end"):
+            self.assertTrue(
+                self._arange_is_delegated(
+                    WebGPUPartitioner({"require_dynamic_shapes": True}),
+                    DynamicArangeModule(),
+                    torch.zeros(8),
+                    {"x": {0: torch.export.Dim("n", min=2, max=64)}},
+                )
+            )
 
     def test_arange_unsupported_forms_stay_on_cpu(self) -> None:
-        # Vulkan implements fp16 and SymInt-bounded arange; the WebGPU kernel does
+        # Vulkan implements fp16 and SymInt-started arange; the WebGPU kernel does
         # not, so WebGPU must leave them on CPU rather than fail at delegate init.
         cases = {
             "fp16": (
@@ -257,8 +307,8 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 torch.zeros(8, dtype=torch.float16),
                 None,
             ),
-            "dynamic_end": (
-                DynamicArangeModule(),
+            "dynamic_start": (
+                DynamicStartArangeModule(),
                 torch.zeros(8),
                 {"x": {0: torch.export.Dim("n", min=2, max=64)}},
             ),
@@ -274,6 +324,302 @@ class TestWebGPUPartitioner(unittest.TestCase):
                     self._arange_is_delegated(
                         VulkanPartitioner(), module, example_input, dynamic_shapes
                     )
+                )
+
+    def test_ops_without_a_webgpu_resize_hook_stay_static(self) -> None:
+        # The Vulkan registry marks these resizable; their WebGPU kernels are
+        # not, so only static-shaped nodes are delegated, and none with
+        # require_dynamic_shapes.
+        cases = {
+            "leaky_relu": (LeakyReluModule(), exir_ops.edge.aten.leaky_relu.default),
+        }
+        dynamic = {"x": {0: torch.export.Dim("n", min=2, max=16)}}
+        x = torch.randn(4, 8)
+        for name, (module, target) in cases.items():
+            for label, options, dynamic_shapes, delegated in (
+                ("static", None, None, True),
+                ("dynamic", None, dynamic, False),
+                (
+                    "require_dynamic_shapes",
+                    {"require_dynamic_shapes": True},
+                    None,
+                    False,
+                ),
+            ):
+                with self.subTest(case=name, mode=label):
+                    non_lowered, in_delegate = self._lower_split(
+                        WebGPUPartitioner(options), module, (x,), dynamic_shapes
+                    )
+                    self.assertEqual(target in in_delegate, delegated)
+                    self.assertEqual(
+                        target in self._targets(non_lowered), not delegated
+                    )
+
+    def test_split_with_sizes_is_delegated_with_dynamic_shapes(self) -> None:
+        # The kernel resizes every output from the live input; only the split
+        # dim itself must stay static.
+        target = exir_ops.edge.aten.split_with_sizes_copy.default
+        dynamic = {"x": {0: torch.export.Dim("n", min=2, max=16)}}
+        for label, options, dynamic_shapes in (
+            ("static", None, None),
+            ("dynamic", None, dynamic),
+            ("require_dynamic_shapes", {"require_dynamic_shapes": True}, None),
+        ):
+            with self.subTest(mode=label):
+                non_lowered, in_delegate = self._lower_split(
+                    WebGPUPartitioner(options),
+                    SplitModule(),
+                    (torch.randn(4, 8),),
+                    dynamic_shapes,
+                )
+                self.assertIn(target, in_delegate)
+                self.assertNotIn(target, self._targets(non_lowered))
+
+    def test_scalar_tensor_of_a_symint_is_delegated(self) -> None:
+        non_lowered, delegated = self._lower_split(
+            WebGPUPartitioner(),
+            DivBySizeModule(),
+            (torch.randn(2, 8),),
+            {"x": {1: torch.export.Dim("n", min=2, max=64)}},
+        )
+        self.assertEqual(non_lowered, [])
+        self.assertIn(torch.ops.aten.scalar_tensor.default, delegated)
+
+    def _lower_split(
+        self,
+        partitioner: Partitioner,
+        module: torch.nn.Module,
+        inputs: Tuple[torch.Tensor, ...],
+        dynamic_shapes: object = None,
+    ) -> Tuple[List[torch.fx.Node], List[object]]:
+        """Returns the non-lowered nodes and the targets inside the delegates."""
+        exported_program = torch.export.export(
+            module, inputs, dynamic_shapes=dynamic_shapes
+        )
+        edge = to_edge_transform_and_lower(exported_program, partitioner=[partitioner])
+        graph_module = edge.exported_program().graph_module
+        delegated_targets = [
+            node.target
+            for _, lowered, _ in get_lowered_submodules(graph_module)
+            for node in lowered.original_module.graph.nodes
+            if node.op == "call_function"
+        ]
+        return get_non_lowered_nodes(graph_module.graph), delegated_targets
+
+    def _targets(self, nodes: List[torch.fx.Node]) -> List[object]:
+        return [node.target for node in nodes]
+
+    def test_layer_norm_over_last_dim_only(self) -> None:
+        layer_norm = exir_ops.edge.aten.native_layer_norm.default
+        cases = {
+            "last_dim": ([16], (2, 8, 16), True),
+            "unit_leading_dim": ([1, 16], (2, 1, 16), True),
+            "multi_dim": ([4, 3, 8], (1, 4, 3, 8), False),
+        }
+        for name, (normalized_shape, shape, delegated) in cases.items():
+            with self.subTest(case=name):
+                non_lowered, in_delegate = self._lower_split(
+                    WebGPUPartitioner(),
+                    torch.nn.LayerNorm(normalized_shape),
+                    (torch.randn(*shape),),
+                )
+                self.assertEqual(layer_norm in in_delegate, delegated)
+                self.assertEqual(
+                    layer_norm in self._targets(non_lowered), not delegated
+                )
+
+    def test_elu_and_silu_are_delegated(self) -> None:
+        cases = {
+            "elu_alpha": (EluModule(alpha=0.5), exir_ops.edge.aten.elu.default),
+            "elu_scaled": (
+                EluModule(alpha=1.5, scale=2.0, input_scale=0.5),
+                exir_ops.edge.aten.elu.default,
+            ),
+            "elu_param_input": (
+                EluModule(param_shape=(4, 16)),
+                exir_ops.edge.aten.elu.default,
+            ),
+            "silu": (SiluModule(), exir_ops.edge.aten.silu.default),
+            "silu_param_input": (
+                SiluModule(param_shape=(4, 16)),
+                exir_ops.edge.aten.silu.default,
+            ),
+        }
+        x = torch.linspace(-4.0, 4.0, 64).reshape(4, 16)
+        for name, (module, target) in cases.items():
+            with self.subTest(case=name):
+                non_lowered, delegated = self._lower_split(
+                    WebGPUPartitioner(), module, (x,)
+                )
+                self.assertEqual(non_lowered, [])
+                self.assertIn(target, delegated)
+
+    def test_erf_is_delegated(self) -> None:
+        cases = {
+            "erf": ErfModule(),
+            "erf_param_input": ErfModule(param_shape=(4, 16)),
+            "hand_written_gelu": ErfGeluModule(),
+        }
+        x = torch.linspace(-4.0, 4.0, 64).reshape(4, 16)
+        for name, module in cases.items():
+            with self.subTest(case=name):
+                non_lowered, delegated = self._lower_split(
+                    WebGPUPartitioner(), module, (x,)
+                )
+                self.assertEqual(non_lowered, [])
+                self.assertIn(exir_ops.edge.aten.erf.default, delegated)
+
+    def test_mul_scalar_is_delegated_in_fp32_only(self) -> None:
+        mul_scalar = exir_ops.edge.aten.mul.Scalar
+        x = torch.linspace(-4.0, 4.0, 64).reshape(4, 16)
+        for name, (inputs, delegated) in {
+            "fp32": ((x,), True),
+            "fp16": ((x.half(),), False),
+        }.items():
+            with self.subTest(case=name):
+                non_lowered, in_delegate = self._lower_split(
+                    WebGPUPartitioner(), MulScalarModule(0.5), inputs
+                )
+                self.assertEqual(mul_scalar in in_delegate, delegated)
+                self.assertEqual(
+                    mul_scalar in self._targets(non_lowered), not delegated
+                )
+
+    def test_bool_reductions_are_delegated(self) -> None:
+        cases = {
+            "any_dim": (AnyDimModule(-1, True), exir_ops.edge.aten.any.dim),
+            "sum_bool_int64": (
+                BoolSumModule([-1], False),
+                exir_ops.edge.aten.sum.dim_IntList,
+            ),
+            "sum_bool_float": (
+                BoolSumModule([-1], True, torch.float32),
+                exir_ops.edge.aten.sum.dim_IntList,
+            ),
+        }
+        x = bool_pattern((4, 16))
+        for name, (module, target) in cases.items():
+            with self.subTest(case=name):
+                non_lowered, delegated = self._lower_split(
+                    WebGPUPartitioner(), module, (x,)
+                )
+                self.assertEqual(non_lowered, [])
+                self.assertIn(target, delegated)
+
+    def test_dynamic_erf_is_delegated(self) -> None:
+        non_lowered, delegated = self._lower_split(
+            WebGPUPartitioner({"require_dynamic_shapes": True}),
+            ErfGeluModule(),
+            (torch.randn(1, 8, 16),),
+            {"x": {1: torch.export.Dim("s", min=1, max=8)}},
+        )
+        self.assertEqual(non_lowered, [])
+        self.assertIn(exir_ops.edge.aten.erf.default, delegated)
+
+    def test_dynamic_silu_is_delegated(self) -> None:
+        non_lowered, delegated = self._lower_split(
+            WebGPUPartitioner({"require_dynamic_shapes": True}),
+            SiluModule(),
+            (torch.randn(1, 8, 16),),
+            {"x": {1: torch.export.Dim("s", min=1, max=8)}},
+        )
+        self.assertEqual(non_lowered, [])
+        self.assertIn(exir_ops.edge.aten.silu.default, delegated)
+
+    def test_silu_decomposes_where_it_would_not_be_delegated(self) -> None:
+        # Kept silu that stays on CPU fails lowering, so each of these must
+        # decompose to x * sigmoid(x) instead.
+        x = torch.randn(4, 16)
+        allowlist_without_silu = WebGPUPartitioner(
+            operator_allowlist=[
+                exir_ops.edge.aten.sigmoid.default,
+                exir_ops.edge.aten.mul.Tensor,
+            ]
+        )
+        cases = {
+            # The SwiGLU fusion matches x * sigmoid(x) * up.
+            "feeds_mul": (WebGPUPartitioner(), SiluMulModule(), (x, x)),
+            "not_allowlisted": (allowlist_without_silu, SiluModule(), (x,)),
+            "rank5": (WebGPUPartitioner(), SiluModule(), (torch.randn(1, 2, 3, 4, 5),)),
+        }
+        for name, (partitioner, module, inputs) in cases.items():
+            with self.subTest(case=name):
+                non_lowered, delegated = self._lower_split(partitioner, module, inputs)
+                self.assertNotIn(exir_ops.edge.aten.silu.default, delegated)
+                self.assertNotIn(
+                    exir_ops.edge.aten.silu.default, self._targets(non_lowered)
+                )
+
+    def test_silu_in_cond_branch_stays_decomposed(self) -> None:
+        # Control-flow submodules are not partitioned, so a silu in a torch.cond
+        # branch must decompose (a kept one would make lowering raise).
+        exported_program = torch.export.export(SiluCondModule(), (torch.randn(4, 16),))
+        edge = to_edge_transform_and_lower(
+            exported_program, partitioner=[WebGPUPartitioner()]
+        )
+        targets = [
+            node.target
+            for module in edge.exported_program().graph_module.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            for node in module.graph.nodes
+        ]
+        self.assertNotIn(exir_ops.edge.aten.silu.default, targets)
+        self.assertIn(exir_ops.edge.aten.sigmoid.default, targets)
+
+    def test_conv_transpose1d_is_delegated(self) -> None:
+        convolution = exir_ops.edge.aten.convolution.default
+        for name in (
+            "stride2_padding",
+            "output_padding",
+            "output_padding_dilation",
+            "groups_no_bias",
+            "dilation",
+            "batch2_gather",
+        ):
+            kwargs, shape = CONV_TRANSPOSE1D_CONFIGS[name]
+            with self.subTest(config=name):
+                module = ConvTranspose1dModule(**kwargs)
+                x = torch.randn(*shape)
+                non_lowered, delegated = self._lower_split(
+                    WebGPUPartitioner(), module, (x,)
+                )
+                self.assertEqual(non_lowered, [])
+                self.assertIn(convolution, delegated)
+
+    def test_transposed_conv_stays_on_cpu(self) -> None:
+        # Dynamic inputs (the transposed kernels have no resize hook) and a
+        # following relu/hardtanh (conv_with_clamp has no transposed path).
+        conv2d = torch.nn.ConvTranspose2d(4, 6, kernel_size=2, stride=2)
+        cases = {
+            "relu_2d": (
+                torch.nn.Sequential(
+                    torch.nn.ConvTranspose2d(4, 6, kernel_size=2, stride=2),
+                    torch.nn.ReLU(),
+                ),
+                torch.randn(1, 4, 6, 6),
+                None,
+            ),
+            "dynamic_1d": (
+                ConvTranspose1dModule(4, 6, 3, stride=2),
+                torch.randn(1, 4, 9),
+                {"x": {2: torch.export.Dim("length", min=2, max=9)}},
+            ),
+            "dynamic_2d": (
+                conv2d,
+                torch.randn(1, 4, 6, 6),
+                {"input": {2: torch.export.Dim("height", min=2, max=6)}},
+            ),
+        }
+        for name, (kwargs, shape) in CONV_TRANSPOSE1D_CLAMP_CONFIGS.items():
+            cases[name] = (ConvTranspose1dModule(**kwargs), torch.randn(*shape), None)
+        for name, (module, x, dynamic_shapes) in cases.items():
+            with self.subTest(case=name):
+                non_lowered, _ = self._lower_split(
+                    WebGPUPartitioner(), module, (x,), dynamic_shapes
+                )
+                self.assertIn(
+                    exir_ops.edge.aten.convolution.default,
+                    self._targets(non_lowered),
                 )
 
 

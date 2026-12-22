@@ -548,6 +548,8 @@ def capture_program(
     dep_table: Optional[Dict] = None,
     passes_job: OrderedDict = None,
     dynamic_shapes: Dict = None,
+    skip_node_id_set: Optional[set] = None,
+    skip_node_op_set: Optional[set] = None,
 ) -> exir.ExirExportedProgram:
     """
     TODO: Deprecated capture_program with to_edge_transform_and_lower_to_qnn
@@ -560,6 +562,12 @@ def capture_program(
         dep_table (Optional[Dict]): Dependency table for the transformation passes.
         passes_job (OrderedDict, optional): Ordered dictionary of transformation passes.
         dynamic_shapes (Dict, optional): Information about dynamic shapes.
+        skip_node_id_set (set, optional): Set of node IDs that QnnPartitioner will skip.
+            Passes that read it, such as RecomposeRmsNorm, then keep those nodes for CPU.
+            Other passes may still rewrite them.
+        skip_node_op_set (set, optional): Set of node operations that QnnPartitioner will skip.
+            Passes that read it, such as RecomposeRmsNorm, then keep those nodes for CPU.
+            Other passes may still rewrite them.
 
     Returns:
         exir.ExirExportedProgram: The transformed Exir exported program ready for lowering to QNN backend.
@@ -586,6 +594,8 @@ def capture_program(
         edge_ep.exported_program,
         passes_job=passes_job,
         dep_table=dep_table,
+        skip_node_id_set=skip_node_id_set,
+        skip_node_op_set=skip_node_op_set,
     )
     edge_ep.transform(*transform_passes)
     return edge_ep
@@ -648,11 +658,11 @@ def _canonicalize_graph_with_lowered_module(gm, subgm_tag, compiler_specs):
                     gm.get_submodule(node.name), tuple(subgm_input), compiler_specs
                 )
             )
-            # replace submodule with lowered module
-            gm.set_submodule(
-                node.name,
-                edge_prog_mgrs[-1].exported_program().graph_module,
-            )
+            lowered_module = edge_prog_mgrs[-1].exported_program().module()
+            # Fused submodules consume flat arguments and return flat outputs.
+            lowered_module.graph.set_codegen(torch.fx.graph.CodeGen())
+            lowered_module.recompile()
+            gm.set_submodule(node.name, lowered_module)
             # if node has multiple outputs, getitems will be default generated
             if all(n.target != operator.getitem for n in node.users):
                 with gm.graph.inserting_after(node):

@@ -294,12 +294,13 @@ def test_normalize_image_request_preserves_text_and_original(mime_type, payload)
     request = _image_request(f"data:{mime_type};base64,{data}")
     original = request.model_dump()
 
-    normalized, image = serve._normalize_image_request(request, len(payload))
+    normalized, images = serve._normalize_image_request(request, len(payload))
 
+    ((marker, image),) = images.items()
     assert image == {
         "image": {"encoding": "base64", "mime_type": mime_type, "data": data}
     }
-    assert normalized.messages[0].content == (f"before{serve._IMAGE_PLACEHOLDER}after")
+    assert normalized.messages[0].content == f"before{marker}after"
     assert request.model_dump() == original
 
 
@@ -441,9 +442,6 @@ def test_muse_glimmer_serving_injects_image_segment_into_runtime(stream):
             },
             {"text": "after<|eot|>"},
         ]
-    )
-    assert template.rendered_messages[0].content == (
-        f"before{serve._IMAGE_PLACEHOLDER}after"
     )
     assert len(request.messages[0].content) == 3
 
@@ -1204,7 +1202,7 @@ def test_image_overflow_uses_worker_counts(stream, dialect, text_tokens, complet
 
     class Template(_ImageTemplate):
         def render(self, messages, *, tools, template_kwargs):
-            return "text " * text_tokens + serve._IMAGE_PLACEHOLDER
+            return "text " * text_tokens + messages[0].content
 
     class Runtime(_ImageRuntime):
         async def generate_stream(

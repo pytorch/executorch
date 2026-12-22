@@ -1961,6 +1961,30 @@ TEST_F(MetalGraphViewTest, TopkOfNothingIsEmpty) {
       Error::InvalidArgument);
 }
 
+// topk makes its outputs as blobs and then takes ownership of their memory.
+// Deleting them must drop the blob's count too: a blob made at the address
+// later would otherwise leave it tracked once it is gone.
+TEST_F(MetalGraphViewTest, DeletedOpOutputLeavesNoBlobCountBehind) {
+  AOTITensorHandle input = nullptr;
+  createMatrix(kDeviceMps, &input);
+  AOTITensorHandle values = nullptr;
+  AOTITensorHandle indices = nullptr;
+  ASSERT_EQ(
+      aoti_torch_mps_topk(input, /*k=*/1, /*dim=*/1, 1, 1, &values, &indices),
+      Error::Ok);
+  void* address = values->mutable_data_ptr();
+  ASSERT_EQ(aoti_torch_delete_tensor_object(values), Error::Ok);
+  ASSERT_EQ(aoti_torch_delete_tensor_object(indices), Error::Ok);
+  ASSERT_FALSE(metal_is_device_pointer(address));
+
+  for (int i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+    AOTITensorHandle blob = nullptr;
+    ASSERT_EQ(createStridedBlob(address, {2}, {1}, &blob), Error::Ok);
+    EXPECT_EQ(aoti_torch_delete_tensor_object(blob), Error::Ok);
+  }
+}
+
 // A constant's buffer goes with the buffer of all constants, not with
 // aoti_torch_mps_free.
 TEST_F(MetalGraphViewTest, FreeingAConstantsOwnBufferIsRefused) {
@@ -2406,6 +2430,57 @@ TEST_F(MetalGraphViewTest, EmptyTensorsWithoutMemory) {
   AOTITensorHandle not_empty = nullptr;
   EXPECT_NE(createStridedBlob(nullptr, {2}, {1}, &not_empty), Error::Ok);
   EXPECT_EQ(not_empty, nullptr);
+}
+
+// An empty blob at the very end of an allocation is not in it and holds no
+// memory, so a view of it cannot have elements: they would lie past the
+// allocation.
+TEST_F(MetalGraphViewTest, EmptyBlobAtTheEndOfAnAllocationHasNoViews) {
+  const int64_t size = 8;
+  for (int32_t device : {kDeviceCpu, kDeviceMps}) {
+    SCOPED_TRACE(device);
+    AOTITensorHandle base = nullptr;
+    ASSERT_EQ(
+        aoti_torch_empty_strided(
+            1, &size, &kStride, kFloat32, device, 0, &base),
+        Error::Ok);
+    auto* end = static_cast<float*>(base->mutable_data_ptr()) + size;
+    AOTITensorHandle empty = nullptr;
+    ASSERT_EQ(createStridedBlob(end, {0}, {1}, &empty), Error::Ok);
+    EXPECT_EQ(empty->numel(), 0);
+
+    const int64_t view_size = 2;
+    AOTITensorHandle view = nullptr;
+    EXPECT_NE(
+        aoti_torch__reinterpret_tensor(
+            empty, 1, &view_size, &kStride, /*storage_offset=*/0, &view),
+        Error::Ok);
+    EXPECT_EQ(view, nullptr);
+    EXPECT_FALSE(metal_is_device_pointer(end));
+
+    EXPECT_EQ(aoti_torch_delete_tensor_object(empty), Error::Ok);
+    EXPECT_EQ(aoti_torch_delete_tensor_object(base), Error::Ok);
+  }
+}
+
+// Memory the runtime does not bind can start being used at the address of an
+// empty blob that is still alive, e.g. an allocation next to the one the blob
+// is at the end of. The blob must neither block that nor untrack it.
+TEST_F(MetalGraphViewTest, EmptyBlobDoesNotHoldItsAddress) {
+  std::vector<float> memory(4, 1.0f);
+  AOTITensorHandle empty = nullptr;
+  ASSERT_EQ(createStridedBlob(memory.data(), {0}, {1}, &empty), Error::Ok);
+  AOTITensorHandle blob = nullptr;
+  ASSERT_EQ(createStridedBlob(memory.data(), {4}, {1}, &blob), Error::Ok);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(empty), Error::Ok);
+
+  AOTITensorHandle view = nullptr;
+  EXPECT_EQ(
+      aoti_torch__reinterpret_tensor(
+          blob, 2, kMatrixSizes, kMatrixStrides, 0, &view),
+      Error::Ok);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(view), Error::Ok);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(blob), Error::Ok);
 }
 
 // A tensor of 2^31 elements or more is fine as long as its strides fit, e.g.

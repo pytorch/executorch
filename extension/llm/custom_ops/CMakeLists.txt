@@ -176,6 +176,7 @@ if(EXECUTORCH_BUILD_KERNELS_LLM_AOT)
   )
   # This lib compiles real PyTorch headers, which require C++20.
   set_target_properties(custom_ops_aot_lib PROPERTIES CXX_STANDARD 20)
+  executorch_target_use_torch_headers(custom_ops_aot_lib)
   target_include_directories(
     custom_ops_aot_lib PRIVATE "${_common_include_directories}"
   )

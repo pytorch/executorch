@@ -1297,7 +1297,7 @@ def test_every_shipped_header_compiles(work_dir: Path) -> None:
         *(() if _WINDOWS else ("mman_windows.h",)),  # a Windows compatibility shim
         # These say in their own text that they must not be included directly, and name the header to
         # include instead. Including one anyway is a use error rather than a packaging defect.
-        "c10/util/complex_math.h",
+        "torch/headeronly/util/complex_math.h",
         "torch/headeronly/util/complex_utils.h",
     )
 

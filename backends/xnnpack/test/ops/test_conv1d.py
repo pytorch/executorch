@@ -7,6 +7,7 @@
 import unittest
 
 import torch
+from executorch.backends.test.harness.stages import StageType
 from executorch.backends.xnnpack.partition.config.xnnpack_config import (
     ConfigPrecisionType,
 )
@@ -16,6 +17,7 @@ from executorch.backends.xnnpack.test.test_xnnpack_utils import randomize_bn
 from executorch.backends.xnnpack.test.tester import Quantize, RunPasses, Tester
 from executorch.backends.xnnpack.test.tester.tester import ToEdgeTransformAndLower
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
+from executorch.export.utils import is_fbcode
 
 
 class TestConv1d(unittest.TestCase):
@@ -55,23 +57,47 @@ class TestConv1d(unittest.TestCase):
                     )
                     tester.run_method_and_compare_outputs(inputs=(inputs,))
 
-    def test_bf16_conv1d_fallback(self):
-        (
-            Tester(
-                torch.nn.Conv1d(2, 2, 3).eval().to(torch.bfloat16),
-                (torch.randn(2, 2, 11, dtype=torch.bfloat16),),
-            )
-            .export()
-            .to_edge_transform_and_lower(
-                ToEdgeTransformAndLower(
-                    partitioners=[XnnpackPartitioner(enable_bf16=True)]
+    @unittest.skipIf(is_fbcode(), "requires the XNNPACK BF16 convolution kernels")
+    def test_bf16_conv1d(self):
+        for groups, out_channels, bias in (
+            (1, 6, True),
+            (2, 6, False),
+            (4, 4, True),
+            (4, 8, False),
+        ):
+            with self.subTest(groups=groups, out_channels=out_channels, bias=bias):
+                model = (
+                    torch.nn.Conv1d(4, out_channels, 3, groups=groups, bias=bias)
+                    .eval()
+                    .bfloat16()
                 )
-            )
-            .check_count({"torch.ops.higher_order.executorch_call_delegate": 0})
-            .to_executorch()
-            .serialize()
-            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
-        )
+                inputs = (torch.randn(2, 4, 11, dtype=torch.bfloat16),)
+                (
+                    Tester(
+                        model,
+                        inputs,
+                        dynamic_shapes=(
+                            {2: torch.export.Dim("length", min=5, max=16)},
+                        ),
+                    )
+                    .export()
+                    .to_edge_transform_and_lower(
+                        ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+                    )
+                    .check_xnnpack_node_count(
+                        {"XNNDepthwiseConv2d" if groups == 4 else "XNNConv2d": 1}
+                    )
+                    .check_not(
+                        ["executorch_exir_dialects_edge__ops_aten_convolution_default"]
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(
+                        inputs=(torch.randn(2, 4, 16, dtype=torch.bfloat16),),
+                        atol=0.01,
+                        rtol=0.01,
+                    )
+                )
 
     class Conv1d(torch.nn.Module):
         def __init__(self, dtype: torch.dtype = torch.float):
@@ -292,3 +318,57 @@ class TestConv1d(unittest.TestCase):
             passes=RunPasses(pass_functions=[constant_prop_pass]),
             skip_to_executorch=True,
         )
+
+    class SharedConv1d(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(2, 4, kernel_size=3)
+
+        def forward(self, x, z):
+            return self.conv(x) + self.conv(z)
+
+    def test_fp32_conv1d_shared_weight(self):
+        # Conv1dUnsqueezePass unsqueezes the shared weight once, for both convs.
+        inputs = (torch.randn(1, 2, 6), torch.randn(1, 2, 6))
+        self._test_conv1d(self.SharedConv1d(), inputs, 2)
+
+    class ConvTranspose1dBiasReused(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # DecomposeConvTransposePass skips kernels that are not a multiple
+            # of the stride, so the deconvolution keeps packing this bias.
+            self.convtr = torch.nn.ConvTranspose1d(8, 4, kernel_size=3, stride=2)
+
+        def forward(self, x):
+            return self.convtr(x) - self.convtr.bias.view(1, -1, 1)
+
+    def test_fp32_conv_transpose1d_bias_reused_file_load(self):
+        """
+        XNNPACK packs a convolution's bias, so the delegate frees its data after
+        init. Here the subtraction reads the same bias by pointer at every
+        execution, so it must stay alive.
+        """
+        module = self.ConvTranspose1dBiasReused().eval()
+        x = torch.randn(1, 8, 6)
+        expected = module(x)
+
+        tester = (
+            Tester(module, (x,))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .check_xnnpack_node_count({"XNNConvTranspose2d": 1})
+            .check_not(
+                [
+                    "executorch_exir_dialects_edge__ops_aten_convolution_default",
+                    "executorch_exir_dialects_edge__ops_aten_sub_Tensor",
+                    "executorch_exir_dialects_edge__ops_aten_view_copy_default",
+                ]
+            )
+            .to_executorch()
+            .serialize()
+        )
+        actual = Tester.execute_from_file(
+            tester.stages[StageType.SERIALIZE].artifact, (x,)
+        )[0]
+        self.assertTrue(torch.allclose(expected, actual, atol=1e-5))

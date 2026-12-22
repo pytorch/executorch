@@ -191,7 +191,6 @@ OPTIMIZED_ATEN_OPS = (
             "ovr_config//os:android": select({
                 "DEFAULT": [],
                 "ovr_config//toolchain/clang/constraints:17": ["-O3"],
-                "ovr_config//toolchain/clang/constraints:19": ["-O3"],
             }),
         }),
         deps = [
@@ -208,6 +207,15 @@ OPTIMIZED_ATEN_OPS = (
         deps = [
             "//executorch/extension/threadpool:threadpool",
             "//executorch/kernels/portable/cpu:scalar_utils",
+            "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
+        ],
+    ),
+    op_target(
+        name = "op_embedding_bag",
+        deps = [
+            "//executorch/extension/threadpool:threadpool",
+            "//executorch/kernels/portable/cpu:op_embedding_bag",
+            "//executorch/kernels/portable/cpu/util:embedding_bag_util",
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         ],
     ),
@@ -305,9 +313,14 @@ OPTIMIZED_ATEN_OPS = (
         name = "op_native_layer_norm",
         deps = [
             ":moments_utils",
+            "//executorch/extension/threadpool:threadpool",
             "//executorch/kernels/portable/cpu/util:normalization_ops_util",
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         ],
+    ),
+    op_target(
+        name = "op_sort",
+        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
     ),
     op_target(
         name = "op_sub",

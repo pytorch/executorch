@@ -11,8 +11,8 @@
 #include <executorch/extension/llm/serving/types.h>
 #include <nlohmann/json_fwd.hpp>
 #include <memory>
-#include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace executorch::extension::llm {
@@ -37,10 +37,20 @@ struct MuseGlimmerImageSpan {
   size_t size;
 };
 
+struct MuseGlimmerPlacedImage {
+  MuseGlimmerRGBImage image;
+  MuseGlimmerImageGrid grid;
+  MuseGlimmerImageSpan span;
+};
+
 class MuseGlimmerMaterializer;
 
 class MuseGlimmerPreparedInput final : public batching::PreparedInput {
  public:
+  MuseGlimmerPreparedInput(
+      std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
+      std::vector<batching::Token> tokens,
+      std::vector<MuseGlimmerPlacedImage> images);
   MuseGlimmerPreparedInput(
       std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
       std::vector<batching::Token> tokens,
@@ -59,25 +69,25 @@ class MuseGlimmerPreparedInput final : public batching::PreparedInput {
 
  private:
   friend class MuseGlimmerMaterializer;
+  struct ImageSlot {
+    MuseGlimmerImageGrid grid;
+    MuseGlimmerImageSpan span;
+    batching::ContentKey key;
+    // Only the bound executor's engine thread replaces RGB with encoded rows.
+    mutable std::variant<MuseGlimmerRGBImage, std::vector<uint16_t>> data;
+  };
   struct Backing {
     Backing(
         std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
         std::vector<batching::Token> tokens,
-        MuseGlimmerRGBImage image,
-        MuseGlimmerImageGrid grid,
-        MuseGlimmerImageSpan image_span);
+        std::vector<MuseGlimmerPlacedImage> images);
     bool validate_structure() const;
 
     const std::shared_ptr<const MuseGlimmerPreparationSpec> spec_;
     // Independently owned: retained identity must not retain image backing.
     const batching::TokenInputPtr tokens_;
-    mutable std::optional<MuseGlimmerRGBImage> image_;
-    const MuseGlimmerImageGrid grid_;
-    const MuseGlimmerImageSpan image_span_;
-    const bool valid_;
-    const batching::ContentKey image_key_;
-    // Only the bound executor's engine thread accesses the lazy image/cache.
-    mutable std::vector<uint16_t> image_embeddings_;
+    std::vector<ImageSlot> images_;
+    bool valid_ = false;
   };
   MuseGlimmerPreparedInput(std::shared_ptr<const Backing> backing, size_t start)
       : backing_(std::move(backing)), start_(start) {}

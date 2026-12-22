@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,8 +22,7 @@ namespace backends {
 namespace mlx {
 
 // The K/V window to attend over + how to mask it. `kind` mirrors MLX's mask
-// forms: no mask, its fused "causal", or an explicit tensor for anything MLX
-// cannot express -- a sliding window, and later tree/speculative patterns.
+// forms: no mask, its fused "causal", or an explicit tensor for other patterns.
 //
 // One attention's worth. A layout holding a private window per sequence builds
 // one of these per sequence and attends each in turn.
@@ -62,7 +62,7 @@ attend(const AttendSpec& spec, const Tensor& q, float scale, StreamOrDevice s) {
       break;
   }
   return ::mlx::core::fast::scaled_dot_product_attention(
-      q, K, V, scale, mask_mode, spec.mask, std::nullopt, false, s);
+      q, K, V, scale, -1, mask_mode, spec.mask, std::nullopt, false, s);
 }
 
 // Tensor-typed op face of the off-graph KV cache, kept separate from the
@@ -97,6 +97,48 @@ class MLXCache {
   // to fork a sequence. Bound at init, and by the last of several delegates
   // that share the cache.
   virtual void bind_controller_stream(::mlx::core::Stream /*s*/) {}
+};
+
+// One attention call's write, staged but not published (MLXCacheStaging): the
+// layer's K/V storage after the write, as stored, and where the call sits.
+struct StagedView {
+  Tensor k; // [1, G, slots, D]: a window's ring keeps position p in slot
+  Tensor v; // p % slots, a full layer in slot p
+  int start; // the queries' first position
+  int window; // the layer's sliding window, 0 for full attention
+};
+
+// An attention over a staged write (a pinned kernel chain), or nullopt for
+// the cache's own.
+using StagedAttention =
+    std::function<std::optional<Tensor>(const StagedView& view)>;
+
+// For pinned attention kernels (MLXCacheKernels.h): attend_staged()
+// attends as MLXCache::attend() does, except that once the call's K/V is
+// written into new, unpublished storage, `attention` may compute the result
+// over it; only then is the write published, and not at all if `attention`
+// throws. MLX is lazy, so an error `attention`'s graph raises only when it is
+// evaluated (a kernel that fails to compile or launch) fails the execution
+// after the write is published, as a MetalKernelNode's would. A face of its
+// own, versioned by its name, so a cache that cannot stage simply does not
+// expose it.
+class MLXCacheStaging {
+ public:
+  static constexpr const char* kFaceName = "mlx.MLXCacheStaging.v1";
+
+  virtual ~MLXCacheStaging() = default;
+
+  // nullopt when this cache cannot stage the call (its policy, or a step of
+  // several sequences); nothing changed then, and the caller attends instead.
+  virtual std::optional<Tensor> attend_staged(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s,
+      const StagedAttention& attention) = 0;
 };
 
 } // namespace mlx

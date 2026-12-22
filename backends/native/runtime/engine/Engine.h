@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,18 @@ class EngineContext {
   std::shared_ptr<const Package> package_;
 };
 
+// Named resource bindings for one context, such as the registry key of an
+// off-graph KV cache the caller installed.
+using EngineContextOptions = std::map<std::string, std::string>;
+
+struct EngineExecutionPolicy {
+  // Zero inherits the engine's context-local CPU thread policy.
+  int cpu_threads = 0;
+  // Require F32 key/value inputs to off-graph attention. This neither changes
+  // storage nor selects an accumulation precision. False inherits the default.
+  bool f32_attention_kv_for_testing = false;
+};
+
 // Process-wide backend and device resources shared by its contexts. Must
 // outlive every context and executable it creates.
 // Callers serialize create_context(); distinct contexts may execute
@@ -124,11 +138,43 @@ class EngineHost {
   virtual const std::string& name() const = 0;
   virtual const std::string& device_name() const = 0;
 
+  // Storage dtype for an off-graph KV cache when its caller requests auto.
+  // The cache builder still validates that it can store the chosen dtype.
+  virtual ScalarType default_kv_dtype() const {
+    return ScalarType::Float;
+  }
+
   // Create an isolated state domain, sharing ownership of `program` and
   // `package`. Returns non-null or throws on invalid or unsupported resources.
   virtual std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package) = 0;
+
+  // create_context with `options`. Throws std::invalid_argument on an option
+  // the engine does not recognize; the default recognizes none. An option may
+  // bind caller-owned state, such as a KV cache, into the context. Contexts
+  // bound to the same state are not isolated from each other: the caller must
+  // serialize their executables as if they shared one context.
+  virtual std::unique_ptr<EngineContext> create_context_with_options(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options);
+
+  // Nonmutating preflight for callers that have not allocated their cache yet.
+  // nullopt means no off-graph cache. Throws invalid_argument for malformed
+  // requests and runtime_error for requests the engine cannot honor.
+  virtual void validate_execution_policy(
+      const EngineExecutionPolicy& policy,
+      std::optional<ScalarType> offgraph_kv_dtype) const;
+
+  // Bind resources and set the execution policy for this context only. An
+  // engine must validate against the actual bound resources, not assume the
+  // caller ran preflight. The default only accepts the inherited policy.
+  virtual std::unique_ptr<EngineContext> create_context_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy);
 };
 
 } // namespace ptn

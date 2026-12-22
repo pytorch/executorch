@@ -9,7 +9,7 @@ from abc import ABC
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import Callable, Dict, Optional, Sequence, Type, Union
+from typing import Callable, ClassVar, Dict, Mapping, Optional, Sequence, Type, Union
 
 from executorch.examples.models.codegen import (
     convert_weights as convert_codegen_weights,
@@ -20,7 +20,6 @@ from executorch.examples.models.gemma3 import convert_weights as convert_gemma3_
 from executorch.examples.models.gemma4 import (
     convert_hf_to_custom as convert_gemma4_weights,
 )
-
 from executorch.examples.models.glm import convert_weights as convert_glm_weights
 from executorch.examples.models.granite import (
     convert_weights as convert_granite_weights,
@@ -31,6 +30,7 @@ from executorch.examples.models.granite_speech import (
 from executorch.examples.models.internvl3 import (
     convert_weights as convert_internvl3_weights,
 )
+from executorch.examples.models.lfm3 import convert_weights as convert_lfm3_weights
 from executorch.examples.models.phi_4_mini import (
     convert_weights as convert_phi_4_mini_weights,
 )
@@ -47,17 +47,18 @@ from executorch.examples.models.smollm3 import (
 from executorch.examples.models.smolvlm import (
     convert_weights as convert_smolvlm_weights,
 )
-
 from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
     AUDIO_ENCODER,
     DECODER_MODEL_VERSION,
     VISION_ENCODER,
 )
-
 from executorch.examples.qualcomm.oss_scripts.llama.encoder.encoder_config import (
     AudioModalityConfig,
     GraniteSpeechEncoder,
     InternVL3Encoder,
+    Lfm3OmniAudioEncoder,
+    Lfm3OmniVisionEncoder,
+    Lfm3VLVisionEncoder,
     MultiModalityConfig,
     SmolVLMEncoder,
     VisionModalityConfig,
@@ -66,8 +67,8 @@ from executorch.examples.qualcomm.oss_scripts.llama.model.static_llama import (
     LlamaModel,
     LlamaModelWithoutEmbedding,
     MultiScopeAwareLlamaModel,
+    ShortConvHybridLlamaModel,
 )
-
 from executorch.examples.qualcomm.oss_scripts.llama.static_llm_quant_recipe import (
     CodegenQuantRecipe,
     Gemma2QuantRecipe,
@@ -78,6 +79,8 @@ from executorch.examples.qualcomm.oss_scripts.llama.static_llm_quant_recipe impo
     Granite_3_3_2B_InstructQuantRecipe,
     GraniteSpeech_3_3_2B_InstructQuantRecipe,
     InternVL3_1B_QuantRecipe,
+    Lfm3QuantRecipe,
+    Lfm3SpeechQuantRecipe,
     Llama3_1BQuantRecipe,
     Llama3_3BQuantRecipe,
     LlamaStories110MQuantRecipe,
@@ -95,7 +98,6 @@ from executorch.examples.qualcomm.oss_scripts.llama.static_llm_quant_recipe impo
 )
 from tabulate import tabulate
 
-
 BASE_DIR = os.path.dirname(__file__)
 
 
@@ -105,6 +107,10 @@ LLM_VARIANT_ARCHS: Dict[str, LlamaModel] = {
     "smolvlm_500m_instruct": LlamaModelWithoutEmbedding,
     "internvl3_1b": LlamaModelWithoutEmbedding,
     "gemma2-2b": MultiScopeAwareLlamaModel,
+    "lfm3-1_7b": ShortConvHybridLlamaModel,
+    "lfm3-1_7b_base": ShortConvHybridLlamaModel,
+    "lfm3-2b_vl": ShortConvHybridLlamaModel,
+    "lfm3-2b_omni": ShortConvHybridLlamaModel,
 }
 
 
@@ -133,6 +139,13 @@ class LLMModelConfig(ABC):
     qat_recipe: Optional QAT-specific quantization recipe. Used only when --qat is set;
                 if None, falls back to quant_recipe.
     """
+
+    modality_encoders: ClassVar[Mapping[str, type[MultiModalityConfig]]] = {}
+    audio_encoder: ClassVar[type[AudioModalityConfig]]
+    vision_encoder: ClassVar[type[VisionModalityConfig]]
+    audio_token_id: ClassVar[int | None] = None
+    image_token_id: ClassVar[int | None] = None
+    output_hidden: ClassVar[bool] = False
 
     repo_id: str
     params_path: str
@@ -201,29 +214,33 @@ SUPPORTED_LLM_MODELS: Dict[str, LLMModelConfig] = {}
 def register_llm_model(
     name: str,
     modality_encoders: Optional[
-        Union[MultiModalityConfig, Sequence[MultiModalityConfig]]
+        Union[type[MultiModalityConfig], Sequence[type[MultiModalityConfig]]]
     ] = None,
 ):
     def decorator(cls: Type[LLMModelConfig]):
         cls.decoder_model_version = DECODER_MODEL_VERSION[name]
 
         encs = (
-            modality_encoders
-            if isinstance(modality_encoders, (list, tuple))
-            else (modality_encoders,)
+            (modality_encoders,)
+            if isinstance(modality_encoders, type)
+            else modality_encoders or ()
         )
-
+        encoders = {}
         for enc in encs:
-            if enc is None:
-                continue
             if issubclass(enc, AudioModalityConfig):
-                setattr(cls, AUDIO_ENCODER, enc)
+                modality = AUDIO_ENCODER
+                cls.audio_encoder = enc  # Also read by the QNN GenAI pipeline.
             elif issubclass(enc, VisionModalityConfig):
-                setattr(cls, VISION_ENCODER, enc)
+                modality = VISION_ENCODER
+                cls.vision_encoder = enc
             else:
                 raise ValueError(f"Unsupported encoder type {enc} for model {name}.")
+            if modality in encoders:
+                raise ValueError(f"Multiple {modality} configs for model {name}.")
+            encoders[modality] = enc
+        cls.modality_encoders = encoders
         SUPPORTED_LLM_MODELS[name.lower()] = cls()
-        return cls()
+        return SUPPORTED_LLM_MODELS[name.lower()]
 
     return decorator
 
@@ -530,6 +547,80 @@ class Qwen3_1_7B(LLMModelConfig):
     r2 = False
     r3 = True
     quant_recipe = Qwen3_1_7BQuantRecipe
+
+
+@register_llm_model("lfm3-1_7b")
+@dataclass(init=False, frozen=True)
+class Lfm3_1_7B(LLMModelConfig):
+    repo_id: str = "LiquidAI/LFM3-1.7B"
+    params_path: str = os.path.join(
+        BASE_DIR, "../../../models/lfm3/config/1_7b_config.json"
+    )
+    convert_weights = convert_lfm3_weights
+    transform_weight = False
+    instruct_model = True
+    num_sharding = 1
+    masked_softmax = False
+    seq_mse_candidates = 0
+    r1 = False
+    r2 = False
+    r3 = False
+    quant_recipe = Lfm3QuantRecipe
+
+
+@register_llm_model("lfm3-1_7b_base")
+@dataclass(init=False, frozen=True)
+class Lfm3_1_7B_Base(LLMModelConfig):
+    repo_id: str = "LiquidAI/LFM3-1.7B-Base"
+    params_path: str = os.path.join(
+        BASE_DIR, "../../../models/lfm3/config/1_7b_config.json"
+    )
+    convert_weights = convert_lfm3_weights
+    transform_weight = False
+    instruct_model = False
+    num_sharding = 1
+    masked_softmax = False
+    seq_mse_candidates = 0
+    r1 = False
+    r2 = False
+    r3 = False
+    quant_recipe = Lfm3QuantRecipe
+
+
+class _Lfm3MultimodalDecoder(LLMModelConfig):
+    params_path = Lfm3_1_7B.params_path
+    convert_weights = convert_lfm3_weights
+    transform_weight = False
+    instruct_model = True
+    num_sharding = 1
+    masked_softmax = False
+    seq_mse_candidates = 0
+    r1 = False
+    r2 = False
+    r3 = False
+    quant_recipe = Lfm3QuantRecipe
+
+
+@register_llm_model("lfm3-2b_vl", modality_encoders=Lfm3VLVisionEncoder)
+@dataclass(init=False, frozen=True)
+class Lfm3_VL_2B(_Lfm3MultimodalDecoder):
+    repo_id: str = "LiquidAI/LFM3-VL-2B"
+    image_token_id = 125030
+
+
+@register_llm_model(
+    "lfm3-2b_omni", modality_encoders=[Lfm3OmniAudioEncoder, Lfm3OmniVisionEncoder]
+)
+@dataclass(init=False, frozen=True)
+class Lfm3_Omni_2B(_Lfm3MultimodalDecoder):
+    """LFM3-Omni speech in, text and speech out: the decoder also returns its final
+    hidden state for the on-device depth decoder."""
+
+    repo_id: str = "LiquidAI/LFM3-Omni-2B"
+    image_token_id = 125030
+    audio_token_id = 125031
+    output_hidden = True
+    quant_recipe = Lfm3SpeechQuantRecipe
 
 
 @register_llm_model("smollm2_135m")

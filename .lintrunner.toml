@@ -82,6 +82,7 @@ exclude_patterns = [
     'extension/llm/apple/**',
     # File contains @generated
     'extension/llm/custom_ops/spinquant/fast_hadamard_transform_special.h',
+    'examples/models/muse-glimmer/helion_kernels/*_kernels.cpp',
     'extension/llm/custom_ops/spinquant/test/fast_hadamard_transform_special_unstrided_cpu.h',
     # Want to be able to keep c10 in sync with PyTorch core.
     'runtime/core/portable_type/c10/**',

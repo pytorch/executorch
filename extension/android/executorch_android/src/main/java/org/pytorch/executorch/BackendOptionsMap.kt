@@ -29,30 +29,87 @@ import org.pytorch.executorch.annotations.Experimental
 @Experimental
 class BackendOptionsMap {
 
-  private val options = mutableMapOf<String, MutableList<BackendOption>>()
+  private val options = mutableMapOf<String, MutableList<Pair<String, Any>>>()
 
   /** Set an integer-valued option [key] on [backendName]. */
-  fun setInt(backendName: String, key: String, value: Int): BackendOptionsMap {
-    options.getOrPut(backendName) { mutableListOf() }.add(BackendOption(key, value))
-    return this
-  }
+  fun setInt(backendName: String, key: String, value: Int): BackendOptionsMap =
+      set(backendName, key, value)
+
+  /** Set a boolean-valued option [key] on [backendName]. */
+  fun setBool(backendName: String, key: String, value: Boolean): BackendOptionsMap =
+      set(backendName, key, value)
+
+  /**
+   * Set a string-valued option [key] on [backendName]. [Module.load] rejects a value of 256 or more
+   * UTF-8 bytes rather than truncating it.
+   */
+  fun setString(backendName: String, key: String, value: String): BackendOptionsMap =
+      set(backendName, key, value)
 
   /** True if no options have been set. */
   fun isEmpty(): Boolean = options.isEmpty()
 
-  // Flatten to parallel (backend, key, value) arrays for the JNI boundary in a single pass, so the
-  // three arrays are element-aligned by construction (the native side regroups them by backend).
-  internal fun toJniArrays(): Triple<Array<String>, Array<String>, IntArray> {
+  private fun set(backendName: String, key: String, value: Any): BackendOptionsMap {
+    options.getOrPut(backendName) { mutableListOf() }.add(key to value)
+    return this
+  }
+
+  // Flatten to parallel arrays for the JNI boundary in a single pass, so they are element-aligned
+  // by construction (the native side regroups them by backend). Bools travel as 0/1 in intValues
+  // and strings in stringValues; types tags each entry.
+  internal fun toJniArrays(): JniArrays {
     val backends = mutableListOf<String>()
     val keys = mutableListOf<String>()
-    val values = mutableListOf<Int>()
+    val types = mutableListOf<Int>()
+    val intValues = mutableListOf<Int>()
+    val stringValues = mutableListOf<String>()
     for ((backend, opts) in options) {
-      for (opt in opts) {
+      for ((key, value) in opts) {
         backends.add(backend)
-        keys.add(opt.key)
-        values.add(opt.value)
+        keys.add(key)
+        when (value) {
+          is Int -> {
+            types.add(TYPE_INT)
+            intValues.add(value)
+            stringValues.add("")
+          }
+          is Boolean -> {
+            types.add(TYPE_BOOL)
+            intValues.add(if (value) 1 else 0)
+            stringValues.add("")
+          }
+          else -> {
+            types.add(TYPE_STRING)
+            intValues.add(0)
+            stringValues.add(value as String)
+          }
+        }
       }
     }
-    return Triple(backends.toTypedArray(), keys.toTypedArray(), values.toIntArray())
+    return JniArrays(
+        backends.toTypedArray(),
+        keys.toTypedArray(),
+        types.toIntArray(),
+        intValues.toIntArray(),
+        stringValues.toTypedArray(),
+    )
+  }
+
+  internal class JniArrays(
+      val backends: Array<String>,
+      val keys: Array<String>,
+      val types: IntArray,
+      val intValues: IntArray,
+      val stringValues: Array<String>,
+  ) {
+    val isIntOnly: Boolean
+      get() = types.all { it == TYPE_INT }
+  }
+
+  private companion object {
+    // Must match the type tags in jni_layer.cpp.
+    const val TYPE_INT = 0
+    const val TYPE_BOOL = 1
+    const val TYPE_STRING = 2
   }
 }

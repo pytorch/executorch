@@ -66,16 +66,20 @@ ENV AWS_REGION us-east-1
 ENV AWS_DEFAULT_REGION us-east-1
 
 ARG TORCH_VERSION
+ARG TORCHVISION_VERSION
+ARG TORCHAUDIO_VERSION
+ARG TORCHCI_REPORTS
 ARG SKIP_PYTORCH
 ARG PYTORCH_BUILD_MAX_JOBS
 COPY ./common/install_pytorch.sh install_pytorch.sh
+COPY ./common/install_pinned_pytorch.sh install_pinned_pytorch.sh
 COPY ./common/utils.sh utils.sh
 # A host docker build let sccache reach its S3 bucket with the EC2 instance
 # role; a BuildKit pod has no instance metadata, so docker-builds passes the
 # credentials in as this secret. World-readable because the sccache server runs
 # as ci-user; a secret mount never lands in a layer.
 RUN --mount=type=secret,id=aws-credentials,mode=0444 \
-    if [ -z "${SKIP_PYTORCH}" ]; then bash ./install_pytorch.sh; fi && rm install_pytorch.sh utils.sh
+    if [ -z "${SKIP_PYTORCH}" ]; then bash ./install_pytorch.sh; fi && rm install_pytorch.sh install_pinned_pytorch.sh utils.sh
 
 ARG LINTRUNNER
 # Install lintrunner if needed
@@ -92,11 +96,13 @@ RUN if [ -n "${ANDROID_NDK_VERSION}" ]; then bash ./install_android.sh; fi
 RUN rm install_android.sh
 
 ARG ARM_SDK
+ARG ZEPHYR_SDK
 COPY ./common/install_arm.sh install_arm.sh
-RUN if [ -n "${ARM_SDK}" ]; then bash ./install_arm.sh; fi
+COPY ./common/arm_fvp_cache.sh /opt/executorch/common/arm_fvp_cache.sh
+COPY ./ci_commit_pins/arm-fvp.sh /opt/executorch/ci_commit_pins/arm-fvp.sh
+RUN if [ -n "${ARM_SDK}${ZEPHYR_SDK}" ]; then bash ./install_arm.sh; fi
 RUN rm install_arm.sh
 
-ARG ZEPHYR_SDK
 COPY ./common/install_zephyr.sh install_zephyr.sh
 COPY ./common/zephyr_sdk_release_proxy.py zephyr_sdk_release_proxy.py
 COPY ./common/utils.sh utils.sh

@@ -26,9 +26,11 @@ Tensor& view_copy_out(
     const Tensor& self,
     executorch::aten::ArrayRef<int64_t> size_int64_t,
     Tensor& out) {
-  (void)ctx;
+  ET_KERNEL_CHECK(
+      ctx, tensors_have_same_dtype(self, out), InvalidArgument, out);
 
-  Tensor::SizesType expected_output_size[16];
+  Tensor::SizesType
+      expected_output_size[executorch::runtime::kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
       get_view_copy_target_size(
@@ -48,9 +50,6 @@ Tensor& view_copy_out(
 
   ET_KERNEL_CHECK(ctx, tensor_is_default_dim_order(out), InvalidArgument, out);
 
-  ET_KERNEL_CHECK(
-      ctx, check_view_copy_args(self, size_int64_t, out), InvalidArgument, out);
-
   if (self.nbytes() == 0) {
     return out;
   }
@@ -62,9 +61,10 @@ Tensor& view_copy_out(
     auto* output_data = out.mutable_data_ptr<uint8_t>();
     const auto element_size = self.element_size();
     // Iterate the input's logical shape; the output may have a different rank.
-    for (const auto [output_index, input_index] :
-         BroadcastIndexesRange<1, /*support_noncontiguous_input_tensors=*/true>(
-             self, self)) {
+    for (const auto [output_index, input_index] : BroadcastIndexesShapeRange<
+             1,
+             /*support_noncontiguous_input_tensors=*/true>(
+             self.sizes(), self)) {
       memcpy(
           output_data + output_index * element_size,
           input_data + input_index * element_size,

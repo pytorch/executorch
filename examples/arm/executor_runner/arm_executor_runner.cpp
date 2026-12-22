@@ -114,6 +114,9 @@
 #include <executorch/runtime/platform/platform.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <stdio.h>
+#if defined(__PICOLIBC__)
+#include <sys/stat.h>
+#endif
 #include <unistd.h>
 #include <memory>
 #include <type_traits>
@@ -499,7 +502,6 @@ Error prepare_input_tensors(
     Result<TensorInfo> tensor_meta = method_meta.input_tensor_meta(i);
     ET_CHECK_OK_OR_RETURN_ERROR(tensor_meta.error());
 
-    err = Error::Ok;
     if (input_buffers.size() > 0) {
       auto [buffer, buffer_size] = input_buffers.at(i);
       if (buffer_size != tensor_meta->nbytes()) {
@@ -510,7 +512,7 @@ Error prepare_input_tensors(
             "input size (%lu) and tensor size (%lu) mismatch!",
             input_buffer_size,
             tensor_size);
-        err = Error::InvalidArgument;
+        return Error::InvalidArgument;
       } else if (input_evalues[i].isTensor()) {
         // set_input copies shape metadata into its method-owned input tensor.
         // For unplanned inputs it aliases only buffer, which remains valid
@@ -571,9 +573,23 @@ std::pair<char*, size_t> read_binary_file(
     return std::make_pair(nullptr, 0);
   }
 
+#if defined(__PICOLIBC__)
+  struct stat file_stat {};
+  if (fstat(fileno(fp), &file_stat) != 0 || file_stat.st_size < 0) {
+    ET_LOG(
+        Fatal,
+        "Could not get size of file %s (errno: %d), exiting!",
+        filename,
+        errno);
+    fclose(fp);
+    return std::make_pair(nullptr, 0);
+  }
+  auto file_size = static_cast<size_t>(file_stat.st_size);
+#else
   fseek(fp, 0, SEEK_END);
   auto file_size = ftell(fp);
   fseek(fp, 0, SEEK_SET);
+#endif
 
   char* buffer = static_cast<char*>(allocator.allocate(file_size));
   if (buffer == nullptr) {
@@ -637,22 +653,38 @@ struct RunnerContext {
 
 #if defined(SEMIHOSTING)
 Error read_input_files(
-    RunnerContext& ctx,
     const std::vector<const char*>& input_filenames,
-    std::vector<std::pair<char*, size_t>>& input_buffers) {
-  input_buffers.clear();
+    const std::vector<std::pair<char*, size_t>>& input_buffers) {
+  ET_CHECK_OR_RETURN_ERROR(
+      input_filenames.size() == input_buffers.size(),
+      InvalidArgument,
+      "Wrong number of input files and buffers");
   for (size_t i = 0; i < input_filenames.size(); ++i) {
-    auto [buffer, buffer_size] =
-        read_binary_file(input_filenames[i], ctx.input_file_allocator.value());
-    if (buffer == nullptr) {
+    const char* filename = input_filenames[i];
+    FILE* fp = fopen(filename, "rb");
+    if (fp == nullptr) {
       ET_LOG(
-          Error,
-          "Reading input tensor %lu from file %s failed.",
-          static_cast<printf_size_t>(i + 1),
-          input_filenames[i]);
+          Error, "Could not reopen input file %s (errno: %d)", filename, errno);
       return Error::AccessFailed;
     }
-    input_buffers.push_back(std::make_pair(buffer, buffer_size));
+
+    auto [buffer, buffer_size] = input_buffers[i];
+    size_t read_size = fread(buffer, 1, buffer_size, fp);
+    int trailing = fgetc(fp);
+    bool read_failed = ferror(fp);
+    fclose(fp);
+    if (read_failed) {
+      ET_LOG(Error, "Could not read input file %s", filename);
+      return Error::AccessFailed;
+    }
+    if (read_size != buffer_size || trailing != EOF) {
+      ET_LOG(
+          Error,
+          "Input file %s changed size: expected %lu bytes",
+          filename,
+          static_cast<printf_size_t>(buffer_size));
+      return Error::InvalidArgument;
+    }
   }
   return Error::Ok;
 }
@@ -1416,14 +1448,12 @@ void set_runner_power(bool enabled) {
 bool run_model_server(
     RunnerContext& ctx,
     const void* model_data,
-    std::vector<std::pair<char*, size_t>>& input_buffers) {
+    const std::vector<std::pair<char*, size_t>>& input_buffers) {
   ET_LOG(Info, "Running in semihosting server mode.");
   char line[16];
   int server_inference_count = 0;
   while (fgets(line, sizeof(line), stdin) != nullptr) {
-    ctx.input_file_allocator.reset(
-        input_file_allocation_pool_size, input_file_allocation_pool);
-    Error status = read_input_files(ctx, ctx.input_filenames, input_buffers);
+    Error status = read_input_files(ctx.input_filenames, input_buffers);
     ET_CHECK_MSG(
         status == Error::Ok, "Could not reload inputs: 0x%" PRIx32, status);
 

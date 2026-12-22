@@ -232,6 +232,43 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _hf_rope_angles(positions: torch.Tensor, inv_freq: torch.Tensor) -> torch.Tensor:
+    freqs = positions[..., None].float() * inv_freq.float()
+    return torch.cat([freqs, freqs], -1)
+
+
+def hf_rope(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> torch.Tensor:
+    """Rotate x with FP32 phases from [batch, sequence] positions."""
+    angles = _hf_rope_angles(positions, inv_freq)
+    return hf_apply_rotary_emb_to_k(
+        x,
+        angles.cos().to(x.dtype),
+        angles.sin().to(x.dtype),
+        unsqueeze_dim=unsqueeze_dim,
+    )
+
+
+def hf_rope_qk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate query and key with shared phases, broadcasting over their head axis."""
+    if q.dtype != k.dtype:
+        raise ValueError("Query and key must have the same dtype")
+    angles = _hf_rope_angles(positions, inv_freq)
+    cos = angles.cos().to(q.dtype).unsqueeze(unsqueeze_dim)
+    sin = angles.sin().to(q.dtype).unsqueeze(unsqueeze_dim)
+    return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
+
+
 def hf_apply_rotary_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 

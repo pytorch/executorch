@@ -19,6 +19,13 @@ include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
 set(_test_srcs module_test.cpp module_device_memory_test.cpp)
 
+if(TARGET bundled_program)
+  et_cxx_test(
+    bundled_program_error_stats_test SOURCES
+    bundled_program_error_stats_test.cpp EXTRA_LIBS bundled_program
+  )
+endif()
+
 add_custom_command(
   OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ModuleAdd.pte"
          "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddMulProgram.pte"

@@ -53,13 +53,15 @@ struct ZipDiscard {
 class TempPackage {
  private:
   const std::string program_ = "program";
-  const std::string aliases_ = R"({"tied_weight":"weight"})";
+  std::string aliases_;
   std::filesystem::path path_;
 
  public:
   explicit TempPackage(
       std::vector<uint8_t> tensors = {},
-      const std::vector<std::pair<std::string, std::string>>& extra = {}) {
+      const std::vector<std::pair<std::string, std::string>>& extra = {},
+      std::string aliases = R"({"tied_weight":"weight"})")
+      : aliases_(std::move(aliases)) {
     path_ = std::filesystem::temp_directory_path() /
         ("ptn_package_" + std::to_string(reinterpret_cast<uintptr_t>(this)) +
          ".ptn");
@@ -141,6 +143,25 @@ TEST(PackageTest, LoadsConstantsOnDemand) {
   EXPECT_NO_THROW(package.verify());
 }
 
+TEST(PackageTest, LeavesPaddingOutOfItsConstants) {
+  const TempPackage file(make_safetensors(
+      R"({"weight":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"__padding__.0":{"dtype":"U8","shape":[4],"data_offsets":[4,8]},"bias":{"dtype":"I16","shape":[1],"data_offsets":[8,10]}})",
+      std::string_view("data\0\0\0\0xy", 10)));
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(
+      package.keys(),
+      (std::vector<std::string>{"bias", "tied_weight", "weight"}));
+  EXPECT_EQ(package.owner_keys(), (std::vector<std::string>{"weight", "bias"}));
+  EXPECT_EQ(package.constant_bytes(), 6);
+  EXPECT_FALSE(package.constant_info("__padding__.0"));
+}
+
+TEST(PackageTest, RefusesAnAliasKeyNamingPadding) {
+  const TempPackage file({}, {}, R"({"__padding__.0":"weight"})");
+  EXPECT_THROW(Package::load(file.path()), std::runtime_error);
+}
+
 TEST(PackageTest, IgnoresSampleMembers) {
   const std::string index =
       R"({"version":"1.0","samples":[{"calls":[{"method":"forward","in":["samples[0].calls[0].in[0]"]}]}]})";
@@ -157,6 +178,46 @@ TEST(PackageTest, IgnoresSampleMembers) {
   EXPECT_EQ(package.owner_keys(), (std::vector<std::string>{"weight", "bias"}));
   EXPECT_FALSE(package.constant_info("samples[0].calls[0].in[0]"));
   EXPECT_NO_THROW(package.verify());
+}
+
+TEST(PackageTest, ReadsMetadataByName) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_int("get_n_caches"), 2);
+  EXPECT_EQ(
+      package.metadata_ints("get_windows"), (std::vector<int64_t>{0, 4096}));
+  EXPECT_EQ(package.metadata_int("missing"), std::nullopt);
+  EXPECT_EQ(package.metadata_ints("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_int("get_windows"), std::runtime_error);
+  EXPECT_THROW(package.metadata_ints("get_n_caches"), std::runtime_error);
+  EXPECT_THROW(package.metadata_int("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_int("tied"), std::runtime_error);
+  EXPECT_NO_THROW(package.verify());
+
+  const TempPackage none;
+  EXPECT_EQ(
+      Package::load(none.path()).metadata_int("get_n_caches"), std::nullopt);
+}
+
+TEST(PackageTest, RejectsMalformedMetadata) {
+  for (const std::string metadata :
+       {R"([1])",
+        R"({"nested":[[1]]})",
+        R"({"object":{"a":1}})",
+        R"({"":1})",
+        R"({"null":null})",
+        "{"}) {
+    const TempPackage file({}, {{kMetadataEntry, metadata}});
+    EXPECT_THROW(Package::load(file.path()), std::runtime_error) << metadata;
+  }
+  const TempPackage huge(
+      {}, {{kMetadataEntry, R"({"n":18446744073709551615})"}});
+  EXPECT_THROW(
+      Package::load(huge.path()).metadata_int("n"), std::runtime_error);
 }
 
 TEST(PackageTest, ReportsMissingConstantsAndWrongDestinations) {

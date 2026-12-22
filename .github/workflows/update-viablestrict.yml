@@ -30,11 +30,15 @@ jobs:
           clickhouse-username: ${{ secrets.CLICKHOUSE_VIABLESTRICT_USERNAME }}
           clickhouse-password: ${{ secrets.CLICKHOUSE_VIABLESTRICT_PASSWORD }}
 
+      # Reporting only: "no green commit" is an expected outcome, and
+      # this summary must never turn the workflow red.
       - name: Summarize CI failures
         if: steps.update.outputs.latest_viable_sha == 'None'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
           echo "## ❌ No green commit found" >> $GITHUB_STEP_SUMMARY
           echo "No green commit found"
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -147,5 +151,4 @@ jobs:
             | sort | uniq -c | sort -rn | head -10 >> $GITHUB_STEP_SUMMARY || echo "Failed to fetch data" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
-          echo "::error::No green commit found - viable/strict was not updated"
-          exit 1
+          echo "::notice::No green commit found - viable/strict was not updated"

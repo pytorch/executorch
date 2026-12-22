@@ -5,6 +5,39 @@ oncall("executorch")
 
 fbcode_target(
     _kind = runtime.python_test,
+    name = "test_argmax",
+    srcs = ["test_argmax.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/native:native",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_glu",
+    srcs = ["test_glu.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/native:native",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_silu",
+    srcs = ["test_silu.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/exir/native:native",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
     name = "test_fuse_conv_batch_norm",
     srcs = ["test_fuse_conv_batch_norm.py"],
     deps = [
@@ -50,6 +83,18 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_gated_delta_rule",
+    srcs = ["test_gated_delta_rule.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/backends/native/test:utils",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
     _kind = runtime.python_library,
     name = "utils",
     srcs = ["utils.py"],
@@ -84,6 +129,7 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/backends/native:lib",
         "//executorch/exir:lib",
+        "//executorch/exir/native:native",
         "//executorch/extension/llm/export:gguf",
     ],
 )
