@@ -37,6 +37,9 @@ std::vector<int64_t> get_squeezed_dims(
     if (dim < 0) {
       dim += in_dim;
     }
+    // The outermost dim must not be excluded: an empty list routes the squeeze
+    // to add_clone_node(), and resize_clone_node() only propagates sizes when
+    // input and output have the same dim count.
     if (in_sizes.at(dim) == 1) {
       squeezed_dims.push_back(dim);
     }
@@ -53,14 +56,6 @@ void add_squeeze_copy_dims_node(
   const int64_t in_dim = graph.dim_of(in);
   // If no listed dim has size 1 there is nothing to squeeze: just pass input to
   // output via clone.
-  //
-  // Note that the outermost dim must NOT be excluded here. Routing it to
-  // add_clone_node() leaves the output unresized at runtime, because
-  // resize_clone_node() only propagates sizes when input and output have the
-  // same dim count -- which is never true for a squeeze. Under dynamic shapes
-  // the output then keeps its upper-bound extents while consumers read it at
-  // the real size, silently producing wrong values. add_permute_node()'s
-  // resize function handles the rank-reducing case explicitly.
   const std::vector<int64_t> squeeze_dims =
       get_squeezed_dims(graph, in, dims_ref);
   if (squeeze_dims.size() == 0) {
@@ -89,7 +84,6 @@ void resize_squeeze_node(
     const std::vector<ValueRef>& extra_args) {
   const ValueRef out = args.at(0).refs.at(0);
   const ValueRef in = args.at(1).refs.at(0);
-  // From get_squeezed_dims(): normalized, descending, chosen at build time.
   const IntListPtr squeezed_dims = graph->get_int_list(extra_args.at(0));
 
   std::vector<int64_t> out_sizes = graph->sizes_of(in);
