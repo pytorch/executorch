@@ -8,14 +8,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
-
-#include <ggml-cpu.h>
 
 namespace ptn::ggml_detail {
 namespace {
@@ -50,9 +49,10 @@ constexpr ggml_type kValidatedGgufTypes[] = {
 };
 
 // The ggml type a "gguf:<type>" codec names, in lower case. GGUF stores
-// ggml's blocks as they are, so every type that ggml-cpu, the scheduler's
-// fallback, can multiply is a weight type; activation-only types such as q8_K
-// are not.
+// ggml's blocks as they are, so every quantized type ggml can dequantize is a
+// weight type, the same types ggml-cpu, the scheduler's fallback, can
+// multiply; activation-only types such as q8_K are not. Asking ggml-base, not
+// ggml-cpu, also works when the CPU backend is a loaded module.
 ggml_type gguf_type(const PackedQuant& packed) {
   const std::string_view codec = packed.codec;
   if (codec.starts_with(kGgufCodecPrefix)) {
@@ -61,7 +61,7 @@ ggml_type gguf_type(const PackedQuant& packed) {
       const auto type = static_cast<ggml_type>(i);
       const char* type_name = ggml_type_name(type);
       if (ggml_is_quantized(type) && ggml_blck_size(type) > 0 &&
-          ggml_get_type_traits_cpu(type)->vec_dot != nullptr &&
+          ggml_get_type_traits(type)->to_float != nullptr &&
           type_name != nullptr && is_lowercase_of(name, type_name)) {
         if (std::ranges::find(kValidatedGgufTypes, type) ==
             std::end(kValidatedGgufTypes)) {
@@ -340,6 +340,42 @@ std::vector<uint8_t> narrow_to_int32(ByteSpan bytes) {
     dst[i] = static_cast<int32_t>(src[i]);
   }
   return out;
+}
+
+// cppcheck-suppress unusedFunction
+ggml_tensor* set_rows_checked(
+    ggml_context* ctx,
+    ggml_tensor* dst,
+    ggml_tensor* values,
+    ggml_tensor* index,
+    const std::string& what) {
+  const int64_t count = ggml_nelements(values);
+  if (count > static_cast<int64_t>(UINT32_MAX)) {
+    throw std::runtime_error(
+        "ggml: " + what + " writes " + std::to_string(count) +
+        " values into a rows buffer, more than one row write supports (" +
+        std::to_string(UINT32_MAX) + ")");
+  }
+  return ggml_set_rows(ctx, dst, values, index);
+}
+
+void check_quantized_conversions(ggml_cgraph* graph) {
+  for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    const ggml_tensor* node = ggml_graph_node(graph, i);
+    const ggml_tensor* source = node->src[0];
+    const bool copy = node->op == GGML_OP_CPY || node->op == GGML_OP_DUP ||
+        node->op == GGML_OP_CONT;
+    if (copy && source != nullptr && ggml_is_quantized(source->type) &&
+        node->type != source->type &&
+        ggml_nelements(source) > kMaxQuantizedConversionElements) {
+      throw std::runtime_error(
+          "ggml: converting " + std::to_string(ggml_nelements(source)) + " " +
+          ggml_type_name(source->type) + " elements to " +
+          ggml_type_name(node->type) +
+          " in one op, more than ggml's conversion indexes (" +
+          std::to_string(kMaxQuantizedConversionElements) + ")");
+    }
+  }
 }
 
 } // namespace ptn::ggml_detail

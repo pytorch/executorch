@@ -61,12 +61,44 @@ Result<DelegateHandle*> QnnExecuTorchBackend::init(
 
   // convert CompileSpec to qnn ExecuTorch option
   for (auto& compile_spec : compile_specs) {
-    if (std::strcmp(compile_spec.key, QNN_COMPILE_SPEC) == 0)
+    if (std::strcmp(compile_spec.key, QNN_COMPILE_SPEC) == 0) {
+#ifdef ET_QNN_REJECT_MODEL_LIBRARY_PATHS
+      const auto* buffer =
+          static_cast<const uint8_t*>(compile_spec.value.buffer);
+      ET_CHECK_OR_RETURN_ERROR(
+          buffer != nullptr,
+          InvalidProgram,
+          "Missing QNN compile specification data");
+      flatbuffers::Verifier verifier(buffer, compile_spec.value.nbytes);
+      ET_CHECK_OR_RETURN_ERROR(
+          VerifyQnnExecuTorchOptionsBuffer(verifier),
+          InvalidProgram,
+          "Invalid QNN compile specification");
+#endif
       qnn_executorch_options =
           GetQnnExecuTorchOptions(compile_spec.value.buffer);
-    else
+    } else {
       QNN_EXECUTORCH_LOG_WARN("unknown argument: %s", compile_spec.key);
+    }
   }
+
+#ifdef ET_QNN_REJECT_MODEL_LIBRARY_PATHS
+  ET_CHECK_OR_RETURN_ERROR(
+      qnn_executorch_options != nullptr,
+      InvalidProgram,
+      "Missing QNN compile specification");
+  const auto* library_path = qnn_executorch_options->library_path();
+  ET_CHECK_OR_RETURN_ERROR(
+      library_path != nullptr && library_path->size() == 0,
+      InvalidProgram,
+      "QNN models cannot specify a backend library path");
+  const auto* packages = qnn_executorch_options->op_package_options();
+  const auto* package_infos = packages ? packages->op_package_infos() : nullptr;
+  ET_CHECK_OR_RETURN_ERROR(
+      package_infos == nullptr || package_infos->size() == 0,
+      InvalidProgram,
+      "QNN models cannot register native op packages");
+#endif
 
   MemoryAllocator* runtime_allocator = context.get_runtime_allocator();
   // TODO: this is a temporary solution for multi-graph support, will be
@@ -262,6 +294,24 @@ executorch::runtime::Error QnnExecuTorchBackend::set_option(
     const executorch::runtime::Span<executorch::runtime::BackendOption>&
         backend_options) {
   std::lock_guard<std::mutex> guard(runtime_option_mutex_);
+  for (const auto& option : backend_options) {
+    if (strcmp(option.key, QNN_RUNTIME_LPAI_PRIORITY) != 0) {
+      continue;
+    }
+    const auto* val = std::get_if<int>(&option.value);
+    ET_CHECK_OR_RETURN_ERROR(
+        val != nullptr, InvalidArgument, "LPAI priority must be an integer.");
+    switch (*val) {
+      case QNN_PRIORITY_LOW:
+      case QNN_PRIORITY_NORMAL:
+      case QNN_PRIORITY_NORMAL_HIGH:
+      case QNN_PRIORITY_HIGH:
+        break;
+      default:
+        ET_CHECK_OR_RETURN_ERROR(
+            false, InvalidArgument, "Invalid LPAI priority: %d.", *val);
+    }
+  }
   size_t matches = backend_options.size();
   for (const auto& option : backend_options) {
     if (strcmp(option.key, QNN_RUNTIME_LOG_LEVEL) == 0) {
@@ -304,6 +354,9 @@ executorch::runtime::Error QnnExecuTorchBackend::set_option(
         qnn_runtime_lpai_core_selection_.value = *val;
         qnn_runtime_lpai_core_selection_.is_set = true;
       }
+    } else if (strcmp(option.key, QNN_RUNTIME_LPAI_PRIORITY) == 0) {
+      qnn_runtime_lpai_priority_.value = std::get<int>(option.value);
+      qnn_runtime_lpai_priority_.is_set = true;
     } else if (strcmp(option.key, QNN_RUNTIME_HEAP_PROFILING_PATH) == 0) {
       if (auto* val =
               std::get_if<std::array<char, runtime::kMaxOptionValueLength>>(
@@ -370,6 +423,10 @@ executorch::runtime::Error QnnExecuTorchBackend::get_option(
         strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_CORE_SELECTION) == 0 &&
         qnn_runtime_lpai_core_selection_.is_set) {
       backend_options[i].value = qnn_runtime_lpai_core_selection_.value;
+    } else if (
+        strcmp(backend_options[i].key, QNN_RUNTIME_LPAI_PRIORITY) == 0 &&
+        qnn_runtime_lpai_priority_.is_set) {
+      backend_options[i].value = qnn_runtime_lpai_priority_.value;
     } else if (
         strcmp(backend_options[i].key, QNN_RUNTIME_HEAP_PROFILING_PATH) == 0 &&
         qnn_runtime_heap_profiling_path_.is_set) {

@@ -21,6 +21,7 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     TosaPipelineINT,
     VgfPipeline,
 )
+from torch.export import Dim
 
 from torchvision import models, transforms  # type: ignore[import-untyped]
 from torchvision.models.mobilenetv2 import (  # type: ignore[import-untyped]
@@ -69,6 +70,25 @@ def test_mv2_tosa_FP_bf16():
         tosa_extensions=["bf16"],
         atol=6e-02,
         rtol=6e-02,
+    )
+    pipeline.run()
+
+
+def test_mv2_tosa_FP_shape():
+    pipeline = TosaPipelineFP[input_t](
+        mv2,
+        model_inputs,
+        aten_op=[],
+        exir_op=[],
+        use_to_edge_transform_and_lower=True,
+        dynamic_shapes=(
+            {
+                2: Dim("height", min=1, max=16) * 16,
+                3: Dim("width", min=1, max=16) * 16,
+            },
+        ),
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
     )
     pipeline.run()
 

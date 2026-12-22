@@ -24,6 +24,18 @@ std::unique_ptr<BackendConfigParameters> QnnBackendFactory::Create(
     Qnn_ContextHandle_t spill_fill_handle) {
   auto backend_params = std::make_unique<BackendConfigParameters>();
 
+  executorch::runtime::BackendOption priority_option;
+  if (options->backend_options()->backend_type() !=
+          QnnExecuTorchBackendType::kLpaiBackend &&
+      get_runtime_option(QNN_RUNTIME_LPAI_PRIORITY, priority_option) ==
+          executorch::runtime::Error::Ok) {
+    QNN_EXECUTORCH_LOG_WARN(
+        "%s is only used by the LPAI backend; %s ignores it.",
+        QNN_RUNTIME_LPAI_PRIORITY,
+        EnumNameQnnExecuTorchBackendType(
+            options->backend_options()->backend_type()));
+  }
+
   switch (options->backend_options()->backend_type()) {
     case QnnExecuTorchBackendType::kHtpBackend: {
       auto htp_options = options->backend_options()->htp_options();

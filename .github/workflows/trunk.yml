@@ -994,8 +994,9 @@ jobs:
         trap 'bash .ci/scripts/cleanup-samsung-linux-deps.sh' EXIT TERM INT
         source .ci/scripts/setup-samsung-linux-deps.sh
 
-        # Graph-level pass unit tests (no device needed)
+        # Graph-level pass and quantize unit tests (no device needed)
         python -m unittest discover -s backends/samsung/test/passes -p "test_*.py"
+        python -m unittest discover -s backends/samsung/test/quantizer -p "test_*.py"
 
         # Check if device was reserved
         if [[ "${DEVICE_ACQUIRED:-0}" != "1" ]]; then
@@ -1056,5 +1057,5 @@ jobs:
         PYTHON_EXECUTABLE=python bash examples/nxp/run.sh cifar10
 
         # Run unit tests:
-        PYTHON_EXECUTABLE=python NXP_RUNNER_PATH="./examples/nxp/executor_runner/build/nxp_executor_runner" \
+        PYTHON_EXECUTABLE=python NXP_RUNNER_PATH="./examples/nxp/executor_runner/build/nxp_executor_runner_imxrt700" \
         bash backends/nxp/run_unittests.sh

@@ -91,6 +91,11 @@ class MockTextDecoderRunner : public TextDecoderRunner {
       (executorch::extension::TensorPtr&, int64_t),
       ());
   MOCK_METHOD(bool, is_method_loaded, (), ());
+  MOCK_METHOD(
+      Result<executorch::aten::ScalarType>,
+      token_input_scalar_type,
+      (),
+      (const, override));
   MOCK_METHOD(Result<uint64_t>, prefill, (std::vector<uint64_t>&, int64_t), ());
   MOCK_METHOD(::executorch::runtime::Error, load, (), ());
 };
@@ -168,6 +173,11 @@ class RunnerTest : public Test {
         });
     ON_CALL(*text_decoder_runner, is_method_loaded())
         .WillByDefault(Return(true));
+    ON_CALL(*text_decoder_runner, token_input_scalar_type())
+        .WillByDefault([]() {
+          return Result<executorch::aten::ScalarType>(
+              executorch::aten::ScalarType::Long);
+        });
     return text_decoder_runner;
   }
 

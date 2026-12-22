@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -192,6 +193,8 @@ class ET_EXPERIMENTAL MultimodalRunner : public IRunner {
   ~MultimodalRunner() override = default;
 
  protected:
+  friend struct RunnerFactoryTestAccess;
+
   // Components
   std::unordered_map<std::string, int64_t> metadata_;
   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;

@@ -4,18 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
 import copy
 import hashlib
 import logging
 import operator
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
 from typing import Any, cast, Mapping, Optional
 
 import torch
 from executorch.exir import memory
+from executorch.exir.constant_inputs import ConstantInputs
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
@@ -30,6 +28,16 @@ from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind, InputSpec, TensorArgument
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils import _pytree as pytree
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
 
 # Avoid propagating constants for `exir.ops.edge.aten.full.default`.
 # Propagating aten.full can significantly increase compiled model size.
@@ -96,47 +104,13 @@ def get_data(
     return None
 
 
-@dataclass(frozen=True)
-class _ConstantInputs:
-    """Graph-signature lookups for constant placeholders.
-
-    Every ``ExportGraphSignature`` mapping property rebuilds a dict from all input
-    or output specs, so querying one per placeholder is quadratic in the number of
-    placeholders. Read them once per traversal instead.
-    """
-
-    parameters: Mapping[str, str]
-    buffers: Mapping[str, str]
-    lifted_tensor_constants: Mapping[str, str]
-    mutated_buffers: frozenset[str]
-    non_persistent_buffers: frozenset[str]
-
-    @staticmethod
-    def of(program: ExportedProgram) -> "_ConstantInputs":
-        signature = program.graph_signature
-        return _ConstantInputs(
-            parameters=signature.inputs_to_parameters,
-            buffers=signature.inputs_to_buffers,
-            lifted_tensor_constants=signature.inputs_to_lifted_tensor_constants,
-            mutated_buffers=frozenset(signature.buffers_to_mutate.values()),
-            non_persistent_buffers=frozenset(signature.non_persistent_buffers),
-        )
-
-
 def is_constant_buffer(program: "ExportedProgram", node: torch.fx.Node) -> bool:
     """Checks if the given node is a constant buffer."""
-    return _is_constant_buffer(_ConstantInputs.of(program), node)
-
-
-def _is_constant_buffer(inputs: _ConstantInputs, node: torch.fx.Node) -> bool:
-    if node.name not in inputs.buffers:
-        return False
-    # if the buffer is mutated then record that
-    return inputs.buffers[node.name] not in inputs.mutated_buffers
+    return ConstantInputs.of(program).is_constant_buffer(node)
 
 
 def _get_buffer(
-    program: ExportedProgram, inputs: _ConstantInputs, node: torch.fx.Node
+    program: ExportedProgram, inputs: ConstantInputs, node: torch.fx.Node
 ) -> Optional[torch.Tensor]:
     fqn = inputs.buffers.get(node.name)
     if fqn is None:
@@ -152,7 +126,7 @@ def get_constant_placeholder_dict(
     """
     Returns a dictionary of placeholder node -> constant tensor.
     """
-    inputs = _ConstantInputs.of(exported_program)
+    inputs = ConstantInputs.of(exported_program)
     const_node_to_tensor: OrderedDict[torch.fx.Node, torch.Tensor] = OrderedDict()
     # Before run_decompositions, buffers_to_mutate does not list a buffer that
     # is written in place, so it looks like a constant here.
@@ -164,7 +138,7 @@ def get_constant_placeholder_dict(
             const_node_to_tensor[node] = exported_program.state_dict[
                 inputs.parameters[node.name]
             ]
-        elif _is_constant_buffer(inputs, node):
+        elif inputs.is_constant_buffer(node):
             const_node_to_tensor[node] = cast(
                 torch.Tensor, _get_buffer(exported_program, inputs, node)
             )
@@ -413,7 +387,7 @@ def replace_with_constant_node(
     const_placeholder_node.meta["val"] = fake_mode.from_tensor(
         prop_constant_tensor, static_shapes=True
     )
-    const_placeholder_node.meta["val"].constant = prop_constant_tensor
+    set_fake_constant(const_placeholder_node.meta["val"], prop_constant_tensor)
 
     # Replace the original node with the new constant node.
     node.replace_all_uses_with(const_placeholder_node)
@@ -437,10 +411,10 @@ def get_fake_mode(exported_program: ExportedProgram):
 def erase_constant_node(
     exported_program: ExportedProgram,
     node: torch.fx.Node,
-    inputs: Optional[_ConstantInputs] = None,
+    inputs: Optional[ConstantInputs] = None,
 ) -> None:
     # Remove corresponding tensor from param/constants dict.
-    inputs = inputs or _ConstantInputs.of(exported_program)
+    inputs = inputs or ConstantInputs.of(exported_program)
     if name := inputs.parameters.get(node.name, None):
         exported_program.state_dict.pop(name, None)
     elif name := inputs.lifted_tensor_constants.get(node.name, None):
@@ -465,7 +439,7 @@ def create_constant_nodes_and_return_specs(
     fake_mode = get_fake_mode(exported_program)
     first_user_input = get_first_user_input(exported_program)
     # Erasing nodes leaves the graph signature untouched, so read it once.
-    inputs = _ConstantInputs.of(exported_program)
+    inputs = ConstantInputs.of(exported_program)
 
     # Iterate over nodes in reverse order.
     for node, prop_constant_tensor in reversed(const_node_to_tensor.items()):

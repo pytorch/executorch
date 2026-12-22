@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +52,15 @@ class Model final {
 
   // Throws std::invalid_argument if the method is absent.
   MethodInfo method_info(std::string_view name) const;
+
+  // Metadata recorded at export, by name. nullopt when absent; throws
+  // std::runtime_error when the value has another type. Integers read as
+  // doubles too.
+  std::optional<int64_t> metadata_int(std::string_view name) const;
+  std::optional<double> metadata_double(std::string_view name) const;
+  std::optional<std::string> metadata_string(std::string_view name) const;
+  std::optional<std::vector<int64_t>> metadata_ints(
+      std::string_view name) const;
 
   // Creates isolated mutable state. `host` is borrowed and must outlive the
   // Session. Concurrent creation requires support from the host; host

@@ -6,8 +6,6 @@
 from typing import Set, Type
 
 from executorch.backends.arm._passes import ArmOpTargetedPass
-from executorch.backends.arm._passes.decompose_div_pass import DecomposeDivPass
-from executorch.backends.arm._passes.decompose_int_pow_pass import DecomposeIntPowPass
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
 from executorch.backends.arm._passes.match_arg_dtype_pass import MatchArgDtypePass
 from executorch.backends.arm._passes.match_arg_ranks_pass import MatchArgRanksPass
@@ -32,7 +30,7 @@ def _get_expm1_decomposition(op) -> tuple:
     where {taylor_series_expansion} = x + (x^2/2) + (x^3/6) + (x^4/24)
 
     Returns:
-        A tuple (op_pow, op_div, op_add, op_exp, op_sub, op_ge, op_where, op_le, op_and)
+        A tuple (op_exp, op_sub, op_ge, op_where, op_le, op_and)
         corresponding to the appropriate operator overloads for the input op.
 
     Raises:
@@ -41,9 +39,6 @@ def _get_expm1_decomposition(op) -> tuple:
     """
     if op in edge_expm1_ops:
         return (
-            exir_ops.edge.aten.pow.Tensor_Scalar,
-            exir_ops.edge.aten.div.Scalar,
-            exir_ops.edge.aten.add.Tensor,
             exir_ops.edge.aten.exp.default,
             exir_ops.edge.aten.sub.Scalar,
             exir_ops.edge.aten.ge.Scalar,
@@ -67,9 +62,9 @@ class DecomposeExpm1Pass(ArmOpTargetedPass):
         - exir_ops.edge.aten.expm1.default(x)
 
     These are replaced with:
-        - exir_ops.edge.aten.pow.Tensor_Scalar,
-        - exir_ops.edge.aten.div.Scalar,
-        - exir_ops.edge.aten.add.Tensor,
+        - exir_ops.edge.aten.mul.Tensor,
+        - exir_ops.edge.aten.mul.Scalar,
+        - exir_ops.edge.aten.add.Scalar,
         - exir_ops.edge.aten.exp.default,
         - exir_ops.edge.aten.sub.Scalar,
         - exir_ops.edge.aten.ge.Scalar,
@@ -80,9 +75,7 @@ class DecomposeExpm1Pass(ArmOpTargetedPass):
     """
 
     _passes_required_after: Set[Type[ExportPass]] = {
-        DecomposeIntPowPass,
         InsertTableOpsPass,
-        DecomposeDivPass,
         ReplaceScalarWithTensorByProfilePass,
         MatchArgDtypePass,
         MatchArgRanksPass,
@@ -98,9 +91,6 @@ class DecomposeExpm1Pass(ArmOpTargetedPass):
             return super().call_operator(op, args, kwargs, meta)
 
         (
-            op_pow,
-            op_div,
-            op_add,
             op_exp,
             op_sub,
             op_ge,
@@ -114,35 +104,23 @@ class DecomposeExpm1Pass(ArmOpTargetedPass):
         cutlo = -0.35
         cuthi = 0.35
 
-        taylor_term_2_numerator = super().call_operator(
-            op_pow, (input, 2), {}, meta, updated=False
+        # Horner form: x * (1 + x * (1/2 + x * (1/6 + x/24))).
+        # Accumulate from the highest coefficient to avoid explicit powers.
+        acc = super().call_operator(
+            exir_ops.edge.aten.mul.Scalar, (input, 1.0 / 24.0), {}, meta, updated=True
         )
-        taylor_term_3_numerator = super().call_operator(
-            op_pow, (input, 3), {}, meta, updated=False
-        )
-        taylor_term_4_numerator = super().call_operator(
-            op_pow, (input, 4), {}, meta, updated=False
-        )
-
-        taylor_term_2 = super().call_operator(
-            op_div, (taylor_term_2_numerator, 2), {}, meta, updated=False
-        )
-        taylor_term_3 = super().call_operator(
-            op_div, (taylor_term_3_numerator, 6), {}, meta, updated=False
-        )
-        taylor_term_4 = super().call_operator(
-            op_div, (taylor_term_4_numerator, 24), {}, meta, updated=False
-        )
-
-        add_terms_1_2 = super().call_operator(
-            op_add, (input, taylor_term_2), {}, meta, updated=False
-        )
-        add_term_3 = super().call_operator(
-            op_add, (add_terms_1_2, taylor_term_3), {}, meta, updated=False
-        )
-        taylor_expansion = super().call_operator(
-            op_add, (add_term_3, taylor_term_4), {}, meta, updated=False
-        )
+        for coefficient in (1.0 / 6.0, 0.5, 1.0):
+            acc = super().call_operator(
+                exir_ops.edge.aten.add.Scalar,
+                (acc, coefficient),
+                {},
+                meta,
+                updated=True,
+            )
+            acc = super().call_operator(
+                exir_ops.edge.aten.mul.Tensor, (input, acc), {}, meta, updated=True
+            )
+        taylor_expansion = acc
 
         decomp_exp = super().call_operator(op_exp, (input,), {}, meta, updated=False)
         decomp_sub = super().call_operator(

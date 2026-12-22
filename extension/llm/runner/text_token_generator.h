@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -9,12 +10,14 @@
 // Generate tokens in a loop.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
 
 #include <executorch/extension/llm/runner/stats.h>
 #include <executorch/extension/llm/runner/text_decoder_runner.h>
+#include <executorch/extension/llm/runner/util.h>
 #include <executorch/extension/llm/sampler/logit_processor.h>
 #include <executorch/extension/tensor/tensor.h>
 #include <pytorch/tokenizers/tokenizer.h>
@@ -90,104 +93,36 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       float temperature = 0.0f,
       const std::function<void(const std::string&)>& token_callback = {},
       bool clear_pending_stop = true) {
-    ET_CHECK_MSG(
-        !tokens.empty(), "Token generation loop shouldn't take empty tokens");
+    ET_CHECK_OR_RETURN_ERROR(
+        !tokens.empty(), InvalidArgument, "Token generation requires tokens");
     ET_CHECK_OR_RETURN_ERROR(
         temperature >= 0.0f && temperature <= 1.0f,
         InvalidArgument,
         "Temperature must be in [0, 1], got %f",
         static_cast<double>(temperature));
-    int64_t pos = start_pos; // position in the sequence
-
-    std::vector<uint64_t> token_data; // allocate space for the tokens
-    std::vector<executorch::aten::SizesType> token_shape;
-
-    // Token after prefill
-    uint64_t cur_token = tokens.back();
-    uint64_t prev_token;
-
-    if (use_kv_cache_) {
-      // hard code these to size 1 as kv cache is locked to static size right
-      // now.
-      token_data = {cur_token};
-      token_shape = {1, 1};
-    } else {
-      token_data = tokens;
-      token_shape = {1, static_cast<int>(tokens.size())};
-      // Prevent reallocation that would invalidate from_blob's data pointer.
-      token_data.reserve(token_data.size() + max_new_tokens);
-    }
-
-    // Create tensor wrapper. For non-kv-cache, use max capacity shape so
-    // numel_bound_ is large enough for subsequent resize_tensor_ptr calls,
-    // then resize down to the actual token count.
-    auto max_shape = use_kv_cache_
-        ? token_shape
-        : std::vector<executorch::aten::SizesType>{
-              1, static_cast<int>(tokens.size() + max_new_tokens)};
-    auto tokens_managed = from_blob(
-        token_data.data(), max_shape, executorch::aten::ScalarType::Long);
-    if (!use_kv_cache_) {
-      ET_CHECK_OK_OR_RETURN_ERROR(
-          resize_tensor_ptr(tokens_managed, token_shape));
-    }
-
-    if (clear_pending_stop) {
-      should_stop_.store(false, std::memory_order_relaxed);
-    }
-
-    // Generate our tokens
-    while (pos < start_pos + max_new_tokens) {
-      if (should_stop_.load(std::memory_order_relaxed)) {
-        break;
-      }
-      // Run the model
-      auto logits_res = text_decoder_runner_->step(tokens_managed, pos);
-
-      ET_CHECK_OK_OR_RETURN_ERROR(logits_res.error());
-      executorch::aten::Tensor& logits_tensor = logits_res.get();
-
-      prev_token = cur_token;
-
-      ET_CHECK_OK_OR_RETURN_ERROR(apply_logit_processors(logits_tensor));
-
-      stats_->on_sampling_begin();
-      cur_token =
-          text_decoder_runner_->logits_to_token(logits_tensor, temperature);
-      stats_->on_sampling_end();
-
-      pos++;
-
-      if (use_kv_cache_) {
-        // update the token tensor. token_data will not be empty.
-        // NOLINTNEXTLINE(facebook-hte-LocalUncheckedArrayBounds)
-        token_data[0] = cur_token;
-      } else {
-        // push it to the back
-        token_data.push_back(cur_token);
-        ET_CHECK_OK_OR_RETURN_ERROR(resize_tensor_ptr(
-            tokens_managed, {1, static_cast<int>(token_data.size())}));
-      }
-
-      // print the token as string, decode it with the Tokenizer object
-      auto decode_result = tokenizer_->decode(prev_token, cur_token);
-      if (!decode_result.ok()) {
-        ET_LOG(
-            Error,
-            "Tokenizers error code %d",
-            static_cast<uint32_t>(decode_result.error()));
+    auto input_type = text_decoder_runner_->token_input_scalar_type();
+    ET_CHECK_OK_OR_RETURN_ERROR(input_type.error());
+    switch (input_type.get()) {
+      case executorch::aten::ScalarType::Int:
+        return generate_impl<int32_t>(
+            tokens,
+            start_pos,
+            max_new_tokens,
+            temperature,
+            token_callback,
+            clear_pending_stop);
+      case executorch::aten::ScalarType::Long:
+        return generate_impl<int64_t>(
+            tokens,
+            start_pos,
+            max_new_tokens,
+            temperature,
+            token_callback,
+            clear_pending_stop);
+      default:
+        ET_LOG(Error, "Token inputs must use INT32 or INT64");
         return ::executorch::runtime::Error::InvalidArgument;
-      }
-      token_callback(std::move(*decode_result));
-
-      // data-dependent terminating condition: we have n_eos_ number of EOS
-      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
-        printf("\n");
-        ET_LOG(Info, "\nReached to the end of generation");
-        break;
-      }
     }
-    return pos - start_pos;
   }
 
   /**
@@ -226,11 +161,123 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    * @return True if the resources are loaded, false otherwise.
    */
   bool inline is_loaded() const {
-    // Implementation to check if resources are loaded
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
   }
 
  private:
+  template <typename Token>
+  ::executorch::runtime::Result<int64_t> generate_impl(
+      const std::vector<uint64_t>& tokens,
+      int64_t start_pos,
+      int32_t max_new_tokens,
+      float temperature,
+      const std::function<void(const std::string&)>& token_callback,
+      bool clear_pending_stop) {
+    int64_t pos = start_pos; // position in the sequence
+    auto model_dtype = text_decoder_runner_->model_token_input_scalar_type();
+    ET_CHECK_OK_OR_RETURN_ERROR(model_dtype.error());
+    auto max_token = max_token_value(
+        executorch::runtime::CppTypeToScalarType<Token>::value, *model_dtype);
+    ET_CHECK_OK_OR_RETURN_ERROR(max_token.error());
+
+    // Token after prefill
+    uint64_t cur_token = tokens.back();
+    uint64_t prev_token;
+
+    const auto token_count = use_kv_cache_ ? 1 : tokens.size();
+    const auto capacity =
+        use_kv_cache_ ? 1 : token_count + std::max(max_new_tokens, 0);
+    std::vector<Token> token_data;
+    // Reserve before from_blob so appending tokens cannot invalidate its
+    // pointer.
+    token_data.reserve(capacity);
+    const auto begin = use_kv_cache_ ? tokens.end() - 1 : tokens.begin();
+    for (auto it = begin; it != tokens.end(); ++it) {
+      ET_CHECK_OR_RETURN_ERROR(
+          *it <= *max_token,
+          InvalidArgument,
+          "Token ID does not fit the model's token input type");
+      token_data.push_back(static_cast<Token>(*it));
+    }
+    std::vector<executorch::aten::SizesType> token_shape{
+        1, static_cast<int>(token_count)};
+
+    // Create tensor wrapper. For non-kv-cache, use max capacity shape so
+    // numel_bound_ is large enough for subsequent resize_tensor_ptr calls,
+    // then resize down to the actual token count.
+    std::vector<executorch::aten::SizesType> max_shape{
+        1, static_cast<int>(capacity)};
+    auto tokens_managed = from_blob(
+        token_data.data(),
+        max_shape,
+        executorch::runtime::CppTypeToScalarType<Token>::value);
+    if (!use_kv_cache_) {
+      ET_CHECK_OK_OR_RETURN_ERROR(
+          resize_tensor_ptr(tokens_managed, token_shape));
+    }
+
+    if (clear_pending_stop) {
+      should_stop_.store(false, std::memory_order_relaxed);
+    }
+
+    // Generate our tokens
+    while (pos < start_pos + max_new_tokens) {
+      if (should_stop_.load(std::memory_order_relaxed)) {
+        break;
+      }
+      // Run the model
+      auto logits_res = text_decoder_runner_->step(tokens_managed, pos);
+
+      ET_CHECK_OK_OR_RETURN_ERROR(logits_res.error());
+      executorch::aten::Tensor& logits_tensor = logits_res.get();
+
+      prev_token = cur_token;
+
+      ET_CHECK_OK_OR_RETURN_ERROR(apply_logit_processors(logits_tensor));
+
+      stats_->on_sampling_begin();
+      cur_token =
+          text_decoder_runner_->logits_to_token(logits_tensor, temperature);
+      stats_->on_sampling_end();
+
+      pos++;
+
+      ET_CHECK_OR_RETURN_ERROR(
+          cur_token <= *max_token,
+          InvalidArgument,
+          "Token ID does not fit the model's token input type");
+      if (use_kv_cache_) {
+        // update the token tensor. token_data will not be empty.
+        // NOLINTNEXTLINE(facebook-hte-LocalUncheckedArrayBounds)
+        token_data[0] = static_cast<Token>(cur_token);
+      } else {
+        // push it to the back
+        token_data.push_back(static_cast<Token>(cur_token));
+        ET_CHECK_OK_OR_RETURN_ERROR(resize_tensor_ptr(
+            tokens_managed, {1, static_cast<int>(token_data.size())}));
+      }
+
+      // print the token as string, decode it with the Tokenizer object
+      auto decode_result = tokenizer_->decode(prev_token, cur_token);
+      if (!decode_result.ok()) {
+        ET_LOG(
+            Error,
+            "Tokenizers error code %d",
+            static_cast<uint32_t>(decode_result.error()));
+        return ::executorch::runtime::Error::InvalidArgument;
+      }
+      token_callback(std::move(*decode_result));
+
+      // data-dependent terminating condition: we have n_eos_ number of EOS
+      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
+        printf("\n");
+        ET_LOG(Info, "\nReached to the end of generation");
+        break;
+      }
+    }
+    return pos - start_pos;
+  }
+
   /**
    * Note: TextTokenGenerator does not own the tokenizer_ and
    * text_decoder_runner_. The lifecycle of these objects should be managed

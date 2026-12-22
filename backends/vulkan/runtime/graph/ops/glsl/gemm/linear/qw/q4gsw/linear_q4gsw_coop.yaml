@@ -14,6 +14,7 @@ linear_q4gsw_coop:
     TILE_K4: 1
     TILE_N8: 1
     WGS: 64
+    ADRENO_GEMV: false
     DYNAMIC_QUANT_VARIANT: false
     ZP_DTYPE_MODE: zpint8
   generate_variant_forall:
@@ -21,6 +22,70 @@ linear_q4gsw_coop:
       - VALUE: float
       - VALUE: half
   shader_variants:
+    - NAME: linear_q4gsw_coop_adreno_texture3d_texture2d
+      ADRENO_GEMV: true
+      WGS: 128
+    - NAME: linear_q4gsw_coop_adreno_texture3d_buffer
+      ADRENO_GEMV: true
+      WGS: 128
+      WEIGHT_STORAGE: buffer
+    - NAME: linear_q4gsw_coop_adreno_buffer_texture2d
+      ADRENO_GEMV: true
+      WGS: 128
+      IO_STORAGE: buffer
+    - NAME: linear_q4gsw_coop_adreno_buffer_buffer
+      ADRENO_GEMV: true
+      WGS: 128
+      IO_STORAGE: buffer
+      WEIGHT_STORAGE: buffer
+    - NAME: linear_dq8ca_q4gsw_coop_adreno_texture3d_texture2d
+      ADRENO_GEMV: true
+      WGS: 128
+      DYNAMIC_QUANT_VARIANT: true
+      generate_variant_forall:
+        DTYPE:
+          - VALUE: float
+          - VALUE: half
+        ZP_DTYPE_MODE:
+          - VALUE: zpint8
+          - VALUE: zpinherit
+    - NAME: linear_dq8ca_q4gsw_coop_adreno_texture3d_buffer
+      ADRENO_GEMV: true
+      WGS: 128
+      WEIGHT_STORAGE: buffer
+      DYNAMIC_QUANT_VARIANT: true
+      generate_variant_forall:
+        DTYPE:
+          - VALUE: float
+          - VALUE: half
+        ZP_DTYPE_MODE:
+          - VALUE: zpint8
+          - VALUE: zpinherit
+    - NAME: linear_dq8ca_q4gsw_coop_adreno_buffer_texture2d
+      ADRENO_GEMV: true
+      WGS: 128
+      IO_STORAGE: buffer
+      DYNAMIC_QUANT_VARIANT: true
+      generate_variant_forall:
+        DTYPE:
+          - VALUE: float
+          - VALUE: half
+        ZP_DTYPE_MODE:
+          - VALUE: zpint8
+          - VALUE: zpinherit
+    - NAME: linear_dq8ca_q4gsw_coop_adreno_buffer_buffer
+      ADRENO_GEMV: true
+      WGS: 128
+      IO_STORAGE: buffer
+      WEIGHT_STORAGE: buffer
+      DYNAMIC_QUANT_VARIANT: true
+      generate_variant_forall:
+        DTYPE:
+          - VALUE: float
+          - VALUE: half
+        ZP_DTYPE_MODE:
+          - VALUE: zpint8
+          - VALUE: zpinherit
     - NAME: linear_q4gsw_coop_texture3d_texture2d
     - NAME: linear_q4gsw_coop_texture3d_buffer
       WEIGHT_STORAGE: buffer
