@@ -1,12 +1,10 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 oncall("executorch")
 # Any targets that should be shared between fbcode and xplat must be defined in
 # targets.bzl. This file can contain xplat-only targets.
 
 load(":targets.bzl", "define_common_targets")
 
-
-non_fbcode_target(_kind = define_common_targets,)
 
 # !!!! fbcode/executorch/exir/backend/TARGETS was merged into this file, see https://fburl.com/workplace/xl8l9yuo for more info !!!!
 
@@ -18,7 +16,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load(":targets.bzl", "define_common_targets")
 
 
-fbcode_target(_kind = define_common_targets,)
+define_common_targets()
 
 # Use runtime.python_library instead of the one defined in python_library.bzl,
 # so we can have access to EXECUTORCH_CLIENTS list.

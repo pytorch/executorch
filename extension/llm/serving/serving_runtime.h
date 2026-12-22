@@ -92,6 +92,15 @@ struct ET_EXPERIMENTAL ServingRuntimeConfig {
   // collection is serialized; one replacement may overlap. Prompt-end capture
   // keeps the concurrent budget. Positive values override sizing.
   std::size_t max_prefix_captures = 0;
+  // Reject an explicit completion budget that cannot fit the prepared prompt;
+  // a default budget (GenerationOptions::max_new_tokens_is_default) is clamped.
+  bool reject_truncated_completion = false;
+  // Optional, nonblocking selector on control after source preparation.
+  // Selected model preparation runs on one worker, serialized with other
+  // selected prompts but concurrent with ordinary model preparation. The
+  // model preparer must support this concurrency. Both paths share admission
+  // limits and preserve per-key ordering.
+  std::function<bool(const PromptInput&)> prepare_in_background = {};
 
   std::size_t resolved_prefix_captures() const {
     if (prefix_cache_capacity == 0) {

@@ -19,6 +19,7 @@ from executorch.backends.native.passes._utils import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
+from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.fx import Graph, GraphModule, Node
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
@@ -281,7 +282,7 @@ def _scalar_constant(node: object) -> "float | None":
     if isinstance(node, (int, float)):
         return float(node) if math.isfinite(node) else None
     t = _fake_tensor(node)
-    constant = getattr(t, "constant", None)
+    constant = maybe_get_fake_constant(t)
     if constant is None or constant.dim() != 0:
         return None
     value = constant.item()

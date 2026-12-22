@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -11,6 +12,7 @@ import pytest
 pytest.importorskip("pydantic", reason="requires llm_server serving dependencies")
 pytest.importorskip("jsonschema", reason="requires llm_server serving dependencies")
 pytest.importorskip("regex", reason="requires llm_server serving dependencies")
+pytest.importorskip("fastapi", reason="requires llm_server serving dependencies")
 
 from executorch.examples.llm_server.python.protocol import DeltaMessage  # noqa: E402
 from executorch.examples.models.muse_glimmer.serving.serve import (  # noqa: E402

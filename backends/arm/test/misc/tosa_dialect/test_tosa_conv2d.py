@@ -192,6 +192,38 @@ def test_conv2d_tosa_FP():
             ), f"Expected output shape {expected_output_shape} but got {tuple(output.shape)}"
 
 
+@pytest.mark.parametrize("bias_dtype", [torch.float16, torch.float32])
+def test_conv2d_fp16_output_follows_bias(bias_dtype):
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP")
+    with TosaLoweringContext(spec), FakeTensorMode():
+        x = torch.empty(1, 2, 2, 2, dtype=torch.float16)
+        weight = torch.empty(2, 1, 1, 2, dtype=x.dtype)
+        bias = torch.empty(2, dtype=bias_dtype)
+        output = exir_ops.backend.tosa.CONV2D.default(
+            x, weight, bias, [0] * 4, [1, 1], [1, 1], 0, 0, acc_type="FP32"
+        )
+        assert output.dtype == bias_dtype
+
+
+def test_conv2d_fp8_output_dtype():
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP+fp8e4m3")
+    with TosaLoweringContext(spec), FakeTensorMode():
+        x = torch.empty(1, 2, 2, 2, dtype=torch.float8_e4m3fn)
+        weight = torch.empty(2, 1, 1, 2, dtype=x.dtype)
+        args = (x, weight, None, [0] * 4, [1, 1], [1, 1], 0, 0)
+        conv = exir_ops.backend.tosa.CONV2D.default
+        assert conv(*args, acc_type="FP16").dtype == torch.float16
+        bias = torch.empty(2, dtype=torch.float32)
+        with pytest.raises(TosaValueError, match="FP16 accumulation"):
+            conv(x, weight, bias, *args[3:], acc_type="FP16")
+
+    spec = TosaSpecification.create_from_string("TOSA-1.0+FP+fp8e4m3")
+    with TosaLoweringContext(spec), pytest.raises(
+        TosaValueError, match="FP32 accumulation"
+    ):
+        conv(*args, acc_type="FP32")
+
+
 def test_conv2d_invalid_tosa_FP():
     tosa_spec = TosaSpecification.create_from_string("TOSA-1.0+FP")
     sample_inputs = [
@@ -229,7 +261,7 @@ def test_conv2d_invalid_tosa_FP():
                 [1, 1],
             ),
             TosaValueError,
-            f"requires bias {torch.float16} to be of the same type as input {torch.float32}",
+            "FP32 accumulation and torch.float16 output",
         ),
     ]
 

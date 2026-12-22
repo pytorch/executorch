@@ -163,8 +163,12 @@ def generate_with_image(
     )
 
     PATCH_ID = tokenizer.token_to_id("<|patch|>")
-    if PATCH_ID is None:
-        raise ValueError("Tokenizer has no <|patch|> token")
+    IMAGE_START_ID = tokenizer.token_to_id("<|image_start|>")
+    IMAGE_END_ID = tokenizer.token_to_id("<|image_end|>")
+    if PATCH_ID is None or IMAGE_START_ID is None or IMAGE_END_ID is None:
+        raise ValueError(
+            "Tokenizer must define <|patch|>, <|image_start|>, and <|image_end|>"
+        )
 
     vcfg = MuseGlimmerVisionConfig()
     # Host precompute runs on CPU (grid_sample needs table + grid co-located);
@@ -180,7 +184,12 @@ def generate_with_image(
     print(f"Vision: {inputs.patches.shape[1]} patches -> {n_soft} soft tokens")
 
     text_tokens = tokenizer.encode(prompt, add_special_tokens=False).ids
-    tokens = [bos_token_id] + [PATCH_ID] * n_soft + text_tokens
+    tokens = (
+        [bos_token_id, IMAGE_START_ID]
+        + [PATCH_ID] * n_soft
+        + [IMAGE_END_ID]
+        + text_tokens
+    )
     max_chunk = model.max_prefill_chunk
 
     with torch.no_grad():

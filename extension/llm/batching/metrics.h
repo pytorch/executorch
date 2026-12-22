@@ -106,7 +106,8 @@ struct ET_EXPERIMENTAL GenerationMetrics {
   }
 
   // The compute share of ttft_us(). Includes other sessions' work in the steps
-  // this one's prefill was spread across, so read it with n_prefill_steps.
+  // this one's prefill was spread across, so read it with n_prefill_steps. It
+  // can also include destroying the inputs of those steps.
   std::int64_t prefill_span_us() const {
     return stamped(t_first_step) && stamped(t_first_token)
         ? us_between(t_first_step, t_first_token)
@@ -248,6 +249,9 @@ struct ET_EXPERIMENTAL EngineMetrics {
   // no two points to measure between. Outside wall_us(), which starts at the
   // first step -- folding it in would hide one-time setup inside the run.
   std::int64_t init_us = 0;
+  // One count per idle-hook invocation reporting failure, even if more than
+  // one component failed within that invocation.
+  std::uint64_t idle_maintenance_failures = 0;
 
   double wall_us() const {
     return stamped(t_first_step) && stamped(t_last_step)
