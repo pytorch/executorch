@@ -227,10 +227,11 @@ kernel itself: its serialized datatype and shape, which the content hash in
 its name does not cover, and the quantization parameters XNNPACK packs
 together with it.
 
-The qualifier, this part and activationQuantSuffix below, is part of the entry
-names in the cache file. Any change to its format needs a kCacheVersion bump
-in XNNWeightsCache.h: a file written by the previous format would still load,
-and every quantized kernel would then miss and re-pack to heap on each launch.
+The qualifier, this part with packingGeometry and activationQuantSuffix
+below, is part of the entry names in the cache file. Any change to its format
+needs a kCacheVersion bump in XNNWeightsCache.h: a file written by the previous
+format would still load, and every quantized kernel would then miss and re-pack
+to heap on each launch.
 */
 std::string quantizedKernelQualifier(
     const char* kind,
@@ -296,7 +297,8 @@ void qualifyPackedKernel(
     const CacheNamingContext& ctx,
     uint32_t filter_id,
     uint32_t input_id,
-    uint32_t output_id) {
+    uint32_t output_id,
+    const std::string& geometry) {
   auto data = ctx.value_data.find(filter_id);
   auto filter = ctx.values.find(filter_id);
   if (data == ctx.value_data.end() || filter == ctx.values.end() ||
@@ -306,7 +308,7 @@ void qualifyPackedKernel(
   }
   auto in = ctx.values.find(input_id);
   auto out = ctx.values.find(output_id);
-  std::string suffix = data->second.qualifier + "|io:" +
+  std::string suffix = data->second.qualifier + geometry + "|io:" +
       activationQuantSuffix(in == ctx.values.end() ? nullptr : in->second) +
       "/" +
       activationQuantSuffix(out == ctx.values.end() ? nullptr : out->second);
@@ -318,7 +320,27 @@ struct PackingNodeIds {
   uint32_t bias_id;
   uint32_t input_id;
   uint32_t output_id;
+  std::string geometry;
 };
+
+/*
+What the packing of a convolution kernel depends on besides the kernel's bytes,
+shape and quantization. The grouping is not recoverable from the kernel's
+shape, and XNNPACK's cache seed XORs groups with the channels per group, so it
+does not tell exchanged values apart. A transposed convolution orders its
+packed weights by both strides, which the seed does not cover at all.
+*/
+template <typename ConvNode>
+std::string packingGeometry(const ConvNode* n, bool with_strides) {
+  std::string geometry = "|g:" + std::to_string(n->groups()) + ":" +
+      std::to_string(n->group_input_channels()) + ":" +
+      std::to_string(n->group_output_channels());
+  if (with_strides) {
+    geometry += "|s:" + std::to_string(n->subsampling_height()) + "x" +
+        std::to_string(n->subsampling_width());
+  }
+  return geometry;
+}
 
 /*
 Serialized ids of a node whose filter and bias XNNPACK copies into its own
@@ -332,37 +354,50 @@ std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
   if (type == fb_xnnpack::XNodeUnion::XNNFullyConnected) {
     auto n = node->xnode_union_as_XNNFullyConnected();
     return PackingNodeIds{
-        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id()};
+        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id(), ""};
   }
   if (type == fb_xnnpack::XNodeUnion::XNNConv2d) {
     auto n = node->xnode_union_as_XNNConv2d();
     return PackingNodeIds{
-        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id()};
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, false)};
   }
   if (type == fb_xnnpack::XNodeUnion::XNNDepthwiseConv2d) {
     auto n = node->xnode_union_as_XNNDepthwiseConv2d();
     return PackingNodeIds{
-        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id()};
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, false)};
   }
   if (type == fb_xnnpack::XNodeUnion::XNNConvTranspose2d) {
     auto n = node->xnode_union_as_XNNConvTranspose2d();
     return PackingNodeIds{
-        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id()};
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, true)};
   }
   return std::nullopt;
 }
 
 /*
-Qualifies the cache name of the node's kernel with the kernel's own qualifier
-and the node's input and output activation quantization, when the node packs
-a quantized constant the cache loaded.
+Qualifies the cache name of the node's kernel with the kernel's own qualifier,
+the node's packing geometry and its input and output activation quantization,
+when the node packs a quantized constant the cache loaded.
 */
 void qualifyPackedNodeKernel(const CacheNamingContext& ctx, NodePtr node) {
   if (!ctx.use_weight_cache || ctx.weights_cache == nullptr) {
     return;
   }
   if (auto ids = getPackingNodeIds(node)) {
-    qualifyPackedKernel(ctx, ids->filter_id, ids->input_id, ids->output_id);
+    qualifyPackedKernel(
+        ctx, ids->filter_id, ids->input_id, ids->output_id, ids->geometry);
   }
 }
 

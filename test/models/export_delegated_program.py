@@ -276,6 +276,51 @@ class ModuleQuantReshapedKernel(nn.Module):
         return _export_pt2e(self, inputs, is_per_channel=True)
 
 
+class ModuleQuantSharedDeconvStrides(nn.Module):
+    """Static per-channel int8: `tall` and `wide` hold one kernel and see the
+    same activation quantization, with their strides exchanged."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.tall = nn.ConvTranspose2d(4, 4, 3, stride=(2, 1), bias=False)
+        self.wide = nn.ConvTranspose2d(4, 4, 3, stride=(1, 2), bias=False)
+        _copy_scaled(self.wide.weight, self.tall.weight, 1.0)
+
+    def forward(self, x: torch.Tensor):
+        return torch.cat([self.tall(x).flatten(1), self.wide(x).flatten(1)], dim=1)
+
+    def get_random_inputs(self):
+        torch.manual_seed(1)
+        return (torch.randn(1, 4, 5, 5),)
+
+    def export_quantized(self, inputs):
+        return _export_pt2e(self, inputs, is_per_channel=True)
+
+
+class ModuleQuantSharedGroupedConv(nn.Module):
+    """Static per-channel int8: `four` and `two` hold one kernel and see the
+    same activation quantization, with the number of groups and the output
+    channels per group exchanged."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.four = nn.Conv2d(8, 8, 3, groups=4, bias=False)
+        self.two = nn.Conv2d(4, 8, 3, groups=2, bias=False)
+        _copy_scaled(self.two.weight, self.four.weight, 1.0)
+
+    def forward(self, x: torch.Tensor):
+        return torch.cat([self.four(torch.cat([x, x], dim=1)), self.two(x)], dim=1)
+
+    def get_random_inputs(self):
+        torch.manual_seed(1)
+        return (torch.randn(1, 4, 6, 6),)
+
+    def export_quantized(self, inputs):
+        return _export_pt2e(self, inputs, is_per_channel=True)
+
+
 class ModuleDynQuantSharedLinear(nn.Module):
     """Dynamic per-channel int8: `doubled` shares `linear`'s int8 codes with
     doubled scales, and `linear` feeds two nodes."""

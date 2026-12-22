@@ -96,6 +96,8 @@ def define_common_targets():
                 "ET_XNNPACK_GENERATED_DYN_QUANT_SHARED_LINEAR_PTE_PATH": "$(location fbcode//executorch/test/models:exported_xnnp_weight_cache_programs[ModuleDynQuantSharedLinear.pte])",
                 "ET_XNNPACK_GENERATED_GROUPWISE_QUANT_LINEAR_PTE_PATH": "$(location fbcode//executorch/test/models:exported_xnnp_weight_cache_programs[ModuleGroupwiseQuantLinear.pte])",
                 "ET_XNNPACK_GENERATED_QUANT_RESHAPED_KERNEL_PTE_PATH": "$(location fbcode//executorch/test/models:exported_xnnp_weight_cache_programs[ModuleQuantReshapedKernel.pte])",
+                "ET_XNNPACK_GENERATED_QUANT_SHARED_DECONV_STRIDES_PTE_PATH": "$(location fbcode//executorch/test/models:exported_xnnp_weight_cache_programs[ModuleQuantSharedDeconvStrides.pte])",
+                "ET_XNNPACK_GENERATED_QUANT_SHARED_GROUPED_CONV_PTE_PATH": "$(location fbcode//executorch/test/models:exported_xnnp_weight_cache_programs[ModuleQuantSharedGroupedConv.pte])",
             },
     )
 

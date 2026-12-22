@@ -224,6 +224,8 @@ def define_common_targets():
         "ModuleDynQuantSharedLinear",
         "ModuleGroupwiseQuantLinear",
         "ModuleQuantReshapedKernel",
+        "ModuleQuantSharedDeconvStrides",
+        "ModuleQuantSharedGroupedConv",
     ]
 
     # Name of the backend to use when exporting delegated programs.

@@ -297,10 +297,11 @@ static uint32_t packed_cache_entry_count(const std::string& cache_path) {
 
 // The models (see test/models/export_delegated_program.py) pair quantized
 // kernels whose int8 codes dedup to one constant name with different scales,
-// or feed one kernel to nodes with different activation quantization. The
-// cache keys packed weights by that name, so without the quantization
-// qualifiers XNNCompiler adds to it the second node of each pair runs on the
-// first one's packing and the outputs diverge from the run without a cache.
+// feed one kernel to nodes with different activation quantization, or pack one
+// kernel under different strides or groupings. The cache keys packed weights
+// by that name, so without the qualifiers XNNCompiler adds to it the second
+// node of each pair runs on the first one's packing and the outputs diverge
+// from the run without a cache.
 class WeightCacheQuantizedNames : public TestWithParam<const char*> {};
 
 TEST_P(WeightCacheQuantizedNames, MatchesRunWithoutCache) {
@@ -355,7 +356,9 @@ INSTANTIATE_TEST_SUITE_P(
         "ET_XNNPACK_GENERATED_QUANT_DOUBLED_CONV_PTE_PATH",
         "ET_XNNPACK_GENERATED_DYN_QUANT_SHARED_LINEAR_PTE_PATH",
         "ET_XNNPACK_GENERATED_GROUPWISE_QUANT_LINEAR_PTE_PATH",
-        "ET_XNNPACK_GENERATED_QUANT_RESHAPED_KERNEL_PTE_PATH"));
+        "ET_XNNPACK_GENERATED_QUANT_RESHAPED_KERNEL_PTE_PATH",
+        "ET_XNNPACK_GENERATED_QUANT_SHARED_DECONV_STRIDES_PTE_PATH",
+        "ET_XNNPACK_GENERATED_QUANT_SHARED_GROUPED_CONV_PTE_PATH"));
 
 // A convolution and a fully connected node hold the same kernel bytes, scales
 // and activation quantization in different shapes. XNNPACK packs them apart,
