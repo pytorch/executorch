@@ -512,6 +512,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
     } catch (const std::exception& e) {
       ET_LOG(Error, "Failed to load MLX program: %s", e.what());
       handle->~MLXHandle();
+      ::mlx::core::clear_cache();
       if (processed != nullptr) {
         processed->Free();
       }
@@ -519,6 +520,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
     } catch (...) {
       ET_LOG(Error, "Failed to load MLX program: unknown non-std exception");
       handle->~MLXHandle();
+      ::mlx::core::clear_cache();
       if (processed != nullptr) {
         processed->Free();
       }
@@ -735,9 +737,19 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
     if (handle != nullptr) {
       mutable_state_forget_handle(handle);
       auto* mlx_handle = static_cast<MLXHandle*>(handle);
+      // Work a failed execute() left in flight would free its buffers into
+      // the buffer cache after the clear below.
+      try {
+        ::mlx::core::synchronize(mlx_handle->stream);
+      } catch (const std::exception& e) {
+        ET_LOG(Error, "MLX destroy: synchronize failed: %s", e.what());
+      } catch (...) {
+        ET_LOG(Error, "MLX destroy: synchronize failed");
+      }
       mlx_handle->~MLXHandle();
-      // MLX keeps freed buffers in its cache, so without this the model's
-      // memory stays allocated after it is destroyed.
+      // Return buffers released by this handle from MLX's buffer cache to the
+      // system. The buffer cache is process-wide, so other live handles
+      // reallocate their working buffers on their next execute().
       ::mlx::core::clear_cache();
     }
   }
@@ -748,6 +760,18 @@ auto cls = MLXBackend();
 Backend backend{kMLXBackendId, &cls};
 static auto success_with_compiler = register_backend(backend);
 
+// The runner can drop a KV cache after every delegate using it was destroyed,
+// so its buffers are returned from MLX's buffer cache when it is deleted.
+template <typename T>
+std::shared_ptr<cache::Cache> make_mlx_cache(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  return std::shared_ptr<T>(new T(geometry, cfg), [](T* c) {
+    delete c;
+    ::mlx::core::clear_cache();
+  });
+}
+
 // Cache kind is named by the builder tag rather than an enum on the config: a
 // runner asks the registry for (backend_id, kind) and gets back a neutral
 // Cache it installs under a cache_key. Adding a kind is a new builder here.
@@ -756,8 +780,7 @@ const int cache_builders_registered = [] {
       kMLXBackendId,
       cache::kind::kSingle,
       [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
-        return std::shared_ptr<cache::Cache>(
-            std::make_shared<MLXSequenceCache>(geometry, cfg));
+        return make_mlx_cache<MLXSequenceCache>(geometry, cfg);
       });
   ET_CHECK_MSG(
       single == Error::Ok,
@@ -768,8 +791,7 @@ const int cache_builders_registered = [] {
       kMLXBackendId,
       cache::kind::kBatchedCell,
       [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
-        return std::shared_ptr<cache::Cache>(
-            std::make_shared<MLXCellCache>(geometry, cfg));
+        return make_mlx_cache<MLXCellCache>(geometry, cfg);
       });
   ET_CHECK_MSG(
       batched_cell == Error::Ok,
@@ -781,8 +803,7 @@ const int cache_builders_registered = [] {
       kMLXBackendId,
       cache::kind::kBatchedSequence,
       [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
-        return std::shared_ptr<cache::Cache>(
-            std::make_shared<MLXBatchedCache>(geometry, cfg));
+        return make_mlx_cache<MLXBatchedCache>(geometry, cfg);
       });
   ET_CHECK_MSG(
       batched_seq == Error::Ok,
@@ -794,8 +815,7 @@ const int cache_builders_registered = [] {
       kMLXBackendId,
       cache::kind::kBatched,
       [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
-        return std::shared_ptr<cache::Cache>(
-            std::make_shared<MLXBatchedCache>(geometry, cfg));
+        return make_mlx_cache<MLXBatchedCache>(geometry, cfg);
       });
   ET_CHECK_MSG(
       batched == Error::Ok,

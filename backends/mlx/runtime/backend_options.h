@@ -32,7 +32,8 @@ inline constexpr char kMLXBackendId[] = "MLXBackend";
 // for all. This bounds resident-*average*: between flushes the cache can still
 // grow to MLX's default ceiling, and each flush is followed by a cold-cache
 // realloc. A future set_cache_limit-style key could complement this by bounding
-// peak footprint continuously.
+// peak footprint continuously. Independently of this key, destroy() always
+// clears the process-wide buffer cache.
 inline constexpr char kClearCacheIntervalKey[] = "clear_cache_interval";
 
 // Per-model runtime-spec key (bool). When true, the handle does not allocate
