@@ -516,8 +516,8 @@ Error XNNWeightsCache::delete_packed_data(
   // so the next process can load_packed_cache and skip re-packing. If
   // reserve_space after the last save corrupted the trailer, load will
   // fall through to fresh-write — same outcome as truncating here.
-  // Unnamed packings are entries of their own (insert_unnamed), so the map
-  // covers them too; the slot check guards a packing that has no entry.
+  // Unnamed packings have entries too (insert_unnamed); the slot check
+  // covers a packing without one.
   if (name_to_packed_data_metadata_.empty() &&
       std::all_of(
           packed_data_ptrs_.begin(), packed_data_ptrs_.end(), [](void* ptr) {
@@ -537,9 +537,7 @@ std::optional<std::string> XNNWeightsCache::packed_name(
   if (cache_key->bias == nullptr) {
     return kernel->second;
   }
-  // A bias without a name cannot be told apart from no bias, or from another
-  // bias, by the kernel's name alone. That includes a bias sharing its address
-  // with a filter whose name qualify_unpacked_name dropped.
+  // A bias without a name would leave the same key as no bias.
   auto bias = unpacked_data_to_name_.find(cache_key->bias);
   if (bias == unpacked_data_to_name_.end()) {
     return std::nullopt;
@@ -751,29 +749,15 @@ size_t XNNWeightsCache::look_up_or_insert(
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
   if (offset != SIZE_MAX) {
-    // The name maps to different packed bytes: XNNPACK packed something with
-    // this kernel that its cache name does not capture, so the name cannot
-    // serve either packing. An operator that packs without a look_up of its
-    // own (deconvolution, before XNNPACK looked its weights up first) takes
-    // the returned offset as final, so this packing is stored, but unnamed;
-    // the earlier operators keep the packing they hold.
-    // The name is retired (see PackedDataMeta::conflicted): it misses for as
-    // long as the entry lives and stays out of the index this process writes,
-    // so a later load cannot hand one node the other's packing. A name
-    // already in a loaded file remains there until the file is rewritten; a
-    // later load re-detects the conflict when such an operator packs under it
-    // again. The packing that reserved space before
-    // this call keeps the heap reason it was booked under; later packings
-    // under the name are booked as ConflictedName. This packing's bytes stay
-    // in the cache file as dead space once the runtime holding it is gone.
+    // Same name, different packed bytes: store this packing unnamed and
+    // retire the name (see PackedDataMeta::conflicted).
     ET_LOG(
         Info,
         "look_up_or_insert: packed bytes differ for '%s'; storing an unnamed "
         "packing and retiring the name",
         name->c_str());
     existing->second.conflicted = true;
-    // The look_up above marked the entry as used by this runtime, which runs
-    // on the unnamed packing instead.
+    // Undo the look_up's mark: this runtime uses the unnamed packing.
     existing->second.in_current_runtime = held_by_current_runtime;
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
@@ -793,11 +777,8 @@ size_t XNNWeightsCache::look_up_or_insert(
   return next_offset;
 }
 
-// Give a packing without a usable name an owner. The key starts with a byte
-// no named_key carries, so look_up, which keys by unpacked data name, never
-// reaches it; finalize_for_runtime hands it to the runtime like any named
-// entry, so delete_packed_data frees the packing with the runtime's last
-// reference and the slot cannot be dropped by full_unload while in use.
+// The key starts with a byte no named_key carries, so look_up never reaches
+// it; the entry makes the runtime own the packing.
 size_t
 XNNWeightsCache::insert_unnamed(size_t offset, size_t size, uint32_t seed) {
   PackedDataMeta meta;

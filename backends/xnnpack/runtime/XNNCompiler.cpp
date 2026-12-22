@@ -171,13 +171,7 @@ std::vector<T> flatbufferDimsToVector(
   return dims_data;
 }
 
-/*
-Hex FNV-1a of a byte range, for naming quantization parameters in the weights
-cache. The hash is part of the cache entry's name, so a collision between two
-parameter sets would hand one kernel the other's packing: 64 bits keep that
-negligible for the few thousand tensors of a program, and nothing here needs
-to resist a deliberate collision.
-*/
+// Hex FNV-1a of a byte range, used in weights-cache names.
 std::string hashBytesHex(const void* data, size_t size) {
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
   uint64_t hash = 1469598103934665603ULL;
@@ -190,10 +184,7 @@ std::string hashBytesHex(const void* data, size_t size) {
   return std::string(out);
 }
 
-/*
-Name of a constant_data entry, empty for constant_buffer entries and entries
-without a name.
-*/
+// Name of a constant_data entry, empty if it has none.
 std::string constantDataName(GraphPtr flatbuffer_graph, uint32_t buffer_idx) {
   auto* cd = flatbuffer_graph->constant_data();
   if (cd == nullptr || buffer_idx >= cd->size()) {
@@ -206,12 +197,7 @@ std::string constantDataName(GraphPtr flatbuffer_graph, uint32_t buffer_idx) {
   return entry->named_key()->str();
 }
 
-/*
-Identifies the scales of a quantized kernel for its weights-cache qualifier.
-The exporter names a scale buffer after the sha256 of its bytes, so the name
-identifies the content without reading it; only inline scales are hashed here.
-`scales`/`scales_size` are the bytes handed to XNNPACK.
-*/
+// Scale buffers are named after their sha256; inline scales are hashed here.
 std::string scaleIdentity(
     GraphPtr flatbuffer_graph,
     uint32_t scale_buffer_idx,
@@ -222,16 +208,9 @@ std::string scaleIdentity(
 }
 
 /*
-The part of a quantized kernel's weights-cache qualifier that comes from the
-kernel itself: its serialized datatype and shape, which the content hash in
-its name does not cover, and the quantization parameters XNNPACK packs
-together with it.
-
-The qualifier, this part with packingGeometry and activationQuantSuffix
-below, is part of the entry names in the cache file. Any change to its format
-needs a kCacheVersion bump in XNNWeightsCache.h: a file written by the previous
-format would still load, and every quantized kernel would then miss and re-pack
-to heap on each launch.
+Weights-cache qualifier from the kernel itself: datatype, shape and
+quantization. Qualifiers are part of the entry names in the cache file, so a
+format change needs a kCacheVersion bump in XNNWeightsCache.h.
 */
 std::string quantizedKernelQualifier(
     const char* kind,
@@ -248,15 +227,9 @@ std::string quantizedKernelQualifier(
 }
 
 /*
-Per-compile state for weights-cache naming. XNNPACK packs a quantized
-kernel together with its requantization scales (input scale * kernel scale
-/ output scale), so the packed bytes depend on the activation quantization
-of the node that consumes the kernel, not only on the kernel's bytes. The
-kernel's cache name is qualified with the kernel's own quantization and
-those parameters, in one go per consuming node: the cache keys packed data
-by the kernel pointer alone, so a kernel whose consumers disagree on the
-qualifier gets a separate unnamed packing per node, and the cache can only
-tell them apart when each node reports its full qualifier.
+Per-compile state for weights-cache naming. XNNPACK packs a quantized kernel
+together with its requantization scales, so the packing also depends on the
+activation quantization of the consuming node.
 */
 struct KernelNaming {
   const void* data = nullptr;
@@ -265,10 +238,9 @@ struct KernelNaming {
 struct CacheNamingContext {
   XNNWeightsCache* weights_cache = nullptr;
   bool use_weight_cache = false;
-  // serialized value id -> constant data pointer and the qualifier from the
-  // value's own quantization (set while defining tensors)
+  // serialized value id -> constant data pointer and kernel qualifier
   std::unordered_map<uint32_t, KernelNaming> value_data;
-  // serialized value id -> value (for quantization parameters)
+  // serialized value id -> value
   std::unordered_map<uint32_t, const fb_xnnpack::XValue*> values;
 };
 
@@ -323,13 +295,8 @@ struct PackingNodeIds {
   std::string geometry;
 };
 
-/*
-What the packing of a convolution kernel depends on besides the kernel's bytes,
-shape and quantization. The grouping is not recoverable from the kernel's
-shape, and XNNPACK's cache seed XORs groups with the channels per group, so it
-does not tell exchanged values apart. A transposed convolution orders its
-packed weights by both strides, which the seed does not cover at all.
-*/
+// Packing also depends on the grouping and, for a transposed convolution, on
+// the strides; XNNPACK's cache seed does not tell these apart.
 template <typename ConvNode>
 std::string packingGeometry(const ConvNode* n, bool with_strides) {
   std::string geometry = "|g:" + std::to_string(n->groups()) + ":" +
@@ -342,14 +309,9 @@ std::string packingGeometry(const ConvNode* n, bool with_strides) {
   return geometry;
 }
 
-/*
-Serialized ids of a node whose filter and bias XNNPACK copies into its own
-packed storage while the runtime is created; nullopt for every other node,
-whose constants are referenced by raw pointer for the lifetime of the runtime.
-*/
+// Ids of a node whose filter and bias XNNPACK packs; nullopt otherwise.
 std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
-  // Deliberately an if-chain rather than a switch: XNodeUnion has ~50
-  // enumerators and -Wswitch-enum requires every one of them to be listed.
+  // An if-chain: -Wswitch-enum would require all XNodeUnion enumerators.
   auto type = node->xnode_union_type();
   if (type == fb_xnnpack::XNodeUnion::XNNFullyConnected) {
     auto n = node->xnode_union_as_XNNFullyConnected();
@@ -386,11 +348,7 @@ std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
   return std::nullopt;
 }
 
-/*
-Qualifies the cache name of the node's kernel with the kernel's own qualifier,
-the node's packing geometry and its input and output activation quantization,
-when the node packs a quantized constant the cache loaded.
-*/
+// Qualifies the cache name of the quantized kernel the node packs.
 void qualifyPackedNodeKernel(const CacheNamingContext& ctx, NodePtr node) {
   if (!ctx.use_weight_cache || ctx.weights_cache == nullptr) {
     return;
@@ -607,7 +565,6 @@ Error defineTensor(
     return buffer_result.error();
   }
   const uint8_t* buffer_ptr = buffer_result.get();
-  // weights-cache qualifier from a quantized kernel's own parameters
   std::string kernel_qualifier;
 
   xnn_status status;

@@ -189,9 +189,7 @@ def define_common_targets():
         visibility = [],  # Private
     )
 
-    # Same entry point with the quantization dependencies. Only the weight-cache
-    # programs quantize, so torchao is a dependency of this binary alone and the
-    # other exported programs do not rebuild when it changes.
+    # Same entry point plus torchao, which only the weight-cache programs need.
     runtime.python_binary(
         name = "export_delegated_quantized_program",
         main_module = "executorch.test.models.export_delegated_program",

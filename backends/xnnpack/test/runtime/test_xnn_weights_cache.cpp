@@ -399,13 +399,9 @@ class XNNWeightsCacheTest : public ::testing::Test {
   static constexpr size_t kQc8Batch = 2;
   using Qc8Output = std::array<int8_t, kQc8Batch * kQc8OutputChannels>;
 
-  // Builds qint8 input -> qc8 fully connected -> qint8 output around the
-  // "weight" segment and runs it once. Every entry of `nodes` adds one fully
-  // connected node with its own output scale; all of them consume the one
-  // kernel value, the way nodes sharing a weight do in a compiled graph.
-  // `cache == nullptr` runs without a weights cache (the reference);
-  // `qualifier` is what XNNCompiler appends to the kernel's cache name for
-  // that node, "" leaves the bare name.
+  // Runs qint8 input -> qc8 fully connected -> qint8 output on the "weight"
+  // segment, one node per entry of `nodes`, all sharing the kernel value.
+  // `cache == nullptr` runs without a weights cache.
   struct Qc8Node {
     const char* qualifier;
     float output_scale;
@@ -414,8 +410,7 @@ class XNNWeightsCacheTest : public ::testing::Test {
   void RunQc8FullyConnected(
       XNNWeightsCache* cache,
       const std::vector<Qc8Node>& nodes) {
-    // "weight" is kSegmentSizes[0] bytes of 1, enough for a [4, 8] int8
-    // kernel.
+    // "weight" is all 1s and large enough for a [4, 8] int8 kernel.
     static_assert(kQc8OutputChannels * kQc8InputChannels <= kSegmentSizes[0]);
     const std::array<float, kQc8OutputChannels> kernel_scales{
         0.5f, 0.25f, 0.125f, 0.0625f};
@@ -432,8 +427,7 @@ class XNNWeightsCacheTest : public ::testing::Test {
         subgraph_ptr, &xnn_delete_subgraph);
 
     const uint8_t* kernel = nullptr;
-    // Without a cache the kernel is read straight from the data map; the
-    // buffer has to outlive the runtime, hence the outer scope.
+    // The buffer has to outlive the runtime.
     Result<executorch::runtime::FreeableBuffer> direct = cache != nullptr
         ? Result<executorch::runtime::FreeableBuffer>(Error::InvalidArgument)
         : data_map_->get_data("weight");
@@ -537,8 +531,7 @@ class XNNWeightsCacheTest : public ::testing::Test {
     ASSERT_EQ(xnn_invoke_runtime(runtime.get()), xnn_status_success);
   }
 
-  // References without a cache for output scales 0.5 and 0.0625. The two must
-  // give different int8 results, or a test could not tell the packings apart.
+  // The two output scales must give different results.
   void Qc8References(Qc8Output& coarse, Qc8Output& fine) {
     RunQc8FullyConnected(nullptr, {{"", 0.5f, &coarse}});
     RunQc8FullyConnected(nullptr, {{"", 0.0625f, &fine}});
@@ -609,40 +602,31 @@ TEST_F(XNNWeightsCacheTest, ReusePackedWeights) {
   ASSERT_EQ(packed_data_names.size(), 0);
 }
 
-// A per-channel quantized kernel is packed together with its requantization
-// scales, which depend on the consuming node's input and output quantization.
-// Two nodes can therefore share the very same kernel bytes and kernel scales
-// and still need different packed weights. The compiler tells the cache about
-// that through qualify_unpacked_name; this test drives the cache the way the
-// compiler does and checks that the second node does not run on the first
-// node's packing.
+// Same kernel bytes and scales, different output scale: the qualifier keeps
+// the two packings apart.
 TEST_F(XNNWeightsCacheTest, SameKernelBytesDifferentRequantizationPackApart) {
   Qc8Output ref_coarse, ref_fine, out;
   Qc8References(ref_coarse, ref_fine);
 
   XNNWeightsCache cache;
 
-  // Node A packs under its own qualified name.
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(&cache, {{"|io:coarse", 0.5f, &out}});
   ASSERT_EQ(out, ref_coarse);
 
-  // Node B: same kernel bytes and kernel scales, different output scale. With
-  // the qualifier its name differs, so it must pack its own weights.
+  // Different output scale: packs its own weights.
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(&cache, {{"|io:fine", 0.0625f, &out}});
   ASSERT_EQ(out, ref_fine);
   ASSERT_EQ(cache.get_packed_data_names().size(), 2u);
 
-  // And a genuine duplicate of node A still shares its entry.
+  // A duplicate of the first node shares its entry.
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(&cache, {{"|io:coarse", 0.5f, &out}});
   ASSERT_EQ(out, ref_coarse);
   ASSERT_EQ(cache.get_packed_data_names().size(), 2u);
 
-  // Without the qualifier both nodes would share one name, and the second
-  // would silently run on the first's packing: XNNPACK takes a look_up hit
-  // as final and never packs, so nothing downstream can catch it.
+  // Without the qualifier the second node runs on the first one's packing.
   XNNWeightsCache unqualified;
   unqualified.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(&unqualified, {{"", 0.5f, &out}});
@@ -653,11 +637,8 @@ TEST_F(XNNWeightsCacheTest, SameKernelBytesDifferentRequantizationPackApart) {
   ASSERT_EQ(unqualified.get_packed_data_names().size(), 1u);
 }
 
-// One weight consumed by two nodes is a single value, so both nodes hand
-// XNNPACK the same kernel pointer and look_up cannot tell them apart by name.
-// When their requantization differs the cache drops the name instead, and
-// each node gets its own unnamed packing, owned by the runtime like a named
-// one so that it is freed with the runtime's last reference.
+// Two nodes share one kernel pointer and disagree on the qualifier: the name
+// is dropped and each node gets its own unnamed packing.
 TEST_F(XNNWeightsCacheTest, SharedKernelConflictingRequantizationPacksUnnamed) {
   Qc8Output ref_coarse, ref_fine, out_coarse, out_fine;
   Qc8References(ref_coarse, ref_fine);
@@ -673,7 +654,7 @@ TEST_F(XNNWeightsCacheTest, SharedKernelConflictingRequantizationPacksUnnamed) {
   ASSERT_EQ(cache.delete_packed_data(cache.get_packed_data_names()), Error::Ok);
   ASSERT_TRUE(cache.get_packed_data_names().empty());
 
-  // Consumers that agree on the requantization share one cached packing.
+  // Consumers that agree share one packing.
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(
       &cache,
@@ -682,8 +663,7 @@ TEST_F(XNNWeightsCacheTest, SharedKernelConflictingRequantizationPacksUnnamed) {
   ASSERT_EQ(out_fine, ref_coarse);
   ASSERT_EQ(cache.get_packed_data_names().size(), 1u);
 
-  // Qualified alike despite the different output scales, the second node
-  // would run on the first's packing.
+  // Qualified alike, the second node runs on the first one's packing.
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   RunQc8FullyConnected(
       &cache,
@@ -692,9 +672,7 @@ TEST_F(XNNWeightsCacheTest, SharedKernelConflictingRequantizationPacksUnnamed) {
   ASSERT_NE(out_fine, ref_fine);
 }
 
-// Nodes that agree on a kernel's qualifier share its name; a node that
-// disagrees drops the name for the rest of the compile, and nothing of that
-// carries over to the next compile.
+// A conflicting qualifier drops the name for the current compile only.
 TEST_F(XNNWeightsCacheTest, ConflictingQualifierDropsNameForCurrentCompile) {
   XNNWeightsCache cache;
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
@@ -737,14 +715,8 @@ size_t packUnder(
 }
 } // namespace
 
-// An operator that packs its kernel without a look_up of its own (as
-// deconvolution did before XNNPACK looked its weights up first) reaches
-// look_up_or_insert with a second kernel under an already packed name and
-// different bytes. The cache must store it separately: XNNPACK takes the
-// returned offset as the operator's packed weights, so a miss here would send
-// the operator to an invalid offset. The name itself cannot tell the two
-// apart, so from then on it must miss: a hit would hand a later consumer
-// whichever packing the name happens to point at.
+// Different bytes under an already packed name are stored apart, and the
+// name misses from then on.
 TEST_F(XNNWeightsCacheTest, LookUpOrInsertStoresMismatchedPackingApart) {
   XNNWeightsCache cache;
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
@@ -779,10 +751,8 @@ TEST_F(XNNWeightsCacheTest, LookUpOrInsertStoresMismatchedPackingApart) {
   ASSERT_TRUE(cache.finalize_for_runtime().ok());
 }
 
-// A runtime that finds a conflict runs on its own unnamed packing, so it holds
-// no reference on the retired entry: the entry goes with the runtimes that use
-// it, and the name packs again after that. A runtime that also uses the
-// retired entry keeps its reference.
+// A runtime that only found the conflict holds no reference on the retired
+// entry; one that also uses the entry keeps it.
 TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
   XNNWeightsCache cache;
   xnn_weights_cache_provider* provider = cache.get();
@@ -820,10 +790,7 @@ TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
       both.get().end());
 }
 
-// A packing stored without a name belongs to the runtime that packed it. Its
-// synthetic name comes back from finalize_for_runtime so the runtime holds a
-// reference: another runtime releasing the last named entry must not unload
-// the slot from under it, and its own release must free it.
+// An unnamed packing is freed with the last reference of its runtime.
 TEST_F(XNNWeightsCacheTest, UnnamedPackingIsOwnedByItsRuntime) {
   XNNWeightsCache cache;
   xnn_weights_cache_provider* provider = cache.get();
@@ -858,11 +825,8 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingIsOwnedByItsRuntime) {
   ASSERT_TRUE(cache.get_packed_data_names().empty());
 }
 
-// The cache key of a kernel packed with a bias is the kernel's name followed by
-// the bias's. A bias without a name, here one that shares its address with a
-// filter whose consumers disagreed on the qualifier, must not leave the
-// kernel's name alone as the key: that is the key of the same kernel packed
-// without a bias.
+// A bias without a name must not leave the kernel's name alone as the key:
+// that is the key of the kernel packed without a bias.
 TEST_F(XNNWeightsCacheTest, BiasWithoutNamePacksUnnamed) {
   XNNWeightsCache cache;
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
@@ -895,8 +859,7 @@ TEST_F(XNNWeightsCacheTest, BiasWithoutNamePacksUnnamed) {
   ASSERT_TRUE(cache.finalize_for_runtime().ok());
 }
 
-// A packing of another length under a hit name is a mismatch too, decided
-// without reading past the shorter one. Both are stored and the name retired.
+// A packing of another length under a hit name is a mismatch too.
 TEST_F(XNNWeightsCacheTest, LookUpOrInsertTreatsSizeDifferenceAsMismatch) {
   XNNWeightsCache cache;
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
@@ -1033,9 +996,7 @@ TEST_F(XNNWeightsCacheTest, InitializeForRuntimeClearsLeftoverUnpackedData) {
 }
 
 #ifndef _WIN32
-// Unnamed packings never reach the cache file: a later load has no name to
-// hit them by, and the slot they would occupy belongs to a runtime that is
-// gone.
+// Unnamed packings never reach the cache file.
 TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
   std::string cache_path = std::string("/tmp/xnn_weights_cache_unnamed_") +
       std::to_string(::getpid()) + ".packed_cache";
@@ -1049,8 +1010,6 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
     Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
     ASSERT_TRUE(bias.ok());
     ASSERT_NE(packUnder(provider, bias.get(), 1), SIZE_MAX);
-    // XNNPACK looks a kernel up before it packs it; the miss on a kernel
-    // without a name sends the packing to heap.
     std::array<uint8_t, 64> inline_kernel{};
     xnn_weights_cache_look_up_key inline_key = keyFor(inline_kernel.data());
     ASSERT_EQ(provider->look_up(provider->context, &inline_key), SIZE_MAX);
@@ -1077,11 +1036,8 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
   ::unlink(cache_path.c_str());
 }
 
-// The retired name must not come back from the cache file either: a program
-// loaded again would otherwise hit it with a matching seed and run on the
-// other node's packing without repacking. A second, clean entry proves the
-// index was written at all: with the conflicted name alone the index would be
-// empty and rejected at load, which would look the same as leaving it out.
+// A retired name stays out of the cache file. The second, clean entry keeps
+// the index from being empty.
 TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
   std::string cache_path = std::string("/tmp/xnn_weights_cache_conflict_") +
       std::to_string(::getpid()) + ".packed_cache";
@@ -1098,8 +1054,7 @@ TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
     ASSERT_NE(packUnder(provider, bias.get(), 4), SIZE_MAX);
     ASSERT_NE(packUnder(provider, kernel.get(), 1), SIZE_MAX);
     ASSERT_NE(packUnder(provider, kernel.get(), 2), SIZE_MAX);
-    // A packing that misses on the retired name is booked as a gap in the
-    // name, not as an unnamed constant.
+    // A miss on the retired name is booked as ConflictedName.
     xnn_weights_cache_look_up_key key = keyFor(kernel.get());
     ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
     ASSERT_NE(packUnder(provider, kernel.get(), 3), SIZE_MAX);
@@ -1112,8 +1067,7 @@ TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
         stats.heap_bytes_by_reason[static_cast<size_t>(
             PackedCacheHeapReason::UnnamedConstant)],
         0);
-    // A packing that reserves space without a look_up of its own is not
-    // booked under the previous one's miss.
+    // A packing without a look_up of its own is not booked under it.
     std::array<uint8_t, 64> other_kernel{};
     ASSERT_NE(packUnder(provider, other_kernel.data(), 5), SIZE_MAX);
     EXPECT_EQ(

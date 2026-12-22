@@ -197,16 +197,11 @@ TEST(PackedCacheStats, GlobalAccessorReachesTheBackendSingleton) {
   }
 }
 
-// The warm path, load_packed_cache() succeeding and the second load hitting
-// its entries, is covered by WeightCacheQuantizedNames below.
+// The warm path is covered by WeightCacheQuantizedNames below.
 
-// Loads the model at `model_path_env` with the weight cache set to
-// `weight_cache`, runs forward on deterministic inputs and returns every
-// output as floats. `from_buffer` serves the program from memory, where the
-// named data map hands out one pointer per constant name instead of a fresh
-// copy per load. A non-empty `packed_cache_path` backs the cache with that
-// file, so a second load of the program hits the entries the first one saved.
-// `while_loaded` runs after forward, while the module and its cache exist.
+// Loads the model, runs forward on deterministic inputs and returns the
+// outputs. `from_buffer` serves the program from memory, where a constant
+// name maps to one pointer. `while_loaded` runs while the module exists.
 static void run_quantized_model(
     const char* model_path_env,
     bool weight_cache,
@@ -295,13 +290,8 @@ static uint32_t packed_cache_entry_count(const std::string& cache_path) {
   return entry_count;
 }
 
-// The models (see test/models/export_delegated_program.py) pair quantized
-// kernels whose int8 codes dedup to one constant name with different scales,
-// feed one kernel to nodes with different activation quantization, or pack one
-// kernel under different strides or groupings. The cache keys packed weights
-// by that name, so without the qualifiers XNNCompiler adds to it the second
-// node of each pair runs on the first one's packing and the outputs diverge
-// from the run without a cache.
+// Each model (test/models/export_delegated_program.py) pairs kernels that
+// share a cache name but need different packings.
 class WeightCacheQuantizedNames : public TestWithParam<const char*> {};
 
 TEST_P(WeightCacheQuantizedNames, MatchesRunWithoutCache) {
@@ -315,12 +305,8 @@ TEST_P(WeightCacheQuantizedNames, MatchesRunWithoutCache) {
   run_quantized_model(GetParam(), true, false, in_memory);
   ASSERT_EQ(in_memory, reference);
 
-  // The first file-backed load packs every kernel into the file, the second
-  // one loads the file and hits the cache. Same outputs alone would not show
-  // that: a cold re-pack computes them too. The footer proves the first run
-  // saved named entries, and the per-cache stats of the second run, read
-  // while its module is still loaded, prove nothing was re-packed after the
-  // load.
+  // The footer shows the first load saved entries; the stats show the second
+  // load re-packed nothing.
   const std::string cache_path = ::testing::TempDir() + GetParam() + "_" +
       std::to_string(::getpid()) + ".packed_cache";
   std::remove(cache_path.c_str());
@@ -360,10 +346,8 @@ INSTANTIATE_TEST_SUITE_P(
         "ET_XNNPACK_GENERATED_QUANT_SHARED_DECONV_STRIDES_PTE_PATH",
         "ET_XNNPACK_GENERATED_QUANT_SHARED_GROUPED_CONV_PTE_PATH"));
 
-// A convolution and a fully connected node hold the same kernel bytes, scales
-// and activation quantization in different shapes. XNNPACK packs them apart,
-// so each needs a cache entry of its own: under one name they would replace
-// each other's entry on every load.
+// Same kernel bytes and quantization in different shapes need separate
+// entries.
 TEST(WeightCacheKernelShape, SameBytesInAnotherShapePackApart) {
   executorch::runtime::runtime_init();
 

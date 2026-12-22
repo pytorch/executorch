@@ -117,19 +117,9 @@ class ModuleLinear(torch.nn.Module):
 #
 # XNNPACK weights cache modules
 #
-# The weights cache keys packed kernels by the name of their unpacked bytes,
-# and the exporter names constants by content hash. A weight and its double
-# quantize to the same int8 codes under symmetric quantization, so they share
-# one name with different scales, and one weight feeding two nodes with
-# different activation quantization needs two packings under one name. Each
-# module below pairs its kernels that way so a run with the cache on can be
-# compared against one with it off.
-#
-# Statically quantized kernels are packed with their requantization scale,
-# input scale * kernel scale / output scale, which a doubled kernel or a scaled
-# input leaves unchanged once the output is calibrated on its own. The static
-# modules therefore concatenate the paired outputs: the quantizer gives the
-# inputs of a cat one shared output scale, so the pairs requantize apart.
+# Each module pairs kernels that share a content-hash name but need different
+# packings, so a run with the cache on can be compared against one with it
+# off. The static modules cat the paired outputs so they share an output scale.
 #
 
 
