@@ -5968,6 +5968,39 @@ TEST_P(CudaColumnStorageTest, GrowthLimitBeforeFirstForward) {
   kv->forget_handle(&handle);
 }
 
+// A positive growth cap bounds the width admission growth aims for, but
+// never below the required width: at the cap admissions keep the width,
+// past it they grow only to what they require, and lifting the cap
+// restores geometric growth.
+TEST_P(CudaColumnStorageTest, GrowthCapBoundsSpareButNotRequiredWidth) {
+  auto ptr = make_small();
+  ASSERT_NE(ptr, nullptr);
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  kv->set_max_growth_columns(3);
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  // Geometric growth from two columns aims for three, then five; the
+  // cap holds the second admission at three, its required width.
+  ASSERT_EQ(control->seq_new().value_or(-1), 0);
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  ASSERT_EQ(control->seq_new().value_or(-1), 1);
+  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  // A third owner requires four columns, past the cap: growth follows
+  // the requirement, not the cap.
+  ASSERT_EQ(control->seq_new().value_or(-1), 2);
+  EXPECT_EQ(kv->metrics().physical_columns, 4);
+  ASSERT_EQ(step(*ptr, handle, {0, 1, 2}), Error::Ok);
+  EXPECT_EQ(kv->metrics().physical_columns, 4);
+  // Lifting the cap restores geometric growth (four columns aim for
+  // seven on the next admission that needs another owner column).
+  kv->set_max_growth_columns(std::numeric_limits<int>::max());
+  ASSERT_EQ(control->seq_new().value_or(-1), 3);
+  EXPECT_EQ(kv->metrics().physical_columns, 7);
+  kv->forget_handle(&handle);
+}
+
 TEST_P(CudaColumnStorageTest, FirstAllocationFallsBackToTheWidestFit) {
   constexpr int kMaxOwners = 8;
   constexpr int kOwners = 5;
