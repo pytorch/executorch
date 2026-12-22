@@ -8,7 +8,6 @@
 #include <c10/util/irange.h>
 
 #include <executorch/kernels/portable/cpu/util/normalization_ops_util.h>
-#include <executorch/kernels/portable/cpu/vec_ops.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <cmath>
 #include <tuple>
@@ -34,6 +33,8 @@ void group_norm(
     Tensor& out,
     Tensor& mean,
     Tensor& rstd) {
+  using COMPUTE_T =
+      typename executorch::runtime::promote_types<CTYPE, CTYPE, true>::type;
   size_t N = static_cast<size_t>(sN); // NOLINT
   size_t C = static_cast<size_t>(sC); // NOLINT
   size_t HxW = static_cast<size_t>(sHxW); // NOLINT
@@ -76,15 +77,11 @@ void group_norm(
   for (const auto i : c10::irange(leading)) {
     const CTYPE* x = input_data + i * inner_size;
 
-    // compute E[X] and Var[x] = E[x^2] - E[x]^2
-    float sum = reduce_add(x, inner_size);
-    float sq_sum = vec_powerf(x, inner_size);
-    double mean_value =
-        static_cast<double>(sum) / static_cast<double>(inner_size);
-    double variance =
-        static_cast<double>(sq_sum) / static_cast<double>(inner_size) -
-        mean_value * mean_value;
-    double std = std::sqrt(variance + eps);
+    COMPUTE_T group_mean;
+    COMPUTE_T group_variance;
+    compute_moments(x, inner_size, group_mean, group_variance);
+    const double mean_value = static_cast<double>(group_mean);
+    double std = std::sqrt(static_cast<double>(group_variance) + eps);
     double rstd_value = 1.0 / std;
 
     // Calculate the elements of output

@@ -51,6 +51,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.prequantize_
 from executorch.backends.transforms.fused_quant.optimization_passes.quant_absorption import (
     QuantAbsorptionPass,
 )
+from executorch.backends.transforms.fused_quant.optimization_passes.remove_nop_upsample import (
+    RemoveNopUpsampleOpPass,
+)
 from executorch.backends.transforms.fused_quant.optimization_passes.replace_dequant_quant_with_requantize import (
     ReplaceDequantQuantWithRequantize,
 )
@@ -269,6 +272,7 @@ def get_optimization_passes(
             RemoveNopAsStridedCopyOpPass(),
             RemoveNopExpandOpPass(),
             RemoveNopSliceOrViewOpPass(),
+            RemoveNopUpsampleOpPass(),
             FuseCascadedTransposeOrPermuteOps(),
             FuseCascadedViewOps(),
             # Canonicalize rank-changing shape ops to view_copy so the permute

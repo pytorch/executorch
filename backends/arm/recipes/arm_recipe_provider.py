@@ -20,6 +20,9 @@ from executorch.backends.arm.recipes.arm_recipe_types import ARM_BACKEND, ArmRec
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.util._factory import create_partitioner, create_quantizer
 from executorch.backends.arm.vgf import VgfCompileSpec
+from executorch.backends.transforms.fuse_consecutive_linears import (
+    fuse_consecutive_linears,
+)
 from executorch.exir.capture import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.pass_manager import PassType
 from executorch.exir.program import EdgeProgramManager
@@ -157,26 +160,37 @@ class ArmRecipeProvider(BackendRecipeProvider):
         if not isinstance(recipe_type, ArmRecipeType):
             return None
 
+        compile_spec: ArmCompileSpec
+        quant_mode: Optional[str]
         if recipe_type in _ETHOS_U_FAMILIES:
-            self._warn_unknown_kwargs(recipe_type, kwargs, _ETHOS_U_KWARGS)
-            return self._build_recipe(
-                recipe_type,
-                self._ethos_u_compile_spec(recipe_type, kwargs),
-                quant_mode="INT8",
-                replace_quant_nodes=True,
-            )
+            allowed_kwargs = _ETHOS_U_KWARGS
+            compile_spec = self._ethos_u_compile_spec(recipe_type, kwargs)
+            quant_mode = "INT8"
+            replace_quant_nodes = True
+        else:
+            target = _TOSA_VERSIONED_TARGETS.get(recipe_type)
+            if target is None:
+                return None
+            allowed_kwargs = frozenset()
+            compile_spec = target.compile_spec(target.tosa_spec)
+            quant_mode = target.quant_mode
+            replace_quant_nodes = target.replace_quant_nodes
 
-        target = _TOSA_VERSIONED_TARGETS.get(recipe_type)
-        if target is None:
-            return None
-
-        self._warn_unknown_kwargs(recipe_type, kwargs, frozenset())
-        return self._build_recipe(
-            recipe_type,
-            target.compile_spec(target.tosa_spec),
-            quant_mode=target.quant_mode,
-            replace_quant_nodes=target.replace_quant_nodes,
+        if quant_mode is not None:
+            allowed_kwargs |= {"fuse_consecutive_linears"}
+        self._warn_unknown_kwargs(recipe_type, kwargs, allowed_kwargs)
+        recipe = self._build_recipe(
+            recipe_type, compile_spec, quant_mode, replace_quant_nodes
         )
+        if recipe.quantization_recipe is not None:
+            enabled = kwargs.get("fuse_consecutive_linears", False)
+            if not isinstance(enabled, bool):
+                raise ValueError("fuse_consecutive_linears must be a bool")
+            if enabled:
+                recipe.quantization_recipe.pre_prepare_passes = [
+                    fuse_consecutive_linears
+                ]
+        return recipe
 
     @staticmethod
     def _ethos_u_compile_spec(
