@@ -258,6 +258,7 @@ class ToolContext:
     schemas: dict = field(default_factory=dict)
     incomplete: bool = False
     skip_replay: bool = False
+    replay_guidance: Optional[str] = None
 
 
 @dataclass
@@ -1600,6 +1601,7 @@ class ServingChat:
             generated_token_ids=self._replay_ids(
                 req, stats, tool_context, preamble, content, tool_calls, stopped
             ),
+            replay_guidance=tool_context.replay_guidance,
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
             preamble=preamble or "",
         )
@@ -2039,6 +2041,7 @@ class ServingChat:
             generated_token_ids=self._replay_ids(
                 req, stats, tool_context, preamble, content, tool_calls, stop_hit[0]
             ),
+            replay_guidance=tool_context.replay_guidance,
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
             preamble=preamble or "",
         )

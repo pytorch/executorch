@@ -11,6 +11,7 @@ The Python control plane drives ``muse_glimmer_worker`` over JSONL.
 
 import argparse
 import base64
+import json
 import logging
 import os
 import uuid
@@ -394,12 +395,9 @@ class MuseGlimmerServingChat(ServingChat):
             self._tool_detector_cls, AtemToolCallDetector
         )
 
-    @staticmethod
-    def _template_tools(req: ChatCompletionRequest):
-        if req.tool_choice == "none":
-            return None
+    def _tool_prompt(self, req: ChatCompletionRequest):
         if not req.requires_tool_call:
-            return req.tools
+            return (None if req.tool_choice == "none" else req.tools), None
         if not req.tools:
             raise APIError(
                 400,
@@ -408,13 +406,27 @@ class MuseGlimmerServingChat(ServingChat):
                 "invalid_value",
             )
         if req.tool_choice == "required":
-            return req.tools
+            return (
+                req.tools,
+                "You must call at least one of the provided tools on this turn.",
+            )
         for tool in req.tools:
-            if req.tool_choice == {
-                "type": "function",
-                "function": {"name": tool["function"]["name"]},
-            }:
-                return [tool]
+            name = tool["function"]["name"]
+            if req.tool_choice == {"type": "function", "function": {"name": name}}:
+                wire = self._format_tool_name(name)
+                guidance = (
+                    f"You must call {json.dumps(wire)} on this turn. "
+                    "Do not call any other function."
+                )
+                # Keep the declaration prefix stable unless the template cannot
+                # represent all the names (e.g. both edit and edit.edit).
+                try:
+                    names = {
+                        self._format_tool_name(t["function"]["name"]) for t in req.tools
+                    }
+                except APIError:
+                    return [tool], guidance  # An unselected name cannot be rendered.
+                return (req.tools if len(names) == len(req.tools) else [tool]), guidance
         raise APIError(
             400,
             "Named tool_choice must select a declared function by name.",
@@ -434,14 +446,12 @@ class MuseGlimmerServingChat(ServingChat):
                 truncated=request_stopped,
             )
             if req.requires_tool_call and not parsed.calls:
+                if finish_reason == "length" and not request_stopped:
+                    raise ToolOutputError(
+                        "Reached the output token limit before a complete tool call. "
+                        "Increase max_completion_tokens or max_tokens and try again."
+                    )
                 raise ToolOutputError("Expected at least one complete tool call")
-            if isinstance(req.tool_choice, dict) and any(
-                call.name != req.tool_choice["function"]["name"]
-                for call in parsed.calls
-            ):
-                raise ToolOutputError(
-                    "Model called a function other than the named tool_choice"
-                )
             if any(
                 emitted != self._format_tool_name(resolved)
                 for emitted, resolved in getattr(detector, "emitted_names", ())
@@ -533,8 +543,8 @@ class MuseGlimmerServingChat(ServingChat):
         req = self._normalize_reasoning(req)
         self._reject_unsupported_params(req, allow_forced_tools=self._uses_atem())
         self._reject_unsupported_images(req)
-        template_tools = self._template_tools(req)
-        tool_context = ToolContext()
+        template_tools, guidance = self._tool_prompt(req)
+        tool_context = ToolContext(replay_guidance=guidance)
         if self._tools_active(req):
             budget = ToolOutputBudget()
             tool_context.schemas = {
@@ -559,16 +569,8 @@ class MuseGlimmerServingChat(ServingChat):
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
         order_repeated_tool_results(messages, format_name=self._format_tool_name)
-        if req.requires_tool_call:
-            # Guide this turn without prefilling the recipient (which would skip
-            # reasoning) or adding a synthetic message to the client's history.
-            messages = [
-                *messages,
-                ChatMessage(
-                    role="developer",
-                    content="You must call at least one of the provided tools on this turn.",
-                ),
-            ]
+        if guidance:
+            messages = [*messages, ChatMessage(role="developer", content=guidance)]
         req = req.model_copy(update={"messages": messages})
         template_kwargs = dict(req.chat_template_kwargs or {})
         template_kwargs.pop("return_reasoning", None)

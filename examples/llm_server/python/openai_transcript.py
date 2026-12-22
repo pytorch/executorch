@@ -29,6 +29,7 @@ import uuid
 from typing import Optional
 
 from .chat_template import ChatTemplate
+from .errors import APIError
 from .protocol import ChatMessage
 from .session_runtime import PromptInput
 
@@ -238,7 +239,10 @@ class OpenAITranscriptState:
         pattern = re.compile("|".join(re.escape(s) for s in sub))
         segments: list[dict] = []
         pos = 0
+        expected = iter(sub)
         for mobj in pattern.finditer(rendered):
+            if mobj.group() != next(expected, None):
+                return None
             norm = self._normalize_scaffold(
                 rendered[pos : mobj.start()], sub[mobj.group()]["preamble"]
             )
@@ -248,6 +252,8 @@ class OpenAITranscriptState:
                 segments.append({"text": norm})
             segments.append({"ids": sub[mobj.group()]["ids"]})
             pos = mobj.end()
+        if next(expected, None) is not None:
+            return None
         if pos < len(rendered):
             segments.append({"text": rendered[pos:]})
         return segments
@@ -326,7 +332,7 @@ class OpenAITranscriptState:
         # Missing records render as text without shifting later turn indices.
         prefixes = self._history_fingerprints(history_messages, stored)
         positions = [i for i, m in enumerate(messages) if m.role == "assistant"]
-        splice: dict[int, dict] = {}  # message index -> {"ids", "preamble"}
+        splice: dict[int, dict] = {}  # original message index -> verified record
         for k, pos in enumerate(positions):
             record = stored.get(k)
             if record is None:
@@ -350,48 +356,61 @@ class OpenAITranscriptState:
                 splice[pos] = {
                     "ids": record["ids"],
                     "preamble": record.get("preamble", ""),
+                    "replay_guidance": record.get("replay_guidance"),
                 }
         if not splice:
             return PromptInput(text=rendered_prompt)
+        guided = any(
+            record["replay_guidance"] is not None for record in splice.values()
+        )
         tool_splice = {
             pos: data
             for pos, data in splice.items()
             if messages[pos].tool_calls and not (messages[pos].content or "")
         }
         if tool_splice and _GEMMA_TOOL_CALL_START in rendered_prompt:
+            # This path splices the unmodified render, which lacks historical guidance.
+            if guided:
+                return PromptInput(text=rendered_prompt)
             segments = self._split_gemma_tool_call_spans(
                 rendered_prompt, messages, tool_splice
             )
-            return (
-                PromptInput(segments=segments)
-                if segments is not None
-                else PromptInput(text=rendered_prompt)
+        else:
+            segments = self._render_sentinel_segments(
+                messages, rendered_prompt, splice, tools, template_kwargs, guided
             )
+        if segments is None:
+            return PromptInput(text=rendered_prompt)
+        return PromptInput(segments=segments)
+
+    def _render_sentinel_segments(
+        self, messages, rendered_prompt, splice, tools, template_kwargs, guided
+    ) -> Optional[list[dict]]:
         token = uuid.uuid4().hex
         sentinel_at = {pos: f"<<ETSEG{j}_{token}>>" for j, pos in enumerate(splice)}
         sub = {sentinel_at[pos]: splice[pos] for pos in splice}
         # A sentinel must not already occur in the rendered output.
         if any(s in rendered_prompt for s in sub):
-            return PromptInput(text=rendered_prompt)
-        modified = [
-            (
-                ChatMessage(role="assistant", content=sentinel_at[i])
-                if i in sentinel_at
-                else m
+            return None
+        # Add private guidance only while rendering verified splices, never to history.
+        modified = []
+        for i, m in enumerate(messages):
+            if i in splice:
+                guidance = splice[i]["replay_guidance"]
+                if guidance is not None:
+                    modified.append(ChatMessage(role="developer", content=guidance))
+                m = ChatMessage(role="assistant", content=sentinel_at[i])
+            modified.append(m)
+        try:
+            rendered = self._template.render(
+                modified, tools=tools, template_kwargs=template_kwargs
             )
-            for i, m in enumerate(messages)
-        ]
-        rendered = self._template.render(
-            modified, tools=tools, template_kwargs=template_kwargs
-        )
-        # Each sentinel must survive templating exactly once, else fall back.
-        if any(rendered.count(s) != 1 for s in sub):
-            return PromptInput(text=rendered_prompt)
-        # Splice ids and normalize each turn's scaffold; None => ambiguous region.
-        segments = self._split_on_sentinels(rendered, sub)
-        if segments is None:
-            return PromptInput(text=rendered_prompt)
-        return PromptInput(segments=segments)
+        except (APIError, ValueError):
+            if not guided:
+                raise
+            return None
+        # Unrecognized scaffolds or lost, duplicated or reordered sentinels go cold.
+        return self._split_on_sentinels(rendered, sub)
 
     def record_assistant_turn(
         self,
@@ -403,6 +422,7 @@ class OpenAITranscriptState:
         prior_turns: int,
         preamble: str = "",
         reasoning_content: Optional[str] = None,
+        replay_guidance: Optional[str] = None,
         request_messages: list[ChatMessage],
     ) -> None:
         """Record this turn's {fingerprint, generated ids, generation preamble} at
@@ -428,6 +448,9 @@ class OpenAITranscriptState:
                 list(generated_token_ids) if generated_token_ids is not None else None
             ),
             "preamble": preamble,
+            "replay_guidance": (
+                replay_guidance if generated_token_ids is not None else None
+            ),
         }
 
     def reset(self, session_id: str) -> None:

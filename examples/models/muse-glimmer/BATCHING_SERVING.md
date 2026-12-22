@@ -207,13 +207,22 @@ With `--tool-parser atem`, set `tool_choice` to `"required"` to require at
 least one call, or to `{"type":"function","function":{"name":"lookup"}}`
 to allow only calls to `lookup` and require at least one. Use the declared
 client name, not the model's qualified spelling. Both modes require nonempty
-`tools`. Invalid selections return HTTP 400 before generation. The adapter
-shows only the selected function for a named choice and guides the current
-turn without skipping reasoning. This is not constrained decoding: a missing,
-truncated or mismatched call set returns `invalid_tool_output` rather than
-falling back to `auto`. Streaming may emit reasoning, but holds visible content
-and calls until validation succeeds. A failure after streaming starts sends an
-SSE error and `[DONE]`, not a successful finish. The server does not retry.
+`tools`. Invalid selections return HTTP 400 before generation. The adapter keeps
+all declarations in the same order and adds turn-local guidance for the chosen
+function without skipping reasoning. Only the selected function is accepted in
+named mode. If the declarations cannot be rendered together (e.g. `edit` and
+`edit.edit` share a wire name), the adapter renders only the selected function;
+that turn may need a full prefill. Otherwise a named session with unchanged tools
+and matching append-only history can reuse its resident KV: faithful token replay
+restores each previous turn's guidance, without adding it to client messages.
+
+This is not constrained decoding: a missing, truncated or mismatched call set
+returns `invalid_tool_output` rather than falling back to `auto`. If the model
+hits its output token limit before completing a call, the error identifies that
+limit; an identical retry need not succeed. Streaming may emit reasoning, but
+holds visible content and calls until validation succeeds. A failure after
+streaming starts sends an SSE error and `[DONE]`, not a successful finish. The
+server does not retry.
 
 Validators are compiled once per request and never fetch schemas. Install the
 serving requirements, including `jsonschema` and `regex`.
