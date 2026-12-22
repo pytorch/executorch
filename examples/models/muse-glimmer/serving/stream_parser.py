@@ -253,16 +253,21 @@ class MuseGlimmerStreamParser:
             for token in CONTROLS
         )
 
+    def _hold_fence(self, text, pos, final):
+        if not self._fences.needs_line(text, pos, final):
+            return False
+        # Recheck a one- or two-marker prefix on the very next feed.
+        if len(text) - pos >= 3:
+            self._wait_for = "line"
+        return True
+
     def _drain(self, *, final: bool) -> list[DeltaMessage]:
         # Retain one source character for the grammar's negative lookbehind.
         text = self._previous + self._pending
         pos = body_start = len(self._previous)
         result = []
         while pos < len(text):
-            if self._fences.needs_line(text, pos, final):
-                # Recheck a one- or two-marker prefix on the very next feed.
-                if len(text) - pos >= 3:
-                    self._wait_for = "line"
+            if self._hold_fence(text, pos, final):
                 break
             atem = self._atem(text, pos, final)
             if atem is None:
