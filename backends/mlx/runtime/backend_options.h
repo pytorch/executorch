@@ -35,6 +35,12 @@ inline constexpr char kMLXBackendId[] = "MLXBackend";
 // peak footprint continuously.
 inline constexpr char kClearCacheIntervalKey[] = "clear_cache_interval";
 
+// Per-model runtime-spec key (int, MiB). Sets MLX's process-global Metal
+// buffer cache limit via mlx::core::set_cache_limit(), bounding resident
+// pooled memory continuously without flushing the entire pool on every step.
+// 0/unset leaves MLX's default limit untouched.
+inline constexpr char kCacheLimitMbKey[] = "cache_limit_mb";
+
 // Per-model runtime-spec key (bool). When true, the handle does not allocate
 // its own default mutable buffers at init() — per-session buffers are managed
 // by mlx_mutable_state.h instead. Only valid for multi-session loads, and only

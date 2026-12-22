@@ -218,7 +218,6 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
     cache::CacheConfig cache_config{};
     // Each cache shares one logical token budget across all sessions.
     cache_config.capacity = config.max_sessions * session_capacity;
-    cache_config.max_sequence_tokens = session_capacity;
     cache_config.kv_dtype = static_cast<int>(dtype);
     cache_config.max_write = static_cast<int>(width);
     std::unique_ptr<DFlash> dflash;
@@ -433,7 +432,9 @@ bool MuseGlimmerMLXExecutor::initialize() {
   try {
 #endif
     runtime::BackendOptions<2> options;
-    auto error = options.set_option(backends::mlx::kClearCacheIntervalKey, 1);
+    constexpr int kMLXCacheLimitMb = 512;
+    auto error =
+        options.set_option(backends::mlx::kCacheLimitMbKey, kMLXCacheLimitMb);
     if (error == Error::Ok) {
       error = batching::load_method_with_cache(
           *module_, kDecoder, kBackend, install_guard_, options);

@@ -50,3 +50,38 @@ TEST(MLXIndexOpsTest, GatherRejectsWideSliceOnIndexedAxis) {
     }
   }
 }
+
+TEST(MLXIndexOpsTest, TakeSmallMaterializedInt64RunsOnHost) {
+  MLXProgram program;
+  program.num_input_tensors = 2;
+  program.num_output_tensors = 1;
+  ConstantData constants;
+  MutableBufferData buffers;
+  ExecutionState state;
+  state.bind(program, constants, buffers);
+
+  const std::vector<int64_t> values = {10, 20, 30, 40};
+  const std::vector<int64_t> indices = {-10, -1, 0, 2, 99};
+  state.set_tensor(Tid{0}, mx::array(values.data(), {4}, mx::int64));
+  state.set_tensor(Tid{1}, mx::array(indices.data(), {5}, mx::int64));
+
+  TakeNode node;
+  node.x = Tid{0};
+  node.index.kind = 2;
+  node.index.tid = Tid{1};
+  node.axis = 0;
+  node.out = Tid{2};
+
+  // Passing mx::Device::cpu verifies no MLX op is queued (ExecuTorch builds
+  // MLX without its CPU backend, so queueing an op there throws).
+  ops::exec_take(node, state, mx::Device::cpu);
+  const auto& out = state.const_tensor_ref(Tid{2});
+  ASSERT_FALSE(out.has_primitive());
+  ASSERT_EQ(out.dtype(), mx::int64);
+  ASSERT_EQ(out.shape(), mx::Shape({5}));
+  const auto* got = out.data<int64_t>();
+  const std::vector<int64_t> expected = {10, 40, 10, 30, 40};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(got[i], expected[i]) << "at index " << i;
+  }
+}

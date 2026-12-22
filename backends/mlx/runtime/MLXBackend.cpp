@@ -314,6 +314,21 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
         handle->clear_cache_interval_ = spec.get();
       }
 
+      if (auto spec = context.get_runtime_spec<int>(kCacheLimitMbKey);
+          spec.ok()) {
+        const int mb = spec.get();
+        if (mb < 0) {
+          throw std::runtime_error(
+              std::string(kCacheLimitMbKey) +
+              " must be >= 0 (0 leaves default limit), got " +
+              std::to_string(mb));
+        }
+        if (mb > 0) {
+          ::mlx::core::set_cache_limit(
+              static_cast<size_t>(mb) * 1024ULL * 1024ULL);
+        }
+      }
+
       // Per-model lazy-graph evaluation threshold (optional runtime spec,
       // keyed per delegate). Configured here, before the init chain runs
       // below, so the init chain is covered by the same setting. 0/unset
