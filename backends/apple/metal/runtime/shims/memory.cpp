@@ -377,8 +377,8 @@ std::shared_ptr<Tensor> make_strided_tensor(
 }
 
 // An empty tensor with no memory, e.g. AOTInductor's handle for a constant
-// of size 0, whose data pointer is null. It points nowhere and is tracked in
-// nothing but `tensors`.
+// of size 0, whose data pointer is null, or an empty blob outside the memory
+// the runtime binds. It points nowhere and is tracked in nothing but `tensors`.
 AOTITorchError make_memoryless_tensor(
     int64_t ndim,
     const int64_t* sizes_ptr,
@@ -391,7 +391,7 @@ AOTITorchError make_memoryless_tensor(
           fits_tensor(ndim, sizes_ptr, strides_ptr) &&
           checked_numel(sizes_ptr, ndim, &numel) && numel == 0,
       InvalidArgument,
-      "Only a tensor with no elements can have a null data pointer");
+      "Only a tensor with no elements can have no memory");
   auto tensor = make_strided_tensor(
       nullptr,
       convert_sizes_to_vector(ndim, sizes_ptr),
@@ -601,13 +601,19 @@ AOTITorchError aoti_torch_create_tensor_from_blob_v2(
         }
       }
       registered = true;
+    } else if (nbytes == 0) {
+      // An empty blob outside memory the runtime binds, e.g. at the very end
+      // of an allocation, holds no memory: a later allocation can start at its
+      // address. Not tracking the address keeps the two apart, and a view of
+      // it can have no elements either.
+      return make_memoryless_tensor(
+          ndim, sizes_ptr, strides_ptr, dtype, ret_new_tensor);
     } else {
       // Not inside memory the runtime binds, so it must not reach into any:
       // it would be bound by copy, unordered with work on that memory.
       ET_CHECK_OR_RETURN_ERROR(
-          nbytes == 0 ||
-              (!overlaps_cpu_allocation(adjusted_data, nbytes) &&
-               !metal_overlaps_gpu_memory(adjusted_data, nbytes)),
+          !overlaps_cpu_allocation(adjusted_data, nbytes) &&
+              !metal_overlaps_gpu_memory(adjusted_data, nbytes),
           InvalidArgument,
           "Blob of %zu bytes at %p reaches into memory the runtime binds",
           nbytes,
