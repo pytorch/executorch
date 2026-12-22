@@ -15,6 +15,7 @@
 /backends/vulkan @SS-JIA
 /backends/xnnpack @digantdesai
 /backends/nxp @robert-kalmar
+/backends/samsung @psiddh
 
 /devtools @Gasoonjia
 
@@ -46,6 +47,7 @@
 /extension/benchmark @Gasoonjia
 /extension/data_loader @JacobSzwejbka
 /extension/gguf_util @larryliu0820 @metascroy
+/extension/java @kirklandsign @psiddh
 /extension/llm @larryliu0820 @mergennachin
 /extension/memory_allocator @JacobSzwejbka
 /extension/module @shoumikhin

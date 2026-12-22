@@ -9,7 +9,7 @@ import copy
 from typing import cast, ClassVar, Optional, Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass, ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     get_param_tensor,
     is_param_node,
@@ -470,7 +470,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         return PassResult(graph_module, metadata_modified or graph_modified)
 
 
-class QuantizeClampArgumentsPass(ArmPass):
+class QuantizeClampArgumentsPass(ArmOpTargetedPass):
     """This pass makes sure that the arguments to clamp.default are quantized
     correctly.
 
@@ -479,6 +479,7 @@ class QuantizeClampArgumentsPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.clamp.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
@@ -486,9 +487,7 @@ class QuantizeClampArgumentsPass(ArmPass):
         # Loop over the graph nodes and find full.default nodes.
         for n in graph_module.graph.nodes:
             n = cast(Node, n)
-            if n.target not in {
-                exir_ops.edge.aten.clamp.default,
-            }:
+            if n.target not in self.target_ops:
                 continue
 
             try:

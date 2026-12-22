@@ -71,6 +71,33 @@ SDPADims compute_sdpa_dims(
   return d;
 }
 
+void check_llm_attn_mask(
+    ComputeGraph& graph,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef attn_mask) {
+  VK_CHECK_COND(graph.dim_of(attn_mask) == 2, "attn_mask must be 2D");
+  VK_CHECK_COND(
+      graph.size_at<int64_t>(-2, attn_mask) == graph.size_at<int64_t>(-3, q),
+      "attn_mask rows must equal query sequence length");
+  VK_CHECK_COND(
+      graph.size_at<int64_t>(-1, attn_mask) == graph.size_at<int64_t>(-3, k),
+      "attn_mask width must equal max_context_len");
+  VK_CHECK_COND(
+      graph.packed_dim_of(attn_mask) == WHCN::kWidthDim,
+      "attn_mask must be width-packed");
+  VK_CHECK_COND(
+      graph.storage_type_of(attn_mask) == graph.storage_type_of(q),
+      "attn_mask storage must match query");
+  VK_CHECK_COND(
+      graph.dtype_of(attn_mask) == graph.dtype_of(q),
+      "attn_mask dtype must match query");
+  VK_CHECK_COND(
+      graph.is_contiguous_buffer_tensor(attn_mask) ||
+          graph.is_contiguous_texture_tensor(attn_mask),
+      "attn_mask must have contiguous buffer rows or standard texture axes");
+}
+
 } // namespace
 
 bool is_single_token(ComputeGraph* graph, const ValueRef& q_projected) {
@@ -117,7 +144,7 @@ static_assert(
 // Unified attn_weights resize. In LLM mode the shape is padded to multiples of
 // 4 in the S/context_len dims (to match the tiled shader's iteration space);
 // in fused mode it's the unpadded [B, H, S, L].
-// resize_args layout: [q, k, input_pos_symint_or_dummy, mode_as_int]
+// resize_args layout: [q, k, input_pos_symint_or_dummy, mode, shader_override]
 void resize_sdpa_attn_weights_node(
     ComputeGraph* graph,
     const std::vector<ArgGroup>& args,
@@ -130,10 +157,12 @@ void resize_sdpa_attn_weights_node(
 
   std::vector<int64_t> out_sizes;
   if (mode == SDPAMode::LLM) {
+    const bool has_bias = args.at(1).refs.size() >= 3;
     const int64_t num_q_heads = graph->size_at<int64_t>(-2, q);
     const int64_t seq_len = graph->size_at<int64_t>(-3, q);
     const int32_t input_pos_val = graph->read_symint(input_pos_symint);
-    const int64_t context_len = seq_len + input_pos_val;
+    const int64_t context_len =
+        has_bias ? graph->size_at<int64_t>(-3, k) : seq_len + input_pos_val;
     out_sizes = {
         1,
         num_q_heads,
@@ -274,17 +303,16 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
   const SDPAMode mode = mode_of(resize_args);
+  const bool has_bias = args.at(1).refs.size() >= 3;
   if (mode == SDPAMode::LLM) {
     const ValueRef q_projected = args.at(1).refs.at(0);
     const ValueRef k_cache = args.at(1).refs.at(1);
     const bool is_gemv = is_single_token(graph, q_projected);
-    // An additive attn_mask is bound as a third input: q, k, attn_mask.
-    const bool has_mask = args.at(1).refs.size() >= 3;
 
     std::string shader_name = "sdpa_compute_attn_weights";
     shader_name += is_gemv ? "_coop" : "_tiled";
-    if (has_mask) {
-      shader_name += "_mask";
+    if (has_bias) {
+      shader_name += "_bias";
     }
     add_storage_type_suffix(shader_name, graph->storage_type_of(q_projected));
     add_storage_type_suffix(shader_name, graph->storage_type_of(k_cache));
@@ -293,9 +321,6 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
   } else {
     const ValueRef q = args.at(1).refs.at(0);
     const ValueRef k = args.at(1).refs.at(1);
-    // Fused path uses bias variant iff attn_mask was provided (signalled via
-    // 3 inputs in the read group: q, k, attn_mask).
-    const bool has_bias = args.at(1).refs.size() >= 3;
     std::string shader_name =
         has_bias ? "fused_sdpa_qk_tiled_bias" : "fused_sdpa_qk_tiled";
     add_storage_type_suffix(shader_name, graph->storage_type_of(q));
@@ -310,12 +335,14 @@ GlobalWorkGrid pick_sdpa_qk_gwg(
     const vkapi::ShaderInfo& shader,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
-  (void)args;
   const SDPAMode mode = mode_of(resize_args);
   const ValueRef q = resize_args.at(0);
   const ValueRef k = resize_args.at(1);
   const ValueRef input_pos_symint = resize_args.at(2);
-  const SDPADims d = compute_sdpa_dims(*graph, q, k, input_pos_symint, mode);
+  SDPADims d = compute_sdpa_dims(*graph, q, k, input_pos_symint, mode);
+  if (mode == SDPAMode::LLM && args.at(1).refs.size() >= 3) {
+    d.context_len = d.max_context_len;
+  }
 
   // Dispatch grid: (context_len tiles, S tiles, H * B).
   const uint32_t N4 = utils::div_up_4(static_cast<uint32_t>(d.context_len));
@@ -532,16 +559,7 @@ void add_sdpa_kv_cache_update_node(
 }
 
 // Unified QK node (attn_weights = scale * Q @ K^T [+ bias]).
-// LLM: pass input_pos_symint, and attn_mask = a 2D [S, C] additive mask that
-//      replaces the causal mask, or kDummyValueRef. With a mask, sdpa_impl
-//      passes a C - S symint in place of the real input_pos.
-// FUSED: pass input_pos_symint = kDummyValueRef, attn_mask = valid ref or
-//        kDummyValueRef to indicate no bias. scale_val is always passed as
-//        a spec const; callers default it to 1/sqrt(head_dim) and use the
-//        op's scale argument when there is one.
-// Shared by add_sdpa_compute_attn_weights_node and the LLM attention with a
-// fused decode node, which passes its own global work group picker.
-void add_sdpa_compute_attn_weights_node_impl(
+static void add_sdpa_compute_attn_weights_node_impl(
     ComputeGraph& graph,
     const ValueRef q,
     const ValueRef k,
@@ -561,7 +579,8 @@ void add_sdpa_compute_attn_weights_node_impl(
   if (mode == SDPAMode::LLM) {
     param_ubos.append(graph.get_or_create_int_param_buffer(input_pos_symint));
   }
-  if (is_valid(attn_mask)) {
+  const bool has_bias = is_valid(attn_mask);
+  if (has_bias) {
     param_ubos.append(graph.sizes_ubo(attn_mask));
     read_inputs.push_back(attn_mask);
   }
@@ -580,7 +599,9 @@ void add_sdpa_compute_attn_weights_node_impl(
       // Push Constants
       {},
       // Specialization Constants
-      {scale_val},
+      mode == SDPAMode::LLM
+          ? vkapi::SpecVarList{scale_val, static_cast<int32_t>(!has_bias)}
+          : vkapi::SpecVarList{scale_val},
       // Resize Args: [q, k, input_pos_symint_or_dummy, mode,
       //               shader_override_or_dummy]
       {q, k, input_pos_symint, mode_ref, shader_override},
@@ -610,9 +631,7 @@ void add_sdpa_compute_attn_weights_node(
       kDummyValueRef);
 }
 
-// Shared by add_sdpa_attn_weights_softmax_node and the LLM attention with a
-// fused decode node, which passes its own global work group picker.
-void add_sdpa_attn_weights_softmax_node_impl(
+static void add_sdpa_attn_weights_softmax_node_impl(
     ComputeGraph& graph,
     const ValueRef attn_weights,
     const ValueRef q,
@@ -621,7 +640,8 @@ void add_sdpa_attn_weights_softmax_node_impl(
     const ValueRef attn_weights_softmax,
     const SDPAMode mode,
     const DynamicDispatchNode::PickGwgFn& pick_gwg,
-    const ValueRef shader_override) {
+    const ValueRef shader_override,
+    const bool is_causal) {
   std::string shader_name;
   if (mode == SDPAMode::LLM) {
     shader_name = "sdpa_attn_weights_softmax";
@@ -659,7 +679,9 @@ void add_sdpa_attn_weights_softmax_node_impl(
       // Push Constants
       {},
       // Specialization Constants
-      {},
+      mode == SDPAMode::LLM
+          ? vkapi::SpecVarList{static_cast<int32_t>(is_causal)}
+          : vkapi::SpecVarList{},
       // Resize Args: [q, k, input_pos_symint_or_dummy, mode,
       //               shader_override_or_dummy]
       {q, k, input_pos_symint, mode_ref, shader_override},
@@ -684,13 +706,14 @@ void add_sdpa_attn_weights_softmax_node(
       attn_weights_softmax,
       mode,
       pick_sdpa_softmax_gwg,
-      kDummyValueRef);
+      kDummyValueRef,
+      true);
 }
 
 //
 // Fused decode QK+softmax
 //
-// An LLM attention with head_dim <= kFusedSoftmaxMaxHeadDim also gets a
+// Unmasked LLM attention with head_dim <= kFusedSoftmaxMaxHeadDim also gets a
 // decode-only node that computes Q @ K^T and the softmax in one dispatch. All
 // three nodes are built, because the sequence length is only known once sizes
 // are current: a dynamic-shape export reports the max bound at graph build
@@ -791,24 +814,25 @@ GlobalWorkGrid pick_sdpa_softmax_gwg_beside_fused_decode(
 }
 
 // Adds the attn-weights and softmax nodes of an LLM attention, and the fused
-// decode node when head_dim allows it. The fused shader applies no attn_mask,
-// so a masked attention must not come through here.
+// decode node for eligible unmasked graphs.
 void add_sdpa_llm_attn_weights_softmax_nodes(
     ComputeGraph& graph,
     const ValueRef q,
     const ValueRef k,
     const ValueRef input_pos_symint,
+    const ValueRef attn_mask,
     const float scale_val,
     const ValueRef attn_weights,
     const ValueRef attn_weights_softmax,
     const ValueRef shader_override) {
-  if (graph.size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
+  const bool has_bias = is_valid(attn_mask);
+  if (has_bias || graph.size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
     add_sdpa_compute_attn_weights_node_impl(
         graph,
         q,
         k,
         input_pos_symint,
-        /*attn_mask=*/kDummyValueRef,
+        attn_mask,
         scale_val,
         attn_weights,
         SDPAMode::LLM,
@@ -823,7 +847,8 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
         attn_weights_softmax,
         SDPAMode::LLM,
         pick_sdpa_softmax_gwg,
-        shader_override);
+        shader_override,
+        !has_bias);
     return;
   }
 
@@ -873,10 +898,11 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
       attn_weights_softmax,
       SDPAMode::LLM,
       pick_sdpa_softmax_gwg_beside_fused_decode,
-      shader_override);
+      shader_override,
+      true);
 }
 
-void add_sdpa_compute_out_node(
+static void add_sdpa_compute_out_node_impl(
     ComputeGraph& graph,
     const ValueRef attn_weights_softmax,
     const ValueRef v,
@@ -885,7 +911,8 @@ void add_sdpa_compute_out_node(
     const ValueRef input_pos_symint,
     const ValueRef out,
     const SDPAMode mode,
-    const ValueRef shader_override) {
+    const ValueRef shader_override,
+    const bool is_causal) {
   vkapi::ParamsBindList param_ubos;
   if (mode == SDPAMode::LLM) {
     param_ubos = {
@@ -898,22 +925,16 @@ void add_sdpa_compute_out_node(
 
   const ValueRef mode_ref = static_cast<ValueRef>(mode);
 
-  // The GQA-reuse AV coop shader needs its group size G = Hq / Hkv as a
-  // specialization constant. The shader declares spec consts [inv_scale (unused
-  // in AV), group_size]; pass both positionally so group_size lands at the
-  // right slot. Non-GQA AV shaders declare only inv_scale (or none), so the
-  // trailing group_size entry is simply ignored there. The GQA gate is fixed at
-  // build time (Hq/Hkv/capability don't change across decode steps), matching
-  // pick_sdpa_av_shader.
+  // AV specialization constants: unused scale, GQA group size, causal context.
   vkapi::SpecVarList spec_vars = {};
   if (mode == SDPAMode::LLM) {
     const int64_t num_q_heads = graph.size_at<int64_t>(-2, q);
     const int64_t num_kv_heads = graph.size_at<int64_t>(-2, v);
+    int32_t group_size = 1;
     if (resolve_use_gqa(&graph, shader_override, num_q_heads, num_kv_heads)) {
-      const int32_t group_size =
-          utils::safe_downcast<int32_t>(num_q_heads / num_kv_heads);
-      spec_vars = {1.0f, group_size};
+      group_size = utils::safe_downcast<int32_t>(num_q_heads / num_kv_heads);
     }
+    spec_vars = {1.0f, group_size, static_cast<int32_t>(is_causal)};
   }
 
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
@@ -935,85 +956,27 @@ void add_sdpa_compute_out_node(
       resize_sdpa_out_node));
 }
 
-// Checks that an additive attn_mask can be bound by the SDPA QK shaders, which
-// read it in q's storage type. A buffer mask is read as contiguous rows in q's
-// dtype. A texture mask is sampled as floats, so it may be Float or Half
-// whatever q's dtype is.
-void check_sdpa_attn_mask(
+void add_sdpa_compute_out_node(
     ComputeGraph& graph,
-    const ValueRef attn_mask,
-    const ValueRef q) {
-  VK_CHECK_COND(
-      graph.storage_type_of(attn_mask) == graph.storage_type_of(q),
-      "SDPA requires the attn_mask in the query's storage");
-  if (graph.is_buffer_storage(attn_mask)) {
-    VK_CHECK_COND(
-        graph.is_contiguous_buffer_tensor(attn_mask),
-        "SDPA requires a contiguous buffer attn_mask");
-    VK_CHECK_COND(
-        graph.dtype_of(attn_mask) == graph.dtype_of(q),
-        "SDPA requires a buffer attn_mask of the query's dtype");
-  } else {
-    VK_CHECK_COND(
-        graph.is_contiguous_texture_tensor(attn_mask),
-        "SDPA requires a width packed attn_mask texture");
-    VK_CHECK_COND(
-        graph.dtype_of(attn_mask) == vkapi::kFloat ||
-            graph.dtype_of(attn_mask) == vkapi::kHalf,
-        "SDPA requires a Float or Half attn_mask texture");
-  }
-}
-
-void check_attn_mask_sizes(
-    ComputeGraph& graph,
-    const ValueRef attn_mask,
-    const ValueRef q,
-    const ValueRef k) {
-  VK_CHECK_COND(
-      graph.size_at<int64_t>(-2, attn_mask) == graph.size_at<int64_t>(-3, q) &&
-          graph.size_at<int64_t>(-1, attn_mask) ==
-              graph.size_at<int64_t>(-3, k),
-      "attn_mask must have shape [S, C] = [",
-      graph.size_at<int64_t>(-3, q),
-      ", ",
-      graph.size_at<int64_t>(-3, k),
-      "], got [",
-      graph.size_at<int64_t>(-2, attn_mask),
-      ", ",
-      graph.size_at<int64_t>(-1, attn_mask),
-      "]");
-}
-
-// For a masked LLM SDPA, sets out_symint = C - S (the number of keys in k
-// minus the number of queries), which the SDPA shaders read in place of
-// input_pos so that they attend to every key. Also checks that the mask still
-// has shape [S, C] after a resize, since the shaders would otherwise silently
-// skip its missing rows or columns.
-void resize_attn_mask_input_pos_node(
-    ComputeGraph* graph,
-    const std::vector<ArgGroup>& args,
-    const std::vector<ValueRef>& resize_args) {
-  (void)args;
-  const ValueRef q = resize_args.at(0);
-  const ValueRef k = resize_args.at(1);
-  const ValueRef attn_mask = resize_args.at(2);
-  const ValueRef out_symint = resize_args.at(3);
-  check_attn_mask_sizes(*graph, attn_mask, q, k);
-  graph->set_symint(
-      out_symint,
-      graph->size_at<int32_t>(-3, k) - graph->size_at<int32_t>(-3, q));
-}
-
-ValueRef add_attn_mask_input_pos_node(
-    ComputeGraph& graph,
+    const ValueRef attn_weights_softmax,
+    const ValueRef v,
     const ValueRef q,
     const ValueRef k,
-    const ValueRef attn_mask) {
-  const ValueRef out_symint = graph.add_symint(
-      graph.size_at<int32_t>(-3, k) - graph.size_at<int32_t>(-3, q));
-  graph.execute_nodes().emplace_back(new ExecuteNode(
-      resize_attn_mask_input_pos_node, {q, k, attn_mask, out_symint}));
-  return out_symint;
+    const ValueRef input_pos_symint,
+    const ValueRef out,
+    const SDPAMode mode,
+    const ValueRef shader_override) {
+  add_sdpa_compute_out_node_impl(
+      graph,
+      attn_weights_softmax,
+      v,
+      q,
+      k,
+      input_pos_symint,
+      out,
+      mode,
+      shader_override,
+      true);
 }
 
 //
@@ -1075,34 +1038,16 @@ void sdpa_impl_with_shader_override(
   VK_CHECK_COND(
       graph.val_is_none(dropout_p) ||
       graph.extract_scalar<double>(dropout_p) == 0);
-
-  // As in the CPU op, an attn_mask replaces the causal mask: it is a 2D
-  // [S, C] additive mask over every key in k_cache, and cannot be combined
-  // with is_causal. Without one, the attention is assumed to be causal. The
-  // partitioner keeps other configurations on CPU.
-  const bool has_mask = graph.val_is_not_none(attn_mask);
-  ValueRef mask = kDummyValueRef;
-  if (has_mask) {
-    VK_CHECK_COND(
-        graph.val_is_none(is_causal) || !graph.extract_scalar<bool>(is_causal),
-        "attn_mask and is_causal cannot both be set");
-    VK_CHECK_COND(graph.dim_of(attn_mask) == 2, "attn_mask must be 2D");
-    // A constant mask arrives as a TensorRef, since the fused op handles its
-    // own prepacking. Its dtype is checked after prepacking, which applies
-    // the same Half -> Float fallback as q on devices without fp16 buffers.
-    mask = graph.val_is_tref(attn_mask)
-        ? prepack_standard(
-              graph,
-              attn_mask,
-              graph.storage_type_of(q_projected),
-              utils::kWidthPacked)
-        : attn_mask;
-    check_sdpa_attn_mask(graph, mask, q_projected);
-    check_attn_mask_sizes(graph, mask, q_projected, k_cache);
-  } else {
-    VK_CHECK_COND(
-        graph.val_is_none(is_causal) || graph.extract_scalar<bool>(is_causal),
-        "attention without an attn_mask must be causal");
+  // Hand-built graphs may use None for the legacy causal default.
+  const bool has_attn_mask = !graph.val_is_none(attn_mask);
+  const bool use_causal_mask =
+      graph.val_is_none(is_causal) || graph.extract_scalar<bool>(is_causal);
+  VK_CHECK_COND(
+      has_attn_mask != use_causal_mask,
+      "LLM SDPA requires either is_causal=True without a mask or "
+      "is_causal=False with an additive mask");
+  if (has_attn_mask) {
+    check_llm_attn_mask(graph, q_projected, k_cache, attn_mask);
   }
 
   const int64_t num_q_heads = graph.size_at<int64_t>(-2, q_projected);
@@ -1170,60 +1115,28 @@ void sdpa_impl_with_shader_override(
       ? 1.0f / std::sqrt(static_cast<float>(head_dim_size))
       : graph.extract_scalar<float>(scale);
 
-  // The SDPA shaders attend to the first input_pos + S keys. A masked
-  // attention attends to all C keys in k_cache, so give them C - S in place of
-  // input_pos. No key tile can be skipped, so with a mask every step costs
-  // O(C) rather than O(input_pos + S).
-  const ValueRef attn_input_pos = has_mask
-      ? add_attn_mask_input_pos_node(graph, q_projected, k_cache, mask)
-      : input_pos_symint;
+  add_sdpa_llm_attn_weights_softmax_nodes(
+      graph,
+      q_projected,
+      k_cache,
+      input_pos_symint,
+      has_attn_mask ? attn_mask : kDummyValueRef,
+      scale_val,
+      attn_weights,
+      attn_weights_softmax,
+      shader_override);
 
-  if (has_mask) {
-    // The fused decode QK+softmax node applies no attn_mask, so a masked
-    // attention always takes the separate pair.
-    add_sdpa_compute_attn_weights_node_impl(
-        graph,
-        q_projected,
-        k_cache,
-        attn_input_pos,
-        mask,
-        scale_val,
-        attn_weights,
-        SDPAMode::LLM,
-        pick_sdpa_qk_gwg,
-        shader_override);
-    add_sdpa_attn_weights_softmax_node_impl(
-        graph,
-        attn_weights,
-        q_projected,
-        k_cache,
-        attn_input_pos,
-        attn_weights_softmax,
-        SDPAMode::LLM,
-        pick_sdpa_softmax_gwg,
-        shader_override);
-  } else {
-    add_sdpa_llm_attn_weights_softmax_nodes(
-        graph,
-        q_projected,
-        k_cache,
-        input_pos_symint,
-        scale_val,
-        attn_weights,
-        attn_weights_softmax,
-        shader_override);
-  }
-
-  add_sdpa_compute_out_node(
+  add_sdpa_compute_out_node_impl(
       graph,
       attn_weights_softmax,
       v_cache,
       q_projected,
       /*k=*/kDummyValueRef,
-      attn_input_pos,
+      input_pos_symint,
       out,
       SDPAMode::LLM,
-      shader_override);
+      shader_override,
+      use_causal_mask);
 }
 
 void sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
@@ -1293,15 +1206,12 @@ void compute_attn_weight_with_kv_cache_impl(
   const ValueRef input_pos_symint = args[arg_idx++];
   const ValueRef sequence_len = args[arg_idx++];
   const ValueRef attn_mask = args[arg_idx++];
+  (void)attn_mask;
   const ValueRef dropout_p = args[arg_idx++];
   (void)dropout_p;
   const ValueRef is_causal = args[arg_idx++];
   (void)is_causal;
   const ValueRef scale = args[arg_idx++];
-
-  VK_CHECK_COND(
-      graph.val_is_none(attn_mask),
-      "attn_mask is not supported by compute_attn_weight_with_kv_cache");
 
   // Output tensors
   const ValueRef out = args[arg_idx++];
@@ -1370,19 +1280,30 @@ void fused_sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
   VK_CHECK_COND(graph.packed_dim_of(k) == WHCN::kWidthDim);
   VK_CHECK_COND(graph.packed_dim_of(v) == WHCN::kWidthDim);
   // The buffer shaders index every tensor as contiguous rows.
-  for (const ValueRef t : {q, k, v, out}) {
+  for (const ValueRef t : {q, k, v, attn_mask, out}) {
     VK_CHECK_COND(
-        !graph.is_buffer_storage(t) || graph.is_contiguous_buffer_tensor(t),
+        graph.val_is_none(t) || !graph.val_is_tensor(t) ||
+            !graph.is_buffer_storage(t) || graph.is_contiguous_buffer_tensor(t),
         "fused SDPA requires contiguous buffer tensors");
   }
-  // The attention weights take the output's storage, and the QK shader binds
-  // them in the query's.
-  VK_CHECK_COND(
-      graph.storage_type_of(out) == graph.storage_type_of(q),
-      "fused SDPA requires the output in the query's storage");
-  if (graph.val_is_not_none(attn_mask)) {
-    check_sdpa_attn_mask(graph, attn_mask, q);
+  // The QK shader binds the mask and attention weights in the query's storage,
+  // and the attention weights take the output's.
+  for (const ValueRef t : {attn_mask, out}) {
+    VK_CHECK_COND(
+        graph.val_is_none(t) ||
+            graph.storage_type_of(t) == graph.storage_type_of(q),
+        "fused SDPA requires the attn_mask and output in the query's storage");
   }
+  // Buffer shaders read the mask in the query's dtype; texture shaders sample
+  // it as floats.
+  VK_CHECK_COND(
+      graph.val_is_none(attn_mask) ||
+          (graph.is_buffer_storage(q)
+               ? graph.dtype_of(attn_mask) == graph.dtype_of(q)
+               : graph.dtype_of(attn_mask) == vkapi::kFloat ||
+                   graph.dtype_of(attn_mask) == vkapi::kHalf),
+      "fused SDPA requires an attn_mask of the query's dtype, or a float one "
+      "in textures");
 
   // Compute scale
   const int32_t head_dim = graph.size_at<int32_t>(-1, q);

@@ -9,6 +9,8 @@
 // @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
 // Implementation of helper utilities for creating and configuring LLM runners
 
+#include <algorithm>
+
 #include <executorch/extension/llm/runner/image_prefiller.h>
 #include <executorch/extension/llm/runner/llm_runner_helper.h>
 #include <executorch/extension/llm/runner/multimodal_decoder_runner.h>
@@ -116,6 +118,10 @@ get_llm_metadata(tokenizers::Tokenizer* tokenizer, Module* module) {
         "Required metadata method %s not found in model",
         llm::kMaxSeqLen);
     return ::executorch::runtime::Error::InvalidArgument;
+  }
+
+  if (method_names.count(llm::kIsRingOnly)) {
+    metadata.emplace(llm::kIsRingOnly, false);
   }
 
   for (auto& pair : metadata) {
@@ -299,7 +305,8 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
       prefill_method_name,
       std::move(sampler),
       stats.get(),
-      metadata.at(kEnableDynamicShape));
+      metadata.at(kEnableDynamicShape),
+      /*use_model_token_dtype=*/true);
 
   // The decode stage gets its own decoder runner when the PTE exports a
   // separate decode method; otherwise both stages share text_decoder_runner.
@@ -312,18 +319,34 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
         io_manager.get(),
         kDecodeMethod,
         std::make_unique<Sampler>(vocab_size, init_temp),
-        stats.get());
+        stats.get(),
+        /*enable_dynamic_shape=*/true,
+        /*use_model_token_dtype=*/true);
   }
   TextDecoderRunner* decode_runner = decode_text_decoder_runner
       ? decode_text_decoder_runner.get()
       : text_decoder_runner.get();
+
+  auto prefill_meta = module->method_meta(prefill_method_name);
+  if (!prefill_meta.ok()) {
+    ET_LOG(Error, "Failed to read prefill method metadata");
+    return nullptr;
+  }
+  auto token_meta = prefill_meta->input_tensor_meta(0);
+  if (!token_meta.ok() || token_meta->sizes().size() != 2 ||
+      token_meta->sizes()[1] <= 0) {
+    ET_LOG(Error, "Expected a bounded rank-two token input");
+    return nullptr;
+  }
+  const int64_t max_prefill_chunk =
+      std::min<int64_t>(metadata.at(kMaxSeqLen), token_meta->sizes()[1]);
 
   // Create text_prefiller
   auto text_prefiller = std::make_unique<TextPrefiller>(
       text_decoder_runner.get(),
       metadata.at(kUseKVCache),
       metadata.at(kEnableDynamicShape),
-      metadata.at(kMaxSeqLen));
+      max_prefill_chunk);
 
   // Create text_token_generator with stats
   auto text_token_generator = std::make_unique<TextTokenGenerator>(
@@ -387,7 +410,11 @@ std::unique_ptr<MultimodalRunner> create_multimodal_runner(
 
   // Create text_decoder_runner
   auto text_decoder_runner = std::make_unique<MultimodalDecoderRunner>(
-      module.get(), io_manager.get(), "forward", std::move(sampler));
+      module.get(),
+      io_manager.get(),
+      "forward",
+      std::move(sampler),
+      /*use_model_token_dtype=*/true);
 
   // Create multimodal_prefiller
   auto multimodal_prefiller = std::make_unique<MultimodalPrefiller>(

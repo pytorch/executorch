@@ -408,7 +408,6 @@ def define_common_targets(is_fbcode = False):
                 ":utils_lib",
                 "//caffe2:torch",
                 "//executorch/exir/dialects:lib",
-                "//executorch/backends/vulkan/patterns:vulkan_patterns",
                 "//executorch/backends/vulkan/serialization:lib",
             ]
         )
@@ -420,6 +419,7 @@ def define_common_targets(is_fbcode = False):
             ],
             visibility = ["PUBLIC"],
             deps = [
+                ":op_registry",
                 "//executorch/backends/transforms:addmm_mm_to_linear",
                 "//executorch/backends/transforms:fuse_batch_norm_with_conv",
                 "//executorch/backends/transforms:fuse_conv_with_clamp",

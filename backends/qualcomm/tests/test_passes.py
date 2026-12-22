@@ -16,6 +16,7 @@ from executorch.backends.qualcomm._passes import (
     ConvertLinearToConv2d,
     ConvertMhaToSha,
     DecomposeColIm,
+    DecomposeMinMaxDim,
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FoldQDQ,
@@ -24,6 +25,8 @@ from executorch.backends.qualcomm._passes import (
     InsertReshapeForReduceOps,
     LayoutTransform,
     LiftConstantScalarOperands,
+    LiftConstantTensors,
+    LpaiPartitionFallbackSupport,
     RecomposeRmsNorm,
     Remove0DTensor,
     RemoveRedundancy,
@@ -83,6 +86,8 @@ from executorch.backends.qualcomm.tests.models import (
 from executorch.backends.qualcomm.tests.tester import ToEdgeTransformAndLower
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_BYPASS_NODE,
+    QCOM_DATA,
     QCOM_DTYPE,
     QCOM_ENCODING,
     QCOM_FALLBACK_NODE,
@@ -668,9 +673,10 @@ class TestPasses(unittest.TestCase):
                     "reserve_node_names"
                 ) as reserve:
                     try:
-                        get_qnn_pass_manager_cls()().transform_for_export_pipeline(
+                        ep = get_qnn_pass_manager_cls()().transform_for_export_pipeline(
                             ep
-                        ).graph.lint()
+                        )
+                        ep.graph.lint()
                     except Exception as e:
                         # The pass manager wraps the lint error in its own.
                         if "Node redefined name" not in str(e.__cause__ or e):
@@ -722,6 +728,170 @@ class TestPasses(unittest.TestCase):
         )
         self.assertEqual(1, len(context_loader_nodes))
 
+    def test_rms_norm_builder_reads_keyword_weight_and_eps(self):
+        from executorch.backends.qualcomm.builders.node_visitor_manager import (
+            _node_visitor_dict,
+        )
+        from executorch.backends.qualcomm.builders.qnn_constants import OpRmsNorm
+
+        for logical_dtype, storage_dtype, eps, expected_eps in (
+            (torch.float32, torch.float32, 0.125, 0.125),
+            (torch.float32, torch.float32, None, torch.finfo(torch.float32).eps),
+            (torch.float16, torch.float16, None, torch.finfo(torch.float16).eps),
+            (torch.float32, torch.uint8, 0.125, 0.125),
+            (torch.float32, torch.uint8, None, torch.finfo(torch.float32).eps),
+        ):
+            with self.subTest(
+                logical_dtype=logical_dtype, storage_dtype=storage_dtype, eps=eps
+            ):
+                graph = torch.fx.Graph()
+                input_node = graph.placeholder("input")
+                input_node.meta["val"] = torch.empty(1, 4, 16, dtype=logical_dtype)
+                rms_input_node = input_node
+                if storage_dtype != logical_dtype:
+                    quantize_node = graph.call_function(
+                        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                        (input_node, 1.0, 0, 0, 255, storage_dtype),
+                    )
+                    quantize_node.meta["val"] = torch.empty(
+                        1, 4, 16, dtype=storage_dtype
+                    )
+                    rms_input_node = graph.call_function(
+                        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+                        (quantize_node, 1.0, 0, 0, 255, storage_dtype),
+                    )
+                    rms_input_node.meta["val"] = torch.empty(
+                        1, 4, 16, dtype=logical_dtype
+                    )
+                weight_node = graph.placeholder("weight")
+                node = graph.call_function(
+                    exir_ops.edge.aten.rms_norm.default,
+                    (rms_input_node, [16]),
+                    {"weight": weight_node, "eps": eps},
+                )
+                node.meta["val"] = torch.empty(1, 4, 16, dtype=logical_dtype)
+                edge_program = MagicMock()
+                visitor = _node_visitor_dict["aten.rms_norm.default"](
+                    {}, edge_program, False
+                )
+                visitor.get_tensor = MagicMock(
+                    side_effect=lambda input_node, *_: input_node.meta["val"]
+                )
+                visitor.define_tensor = MagicMock(return_value=MagicMock())
+
+                with (
+                    patch(
+                        "executorch.backends.qualcomm.builders.op_rms_norm."
+                        "get_parameter",
+                        return_value=torch.arange(1, 17, dtype=torch.float32),
+                    ) as get_parameter,
+                    patch(
+                        "executorch.backends.qualcomm.builders.op_rms_norm."
+                        "PyQnnManager.PyQnnOpWrapper",
+                    ) as op_wrapper,
+                ):
+                    visitor.define_node(node, {})
+
+                get_parameter.assert_called_once_with(weight_node, edge_program)
+                epsilon_call = next(
+                    call
+                    for call in op_wrapper.return_value.AddScalarParam.call_args_list
+                    if call.args[0] == OpRmsNorm.param_epsilon
+                )
+                self.assertEqual(expected_eps, epsilon_call.args[2][QCOM_DATA])
+
+    def test_rms_norm_recomposition_rejects_scaled_eps(self):
+        from executorch.backends.qualcomm._passes.recompose_rms_norm import (
+            RecomposeRmsNorm,
+        )
+
+        graph = torch.fx.Graph()
+        input_node = graph.placeholder("input")
+        square = graph.call_function(torch.ops.aten.pow.Tensor_Scalar, (input_node, 2))
+        mean = graph.call_function(torch.ops.aten.mean.dim, (square, [-1], True))
+        add = graph.call_function(
+            torch.ops.aten.add.Tensor,
+            (mean, 1e-6),
+            {"alpha": 2},
+        )
+        inverse_sqrt = graph.call_function(
+            torch.ops.aten.pow.Tensor_Scalar, (add, -0.5)
+        )
+        outer_mul = graph.call_function(
+            torch.ops.aten.mul.Tensor, (input_node, inverse_sqrt)
+        )
+        last_mul = graph.call_function(
+            torch.ops.aten.mul.Tensor, (outer_mul, input_node)
+        )
+        for node in (input_node, square, outer_mul, last_mul):
+            node.meta["val"] = torch.empty(2, 8)
+        for node in (mean, add, inverse_sqrt):
+            node.meta["val"] = torch.empty(2, 1)
+
+        pattern = (last_mul, None, outer_mul, inverse_sqrt, add, mean, square)
+        recompose = RecomposeRmsNorm()
+        add.kwargs = {"alpha": 1}
+        self.assertTrue(recompose._is_valid_rms_norm(pattern))
+        add.kwargs = {"alpha": 2}
+
+        self.assertFalse(recompose._is_valid_rms_norm(pattern))
+
+    def test_rms_norm_recomposition_preserves_scalar_broadcast_shape(self):
+        class Norm(torch.nn.Module):
+            def __init__(self, scalar_shape, tensor_exponent):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(8))
+                self.scalar = 2.0 if tensor_exponent else 1e-6
+                for _ in scalar_shape:
+                    self.scalar = [self.scalar]
+                self.tensor_exponent = tensor_exponent
+
+            def forward(self, x):
+                scalar = torch.tensor(self.scalar)
+                square = x.pow(scalar if self.tensor_exponent else 2)
+                eps = 1e-6 if self.tensor_exponent else scalar
+                return (
+                    x * torch.rsqrt(square.mean(-1, keepdim=True) + eps) * self.weight
+                )
+
+        for input_shape, scalar_shape, expected_count in (
+            ((8,), (), 1),
+            ((8,), (1,), 1),
+            ((8,), (1, 1), 0),
+            ((1, 8), (1, 1), 1),
+        ):
+            for tensor_exponent in (False, True):
+                with self.subTest(
+                    input_shape=input_shape,
+                    scalar_shape=scalar_shape,
+                    tensor_exponent=tensor_exponent,
+                ):
+                    model = Norm(scalar_shape, tensor_exponent)
+                    inputs = (torch.rand(input_shape) + 0.5,)
+                    program = torch.export.export(model, inputs)
+                    RecomposeRmsNorm(
+                        quantization_capture=True, edge_program=program
+                    ).call(program.graph_module)
+                    rms_nodes = [
+                        node
+                        for node in program.graph.nodes
+                        if node.target == torch.ops.aten.rms_norm.default
+                    ]
+                    self.assertEqual(len(rms_nodes), expected_count)
+                    torch.testing.assert_close(
+                        program.module()(*inputs), model(*inputs)
+                    )
+
+    def test_rms_norm_recomposition_unwraps_literal_scalar(self):
+        from executorch.backends.qualcomm._passes.recompose_rms_norm import _get_scalar
+
+        graph = torch.fx.Graph()
+        scalar = graph.call_function(
+            torch.ops.aten.lift_fresh_copy.default, (torch.tensor(-0.5),)
+        )
+
+        self.assertEqual(_get_scalar(scalar), -0.5)
+
     def test_skip_decomp_table_preserves_conv_backward(self):
         self.assertIn(
             torch.ops.aten.convolution_backward.default,
@@ -738,9 +908,9 @@ class TestPasses(unittest.TestCase):
                 strict=True,
             )
         ).exported_program()
-        graph_module = LayoutTransform(edge_program, insert_permute=True)(
-            edge_program.graph_module
-        ).graph_module
+        graph_module = LayoutTransform(insert_permute=True)(
+            edge_program
+        ).exported_program.graph_module
 
         conv_backwards = [
             node
@@ -804,6 +974,54 @@ class TestPasses(unittest.TestCase):
                 self.assertIsNone(visitor.define_node(conv_backward, defaultdict(dict)))
                 conv_backward.args[input_index].meta.pop(QCOM_QUANT_ATTRS)
 
+    def test_batch_norm_uses_its_eps(self):
+        # A channel with ~0 running variance is bounded only by eps; a fixed
+        # 1e-9 inflated its scale by ~30x.
+        bn = torch.nn.BatchNorm2d(2, eps=1e-5).eval()
+        with torch.no_grad():
+            bn.running_var.copy_(torch.tensor([1e-8, 1.0]))
+            bn.running_mean.copy_(torch.tensor([0.5, -1.0]))
+            bn.weight.copy_(torch.tensor([2.0, 3.0]))
+            bn.bias.copy_(torch.tensor([0.25, -0.75]))
+        edge_program = to_edge(
+            torch.export.export(bn, (torch.randn(1, 2, 4, 4),), strict=True)
+        ).exported_program()
+        node = next(
+            n
+            for n in edge_program.graph_module.graph.nodes
+            if n.op == "call_function" and "batch_norm" in str(n.target)
+        )
+        visitor = get_node_visitors(edge_program)[node.target.__name__]
+        tensors = {}
+
+        def define_tensor(source, target, tensor, *args, **kwargs):
+            tensors[source.name] = tensor
+            return MagicMock()
+
+        with patch.object(visitor, "define_tensor", side_effect=define_tensor), patch(
+            "executorch.backends.qualcomm.builders.op_batch_norm.PyQnnManager"
+        ):
+            visitor.define_node(node, {})
+        filter_tensor = bn.weight.detach() / torch.sqrt(bn.running_var + bn.eps)
+        torch.testing.assert_close(tensors[node.args[1].name], filter_tensor)
+        torch.testing.assert_close(
+            tensors[node.args[2].name],
+            bn.bias.detach() - filter_tensor * bn.running_mean,
+        )
+
+    def test_batch_norm_without_running_stats_falls_back(self):
+        bn = torch.nn.BatchNorm2d(2, track_running_stats=False).eval()
+        edge_program = to_edge(
+            torch.export.export(bn, (torch.randn(1, 2, 4, 4),), strict=True)
+        ).exported_program()
+        node = next(
+            n
+            for n in edge_program.graph_module.graph.nodes
+            if n.target == exir_ops.edge.aten._native_batch_norm_legit.no_stats
+        )
+        visitor = get_node_visitors(edge_program)[node.target.__name__]
+        self.assertIsNone(visitor.define_node(node, {}))
+
     def test_layout_transform_tuple_outputs(self):
         with self.subTest("multiple_getitems"):
             x = torch.randn(1, 3, 8, 8)
@@ -830,9 +1048,9 @@ class TestPasses(unittest.TestCase):
             for index, getitem in enumerate(getitems):
                 getitem.meta[QCOM_QUANT_ATTRS] = {"index": index}
 
-            graph_module = LayoutTransform(edge_program, insert_permute=True)(
-                edge_program.graph_module
-            ).graph_module
+            graph_module = LayoutTransform(insert_permute=True)(
+                edge_program
+            ).exported_program.graph_module
             self.assertEqual(2, len(getitems))
             permutes_by_input = {
                 node.args[0]: node
@@ -856,7 +1074,7 @@ class TestPasses(unittest.TestCase):
             graph.call_function(operator.getitem, (conv_backward, 2))
             graph.call_function(operator.getitem, (conv_backward, 0))
 
-            layout_transform = LayoutTransform(MagicMock())
+            layout_transform = LayoutTransform()
             layout_transform.mark_as_transformed(conv_backward)
 
             self.assertEqual(
@@ -875,7 +1093,7 @@ class TestPasses(unittest.TestCase):
             graph.call_function(torch.ops.aten.alias.default, (tuple_node,))
             graph.output(getitem_node)
             graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
-            layout_transform = LayoutTransform(MagicMock(), insert_permute=True)
+            layout_transform = LayoutTransform(insert_permute=True)
             original_nodes = list(graph_module.graph.nodes)
 
             with self.assertRaisesRegex(AssertionError, "Expected tuple-output node"):
@@ -908,9 +1126,9 @@ class TestPasses(unittest.TestCase):
         ep = edge_program.exported_program()
         gm = ep.graph_module
 
-        gm = AnnotateQuantAttrs(ep)(gm).graph_module
-        gm = FoldQDQ(ep)(gm).graph_module
-        return gm, ep
+        AnnotateQuantAttrs(ep)(gm)
+        ep = FoldQDQ()(ep).exported_program
+        return ep.graph_module, ep
 
     def test_insert_io_qdq_handles_dequant_encoding(self):
         """InsertIOQDQ should not KeyError when a node with a dequantize
@@ -936,8 +1154,7 @@ class TestPasses(unittest.TestCase):
         gm.graph.lint()
         gm.recompile()
 
-        pass_instance = InsertIOQDQ(ep)
-        pass_instance._insert(gm)
+        InsertIOQDQ()._insert(ep)
 
         dq_nodes = [
             n
@@ -954,8 +1171,7 @@ class TestPasses(unittest.TestCase):
         gm, ep = self._build_quantized_graph()
 
         node_count_before = len(list(gm.graph.nodes))
-        pass_instance = InsertIOQDQ(ep)
-        pass_instance._insert(gm)
+        InsertIOQDQ()._insert(ep)
         node_count_after = len(list(gm.graph.nodes))
 
         # AddModule with one input and one output should insert exactly
@@ -1024,7 +1240,7 @@ class TestPasses(unittest.TestCase):
         graph_module.graph.lint()
         graph_module.recompile()
 
-        InsertIOQDQ(exported_program)._insert(graph_module)
+        InsertIOQDQ()._insert(exported_program)
 
         dequantize_target = (
             exir_ops.edge.quantized_decomposed.dequantize_per_channel_group.default
@@ -1055,6 +1271,23 @@ class TestPasses(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "symmetric"):
             visitor.make_qnn_per_block_config(parameter_node, quant_attrs)
+
+    def test_decompose_minmaxdim_tensor_method(self):
+        # Tensor.max carries no torch.max source_fn, which the pass used to need.
+        class MaxMethod(torch.nn.Module):
+            def forward(self, x):
+                return x.max(dim=-1)
+
+        x = torch.randn(2, 5, 7)
+        ep = to_edge(torch.export.export(MaxMethod(), (x,))).exported_program()
+        DecomposeMinMaxDim()(ep.graph_module)
+
+        targets = [n.target for n in ep.graph.nodes]
+        self.assertIn(exir_ops.edge.aten.argmax.default, targets)
+        values, indices = ep.graph_module(x)
+        ref_values, ref_indices = MaxMethod()(x)
+        self.assertTrue(torch.equal(values, ref_values))
+        self.assertTrue(torch.equal(indices, ref_indices))
 
     def test_insert_reshape_for_argmax(self):
         class ArgmaxModule(torch.nn.Module):
@@ -1352,11 +1585,12 @@ class TestPasses(unittest.TestCase):
             (
                 (Norm(), torch.randn(1, 2, 3, 4, 32, dtype=bf16), None, []),
                 (ScaledNorm(weight), torch.randn(1, 2, 3, 4, 32), None, []),
-                (BufferEpsNorm(), torch.randn(4, 32, dtype=bf16), None, []),
-                (BufferEpsNorm(torch.float32), torch.randn(4, 32), None, []),
+                (BufferEpsNorm(), torch.randn(4, 32, dtype=bf16), None, [False]),
+                (BufferEpsNorm(torch.float32), torch.randn(4, 32), None, [True]),
                 (ScaledNorm(weight), torch.randn(4, 32), dynamic, []),
                 (ScaledNorm(scale, gate=True), torch.randn(4, 32), dynamic, []),
                 (ScaledNorm(scale), torch.randn(4, 32), None, [False]),
+                (ScaledNorm(torch.randn(1)), torch.randn(()), None, []),
                 (ScaledNorm(weight, dim=0), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, dim=None), torch.randn(32, 32), None, []),
                 (ScaledNorm(weight, keepdim=False), torch.randn(32, 32), None, []),
@@ -1415,9 +1649,9 @@ class TestPasses(unittest.TestCase):
                 )
 
     def test_to_edge_pipeline_rebuilds_a_normalization_for_htp_fp16(self):
-        # export_llama runs the edge passes through this method, with the
-        # compiler specs of its partitioner, on a program whose edge config
-        # allows ops outside the core ATen set.
+        # export_llama runs the edge passes through EdgeProgramManager.transform,
+        # with the compiler specs of its partitioner, on a program whose edge
+        # config allows ops outside the core ATen set.
         x = torch.randn(4, 32, dtype=torch.bfloat16)
         for use_fp16, kept_weights in ((True, [False]), (False, [])):
             with self.subTest(use_fp16=use_fp16):
@@ -1426,10 +1660,13 @@ class TestPasses(unittest.TestCase):
                         UpcastRmsNorm(torch.bfloat16), (x,), strict=True
                     ),
                     compile_config=EdgeCompileConfig(_check_ir_validity=False),
-                ).exported_program()
-                ep = get_qnn_pass_manager_cls()().transform_for_to_edge_pipeline(
-                    ep, compiler_specs=self._htp_compiler_specs(use_fp16)
                 )
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(
+                    ep.exported_program(),
+                    compiler_specs=self._htp_compiler_specs(use_fp16),
+                )
+                passes.append(LiftConstantTensors())
+                ep = ep.transform(passes).exported_program()
                 self.assertEqual(
                     self._rms_norm_kept_weights(ep.graph_module), kept_weights
                 )
@@ -1976,6 +2213,43 @@ class TestPasses(unittest.TestCase):
         with mode:
             self.assertEqual(graph_module(x)[0].device, x.device)
 
+    def test_lpai_partition_fallback_support_preserve_io_qdq_normalizes_16a8w_boundary_dtype(
+        self,
+    ):
+        class AddSelf(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        edge_program = to_edge(
+            torch.export.export(AddSelf(), (torch.randn(2, 2),), strict=True)
+        ).exported_program()
+
+        input_node = next(n for n in edge_program.graph.nodes if n.op == "placeholder")
+        # 16a8w activations (QuantDtype.use_16a8w) declare quant_min=0/quant_max=65535
+        # but get stored with dtype=torch.int32, PyTorch's container for a uint16 range.
+        input_node.meta[QCOM_QUANT_ATTRS] = {
+            QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            QCOM_SCALE: 1 / 65535,
+            QCOM_ZERO_POINT: 0,
+            QCOM_QUANT_MIN: 0,
+            QCOM_QUANT_MAX: 65535,
+            QCOM_DTYPE: torch.int32,
+        }
+
+        LpaiPartitionFallbackSupport(edge_program=edge_program).preserve_io_qdq(
+            edge_program.graph_module
+        )
+
+        q_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_FALLBACK_NODE)
+        )
+        dq_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_BYPASS_NODE)
+        )
+        self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
+        self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
+        self.assertEqual(torch.uint16, dq_node.args[-1])
+
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
         from executorch.examples.models.llama.model_args import ModelArgs
@@ -2049,7 +2323,7 @@ class TestPasses(unittest.TestCase):
             new_ep.graph_module
         ).graph_module
         graph_module = ConvertBmmToMatmul()(graph_module).graph_module
-        graph_module = ConvertMhaToSha(new_ep)(graph_module).graph_module
+        ConvertMhaToSha()(new_ep)
 
         conv_nodes = [
             n
@@ -2209,8 +2483,9 @@ class TestPasses(unittest.TestCase):
             "getitem": 1,
             "getitem_1": 1,
             "aten_view_copy_default": 2,
-            "aten_index_tensor": 3,
-            "aten_add_tensor": 4,
+            "aten__to_copy_default": 3,
+            "aten_index_tensor": 4,
+            "aten_add_tensor": 5,
         }
         module = TopKandIndex()  # noqa: F405
         sample_input = (torch.randn(3, 10),)
@@ -2285,7 +2560,7 @@ class TestPasses(unittest.TestCase):
                     if pipeline == "annotation":
                         pm.transform_for_annotation_pipeline(ep.graph_module)
                     else:
-                        pm.transform_for_export_pipeline(ep)
+                        ep = pm.transform_for_export_pipeline(ep)
                     has_target = any(
                         n.target == target for n in ep.graph_module.graph.nodes
                     )
@@ -2322,7 +2597,7 @@ class TestPasses(unittest.TestCase):
                     if pipeline == "annotation":
                         pm.transform_for_annotation_pipeline(ep.graph_module)
                     else:
-                        pm.transform_for_export_pipeline(ep)
+                        ep = pm.transform_for_export_pipeline(ep)
                     has_target = any(
                         n.target == target for n in ep.graph_module.graph.nodes
                     )
@@ -3662,6 +3937,42 @@ class TestPasses(unittest.TestCase):
             QuantDtype.use_fp16a8w, use_fp16=True
         )
 
+    def test_constant_only_partition_stays_on_cpu(self):
+        """An int64 buffer gets an int32 cast from I64toI32. When the buffer's consumer is
+        not delegated, that cast alone would form a partition with no graph input, which
+        QNN cannot compile ("No graph inputs present"). Unlike
+        test_partitioner_keeps_constant_only_subgraph_on_cpu, the constant-only node here
+        is the cast that I64toI32 inserts.
+        """
+
+        class Lookup(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(10) % 3)
+
+            def forward(self, x):
+                values, indices = x.topk(4)
+                return values + self.table[indices].float()
+
+        sample_input = (torch.randn(10),)
+        compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8650,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                Lookup(),
+                sample_input,
+                compiler_specs,
+                skip_node_op_set={"aten.index.Tensor", "aten.topk.default"},
+            )
+        except RuntimeError as e:
+            if "Failed to initialize QNN backend" in str(e):
+                skip_without_qnn_sdk(self, e)
+            raise
+
+        edge.to_executorch()
+
     def test_fp16a8w_conv_on_cpu_stays_fp16(self):
         """fp16a8w runs conv in fp16, but the HTP only takes it for 1x1 kernels, so a
         3x3 conv falls back to CPU. Its bias data and weight dequantize must be fp16
@@ -4275,6 +4586,7 @@ _SHARING_ATTRS = (
 _KNOWN_UNSHAREABLE = {
     (QuantDtype.use_16a16w, False, True),
     (QuantDtype.use_16a2w, False, True),
+    (QuantDtype.use_16a2w, True, True),
     (QuantDtype.use_16a4w, False, True),
     (QuantDtype.use_16a4w, True, True),
     (QuantDtype.use_16a4w_block, False, True),

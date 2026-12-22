@@ -11,7 +11,9 @@
 
 #include <cuda_runtime.h>
 #include <executorch/backends/cuda/runtime/backend_options.h>
+#include <executorch/backends/cuda/runtime/cuda_kv_cache.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr.h>
@@ -25,6 +27,7 @@
 #include <numeric>
 #include <random>
 #include <unordered_set>
+#include <utility>
 
 namespace executorch::extension::llm {
 using batching::SessionId;
@@ -32,7 +35,72 @@ using batching::Token;
 using runtime::Error;
 using runtime::Result;
 namespace df = cuda_dflash_detail;
-namespace cb = ::executorch::backends::cuda::batching;
+namespace cu = ::executorch::backends::cuda;
+namespace cb = cu::batching;
+using ::executorch::extension::cuda::CudaAllocator;
+
+namespace {
+// Device buffers come from the CUDA allocator's retaining pool, ordered on the
+// stream that uses them: synchronous cudaMalloc and cudaFree stall the stream
+// (hundreds of milliseconds on some drivers) each time a session opens or
+// closes. -1 is the current device.
+void* allocate_on(cudaStream_t stream, std::size_t bytes) {
+  auto memory = CudaAllocator::allocate_async(bytes, -1, stream);
+  return memory.ok() ? memory.get() : nullptr;
+}
+
+void free_on(cudaStream_t stream, void* memory) {
+  CudaAllocator::deallocate_async(memory, -1, stream);
+}
+
+cudaStream_t caller_stream() {
+  return ::executorch::extension::cuda::getCallerStream().value_or(
+      cudaStreamPerThread);
+}
+
+// Orders the executor's device work across calls. A call on another stream or
+// thread than the previous call first waits for that call's work, so device
+// memory freed in stream order is not handed out while an earlier call's
+// stream may still use it.
+class CallOrder {
+ public:
+  CallOrder(void*& event, std::optional<df::StreamUse>& last)
+      : event_(event), last_(last), stream_(caller_stream()) {
+    const auto thread = std::this_thread::get_id();
+    if (last_ && (last_->stream != stream_ || last_->thread != thread) &&
+        (!last_->recorded ||
+         cudaStreamWaitEvent(stream_, static_cast<cudaEvent_t>(event_), 0) !=
+             cudaSuccess)) {
+      (void)cudaGetLastError();
+      (void)cudaDeviceSynchronize();
+      (void)cudaGetLastError();
+    }
+    last_ = df::StreamUse{stream_, thread};
+  }
+  ~CallOrder() {
+    // Created by the first call, on the thread and device that run the calls.
+    cudaEvent_t created = nullptr;
+    if (!event_ &&
+        cudaEventCreateWithFlags(&created, cudaEventDisableTiming) ==
+            cudaSuccess) {
+      event_ = created;
+    }
+    last_->recorded = event_ &&
+        cudaEventRecord(static_cast<cudaEvent_t>(event_), stream_) ==
+            cudaSuccess;
+    if (!last_->recorded) {
+      (void)cudaGetLastError();
+    }
+  }
+  CallOrder(const CallOrder&) = delete;
+  CallOrder& operator=(const CallOrder&) = delete;
+
+ private:
+  void*& event_;
+  std::optional<df::StreamUse>& last_;
+  cudaStream_t stream_;
+};
+} // namespace
 
 namespace cuda_dflash_detail {
 std::optional<Burst> make_burst(
@@ -75,22 +143,112 @@ float positional_uniform(
   return std::uniform_real_distribution<float>(0.0f, 1.0f)(generator);
 }
 
-bool trim_hidden(
-    std::vector<std::uint8_t>& hidden,
-    std::size_t row_bytes,
-    int draft_frontier,
-    int position) {
-  if (row_bytes == 0 || draft_frontier < 0 || position < 0 ||
-      hidden.size() % row_bytes != 0) {
-    return false;
+std::optional<std::size_t>
+kept_hidden_rows(std::size_t rows, int draft_frontier, int position) {
+  if (draft_frontier < 0 || position < 0) {
+    return std::nullopt;
   }
-  const auto rows =
+  const auto kept =
       static_cast<std::size_t>(std::max(0, position - draft_frontier));
-  if (rows > hidden.size() / row_bytes) {
+  if (kept > rows) {
+    return std::nullopt;
+  }
+  return kept;
+}
+
+DeviceRows::~DeviceRows() {
+  // Freed after the reads the caller's stream queued on the rows.
+  if (device_) {
+    free_on(caller_stream(), device_);
+  }
+}
+
+DeviceRows::DeviceRows(DeviceRows&& other) noexcept
+    : device_(std::exchange(other.device_, nullptr)),
+      row_bytes_(other.row_bytes_),
+      capacity_(std::exchange(other.capacity_, 0)),
+      rows_(std::exchange(other.rows_, 0)) {}
+
+bool DeviceRows::reserve(std::size_t rows, void* stream) {
+  if (rows <= capacity_) {
+    return true;
+  }
+  const auto capacity = std::max(rows, 2 * capacity_);
+  if (row_bytes_ == 0 ||
+      capacity > std::numeric_limits<std::size_t>::max() / row_bytes_) {
     return false;
   }
-  hidden.resize(rows * row_bytes);
+  const auto cuda_stream = static_cast<cudaStream_t>(stream);
+  void* grown = allocate_on(cuda_stream, capacity * row_bytes_);
+  if (!grown) {
+    return false;
+  }
+  if (rows_ &&
+      cudaMemcpyAsync(
+          grown,
+          device_,
+          rows_ * row_bytes_,
+          cudaMemcpyDeviceToDevice,
+          cuda_stream) != cudaSuccess) {
+    free_on(cuda_stream, grown);
+    return false;
+  }
+  // Freed after the copy and the earlier reads queued on the stream.
+  if (device_) {
+    free_on(cuda_stream, device_);
+  }
+  device_ = grown;
+  capacity_ = capacity;
   return true;
+}
+
+bool DeviceRows::shrink(std::size_t rows, void* stream) {
+  if (rows_ != 0) {
+    return false;
+  }
+  if (capacity_ <= rows) {
+    return true;
+  }
+  free_on(static_cast<cudaStream_t>(stream), device_);
+  device_ = nullptr;
+  capacity_ = 0;
+  return reserve(rows, stream);
+}
+
+bool DeviceRows::append(const void* source, std::size_t rows, void* stream) {
+  if (rows == 0) {
+    return true;
+  }
+  if (!source || rows > std::numeric_limits<std::size_t>::max() - rows_ ||
+      !reserve(rows_ + rows, stream) ||
+      cudaMemcpyAsync(
+          data() + rows_ * row_bytes_,
+          source,
+          rows * row_bytes_,
+          cudaMemcpyDefault,
+          static_cast<cudaStream_t>(stream)) != cudaSuccess) {
+    return false;
+  }
+  rows_ += rows;
+  return true;
+}
+
+cache::CacheConfig draft_cache_config(
+    int declared_capacity,
+    int max_write,
+    std::optional<int> max_seqs,
+    int max_session_tokens) {
+  cache::CacheConfig config{};
+  config.capacity = declared_capacity;
+  config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
+  config.max_write = max_write;
+  config.max_seqs = max_seqs;
+  if (max_seqs && max_session_tokens > 0) {
+    // pack_draft already fits the temporary block inside max_session_tokens.
+    config.capacity = max_session_tokens;
+  }
+  config.initial_capacity = std::min(config.initial_capacity, config.capacity);
+  return config;
 }
 
 std::optional<DraftPlan> pack_draft(
@@ -98,10 +256,9 @@ std::optional<DraftPlan> pack_draft(
     int block,
     Token mask,
     int context_limit,
-    int max_context,
-    std::size_t row_bytes) {
+    int max_context) {
   if (owners.empty() || owners.size() > 4 || block < 2 || context_limit < 0 ||
-      max_context < block || row_bytes == 0 ||
+      max_context < block ||
       block > (std::numeric_limits<int>::max() - context_limit) /
               static_cast<int>(owners.size())) {
     return std::nullopt;
@@ -113,26 +270,25 @@ std::optional<DraftPlan> pack_draft(
   int c = 0;
   for (std::size_t owner = 0; owner < owners.size(); ++owner) {
     const auto& row = owners[owner];
-    if (!seen.insert(row.id).second || row.id < 0 || !row.hidden ||
-        row.hidden->size() % row_bytes != 0 || row.count < 0 ||
-        row.position < 0 || row.count > context_limit - c ||
-        row.position > max_context - block - row.count ||
-        static_cast<std::size_t>(row.count) > row.hidden->size() / row_bytes) {
+    if (!seen.insert(row.id).second || row.id < 0 || row.count < 0 ||
+        row.count > row.rows || (row.rows && !row.hidden) || row.position < 0 ||
+        row.count > context_limit - c ||
+        row.position > max_context - block - row.count) {
       return std::nullopt;
     }
     plan.tokens[owner * block] = static_cast<std::int64_t>(row.anchor);
     plan.counts.push_back(row.count);
     plan.ends.push_back(row.position + row.count);
-    plan.hidden.insert(
-        plan.hidden.end(),
-        row.hidden->begin(),
-        row.hidden->begin() + static_cast<std::size_t>(row.count) * row_bytes);
+    if (row.count) {
+      plan.hidden.emplace_back(row.hidden, row.count);
+    }
     for (int j = 0; j < row.count; ++j) {
       plan.positions.push_back(row.position + j);
     }
     plan.ids.insert(plan.ids.end(), row.count + block, row.id);
     c += row.count;
   }
+  plan.context = c;
   int offset = 0;
   for (std::size_t owner = 0; owner < owners.size(); ++owner) {
     for (int j = 0; j < plan.counts[owner]; ++j) {
@@ -146,18 +302,11 @@ std::optional<DraftPlan> pack_draft(
   return plan;
 }
 
-bool pad_to_static(
-    DraftPlan& plan,
-    int owners,
-    int block,
-    std::size_t row_bytes) {
+bool pad_to_static(DraftPlan& plan, int owners, int block) {
   const int width = owners * block;
   const int queries = width;
-  if (row_bytes == 0 || plan.hidden.size() % row_bytes != 0) {
-    return false;
-  }
-  const int context = static_cast<int>(plan.hidden.size() / row_bytes);
-  if (context > width ||
+  const int context = plan.context;
+  if (plan.padding || context > width ||
       plan.positions.size() != static_cast<std::size_t>(context + queries) ||
       plan.kv_order.size() != plan.positions.size()) {
     return false;
@@ -168,7 +317,7 @@ bool pad_to_static(
     }
   }
   const int pad = width - context;
-  plan.hidden.resize(static_cast<std::size_t>(width) * row_bytes, 0);
+  plan.padding = pad;
   plan.positions.insert(plan.positions.begin() + context, pad, 0);
   for (auto& index : plan.kv_order) {
     if (index >= context) {
@@ -181,9 +330,34 @@ bool pad_to_static(
   return true;
 }
 
+bool gather_hidden(
+    const DraftPlan& plan,
+    std::size_t row_bytes,
+    std::uint8_t* destination,
+    bool device,
+    void* stream) {
+  const auto cuda_stream = static_cast<cudaStream_t>(stream);
+  for (const auto& [rows, count] : plan.hidden) {
+    const auto bytes = static_cast<std::size_t>(count) * row_bytes;
+    if (cudaMemcpyAsync(
+            destination, rows, bytes, cudaMemcpyDefault, cuda_stream) !=
+        cudaSuccess) {
+      return false;
+    }
+    destination += bytes;
+  }
+  const auto padding = static_cast<std::size_t>(plan.padding) * row_bytes;
+  if (!device) {
+    std::memset(destination, 0, padding);
+    return true;
+  }
+  return !padding ||
+      cudaMemsetAsync(destination, 0, padding, cuda_stream) == cudaSuccess;
+}
+
 DeviceStaging::~DeviceStaging() {
   if (device_) {
-    (void)cudaFree(device_);
+    free_on(caller_stream(), device_);
   }
 }
 
@@ -193,17 +367,19 @@ std::optional<std::vector<void*>> DeviceStaging::upload(
   std::vector<std::size_t> offsets;
   std::size_t total = 0;
   for (const auto& part : parts) {
-    total = (total + 7) & ~std::size_t{7};
+    // Compiled CUDA methods assume 16-byte aligned inputs.
+    total = (total + 15) & ~std::size_t{15};
     offsets.push_back(total);
     total += part.second;
   }
   if (total > capacity_) {
-    if (device_ && cudaFree(device_) != cudaSuccess) {
-      return std::nullopt;
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (device_) {
+      free_on(cuda_stream, device_);
     }
-    device_ = nullptr;
     capacity_ = 0;
-    if (cudaMalloc(&device_, total) != cudaSuccess) {
+    device_ = allocate_on(cuda_stream, total);
+    if (!device_) {
       return std::nullopt;
     }
     capacity_ = total;
@@ -265,7 +441,7 @@ namespace cuda_dflash_detail {
 HiddenSnapshot::~HiddenSnapshot() {
   // Queued copies may still read the staging if the fence failed; leak it.
   if (fence() && device_) {
-    (void)cudaFree(device_);
+    free_on(caller_stream(), device_);
   }
 }
 
@@ -308,21 +484,19 @@ bool HiddenSnapshot::capture(
   device_source_ = device;
   const auto bytes = rows * row_bytes_;
   if (device) {
-    const auto stream =
-        ::executorch::extension::cuda::getCallerStream().value_or(
-            cudaStreamPerThread);
+    const auto stream = caller_stream();
     if (stream_set_ && stream_ != stream) {
       return false;
     }
     stream_ = stream;
     stream_set_ = true;
     if (capacity_ < rows_ * row_bytes_) {
-      if (device_ && cudaFree(device_) != cudaSuccess) {
-        return false;
+      if (device_) {
+        free_on(stream, device_);
       }
-      device_ = nullptr;
       capacity_ = 0;
-      if (cudaMalloc(&device_, rows_ * row_bytes_) != cudaSuccess) {
+      device_ = allocate_on(stream, rows_ * row_bytes_);
+      if (!device_) {
         return false;
       }
       capacity_ = rows_ * row_bytes_;
@@ -345,36 +519,40 @@ bool HiddenSnapshot::capture(
 }
 
 bool HiddenSnapshot::copy_rows(
-    std::vector<std::uint8_t>& destination,
+    DeviceRows& destination,
     std::size_t offset,
     std::size_t rows) {
   if (offset > captured_ || rows > captured_ - offset || row_bytes_ == 0 ||
-      destination.size() % row_bytes_ != 0 ||
-      rows > (destination.max_size() - destination.size()) / row_bytes_) {
+      destination.row_bytes() != row_bytes_) {
     return false;
   }
-  const auto start = destination.size();
-  const auto bytes = rows * row_bytes_;
-  destination.resize(start + bytes);
-  if (bytes == 0) {
-    return true;
+  if (!stream_set_) {
+    stream_ = caller_stream();
   }
-  if (on_device()) {
-    stream_set_ = true;
-    return cudaMemcpyAsync(
-               destination.data() + start,
-               static_cast<std::uint8_t*>(device_) + offset * row_bytes_,
-               bytes,
-               cudaMemcpyDeviceToHost,
-               static_cast<cudaStream_t>(stream_)) == cudaSuccess;
-  }
-  std::memcpy(
-      destination.data() + start, host_.data() + offset * row_bytes_, bytes);
-  return true;
+  stream_set_ = true;
+  const auto* source =
+      on_device() ? static_cast<const std::uint8_t*>(device_) : host_.data();
+  return destination.append(source + offset * row_bytes_, rows, stream_);
 }
 } // namespace cuda_dflash_detail
 
 namespace {
+// The Gumbel samplers serve every temperature; artifacts exported before them
+// carry greedy samplers instead.
+bool has_gumbel_samplers(
+    const std::unordered_set<std::string>& names,
+    bool dflash2) {
+  return names.count(df::kVerifyGumbel) && names.count(df::kTargetSample) &&
+      (!dflash2 || names.count(df::kDFlash2Sample));
+}
+
+bool has_greedy_samplers(
+    const std::unordered_set<std::string>& names,
+    bool dflash2) {
+  return names.count(df::kVerifyArgmax) &&
+      (!dflash2 || names.count(df::kDFlash2SampleArgmax));
+}
+
 Result<int> positive_int(Module& module, const char* name) {
   ET_ASSIGN_OR_RETURN(value, detail::read_required_positive_int(module, name));
   ET_CHECK_OR_RETURN_ERROR(
@@ -447,6 +625,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       draft_install_(draft_cache_),
       target_(std::move(target)),
       draft_ctl_(draft_cache_->as<cache::BatchControl>()),
+      draft_kv_(draft_cache_->as<::executorch::backends::cuda::CudaKVCache>()),
       block_(block),
       proposals_(proposals),
       max_owners_(max_owners),
@@ -456,14 +635,42 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       hidden_width_(hidden_width),
       selector_top_k_(selector_top_k),
       mask_(mask),
-      row_bytes_(static_cast<std::size_t>(hidden_width) * 2) {}
+      row_bytes_(static_cast<std::size_t>(hidden_width) * 2),
+      draft_hidden_(row_bytes_),
+      draft_context_(row_bytes_) {
+  // A session needs an owner in both caches. Until both hold storage, the
+  // target grows only to its required width (admit_target()).
+  target_->set_max_growth_kv_columns(0);
+}
+
+std::optional<int32_t> MuseGlimmerCudaDFlashExecutor::admit_target(
+    const std::function<std::optional<int32_t>()>& admit) {
+  return ::executorch::backends::cuda::admit_first_of_pair(
+      target_->kv_metrics(),
+      draft_kv_->metrics(),
+      [this](int limit) { target_->set_max_growth_kv_columns(limit); },
+      admit);
+}
+
+void MuseGlimmerCudaDFlashExecutor::limit_draft_growth() {
+  // The draft holds no columns the target lacks.
+  draft_kv_->set_max_growth_columns(
+      static_cast<int>(target_->kv_metrics().physical_columns));
+}
 
 MuseGlimmerCudaDFlashExecutor::~MuseGlimmerCudaDFlashExecutor() {
-  for (const auto& item : sessions_) {
-    target_->cache_control().seq_rm(item.second.target_id);
-    if (!failed_) {
-      draft_ctl_->seq_rm(item.second.draft_id);
+  {
+    // The members then free their device memory on this call's stream.
+    const CallOrder order(call_event_, last_call_);
+    for (const auto& item : sessions_) {
+      target_->cache_control().seq_rm(item.second.target_id);
+      if (!failed_) {
+        draft_ctl_->seq_rm(item.second.draft_id);
+      }
     }
+  }
+  if (call_event_) {
+    (void)cudaEventDestroy(static_cast<cudaEvent_t>(call_event_));
   }
 }
 
@@ -476,7 +683,7 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
   const bool has_vision = names.count("vision_encoder") != 0;
   const auto hidden =
       static_cast<std::int32_t>(target.embeddings_hidden_size());
-  std::int64_t max_soft_tokens = 0;
+  muse_glimmer_abi::VisionCapabilities vision;
   if (has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         hidden > 0,
@@ -484,14 +691,14 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
         "Muse Glimmer CUDA: vision needs %s",
         cb::kEmbeddingsMethod);
     ET_ASSIGN_OR_RETURN(
-        soft_tokens,
+        capabilities,
         muse_glimmer_abi::check_vision_abi(
             target.module(),
             hidden,
             aten::ScalarType::BFloat16,
             config.max_vision_patches,
             ::executorch::backends::cuda::kCudaBackendId));
-    max_soft_tokens = soft_tokens;
+    vision = capabilities;
   }
   auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
       MuseGlimmerPreparationSpec{
@@ -501,9 +708,13 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
           static_cast<std::int32_t>(target.preferred_batch_tokens()),
           target.vocab_size(),
           has_vision,
-          max_soft_tokens,
+          vision.max_soft_tokens,
           config.image_limits,
-          config.bos_id});
+          config.bos_id,
+          kMuseGlimmerImagePatchTokenId,
+          kMuseGlimmerImageStartTokenId,
+          kMuseGlimmerImageEndTokenId,
+          vision.has_video});
   if (!has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         config.pos_embed_path.empty(),
@@ -554,6 +765,9 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   }
   target_config.max_sessions = config.max_sessions;
   target_config.max_session_tokens = config.max_session_tokens;
+  target_config.kv_storage = config.kv_storage;
+  target_config.kv_quant_impl = config.kv_quant_impl;
+  target_config.kv_column_compaction_delay = config.kv_column_compaction_delay;
   for (int n = 1; n <= df::kOwnerLimit; ++n) {
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
@@ -563,10 +777,9 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   ET_ASSIGN_OR_RETURN(names, module.method_names());
   ET_CHECK_OR_RETURN_ERROR(
       names.count(df::kForward) && names.count(df::kVerify) &&
-          names.count(df::kVerifyArgmax) &&
           !names.count("get_mutable_buffer_metadata"),
       InvalidProgram,
-      "CUDA DFlash requires a tapped off-graph artifact with its verifiers");
+      "CUDA DFlash requires a tapped off-graph artifact with dflash_verify");
   ET_ASSIGN_OR_RETURN(block, positive_int(module, df::kBlock));
   ET_ASSIGN_OR_RETURN(
       declared_block, positive_int(module, "get_draft_dflash_block_size"));
@@ -632,10 +845,14 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
       selector, detail::read_int_method(module, df::kSelectorTopK));
   const auto top_k = selector.value_or(0);
   ET_CHECK_OR_RETURN_ERROR(
-      top_k >= 0 && top_k <= target->vocab_size() &&
-          (!top_k || names.count(df::kDFlash2Sample)),
+      top_k >= 0 && top_k <= target->vocab_size(),
       InvalidProgram,
-      "Invalid DFlash selector metadata or missing sampler");
+      "Invalid DFlash selector metadata");
+  ET_CHECK_OR_RETURN_ERROR(
+      has_gumbel_samplers(names, top_k > 0) ||
+          has_greedy_samplers(names, top_k > 0),
+      InvalidProgram,
+      "CUDA DFlash artifact lacks a complete set of samplers");
   ET_ASSIGN_OR_RETURN(draft_meta, module.method_meta(df::kForward));
   ET_CHECK_OR_RETURN_ERROR(
       draft_meta.num_inputs() == (top_k ? 5 : 4) &&
@@ -709,25 +926,37 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
            max_context == config.max_session_tokens),
       InvalidArgument,
       "DFlash draft pool cannot hold resident contexts plus temporary owner blocks");
-  cache::CacheConfig cache_config{};
-  cache_config.capacity = max_cells;
-  cache_config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
-  cache_config.max_write = max_write;
+  std::optional<int> max_seqs;
   if (sequence_layout) {
     ET_CHECK_OR_RETURN_ERROR(
         *draft_seqs > 0 && *draft_seqs <= std::numeric_limits<int>::max(),
         InvalidProgram,
         "Invalid DFlash draft sequence count");
-    cache_config.max_seqs = static_cast<int>(*draft_seqs);
+    max_seqs = static_cast<int>(*draft_seqs);
   }
-  ET_ASSIGN_OR_RETURN(
-      draft_cache,
-      cache::CacheFactory::global().build(
-          ::executorch::backends::cuda::kCudaBackendId,
-          sequence_layout ? cache::kind::kBatchedSequence
-                          : cache::kind::kBatchedCell,
-          geometry,
-          cache_config));
+  const auto cache_config = df::draft_cache_config(
+      max_cells, max_write, max_seqs, config.max_session_tokens);
+  std::shared_ptr<cache::Cache> draft_cache;
+  if (sequence_layout) {
+    ET_CHECK_OR_RETURN_ERROR(
+        cache::valid(geometry, cache_config),
+        InvalidArgument,
+        "Invalid DFlash draft cache geometry or config");
+    draft_cache = cu::make_cuda_batched_sequence_kv_cache_for_program(
+        geometry, cache_config, max_cells);
+    ET_CHECK_OR_RETURN_ERROR(
+        draft_cache != nullptr,
+        Internal,
+        "Could not build DFlash sequence cache");
+  } else {
+    auto built = cache::CacheFactory::global().build(
+        ::executorch::backends::cuda::kCudaBackendId,
+        cache::kind::kBatchedCell,
+        geometry,
+        cache_config);
+    ET_CHECK_OK_OR_RETURN_ERROR(built.error());
+    draft_cache = std::move(built.get());
+  }
   const auto* control = draft_cache->as<cache::BatchControl>();
   ET_CHECK_OR_RETURN_ERROR(
       control && draft_cache->as<::executorch::backends::cuda::CudaKVCache>() &&
@@ -764,6 +993,7 @@ std::size_t MuseGlimmerCudaDFlashExecutor::preferred_batch_tokens() const {
 }
 
 bool MuseGlimmerCudaDFlashExecutor::initialize() {
+  const CallOrder order(call_event_, last_call_);
   if (failed_) {
     return false;
   }
@@ -777,19 +1007,74 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
           df::kForward,
           ::executorch::backends::cuda::kCudaBackendId,
           draft_install_) != Error::Ok ||
-      (selector_top_k_ &&
-       module.load_method(df::kDFlash2Sample) != Error::Ok) ||
-      module.load_method(df::kVerify) != Error::Ok ||
-      module.load_method(df::kVerifyArgmax) != Error::Ok) {
+      module.load_method(df::kVerify) != Error::Ok) {
     ET_LOG(
         Error,
         "CUDA DFlash: could not initialize distinct target/draft caches");
     return false;
   }
   const auto names = module.method_names();
+  const auto draft_meta = module.method_meta(df::kForward);
   if (!names.ok()) {
     ET_LOG(Error, "CUDA DFlash: could not list the program's methods");
     return false;
+  }
+  if (!draft_meta.ok()) {
+    ET_LOG(Error, "CUDA DFlash: could not read the %s metadata", df::kForward);
+    return false;
+  }
+  auto device_inputs = [](const runtime::MethodMeta& meta) {
+    std::array<bool, 5> device{};
+    for (std::size_t i = 0; i < std::min(meta.num_inputs(), device.size());
+         ++i) {
+      const auto input = meta.input_tensor_meta(i);
+      device[i] =
+          input.ok() && input->device().type() == aten::DeviceType::CUDA;
+    }
+    return device;
+  };
+  draft_device_inputs_ = device_inputs(*draft_meta);
+  // The draft reads staged rows in place, so they must stay 16-byte aligned.
+  if (draft_device_inputs_[1] && hidden_width_ % 8 != 0) {
+    ET_LOG(
+        Error, "CUDA DFlash: device draft input rows must be 16-byte aligned");
+    return false;
+  }
+  gumbel_ = has_gumbel_samplers(*names, selector_top_k_ > 0);
+  verify_argmax_ = !gumbel_ || names->count(df::kVerifyArgmax);
+  if ((selector_top_k_ &&
+       module.load_method(
+           gumbel_ ? df::kDFlash2Sample : df::kDFlash2SampleArgmax) !=
+           Error::Ok) ||
+      (gumbel_ &&
+       (module.load_method(df::kVerifyGumbel) != Error::Ok ||
+        module.load_method(df::kTargetSample) != Error::Ok)) ||
+      (verify_argmax_ && module.load_method(df::kVerifyArgmax) != Error::Ok)) {
+    ET_LOG(Error, "CUDA DFlash: could not load the samplers");
+    return false;
+  }
+  // The runtime passes the samplers of Gumbel artifacts device inputs.
+  if (gumbel_) {
+    std::vector<const char*> samplers{df::kVerifyGumbel, df::kTargetSample};
+    if (selector_top_k_) {
+      samplers.push_back(df::kDFlash2Sample);
+    }
+    if (verify_argmax_) {
+      samplers.push_back(df::kVerifyArgmax);
+    }
+    for (const char* name : samplers) {
+      const auto meta = module.method_meta(name);
+      const auto device =
+          meta.ok() ? device_inputs(*meta) : std::array<bool, 5>{};
+      if (!meta.ok() ||
+          !std::all_of(
+              device.begin(),
+              device.begin() + std::min(meta->num_inputs(), device.size()),
+              [](bool on) { return on; })) {
+        ET_LOG(Error, "CUDA DFlash: %s must take device inputs", name);
+        return false;
+      }
+    }
   }
   for (int n = 1; n <= max_owners_; ++n) {
     const auto name = df::kStaticForwardPrefix + std::to_string(n);
@@ -813,6 +1098,7 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
         !shaped(1, true, {1, width, hidden_width_}) ||
         !shaped(2, true, {2 * width}) || !shaped(3, true, {2 * width}) ||
         !shaped(0, false, {1, width, target_->vocab_size()}) ||
+        device_inputs(*meta) != draft_device_inputs_ ||
         batching::load_method_with_cache(
             module,
             name,
@@ -827,36 +1113,58 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
   return true;
 }
 
+batching::IdleMaintenanceResult MuseGlimmerCudaDFlashExecutor::on_idle() {
+  const CallOrder order(call_event_, last_call_);
+  using batching::IdleMaintenanceResult;
+  const auto delay = target_->kv_column_compaction_delay();
+  if (failed_ || !delay) {
+    return IdleMaintenanceResult::Ok;
+  }
+  return idle_compaction_.poll(
+      [&] { return target_->on_idle() == IdleMaintenanceResult::Ok; },
+      [&] {
+        return ::executorch::backends::cuda::compact_idle_columns(
+            *draft_kv_, *delay);
+      });
+}
+
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
+  const CallOrder order(call_event_, last_call_);
   if (failed_ || sessions_.size() >= static_cast<std::size_t>(max_sessions_) ||
       next_session_ == std::numeric_limits<SessionId>::max()) {
     return std::nullopt;
   }
-  auto target_id = target_->cache_control().seq_new();
+  auto target_id =
+      admit_target([this] { return target_->cache_control().seq_new(); });
   if (!target_id) {
     return std::nullopt;
   }
+  limit_draft_growth();
   auto draft_id = draft_ctl_->seq_new();
   if (!draft_id) {
-    target_->cache_control().seq_rm(*target_id);
+    if (target_->cache_control().seq_rm(*target_id)) {
+      idle_compaction_.resume_target();
+    }
     return std::nullopt;
   }
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
     const auto session = next_session_++;
-    sessions_.emplace(session, State{*target_id, *draft_id});
+    sessions_.emplace(session, State{*target_id, *draft_id, row_bytes_});
     return session;
 #if ET_HAS_EXCEPTIONS
   } catch (...) {
     target_->cache_control().seq_rm(*target_id);
     draft_ctl_->seq_rm(*draft_id);
+    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
 }
 
 void MuseGlimmerCudaDFlashExecutor::close_session(SessionId session) {
+  const CallOrder order(call_event_, last_call_);
   auto it = sessions_.find(session);
   if (it == sessions_.end()) {
     return;
@@ -866,11 +1174,13 @@ void MuseGlimmerCudaDFlashExecutor::close_session(SessionId session) {
     draft_ctl_->seq_rm(it->second.draft_id);
   }
   sessions_.erase(it);
+  idle_compaction_.resume();
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
     SessionId source,
     batching::Position upto) {
+  const CallOrder order(call_event_, last_call_);
   const auto it = sessions_.find(source);
   if (failed_ || it == sessions_.end() || it->second.poisoned || upto < 0 ||
       upto > it->second.frontier ||
@@ -881,31 +1191,44 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
   const auto& state = it->second;
   const int draft_position = draft_ctl_->pos(state.draft_id);
   const int draft_upto = std::min<int>(upto, draft_position);
-  auto target_id = upto == 0
-      ? target_->cache_control().seq_new()
-      : target_->cache_control().seq_clone(state.target_id, upto);
+  const int32_t source_target = state.target_id;
+  auto target_id = admit_target([this, upto, source_target] {
+    return upto == 0 ? target_->cache_control().seq_new()
+                     : target_->cache_control().seq_clone(source_target, upto);
+  });
   if (!target_id) {
     return std::nullopt;
   }
+  limit_draft_growth();
   auto draft_id = draft_upto == 0
       ? draft_ctl_->seq_new()
       : draft_ctl_->seq_clone(state.draft_id, draft_upto);
   if (!draft_id) {
-    target_->cache_control().seq_rm(*target_id);
+    if (target_->cache_control().seq_rm(*target_id)) {
+      idle_compaction_.resume_target();
+    }
     return std::nullopt;
   }
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
-    State copy{*target_id, *draft_id};
+    State copy{*target_id, *draft_id, row_bytes_};
     copy.frontier = upto;
     copy.pending = upto == state.frontier ? state.pending : std::nullopt;
-    copy.hidden = state.hidden;
-    if (!df::trim_hidden(copy.hidden, row_bytes_, draft_position, upto)) {
+    const auto kept =
+        df::kept_hidden_rows(state.hidden.rows(), draft_position, upto);
+    if (!kept ||
+        !copy.hidden.append(
+            state.hidden.data(),
+            *kept,
+            ::executorch::extension::cuda::getCallerStream().value_or(
+                cudaStreamPerThread))) {
       target_->cache_control().seq_rm(*target_id);
       draft_ctl_->seq_rm(*draft_id);
+      idle_compaction_.resume();
       return std::nullopt;
     }
+    count_rows(true, true, *kept);
     const auto session = next_session_++;
     sessions_.emplace(session, std::move(copy));
     return session;
@@ -913,6 +1236,7 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
   } catch (...) {
     target_->cache_control().seq_rm(*target_id);
     draft_ctl_->seq_rm(*draft_id);
+    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
@@ -952,14 +1276,16 @@ void MuseGlimmerCudaDFlashExecutor::set_sampling(
 
 bool MuseGlimmerCudaDFlashExecutor::rewind(State& state, int position) {
   const int draft_position = draft_ctl_->pos(state.draft_id);
-  if (position > state.frontier ||
-      !df::trim_hidden(state.hidden, row_bytes_, draft_position, position) ||
+  const auto kept =
+      df::kept_hidden_rows(state.hidden.rows(), draft_position, position);
+  if (position > state.frontier || !kept ||
       !target_->cache_control().rewind(state.target_id, position) ||
       (position < draft_position &&
        !draft_ctl_->rewind(state.draft_id, position))) {
     state.poisoned = true;
     return false;
   }
+  state.hidden.truncate(*kept);
   state.frontier = position;
   state.pending.reset();
   return true;
@@ -978,20 +1304,74 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
   const bool ok =
       target_->execute_raw(step, [&](const cb::RawTargetOutput& output) {
         ++stats_.target_preamble_forwards;
+        const bool device_taps =
+            output.taps && output.taps->device_type() == aten::DeviceType::CUDA;
         if (!output.taps || output.taps->dim() != 3 ||
             output.taps->scalar_type() != aten::ScalarType::BFloat16 ||
-            output.taps->size(2) != hidden_width_) {
+            output.taps->size(2) != hidden_width_ || !dense(*output.taps) ||
+            output.taps->nbytes() <
+                static_cast<std::size_t>(output.length) * row_bytes_ ||
+            (!device_taps &&
+             output.taps->device_type() != aten::DeviceType::CPU)) {
           return false;
         }
-        // The sampler or the next target slice may invalidate these taps.
-        std::vector<std::uint8_t> copied(
-            static_cast<std::size_t>(output.length) * row_bytes_);
-        if (!copy_host(copied.data(), *output.taps, copied.size())) {
+        // The sampler or the next target slice may invalidate these taps, so
+        // stage each owner's pending rows and new rows contiguously first.
+        std::vector<SessionId> touched;
+        std::unordered_map<SessionId, std::vector<std::pair<int, int>>> runs;
+        std::size_t staged = 0;
+        for (int row = 0; row < output.length; ++row) {
+          const int index = output.offset + row;
+          const auto owner = token_owners[index];
+          auto& state = sessions_.at(owner);
+          auto& owned = runs[owner];
+          if (owned.empty()) {
+            touched.push_back(owner);
+            staged += state.hidden.rows();
+          }
+          if (!owned.empty() &&
+              owned.back().first + owned.back().second == row) {
+            ++owned.back().second;
+          } else {
+            owned.emplace_back(row, 1);
+          }
+          state.frontier = static_cast<int>(step.positions[index]) + 1;
+          ++staged;
+        }
+        const auto stream =
+            ::executorch::extension::cuda::getCallerStream().value_or(
+                cudaStreamPerThread);
+        if (!draft_hidden_.reserve(staged, stream)) {
           return false;
         }
-        if (output.taps->device_type() == aten::DeviceType::CUDA) {
-          stats_.hidden_rows_d2h += output.length;
-          stats_.hidden_bytes_d2h += copied.size();
+        const auto* taps =
+            static_cast<const std::uint8_t*>(output.taps->const_data_ptr());
+        std::vector<std::pair<std::uint8_t*, int>> regions;
+        auto* cursor = draft_hidden_.data();
+        auto stage = [&](const void* source, int count, bool device) {
+          const auto bytes = static_cast<std::size_t>(count) * row_bytes_;
+          if (count &&
+              cudaMemcpyAsync(
+                  cursor, source, bytes, cudaMemcpyDefault, stream) !=
+                  cudaSuccess) {
+            return false;
+          }
+          count_rows(device, true, count);
+          cursor += bytes;
+          regions.back().second += count;
+          return true;
+        };
+        for (const auto owner : touched) {
+          const auto& pending = sessions_.at(owner).hidden;
+          regions.emplace_back(cursor, 0);
+          if (!stage(pending.data(), static_cast<int>(pending.rows()), true)) {
+            return false;
+          }
+          for (const auto& [row, count] : runs.at(owner)) {
+            if (!stage(taps + row * row_bytes_, count, device_taps)) {
+              return false;
+            }
+          }
         }
         std::vector<float> params;
         for (const auto selected : output.selected_indices) {
@@ -1011,29 +1391,46 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
                          0)
                    : 0.0f});
         }
-        auto tokens = target_->sample_rows(
-            output.logits, output.selected_indices.size(), params);
+        // Coupled sessions sample here with the noise verification uses.
+        std::vector<float> temperatures;
+        std::vector<std::int64_t> keys;
+        bool coupled = false, filtered = false;
+        for (const auto selected : output.selected_indices) {
+          const auto index = step.logit_indices[selected];
+          const auto& state = sessions_.at(token_owners[index]);
+          const float temperature = coupled_temperature(state);
+          temperatures.push_back(temperature);
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(step.positions[index] + 1);
+          coupled = coupled || temperature > 0.0f;
+          filtered = filtered ||
+              (temperature == 0.0f && state.sampling->temperature > 0.0f);
+        }
+        auto tokens = coupled
+            ? sample_gumbel(output.logits, temperatures, keys)
+            : target_->sample_rows(
+                  output.logits, output.selected_indices.size(), params, keys);
         if (!tokens) {
           return false;
+        }
+        if (coupled && filtered) {
+          auto others = target_->sample_rows(
+              output.logits, output.selected_indices.size(), params, keys);
+          if (!others) {
+            return false;
+          }
+          for (std::size_t row = 0; row < tokens->size(); ++row) {
+            if (temperatures[row] == 0.0f) {
+              (*tokens)[row] = (*others)[row];
+            }
+          }
         }
         for (std::size_t row = 0; row < tokens->size(); ++row) {
           predictions[output.selected_indices[row]] = (*tokens)[row];
           ++predicted;
         }
-        std::unordered_set<SessionId> touched;
-        for (int row = 0; row < output.length; ++row) {
-          const int index = output.offset + row;
-          const auto owner = token_owners[index];
-          auto& state = sessions_.at(owner);
-          state.hidden.insert(
-              state.hidden.end(),
-              copied.begin() + static_cast<std::size_t>(row) * row_bytes_,
-              copied.begin() + static_cast<std::size_t>(row + 1) * row_bytes_);
-          state.frontier = static_cast<int>(step.positions[index]) + 1;
-          touched.insert(owner);
-        }
-        for (const auto owner : touched) {
-          if (!drain(owner)) {
+        for (std::size_t i = 0; i < touched.size(); ++i) {
+          if (!drain(touched[i], regions[i].first, regions[i].second)) {
             return false;
           }
         }
@@ -1062,6 +1459,62 @@ std::vector<float> MuseGlimmerCudaDFlashExecutor::verify_params(
     params.back() = df::positional_uniform(*state.seed, first, 3);
   }
   return params;
+}
+
+float MuseGlimmerCudaDFlashExecutor::coupled_temperature(
+    const State& state) const {
+  if (!gumbel_ || !state.sampling || !state.seed) {
+    return 0.0f;
+  }
+  const auto& sampling = *state.sampling;
+  const bool top_k =
+      sampling.top_k > 0 && sampling.top_k < target_->vocab_size();
+  const bool top_p = sampling.top_p > 0.0f && sampling.top_p < 1.0f;
+  return top_k || top_p ? 0.0f : sampling.temperature;
+}
+
+std::optional<std::vector<Token>> MuseGlimmerCudaDFlashExecutor::sample_gumbel(
+    const aten::Tensor& logits,
+    const std::vector<float>& temperatures,
+    const std::vector<std::int64_t>& keys) {
+  const auto rows = static_cast<int>(temperatures.size());
+  if (logits.device_type() != aten::DeviceType::CUDA ||
+      logits.scalar_type() != aten::ScalarType::Float || !dense(logits) ||
+      keys.size() != temperatures.size() * 2 ||
+      logits.numel() <
+          static_cast<std::int64_t>(rows) * target_->vocab_size()) {
+    return std::nullopt;
+  }
+  const auto staged = sampler_inputs_.upload(
+      {{keys.data(), keys.size() * sizeof(std::int64_t)},
+       {temperatures.data(), temperatures.size() * sizeof(float)}},
+      ::executorch::extension::cuda::getCallerStream().value_or(
+          cudaStreamPerThread));
+  if (!staged) {
+    return std::nullopt;
+  }
+  const aten::Device cuda(aten::DeviceType::CUDA, logits.device_index());
+  auto result = target_->module().execute(
+      df::kTargetSample,
+      {make_tensor_ptr(
+           {rows, target_->vocab_size()},
+           logits.mutable_data_ptr(),
+           aten::ScalarType::Float,
+           cuda),
+       make_tensor_ptr({rows}, (*staged)[1], aten::ScalarType::Float, cuda),
+       make_tensor_ptr({rows, 2}, (*staged)[0], aten::ScalarType::Long, cuda)});
+  if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+    return std::nullopt;
+  }
+  const auto& ids = result->at(0).toTensor();
+  if (ids.scalar_type() != aten::ScalarType::Long || ids.numel() != rows) {
+    return std::nullopt;
+  }
+  std::vector<Token> tokens(rows);
+  if (!copy_host(tokens.data(), ids, ids.nbytes())) {
+    return std::nullopt;
+  }
+  return tokens;
 }
 
 bool MuseGlimmerCudaDFlashExecutor::verify(
@@ -1094,53 +1547,90 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
         output.selected_indices.size() !=
             static_cast<std::size_t>(output.length) ||
         output.logits.device_type() != aten::DeviceType::CUDA ||
-        output.logits.scalar_type() != aten::ScalarType::Float) {
+        output.logits.scalar_type() != aten::ScalarType::Float ||
+        !dense(output.logits)) {
       return false;
     }
     const int first = output.offset / width;
-    const int count = output.length / width;
-    const bool greedy = std::all_of(
-        owners.begin() + first,
-        owners.begin() + first + count,
-        [this](SessionId owner) {
-          return sessions_.at(owner).sampling->temperature == 0.0f;
-        });
-    std::vector<float> params;
-    if (!greedy) {
-      params.reserve(count * (width + 3));
-      for (int i = first; i < first + count; ++i) {
-        const auto row = verify_params(
-            sessions_.at(owners[i]),
-            static_cast<batching::Position>(step.positions[i * width] + 1));
-        params.insert(params.end(), row.begin(), row.end());
-      }
-    }
+    const int last = first + output.length / width;
+    const auto vocab = target_->vocab_size();
     const auto stream =
         ::executorch::extension::cuda::getCallerStream().value_or(
             cudaStreamPerThread);
-    std::vector<std::pair<const void*, std::size_t>> parts{
-        {candidates.data() + first * width,
-         static_cast<std::size_t>(count * width) * sizeof(std::int64_t)}};
-    if (!greedy) {
-      parts.emplace_back(params.data(), params.size() * sizeof(float));
-    }
-    auto staged = verify_inputs_.upload(parts, stream);
-    if (!staged) {
-      return false;
-    }
     const aten::Device cuda(
         aten::DeviceType::CUDA, output.logits.device_index());
-    auto logits = make_tensor_ptr(
-        {count, width, target_->vocab_size()},
-        output.logits.mutable_data_ptr(),
-        aten::ScalarType::Float,
-        cuda);
-    auto tokens = make_tensor_ptr(
-        {count, width}, (*staged)[0], aten::ScalarType::Long, cuda);
-    auto result = greedy
-        ? target_->module().execute(
-              df::kVerifyArgmax, std::vector<runtime::EValue>{logits, tokens})
-        : target_->module().execute(
+    // Sampled owners that cannot couple use rejection sampling, and the rest
+    // the Gumbel verifier at their coupled temperature. Greedy owners join a
+    // neighbour's run, at zero temperature, and a run of greedy owners alone
+    // uses the argmax verifier, which skips the Gumbel noise. Artifacts
+    // without the argmax verifier verify greedy owners with the Gumbel
+    // verifier at zero temperature.
+    enum class Policy { Greedy, Rejection, Gumbel };
+    auto policy = [this](SessionId owner) {
+      const auto& state = sessions_.at(owner);
+      if (state.sampling->temperature == 0.0f) {
+        return verify_argmax_ ? Policy::Greedy : Policy::Gumbel;
+      }
+      return coupled_temperature(state) > 0.0f ? Policy::Gumbel
+                                               : Policy::Rejection;
+    };
+    for (int begin = first; begin < last;) {
+      Policy run = Policy::Greedy;
+      int end = begin;
+      for (; end < last; ++end) {
+        const auto next = policy(owners[end]);
+        if (next != Policy::Greedy && run != Policy::Greedy && next != run) {
+          break;
+        }
+        run = next == Policy::Greedy ? run : next;
+      }
+      const bool rejection = run == Policy::Rejection;
+      const int count = end - begin;
+      const bool argmax = run == Policy::Greedy;
+      // Rejection params, or Gumbel temperatures with their keys.
+      std::vector<float> values;
+      std::vector<std::int64_t> keys;
+      for (int i = begin; i < end && !argmax; ++i) {
+        const auto& state = sessions_.at(owners[i]);
+        const auto position = static_cast<batching::Position>(
+            step.positions[static_cast<std::size_t>(i) * width] + 1);
+        if (rejection) {
+          const auto row = verify_params(state, position);
+          values.insert(values.end(), row.begin(), row.end());
+        } else {
+          values.push_back(coupled_temperature(state));
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(position);
+        }
+      }
+      std::vector<std::pair<const void*, std::size_t>> parts{
+          {candidates.data() + static_cast<std::size_t>(begin) * width,
+           static_cast<std::size_t>(count) * width * sizeof(std::int64_t)}};
+      if (!keys.empty()) {
+        parts.emplace_back(keys.data(), keys.size() * sizeof(std::int64_t));
+      }
+      if (!values.empty()) {
+        parts.emplace_back(values.data(), values.size() * sizeof(float));
+      }
+      auto staged = verify_inputs_.upload(parts, stream);
+      if (!staged) {
+        return false;
+      }
+      auto logits = make_tensor_ptr(
+          {count, width, vocab},
+          static_cast<float*>(output.logits.mutable_data_ptr()) +
+              static_cast<std::size_t>(begin - first) * width * vocab,
+          aten::ScalarType::Float,
+          cuda);
+      auto tokens = make_tensor_ptr(
+          {count, width}, (*staged)[0], aten::ScalarType::Long, cuda);
+      const auto result = [&]() {
+        if (argmax) {
+          return target_->module().execute(
+              df::kVerifyArgmax, std::vector<runtime::EValue>{logits, tokens});
+        }
+        if (rejection) {
+          return target_->module().execute(
               df::kVerify,
               {logits,
                tokens,
@@ -1149,73 +1639,146 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
                    (*staged)[1],
                    aten::ScalarType::Float,
                    cuda)});
-    if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
-      return false;
+        }
+        return target_->module().execute(
+            df::kVerifyGumbel,
+            {logits,
+             tokens,
+             make_tensor_ptr(
+                 {count}, (*staged)[2], aten::ScalarType::Float, cuda),
+             make_tensor_ptr(
+                 {count, 2}, (*staged)[1], aten::ScalarType::Long, cuda)});
+      }();
+      if (!result.ok() || result->size() != 1 || !result->at(0).isTensor()) {
+        return false;
+      }
+      const auto& verdict = result->at(0).toTensor();
+      if (verdict.scalar_type() != aten::ScalarType::Long ||
+          verdict.numel() != 2 * count ||
+          !copy_host(
+              results.data() + 2 * static_cast<std::size_t>(begin),
+              verdict,
+              2 * static_cast<std::size_t>(count) * sizeof(std::int64_t))) {
+        return false;
+      }
+      begin = end;
     }
-    const auto& verdict = result->at(0).toTensor();
-    if (verdict.scalar_type() != aten::ScalarType::Long ||
-        verdict.numel() != 2 * count) {
-      return false;
-    }
-    return copy_host(
-        results.data() + 2 * first, verdict, 2 * count * sizeof(std::int64_t));
+    return true;
   });
 }
 
-bool MuseGlimmerCudaDFlashExecutor::drain(SessionId owner) {
+void MuseGlimmerCudaDFlashExecutor::count_rows(
+    bool from_device,
+    bool to_device,
+    std::size_t rows) {
+  const auto bytes = rows * row_bytes_;
+  if (from_device && to_device) {
+    stats_.hidden_rows_d2d += rows;
+    stats_.hidden_bytes_d2d += bytes;
+  } else if (from_device) {
+    stats_.hidden_rows_d2h += rows;
+    stats_.hidden_bytes_d2h += bytes;
+  } else if (to_device) {
+    stats_.hidden_rows_h2d += rows;
+    stats_.hidden_bytes_h2d += bytes;
+  }
+}
+
+bool MuseGlimmerCudaDFlashExecutor::drain(
+    SessionId owner,
+    const std::uint8_t* rows,
+    int count) {
   auto& state = sessions_.at(owner);
-  while (state.hidden.size() / row_bytes_ >
-         static_cast<std::size_t>(fresh_context_)) {
-    const int count = std::min(
+  // Only rows beyond one fresh context draft here, oldest first and a whole
+  // fresh context at a time. The rest wait for speculate, which drafts them
+  // with the anchor and packs several owners into one forward.
+  int drafted = 0;
+  while (count - drafted > fresh_context_) {
+    const int context = std::min(
         fresh_context_,
         max_context_ - block_ - draft_ctl_->pos(state.draft_id));
-    if (count <= 0) {
+    if (context <= 0) {
       break; // Near the context limit: ordinary target decode, no draft round.
     }
-    if (draft({owner}, {mask_}, count, nullptr) != DraftStatus::Ok) {
+    if (draft(
+            {owner},
+            {mask_},
+            context,
+            nullptr,
+            {{rows + drafted * row_bytes_, count - drafted}}) !=
+        DraftStatus::Ok) {
       return false;
     }
+    drafted += context;
   }
-  return true;
+  state.hidden.truncate(0);
+  count_rows(true, true, count - drafted);
+  return state.hidden.append(
+      rows + drafted * row_bytes_,
+      count - drafted,
+      ::executorch::extension::cuda::getCallerStream().value_or(
+          cudaStreamPerThread));
+}
+
+bool MuseGlimmerCudaDFlashExecutor::drain(SessionId owner) {
+  const auto& pending = sessions_.at(owner).hidden;
+  const auto rows = pending.rows();
+  if (rows <= static_cast<std::size_t>(fresh_context_)) {
+    return true;
+  }
+  const auto stream = ::executorch::extension::cuda::getCallerStream().value_or(
+      cudaStreamPerThread);
+  if (!draft_hidden_.reserve(rows, stream) ||
+      cudaMemcpyAsync(
+          draft_hidden_.data(),
+          pending.data(),
+          rows * row_bytes_,
+          cudaMemcpyDeviceToDevice,
+          stream) != cudaSuccess) {
+    return false;
+  }
+  count_rows(true, true, rows);
+  return drain(owner, draft_hidden_.data(), static_cast<int>(rows));
 }
 
 MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
     const std::vector<SessionId>& owners,
     const std::vector<Token>& anchors,
     int context_limit,
-    std::vector<std::vector<Token>>* proposals) {
-  if (owners.size() != anchors.size() || owners.empty() ||
-      owners.size() > static_cast<std::size_t>(max_owners_)) {
+    std::vector<std::vector<Token>>* proposals,
+    const std::vector<std::pair<const std::uint8_t*, int>>& hidden) {
+  if (owners.size() != anchors.size() || owners.size() != hidden.size() ||
+      owners.empty() || owners.size() > static_cast<std::size_t>(max_owners_)) {
     return DraftStatus::Failed;
   }
   std::vector<df::DraftContext> contexts;
   int remaining = context_limit;
   for (std::size_t i = 0; i < owners.size(); ++i) {
-    auto& state = sessions_.at(owners[i]);
-    if (remaining < 0) {
+    const auto& state = sessions_.at(owners[i]);
+    const int rows = hidden[i].second;
+    if (remaining < 0 || rows < 0) {
       return DraftStatus::Failed;
     }
-    const auto rows = state.hidden.size() / row_bytes_;
-    const int count =
-        static_cast<int>(std::min(static_cast<std::size_t>(remaining), rows));
-    if (proposals && rows != static_cast<std::size_t>(count)) {
+    const int count = std::min(remaining, rows);
+    if (proposals && rows != count) {
       return DraftStatus::Failed;
     }
     contexts.push_back(
         {state.draft_id,
          draft_ctl_->pos(state.draft_id),
          anchors[i],
-         &state.hidden,
+         hidden[i].first,
+         rows,
          count});
     remaining -= count;
   }
-  auto plan = df::pack_draft(
-      contexts, block_, mask_, context_limit, max_context_, row_bytes_);
+  auto plan =
+      df::pack_draft(contexts, block_, mask_, context_limit, max_context_);
   if (!plan || !draft_ctl_->declare_step(plan->ids)) {
     return DraftStatus::Failed;
   }
   const int q = static_cast<int>(owners.size()) * block_;
-  const int c = static_cast<int>(plan->hidden.size() / row_bytes_);
+  const int c = plan->context;
   // Original DFlash has a captured method for decode contexts that fit one
   // block per owner.
   const bool use_static = proposals && static_drafts_[owners.size()] &&
@@ -1223,32 +1786,100 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
                             return n <= block_;
                           });
   if (use_static &&
-      !df::pad_to_static(
-          *plan, static_cast<int>(owners.size()), block_, row_bytes_)) {
+      !df::pad_to_static(*plan, static_cast<int>(owners.size()), block_)) {
     return DraftStatus::Failed;
   }
-  const int padded = static_cast<int>(plan->hidden.size() / row_bytes_);
+  const int padded = plan->context + plan->padding;
   const int kv_rows = padded + q;
-  // Host-owned inputs are staged by the export's normal H2D boundary. Keep
-  // their backing alive through the forward and its stream-fenced argmax.
-  auto tokens = make_tensor_ptr(
-      {static_cast<int>(owners.size()), block_}, std::move(plan->tokens));
-  auto hidden = make_tensor_ptr(
-      {1, padded, hidden_width_},
-      std::move(plan->hidden),
-      aten::ScalarType::BFloat16);
-  auto positions = make_tensor_ptr({kv_rows}, std::move(plan->positions));
-  auto order = make_tensor_ptr({kv_rows}, std::move(plan->kv_order));
+  const int steps = proposals ? proposals_ : 1;
+  const auto stream = ::executorch::extension::cuda::getCallerStream().value_or(
+      cudaStreamPerThread);
+  int device_index = 0;
+  if (cudaGetDevice(&device_index) != cudaSuccess) {
+    return DraftStatus::Failed;
+  }
+  const aten::Device cuda(aten::DeviceType::CUDA, device_index);
+  ::executorch::extension::TensorPtr hidden_input;
+  if (draft_device_inputs_[1]) {
+    // One owner's contiguous context feeds the draft in place.
+    const std::uint8_t* rows = plan->hidden.size() == 1 && !plan->padding
+        ? plan->hidden[0].first
+        : nullptr;
+    if (!rows) {
+      if (!draft_context_.reserve(std::max(padded, 1), stream) ||
+          !df::gather_hidden(
+              *plan, row_bytes_, draft_context_.data(), true, stream)) {
+        return DraftStatus::Failed;
+      }
+      count_rows(true, true, c);
+      rows = draft_context_.data();
+    }
+    hidden_input = make_tensor_ptr(
+        {1, padded, hidden_width_},
+        const_cast<std::uint8_t*>(rows),
+        aten::ScalarType::BFloat16,
+        cuda);
+  } else {
+    // The program copies its host input to the device itself.
+    std::vector<std::uint8_t> rows(
+        static_cast<std::size_t>(padded) * row_bytes_);
+    if (!df::gather_hidden(*plan, row_bytes_, rows.data(), false, stream) ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      return DraftStatus::Failed;
+    }
+    count_rows(true, false, c);
+    hidden_input = make_tensor_ptr(
+        {1, padded, hidden_width_},
+        std::move(rows),
+        aten::ScalarType::BFloat16);
+  }
+  const std::vector<std::int64_t> selector_rows(selector_top_k_ ? steps : 0);
+  const std::array<const std::vector<std::int64_t>*, 5> values{
+      &plan->tokens,
+      nullptr,
+      &plan->positions,
+      &plan->kv_order,
+      &selector_rows};
+  const std::array<std::vector<aten::SizesType>, 5> sizes{
+      std::vector<aten::SizesType>{static_cast<int>(owners.size()), block_},
+      {},
+      {kv_rows},
+      {kv_rows},
+      {steps}};
+  const std::size_t count = selector_top_k_ ? 5 : 4;
+  std::vector<std::pair<const void*, std::size_t>> uploads;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (values[i] && draft_device_inputs_[i]) {
+      uploads.emplace_back(
+          values[i]->data(), values[i]->size() * sizeof(std::int64_t));
+    }
+  }
+  std::optional<std::vector<void*>> staged;
+  if (!uploads.empty()) {
+    staged = draft_inputs_.upload(uploads, stream);
+    if (!staged) {
+      return DraftStatus::Failed;
+    }
+  }
+  // Host inputs are staged by the export's normal H2D boundary; keep every
+  // backing alive through the forward and its stream-fenced sampler.
+  std::vector<::executorch::extension::TensorPtr> tensors;
+  std::vector<runtime::EValue> inputs;
+  std::size_t next = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!values[i]) {
+      tensors.push_back(hidden_input);
+    } else if (draft_device_inputs_[i]) {
+      tensors.push_back(make_tensor_ptr(
+          sizes[i], (*staged)[next++], aten::ScalarType::Long, cuda));
+    } else {
+      tensors.push_back(make_tensor_ptr(sizes[i], *values[i]));
+    }
+    inputs.emplace_back(*tensors.back());
+  }
   const std::string method = use_static
       ? df::kStaticForwardPrefix + std::to_string(owners.size())
       : std::string(df::kForward);
-  std::vector<runtime::EValue> inputs{*tokens, *hidden, *positions, *order};
-  const int steps = proposals ? proposals_ : 1;
-  ::executorch::extension::TensorPtr selector;
-  if (selector_top_k_) {
-    selector = make_tensor_ptr({steps}, std::vector<int64_t>(steps));
-    inputs.emplace_back(*selector);
-  }
   auto result = target_->module().execute(method, inputs);
   if (!result.ok() || result->size() != (selector_top_k_ ? 2 : 1) ||
       !result->at(0).isTensor()) {
@@ -1257,26 +1888,22 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   ++stats_.draft_forwards;
   stats_.static_draft_forwards += use_static;
   for (std::size_t i = 0; i < owners.size(); ++i) {
-    auto& state = sessions_.at(owners[i]);
     // A completed draft must have committed context and discarded its temporary
     // block.
-    if (draft_ctl_->pos(state.draft_id) != plan->ends[i]) {
+    if (draft_ctl_->pos(sessions_.at(owners[i]).draft_id) != plan->ends[i]) {
       return DraftStatus::Failed;
     }
-    state.hidden.erase(
-        state.hidden.begin(),
-        state.hidden.begin() +
-            static_cast<std::size_t>(plan->counts[i]) * row_bytes_);
   }
   const auto first = result->at(0).toTensor();
   std::vector<Token> picked;
+  const int owner_count = static_cast<int>(owners.size());
   if (selector_top_k_) {
     if (!result->at(1).isTensor()) {
       return DraftStatus::Failed;
     }
     const auto scores = result->at(1).toTensor();
     if (!dense(first) || first.scalar_type() != aten::ScalarType::Long ||
-        first.dim() != 3 || first.size(0) != static_cast<int>(owners.size()) ||
+        first.dim() != 3 || first.size(0) != owner_count ||
         first.size(1) != steps || first.size(2) != selector_top_k_ ||
         !dense(scores) || scores.scalar_type() != aten::ScalarType::Float ||
         scores.dim() != 4 || scores.size(0) != first.size(0) ||
@@ -1289,8 +1916,42 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
           scores.device_type() != aten::DeviceType::CUDA) {
         return DraftStatus::Failed;
       }
-      auto sampled =
-          target_->module().execute(df::kDFlash2Sample, {first, scores});
+      // Each owner's coupled temperature, zero unless it couples; step n
+      // proposes position frontier+1+n. They stay alive through the sampler.
+      std::vector<float> temperatures;
+      std::vector<std::int64_t> keys;
+      std::optional<std::vector<void*>> sampler_staged;
+      if (gumbel_) {
+        for (const auto owner : owners) {
+          const auto& state = sessions_.at(owner);
+          temperatures.push_back(coupled_temperature(state));
+          keys.push_back(static_cast<std::int64_t>(state.seed.value_or(0)));
+          keys.push_back(state.frontier + 1);
+        }
+        sampler_staged = sampler_inputs_.upload(
+            {{keys.data(), keys.size() * sizeof(std::int64_t)},
+             {temperatures.data(), temperatures.size() * sizeof(float)}},
+            stream);
+        if (!sampler_staged) {
+          return DraftStatus::Failed;
+        }
+      }
+      auto sampled = gumbel_ ? target_->module().execute(
+                                   df::kDFlash2Sample,
+                                   {first,
+                                    scores,
+                                    make_tensor_ptr(
+                                        {owner_count},
+                                        (*sampler_staged)[1],
+                                        aten::ScalarType::Float,
+                                        cuda),
+                                    make_tensor_ptr(
+                                        {owner_count, 2},
+                                        (*sampler_staged)[0],
+                                        aten::ScalarType::Long,
+                                        cuda)})
+                             : target_->module().execute(
+                                   df::kDFlash2SampleArgmax, {first, scores});
       if (!sampled.ok() || sampled->size() != 1 || !sampled->at(0).isTensor()) {
         return DraftStatus::Failed;
       }
@@ -1308,7 +1969,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
       auto first_nonfinite = picked.size();
       for (std::size_t i = 0; i < picked.size(); ++i) {
         if (picked[i] >= vocab) {
-          // dflash2_sample_argmax returns signed -1 for a non-finite score row.
+          // The DFlash2 sampler returns signed -1 for a non-finite score row.
           if (picked[i] != static_cast<Token>(-1)) {
             return DraftStatus::Failed;
           }
@@ -1320,7 +1981,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
             Error,
             "%s: non-finite draft score for session %" PRId64
             " at proposal %zu; failing the current batch",
-            df::kDFlash2Sample,
+            gumbel_ ? df::kDFlash2Sample : df::kDFlash2SampleArgmax,
             owners[first_nonfinite / steps],
             first_nonfinite % steps + 1);
         return DraftStatus::NonFiniteScore;
@@ -1378,7 +2039,7 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       if (!drain(input.sid)) {
         return DraftStatus::Failed;
       }
-      const auto rows = state.hidden.size() / row_bytes_;
+      const auto rows = state.hidden.rows();
       if (rows > static_cast<std::size_t>(fresh_context_)) {
         return DraftStatus::Failed;
       }
@@ -1398,9 +2059,18 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       continue;
     }
     std::vector<std::vector<Token>> proposals;
-    const auto status = draft(owners, anchors, fresh_context_, &proposals);
+    std::vector<std::pair<const std::uint8_t*, int>> hidden;
+    for (const auto owner : owners) {
+      const auto& pending = sessions_.at(owner).hidden;
+      hidden.emplace_back(pending.data(), static_cast<int>(pending.rows()));
+    }
+    const auto status =
+        draft(owners, anchors, fresh_context_, &proposals, hidden);
     if (status != DraftStatus::Ok) {
       return status;
+    }
+    for (const auto owner : owners) {
+      sessions_.at(owner).hidden.truncate(0);
     }
     RawStep verification;
     std::vector<std::int64_t> candidates;
@@ -1422,6 +2092,17 @@ MuseGlimmerCudaDFlashExecutor::speculate(
     if (!verify(verification, owners, candidates, verdicts)) {
       return DraftStatus::Failed;
     }
+    // The verdict readback synchronized the stream, so nothing still reads the
+    // consumed rows: give back what a prompt tail grew them to, keeping room
+    // for a mixed batch's full block and next row.
+    for (const auto owner : owners) {
+      if (!sessions_.at(owner).hidden.shrink(
+              block_ + 1,
+              ::executorch::extension::cuda::getCallerStream().value_or(
+                  cudaStreamPerThread))) {
+        return DraftStatus::Failed;
+      }
+    }
     std::vector<df::Burst> bursts;
     for (std::size_t i = 0; i < owners.size(); ++i) {
       auto burst = df::make_burst(
@@ -1432,18 +2113,13 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       if (!burst ||
           !verification_hidden_.copy_rows(
               sessions_.at(owners[i]).hidden, i * width, burst->accepted + 1)) {
-        // Earlier owners' D2H copies are still queued into their hidden rows.
         (void)verification_hidden_.fence();
         return DraftStatus::Failed;
       }
-      if (verification_hidden_.on_device()) {
-        stats_.hidden_rows_d2h += burst->accepted + 1;
-        stats_.hidden_bytes_d2h += (burst->accepted + 1) * row_bytes_;
-      }
+      count_rows(verification_hidden_.on_device(), true, burst->accepted + 1);
       bursts.push_back(std::move(*burst));
     }
-    // All host backing remains stable until this coalesced fence, even when
-    // verification spanned several target callbacks/static padding shapes.
+    // The snapshot is reused by the next verification only after this fence.
     if (!verification_hidden_.fence()) {
       return DraftStatus::Failed;
     }
@@ -1477,8 +2153,8 @@ bool MuseGlimmerCudaDFlashExecutor::fail_batch(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
     DraftStatus cause) {
-  // A failed callback/copy may still have queued work touching host backing;
-  // if that cannot be fenced, keep the backing alive rather than release it.
+  // Wait for the failed step's queued copies. Truncating pending rows only
+  // resets their count; their device memory stays allocated either way.
   const bool fenced = verification_hidden_.fence();
   if (cause == DraftStatus::NonFiniteScore && fenced) {
     // The draft forward committed successfully. Only sessions in this batch
@@ -1487,7 +2163,7 @@ bool MuseGlimmerCudaDFlashExecutor::fail_batch(
       auto& state = sessions_.at(input.sid);
       state.poisoned = true;
       state.pending.reset();
-      state.hidden.clear();
+      state.hidden.truncate(0);
     }
   } else if (!failed_) {
     failed_ = true;
@@ -1495,7 +2171,7 @@ bool MuseGlimmerCudaDFlashExecutor::fail_batch(
       item.second.poisoned = true;
       item.second.pending.reset();
       if (fenced) {
-        item.second.hidden.clear();
+        item.second.hidden.truncate(0);
       }
     }
     // An abandoned declaration/forward affects the entire shared draft pool.
@@ -1520,6 +2196,8 @@ bool MuseGlimmerCudaDFlashExecutor::accepts(
 bool MuseGlimmerCudaDFlashExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
+  const CallOrder order(call_event_, last_call_);
+  idle_compaction_.resume();
 #if ET_HAS_EXCEPTIONS
   try {
 #endif

@@ -23,6 +23,7 @@ fbcode_target(
         "log10.py",
         "global_max.py",
         "glu.py",
+        "argmax.py",
         "silu.py",
         "record.py",
         "schemes.py",

@@ -291,37 +291,10 @@ class VgfRepr {
     return vkQueueSubmit(vk_queue, 1, submit_info, fence);
   }
 
-  VkResult wait_for_queue_idle() const {
-    if (shared_device_state_) {
-      return shared_device_state_->device->with_locked_queue(
-          [](VkQueue queue) { return vkQueueWaitIdle(queue); });
-    }
-    return vkQueueWaitIdle(vk_queue);
-  }
+  // Caller holds the backend mutex. Shared mode waits on this repr's fence.
+  VkResult wait_for_completion_locked();
 
-  // Caller holds the backend mutex; the shared queue mutex is acquired here.
-  VkResult wait_for_device_idle_locked() const {
-    if (vk_device == VK_NULL_HANDLE) {
-      return VK_SUCCESS;
-    }
-    // Unrelated queues on an externally owned device are not ours to drain.
-    const VkResult result = shared_device_state_ ? wait_for_queue_idle()
-                                                 : vkDeviceWaitIdle(vk_device);
-    ET_CHECK_MSG(
-        result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
-        "Cannot free VGF resources while completion is unknown");
-    return result;
-  }
-
-  ~VgfRepr() {
-    wait_for_device_idle_locked();
-    free_vgf();
-    if (vk_pipeline_cache != VK_NULL_HANDLE) {
-      // This cache is private to the representation.
-      vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
-      vk_pipeline_cache = VK_NULL_HANDLE;
-    }
-  }
+  ~VgfRepr();
 
  private:
   // false after terminal cleanup; the DelegateHandle remains valid only
@@ -386,6 +359,8 @@ class VgfRepr {
   // True only while vk_execute_cmd has an outstanding queue submission.
   // A freshly-created unsignaled fence is not evidence of pending execution.
   bool execute_submission_pending_ = false;
+  VkResult wait_for_pending_execute();
+  void invalidate_on_device_loss(VkResult result);
   // Note: the vector of tensor memory is stored in IOs above
 
   bool record_execute_command_buffer(VkCommandBuffer command_buffer);

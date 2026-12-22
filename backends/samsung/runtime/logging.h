@@ -8,16 +8,17 @@
  */
 #pragma once
 
+#include <cstring>
 #include <mutex>
 
-#define FILENAME(fp) (strrchr(fp, '/') ? strrchr(fp, '/') + 1 : fp)
+#define FILENAME(fp) (std::strrchr(fp, '/') ? std::strrchr(fp, '/') + 1 : fp)
 
 enum class ENN_LOG_LEVEL {
-  DEBUG = 0,
+  kDebug = 0,
   INFO = 1,
   WARNING = 2,
-  ERROR = 3,
-  MAX_LEVEL = ERROR,
+  kError = 3,
+  MAX_LEVEL = kError,
 };
 
 class EnnLogManager {
@@ -49,8 +50,10 @@ void EnnLogImpl(ENN_LOG_LEVEL log_level, const char* format, ...);
   }
 #endif
 
-#define ENN_LOG_DEBUG(fmt, ...) __LOGX(ENN_LOG_LEVEL::DEBUG, fmt, ##__VA_ARGS__)
+#define ENN_LOG_DEBUG(fmt, ...) \
+  __LOGX(ENN_LOG_LEVEL::kDebug, fmt, ##__VA_ARGS__)
 #define ENN_LOG_INFO(fmt, ...) __LOGX(ENN_LOG_LEVEL::INFO, fmt, ##__VA_ARGS__)
 #define ENN_LOG_WARN(fmt, ...) \
   __LOGX(ENN_LOG_LEVEL::WARNING, fmt, ##__VA_ARGS__)
-#define ENN_LOG_ERROR(fmt, ...) __LOGX(ENN_LOG_LEVEL::ERROR, fmt, ##__VA_ARGS__)
+#define ENN_LOG_ERROR(fmt, ...) \
+  __LOGX(ENN_LOG_LEVEL::kError, fmt, ##__VA_ARGS__)
