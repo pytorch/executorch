@@ -15,7 +15,10 @@ from unittest import mock
 import torch
 from executorch.examples.models.llama.model_args import ModelArgs
 from executorch.examples.qualcomm.oss_scripts.lfm3.audio import StaticAudioEncoder
-from executorch.examples.qualcomm.oss_scripts.lfm3.depth import StaticFrameEmbedding
+from executorch.examples.qualcomm.oss_scripts.lfm3.depth import (
+    StaticDepthDecoder,
+    StaticFrameEmbedding,
+)
 from executorch.examples.qualcomm.oss_scripts.lfm3.preprocess import audio_features
 from executorch.examples.qualcomm.oss_scripts.llama import (
     LLM_VARIANT_ARCHS,
@@ -53,6 +56,25 @@ from executorch.examples.qualcomm.oss_scripts.llama.wrappers.llm_wrappers import
     Modality,
     TextDecoder,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
+
+try:
+    from executorch.backends.qualcomm._passes import RecomposeRmsNorm
+    from executorch.backends.qualcomm._passes.qnn_pass_manager import (
+        get_qnn_pass_manager_cls,
+    )
+    from executorch.backends.qualcomm.serialization.qc_schema import QcomChipset
+    from executorch.backends.qualcomm.utils.utils import (
+        generate_htp_compiler_spec,
+        generate_qnn_executorch_compiler_spec,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "executorch.backends.qualcomm.python.PyQnnManagerAdaptor":
+        raise
+    HAS_QNN_PASSES: bool = False
+else:
+    HAS_QNN_PASSES = True
 
 CTX = 16
 
@@ -340,6 +362,65 @@ class Lfm3SpeechTest(unittest.TestCase):
         output.args = ((source, source),)
         with self.assertRaisesRegex(RuntimeError, "Hidden-state output 1"):
             decoder._save_hidden_quant_attrs()
+
+    def test_depth_head_normalization_stays_unfused_for_qnn(self):
+        num_codebooks, codebook_size, dim, eps = 12, 5, 4, 1e-5
+        depth = StaticDepthDecoder(
+            {
+                "hidden_size": dim,
+                "num_hidden_layers": 0,
+                "norm_eps": eps,
+                "head_dim": dim,
+                "rope_parameters": {"full_attention": {"rope_theta": 1e4}},
+            },
+            dim,
+            num_codebooks,
+            codebook_size,
+        ).eval()
+        inputs = (
+            torch.zeros(1, dim),
+            torch.zeros(num_codebooks, dtype=torch.int32),
+            torch.ones(num_codebooks),
+        )
+        with torch.no_grad():
+            depth.depth_linear.bias.zero_()
+            depth.mask_embedding.copy_(torch.tensor([0.0, 0.004, -0.008, 0.002]))
+            depth.out_tables.copy_(
+                torch.arange(depth.out_tables.numel()).reshape_as(depth.out_tables)
+                % 13
+                / 13
+            )
+            exported = torch.export.export(depth, inputs, strict=True)
+            normalized = torch.nn.functional.rms_norm(
+                depth.mask_embedding, (dim,), eps=eps
+            )
+            normalized = torch.nn.functional.rms_norm(normalized, (dim,), eps=eps)
+            expected = torch.einsum("d,bcd->bc", normalized, depth.out_tables)
+            torch.testing.assert_close(exported.module()(*inputs), expected)
+
+        if not HAS_QNN_PASSES:
+            self.skipTest("QNN Python bindings are not installed")
+        with mock.patch("executorch.backends.qualcomm.utils.utils.setup_qnn_sdk"):
+            compiler_specs = generate_qnn_executorch_compiler_spec(
+                soc_model=QcomChipset.SM8650,
+                backend_options=generate_htp_compiler_spec(use_fp16=True),
+            )
+        exported = get_qnn_pass_manager_cls()().transform_for_export_pipeline(exported)
+        edge_program = to_edge(
+            exported, compile_config=EdgeCompileConfig(_skip_dim_order=True)
+        ).exported_program()
+        RecomposeRmsNorm(edge_program=edge_program, compiler_specs=compiler_specs)(
+            edge_program.graph_module
+        )
+        self.assertEqual(
+            [
+                node.format_node()
+                for node in edge_program.graph.nodes
+                if node.target == exir_ops.edge.aten.rms_norm.default
+                and node.args[2] is None
+            ],
+            [],
+        )
 
     def test_frame_embedding_sums_one_row_per_codebook(self):
         embed = StaticFrameEmbedding(n_cb=3, codebook_size=5, text_hidden=4)

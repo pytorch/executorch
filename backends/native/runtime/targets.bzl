@@ -164,6 +164,23 @@ def define_common_targets():
         ],
     )
 
+    # Binds the constants a package imports to the base package that stores
+    # them, resolving their names through the base's annotations.
+    runtime.cxx_library(
+        name = "imports",
+        srcs = ["Imports.cpp"],
+        exported_headers = ["Imports.h"],
+        exported_deps = [
+            ":runtime",
+            "//executorch/backends/native/runtime/deserialize:package",
+        ],
+        deps = [
+            ":annotations",
+            ":validation",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
     # A named method: one top-level Graph plus its stateful signature bindings
     # (data bindings + output specs). Sits at the Program level (peer to the reader),
     # above the graph/ package.

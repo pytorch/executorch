@@ -3,7 +3,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 """q4_zpf16_a8 gate/up linears with the SiLU/mul epilogue: each variant against
-its unfused linear followed by ``F.silu(gate) * up``."""
+its unfused linear followed by ``F.silu(gate) * up``, or with ``swiglu_fp32``
+by ``silu_mul_fp32``: ``gate * sigmoid(gate) * up`` in FP32, rounded once to
+BF16."""
 
 import re
 from unittest import mock
@@ -53,6 +55,28 @@ def silu_mul(y):
     return F.silu(gate) * up
 
 
+def swiglu_fp32(gate, up):
+    gate = gate.float()
+    return (gate * torch.sigmoid(gate) * up.float()).bfloat16()
+
+
+def silu_mul_fp32(y):
+    return swiglu_fp32(*y.chunk(2, dim=-1))
+
+
+def epilogue(swiglu_fp32):
+    return silu_mul_fp32 if swiglu_fp32 else silu_mul
+
+
+def swiglu_flag(node):
+    """The ``swiglu_fp32`` argument of an exported gate/up op node."""
+    names = [argument.name for argument in node.target._schema.arguments]
+    index = names.index("swiglu_fp32")
+    if "swiglu_fp32" in node.kwargs:
+        return node.kwargs["swiglu_fp32"]
+    return node.args[index] if index < len(node.args) else False
+
+
 def activation(x, group_size=256):
     codes, scale = int8_act_quant(x)
     group_sum = codes.view(x.shape[0], -1, group_size).sum(-1, dtype=torch.int32)
@@ -67,11 +91,12 @@ def operands(m, n, k, seed=0, group_size=256):
     return activation(x, group_size), (q, s, o), (pack_q4_zpf16_linear(q), s, o)
 
 
-def check_close_to_exact(y, triple, weight):
+def check_close_to_exact(y, triple, weight, swiglu_fp32=False):
     """Against the exact integer math with gate and up rounded to BF16: only
     the kernel's FP32 accumulation order (a BF16 ulp of gate or up at most)
     and the output rounding differ."""
-    expected = silu_mul(q4_zpf16_a8_exact(*triple[:2], *weight).bfloat16()).float()
+    exact = q4_zpf16_a8_exact(*triple[:2], *weight).bfloat16()
+    expected = epilogue(swiglu_fp32)(exact).float()
     assert y.dtype == torch.bfloat16 and y.shape == expected.shape
     error = (y.float() - expected).abs()
     bound = expected.abs() * 2**-6 + expected.abs().amax() * 2**-12
@@ -271,28 +296,63 @@ def test_dynamic_m_skips_ranges_below_its_lower_bound():
 
 
 @triton.jit
-def _silu_mul_kernel(G, U, Y, N: tl.constexpr, BLOCK: tl.constexpr):
+def _silu_mul_kernel(
+    G, U, Y, N: tl.constexpr, SWIGLU_FP32: tl.constexpr, BLOCK: tl.constexpr
+):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     g = tl.load(G + i, i < N, 0).to(tl.float32)
     u = tl.load(U + i, i < N, 0).to(tl.float32)
-    tl.store(Y + i, _silu_mul(g, u, Y.dtype.element_ty), i < N)
+    tl.store(Y + i, _silu_mul(g, u, Y.dtype.element_ty, SWIGLU_FP32), i < N)
+
+
+def finite_bf16_values():
+    bits = torch.arange(-(2**15), 2**15, device="cuda", dtype=torch.int32)
+    values = bits.to(torch.int16).view(torch.bfloat16)
+    return values[values.isfinite()].contiguous()
 
 
 def test_epilogue_matches_eager_for_every_bf16_gate():
     """The epilogue's SiLU (an approximate exp and division in FP32, rounded
     to BF16) and product equal eager ``F.silu(gate) * up`` for every finite
     BF16 gate."""
-    bits = torch.arange(-(2**15), 2**15, device="cuda", dtype=torch.int32)
-    gate = bits.to(torch.int16).view(torch.bfloat16)
-    gate = gate[gate.isfinite()].contiguous()
+    gate = finite_bf16_values()
     generator = torch.Generator("cuda").manual_seed(0)
     for _ in range(3):
         up = torch.randn(gate.shape, device="cuda", generator=generator).bfloat16()
         y = torch.empty_like(gate)
         _silu_mul_kernel[(triton.cdiv(gate.numel(), 1024),)](
-            gate, up, y, gate.numel(), 1024
+            gate, up, y, gate.numel(), False, 1024
         )
         assert torch.equal(y, F.silu(gate) * up)
+
+
+def test_fp32_epilogue_matches_eager_sigmoid_for_every_bf16_gate():
+    """The FP32 epilogue's SiLU is eager ``gate * torch.sigmoid(gate)`` in FP32
+    bit for bit for every finite BF16 gate (up = 1, FP32 output), and every
+    finite BF16 gate times each of a set of BF16 ups rounds once to that
+    formula's product. Compared as integers, so signed zeros count."""
+    gate = finite_bf16_values()
+    silu = torch.empty(gate.shape, device="cuda", dtype=torch.float32)
+    _silu_mul_kernel[(triton.cdiv(gate.numel(), 1024),)](
+        gate, torch.ones_like(gate), silu, gate.numel(), True, 1024
+    )
+    g = gate.float()
+    expected = g * torch.sigmoid(g)
+    assert torch.equal(silu.view(torch.int32), expected.view(torch.int32))
+    generator = torch.Generator("cuda").manual_seed(0)
+    ups = torch.cat(
+        [
+            torch.tensor([1.0, -1.0, 0.5, 3.0, -7.25, 2**-10, 300.0], device="cuda"),
+            2 * torch.randn(57, device="cuda", generator=generator),
+        ]
+    ).bfloat16()
+    gates = gate[:, None].expand(-1, ups.numel()).contiguous()
+    up = ups[None, :].expand_as(gates).contiguous()
+    y = torch.empty_like(gates)
+    _silu_mul_kernel[(triton.cdiv(gates.numel(), 1024),)](
+        gates, up, y, gates.numel(), True, 1024
+    )
+    assert torch.equal(y.view(torch.int16), swiglu_fp32(gates, up).view(torch.int16))
 
 
 def test_dynamic_tiles_cover_every_bucket():
@@ -433,4 +493,168 @@ def test_fake_export_and_compile():
         check_close_to_exact(y, triple, weight)
         assert torch.equal(y, expected)
     for y, expected in zip(torch.compile(GateUp(), fullgraph=True)(*triple), eager):
+        assert torch.equal(y, expected)
+
+
+@pytest.mark.parametrize("swiglu_fp32", [False, True])
+@pytest.mark.parametrize(
+    "m, group_size", [(m, 256) for m in (1, 2, 3, 4)] + [(m, 32) for m in (1, 4)]
+)
+def test_gemv_epilogue_modes_match_unfused(m, group_size, swiglu_fp32):
+    """Each epilogue against the unfused GEMV's BF16 gate and up at the same
+    config (every fourth) and split, with and without split-K."""
+    triple, weight, linear = operands(m, 300, 2816, seed=20 + m, group_size=group_size)
+    key = ["M", "N", "K", "SPLIT", "ROWS", "GROUP_SIZE"]
+    args = (*triple, *linear, m)
+    for config in gemv.GEMV_CONFIGS[::4]:
+        with mock.patch.object(
+            gated,
+            "_q4_zpf16_a8_gate_up_gemv",
+            pinned(gated._q4_zpf16_a8_gate_up_gemv, config, key + ["SWIGLU_FP32"]),
+        ), mock.patch.object(
+            gemv, "_q4_zpf16_a8_gemv", pinned(gemv._q4_zpf16_a8_gemv, config, key)
+        ):
+            for split in (1, 4):
+                y = gated.launch_q4_zpf16_a8_gate_up_gemv(
+                    *args, swiglu_fp32, split_k=split
+                )
+                unfused = gemv.launch_q4_zpf16_a8_gemv(*args, split_k=split)
+                assert torch.equal(y, epilogue(swiglu_fp32)(unfused)), (config, split)
+                other = epilogue(not swiglu_fp32)(unfused)
+                assert not torch.equal(y, other), (config, split)
+    check_close_to_exact(y, triple, weight, swiglu_fp32)
+    op = gated.q4_zpf16_a8_gate_up_gemv(*triple, *linear, swiglu_fp32=swiglu_fp32)
+    check_close_to_exact(op, triple, weight, swiglu_fp32)
+
+
+@pytest.mark.parametrize(
+    "bucket, group_size",
+    [(bucket, 256) for bucket in gated.GATE_UP_BUCKETS] + [(16, 32), (32, 64)],
+)
+def test_small_m_fp32_epilogue_matches_unfused(bucket, group_size):
+    """``test_small_m_every_config_matches_unfused`` with the FP32 epilogue."""
+    n, k = 200, 1536
+    key = ["M", "N", "K", "SPLIT_K", "GROUP_SIZE", "SWIGLU_FP32"]
+    for m in sorted({bucket, bucket // 2 + 1}):
+        triple, weight, linear = operands(
+            m, n, k, seed=30 + bucket + m, group_size=group_size
+        )
+        for config in gated._BUCKET_KERNELS[bucket].configs:
+            kernel = pinned(gated._BUCKET_KERNELS[bucket], config, key)
+            with mock.patch.dict(gated._BUCKET_KERNELS, {bucket: kernel}):
+                for split in (1, 2, 4):
+                    y = gated._launch(bucket, *triple, *linear, True, split_k=split)
+                    unfused = small_m._launch(bucket, *triple, *linear, split_k=split)
+                    assert torch.equal(y, silu_mul_fp32(unfused)), (config, split)
+                    assert not torch.equal(y, silu_mul(unfused)), (config, split)
+        check_close_to_exact(y, triple, weight, swiglu_fp32=True)
+        op = GATE_UP.op(bucket)(*triple, *linear, swiglu_fp32=True)
+        check_close_to_exact(op, triple, weight, swiglu_fp32=True)
+
+
+@pytest.mark.parametrize("swiglu_fp32", [False, True])
+@pytest.mark.parametrize("bucket", [16, 32])
+def test_dynamic_m_epilogue_modes_match_unfused(bucket, swiglu_fp32):
+    torch._dynamo.reset()
+    n, k = 200, 1536
+    _, weight, linear = operands(1, n, k, seed=40 + bucket)
+    fused_op, unfused_op = GATE_UP.op(bucket), small_m.Q4_ZPF16_A8_GEMM.op(bucket)
+
+    def both(x):
+        triple = activation(x)
+        return (
+            fused_op(*triple, *linear, swiglu_fp32=swiglu_fp32),
+            unfused_op(*triple, *linear),
+            triple,
+        )
+
+    compiled = torch.compile(both, fullgraph=True)
+    with torch._inductor.config.patch(
+        fx_graph_cache=False
+    ), torch._functorch.config.patch(enable_autograd_cache=False):
+        for m in sorted({bucket, bucket // 2 + 1, 2}, reverse=True):
+            x = torch.randn(m, k, device="cuda")
+            torch._dynamo.mark_dynamic(x, 0, min=2, max=bucket)
+            y, unfused, triple = compiled(x)
+            assert torch.equal(y, epilogue(swiglu_fp32)(unfused))
+            assert not torch.equal(y, epilogue(not swiglu_fp32)(unfused))
+            check_close_to_exact(y, triple, weight, swiglu_fp32)
+
+
+@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+def test_prefill_fp32_epilogue_matches_unfused(group_size):
+    """``test_prefill_every_config_matches_unfused`` with the FP32 epilogue,
+    and the op at larger M."""
+    m, n, k = 70, 200, 4864
+    triple, weight, linear = operands(m, n, k, seed=50, group_size=group_size)
+    key = ["M", "N", "K", "GROUP_SIZE"]
+    first = prefill.q4_zpf16_a8_prefill_configs()[0]
+    with mock.patch.object(
+        prefill,
+        "_q4_zpf16_a8_gemm_prefill",
+        pinned(prefill._q4_zpf16_a8_gemm_prefill, first, key),
+    ):
+        unfused = silu_mul_fp32(prefill.q4_zpf16_a8_gemm_prefill(*triple, *linear))
+    for config in prefill.q4_zpf16_a8_prefill_configs():
+        try:
+            with mock.patch.object(
+                gated,
+                "_q4_zpf16_a8_gate_up_prefill",
+                pinned(
+                    gated._q4_zpf16_a8_gate_up_prefill, config, key + ["SWIGLU_FP32"]
+                ),
+            ):
+                y = gated.q4_zpf16_a8_gate_up_prefill(
+                    *triple, *linear, swiglu_fp32=True
+                )
+        except OutOfResources:
+            continue
+        assert torch.equal(y, unfused), config
+    check_close_to_exact(y, triple, weight, swiglu_fp32=True)
+    for m in (256, 1000):
+        triple, weight, linear = operands(m, 4096, 512, seed=m, group_size=group_size)
+        y = gated.q4_zpf16_a8_gate_up_prefill(*triple, *linear, swiglu_fp32=True)
+        unfused = prefill.q4_zpf16_a8_gemm_prefill(*triple, *linear)
+        assert torch.equal(y, silu_mul_fp32(unfused))
+        check_close_to_exact(y, triple, weight, swiglu_fp32=True)
+
+
+def test_epilogue_modes_tune_separately():
+    """The mode is part of every autotune key, so neither mode reuses the
+    other's pick or single-config kernel."""
+    for kernel in (
+        gated._q4_zpf16_a8_gate_up_gemv,
+        gated._q4_zpf16_a8_gate_up_prefill,
+        *gated._BUCKET_KERNELS.values(),
+    ):
+        assert "SWIGLU_FP32" in kernel.keys
+
+
+def test_fp32_epilogue_export():
+    """The flag is an argument of every exported gate/up op, and the exported
+    program reproduces eager."""
+    triple, weight, linear = operands(16, 64, 512, seed=60)
+
+    class GateUp(torch.nn.Module):
+        def forward(self, codes, a_scale, group_sum):
+            args = (codes, a_scale, group_sum, *linear)
+            return (
+                GATE_UP.op(16)(*args, swiglu_fp32=True),
+                gated.q4_zpf16_a8_gate_up_gemv(*args, swiglu_fp32=True),
+                gated.q4_zpf16_a8_gate_up_prefill(*args, swiglu_fp32=True),
+            )
+
+    rows = torch.export.Dim("rows", min=1, max=16)
+    exported = torch.export.export(
+        GateUp(), triple, dynamic_shapes=({0: rows}, {0: rows}, {0: rows})
+    )
+    flags = [
+        swiglu_flag(node)
+        for node in exported.graph.nodes
+        if "gate_up" in str(node.target)
+    ]
+    assert flags == [True] * 3
+    eager = GateUp()(*triple)
+    for y, expected in zip(exported.module()(*triple), eager):
+        check_close_to_exact(y, triple, weight, swiglu_fp32=True)
         assert torch.equal(y, expected)

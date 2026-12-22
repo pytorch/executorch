@@ -8,16 +8,21 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import sys
 import tempfile
 import unittest
+from importlib.util import module_from_spec
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
+
+import huggingface_hub.utils as hub_utils
 
 from executorch.backends.native.examples.hf_llm import source_metadata
 
 from gguf import GGUFReader, GGUFWriter
-from httpx import ProxyError, Request, Response
 from huggingface_hub import HfApi, ModelInfo, ResolvedRevision
+from huggingface_hub.utils import httpx
 
 
 class HFSourceMetadataTest(unittest.TestCase):
@@ -82,15 +87,15 @@ class HFSourceMetadataTest(unittest.TestCase):
             OSError("offline"),
             source_metadata.HfHubHTTPError(
                 "unavailable",
-                response=Response(
+                response=httpx.Response(
                     503,
-                    request=Request(
+                    request=httpx.Request(
                         "GET",
                         "https://huggingface.co/org/model",  # @lint-ignore
                     ),
                 ),
             ),
-            ProxyError("proxy unavailable"),
+            httpx.ProxyError("proxy unavailable"),
         ):
             with (
                 self.subTest(error=type(error).__name__),
@@ -104,6 +109,72 @@ class HFSourceMetadataTest(unittest.TestCase):
                 revision, metadata = source_metadata.resolve_hf_source("org/model")
             self.assertIsNone(revision)
             self.assertNotIn("general.source.revision", metadata)
+
+    def test_transport_fallback_uses_the_hub_transport(self) -> None:
+        repo = "org/model"
+        for error_type in (
+            httpx.TransportError,
+            httpx.ProxyError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+        ):
+            with (
+                self.subTest(error_type=error_type),
+                mock.patch.object(
+                    source_metadata, "resolve_revision", return_value=None
+                ),
+                mock.patch.object(
+                    source_metadata,
+                    "hf_hub_download",
+                    side_effect=error_type("offline"),
+                ) as download,
+            ):
+                revision, metadata = source_metadata.resolve_hf_source(repo)
+                self.assertIsNone(revision)
+                self.assertEqual(
+                    metadata,
+                    {"general.source.repo_url": f"https://huggingface.co/{repo}"},
+                )
+                download.assert_called_once_with(repo, "config.json", revision=None)
+
+    def test_separate_hub_transport_without_httpx(self) -> None:
+        class HubTransportError(Exception):
+            pass
+
+        transport = ModuleType("hub_transport")
+        transport.TransportError = HubTransportError
+        # Execute a fresh module without modifying the already imported helper.
+        spec = source_metadata.__spec__
+        if spec is None or spec.loader is None:
+            self.fail("source_metadata must have an import loader")
+        subject = module_from_spec(spec)
+        with (
+            mock.patch.dict(sys.modules, {"httpx": None}),
+            mock.patch.object(hub_utils, "httpx", transport),
+        ):
+            spec.loader.exec_module(subject)
+            with (
+                mock.patch.object(subject, "resolve_revision", return_value=None),
+                mock.patch.object(
+                    subject, "hf_hub_download", side_effect=HubTransportError("offline")
+                ) as download,
+            ):
+                revision, metadata = subject.resolve_hf_source("org/model")
+        self.assertIsNone(revision)
+        self.assertNotIn("general.source.revision", metadata)
+        download.assert_called_once_with("org/model", "config.json", revision=None)
+
+    def test_transport_fallback_does_not_hide_unrelated_errors(self) -> None:
+        with (
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata,
+                "hf_hub_download",
+                side_effect=RuntimeError("not transport"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "not transport"),
+        ):
+            source_metadata.resolve_hf_source("org/model")
 
     def test_other_hub_endpoints_do_not_claim_public_hf_provenance(self) -> None:
         commit = "3" * 40
@@ -134,6 +205,101 @@ class HFSourceMetadataTest(unittest.TestCase):
         self.assertIsNone(revision)
         self.assertEqual(metadata, {})
         resolve.assert_not_called()
+
+    def test_local_directory_without_config_json_has_no_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                Path(directory, name).write_bytes(b"{}")
+            Path(directory, "chat_template.jinja").write_bytes(b"{{ messages }}")
+            revision, metadata = source_metadata.resolve_hf_source(directory)
+        self.assertIsNone(revision)
+        self.assertEqual(metadata, {})
+
+    def test_local_directory_records_its_config_identity(self) -> None:
+        files = {
+            "config.json": b'{"model_type": "m"}',
+            "tokenizer.json": b"{}",
+            "chat_template.jinja": b"{{ messages }}",
+            "model.safetensors": b"weights are not hashed",
+            "README.md": b"neither is this",
+        }
+        expected = hashlib.sha256(
+            b"chat_template.jinja\x0014\x00{{ messages }}"
+            b'config.json\x0019\x00{"model_type": "m"}'
+            b"tokenizer.json\x002\x00{}"
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            for name, data in files.items():
+                Path(directory, name).write_bytes(data)
+            with mock.patch.object(source_metadata, "resolve_revision") as resolve:
+                revision, metadata = source_metadata.resolve_hf_source(directory)
+            Path(directory, "model.safetensors").write_bytes(b"other weights")
+            _, same_config = source_metadata.resolve_hf_source(directory)
+            Path(directory, "tokenizer.json").write_bytes(b'{"x": 1}')
+            _, other_tokenizer = source_metadata.resolve_hf_source(directory)
+        self.assertIsNone(revision)
+        resolve.assert_not_called()
+        self.assertEqual(
+            metadata,
+            {
+                "general.source.config.sha256": expected,
+                "general.source.config.files": (
+                    "chat_template.jinja,config.json,tokenizer.json"
+                ),
+            },
+        )
+        self.assertEqual(same_config, metadata)
+        self.assertNotEqual(other_tokenizer["general.source.config.sha256"], expected)
+
+    def test_config_json_digest_reads_the_loaded_config_without_the_hub(
+        self,
+    ) -> None:
+        expected = {
+            "general.source.config_json.sha256": hashlib.sha256(
+                b'{"model_type": "m"}'
+            ).hexdigest()
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory, "config.json")
+            config.write_bytes(b'{"model_type": "m"}')
+            local = source_metadata.config_json_digest(directory, None)
+            with mock.patch.object(
+                source_metadata, "try_to_load_from_cache", return_value=str(config)
+            ) as cached:
+                hub = source_metadata.config_json_digest("org/model", "a" * 40)
+            with mock.patch.object(
+                source_metadata, "try_to_load_from_cache", return_value=None
+            ):
+                uncached = source_metadata.config_json_digest("org/model", "a" * 40)
+            config.unlink()
+            missing = source_metadata.config_json_digest(directory, None)
+        cached.assert_called_once_with("org/model", "config.json", revision="a" * 40)
+        self.assertEqual(local, expected)
+        self.assertEqual(hub, expected)
+        self.assertEqual(uncached, {})
+        self.assertEqual(missing, {})
+        self.assertEqual(source_metadata.config_json_digest("org/model", None), {})
+
+    def test_config_identity_covers_a_fixed_sorted_file_list(self) -> None:
+        self.assertEqual(
+            source_metadata.CONFIG_IDENTITY_FILES,
+            (
+                "chat_template.jinja",
+                "chat_template.json",
+                "config.json",
+                "generation_config.json",
+                "preprocessor_config.json",
+                "processor_config.json",
+                "special_tokens_map.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "video_preprocessor_config.json",
+            ),
+        )
+        self.assertEqual(
+            list(source_metadata.CONFIG_IDENTITY_FILES),
+            sorted(source_metadata.CONFIG_IDENTITY_FILES),
+        )
 
     def test_path_like_input_is_not_published_as_an_hf_repository(self) -> None:
         for value in (

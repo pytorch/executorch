@@ -37,6 +37,10 @@ struct ET_EXPERIMENTAL CellStep {
   // Full-mask rows to use as queries, in first-owner-appearance block order.
   // Empty for ordinary attention, which uses every row.
   std::vector<int32_t> query_rows;
+  // mask_bits holds only the query rows, [query_rows.size(), read_len], row i
+  // masking token query_rows[i]. Set under DFlash by a cache that asked for
+  // it (CellCache::mask_query_rows_only); otherwise every token has a row.
+  bool query_rows_only = false;
 };
 
 // Backend face of the cell layout. The step's first layer places its tokens and
@@ -111,6 +115,12 @@ class ET_EXPERIMENTAL CellCache : public Cache,
     return expose<BatchControl, CellStepper>(this, id);
   }
 
+  // Under DFlash, build each step's mask for its query rows alone (see
+  // CellStep::query_rows_only), for a byte layer that reads no other row.
+  void mask_query_rows_only() {
+    query_rows_only_ = true;
+  }
+
  private:
   struct SeqInfo {
     int count = 0;
@@ -161,6 +171,8 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   // newer than i, and on a windowed layer no older than its window. The step's
   // cells are already placed, so a query sees itself and its earlier tokens.
   std::vector<uint8_t> build_mask(int window) const;
+  // The mask row of the step's token `i`: `used_end_` bytes at `row`.
+  void build_mask_row(int window, int i, uint8_t* row) const;
 
   int capacity_;
   const std::optional<int> dflash_block_size_;
@@ -180,6 +192,7 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   std::map<int, CellStep> steps_;
   bool declared_ = false;
   bool placed_ = false;
+  bool query_rows_only_ = false;
 };
 
 } // namespace cache

@@ -105,6 +105,10 @@ constexpr const char* kVgfZeroCopyBuildOption = "EXECUTORCH_VGF_ZERO_COPY_IO";
 constexpr const char* kVgfDumpInputsDirEnv = "EXECUTORCH_VGF_DUMP_INPUTS_DIR";
 constexpr const char* kVgfDumpInputsAndExitEnv =
     "EXECUTORCH_VGF_DUMP_INPUTS_AND_EXIT";
+#if defined(VK_ARM_data_graph_neural_accelerator_statistics)
+constexpr const char* kVgfSkipNeuralStatisticsFeatureCheckEnv =
+    "EXECUTORCH_VGF_SKIP_NEURAL_STATISTICS_FEATURE_CHECK";
+#endif
 
 // Ensures caller-owned EValue storage is never retained by a Vulkan host import
 // after VGFBackend::execute() returns, including early/error returns after a
@@ -1093,13 +1097,9 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       event_tracer_end_profiling_delegate(event_tracer, vgf_execute_event);
 #endif
       ET_LOG(Error, "Failed to execute the VGF representation");
-      // execute_vgf() may fail after submission, and device loss can also
-      // occur before execute_submission_pending_ is set. Drain explicitly
-      // while the caller's EValue storage is still alive. On device loss,
-      // synchronously destroy this representation's Vulkan children,
-      // including imported VkDeviceMemory, before returning.
-      const VkResult idle_result = repr->wait_for_device_idle_locked();
-      if (idle_result == VK_ERROR_DEVICE_LOST) {
+      // A failed fence wait can leave work referencing the caller's EValues.
+      if (repr->is_execution_valid() &&
+          repr->wait_for_completion_locked() == VK_ERROR_DEVICE_LOST) {
         ET_LOG(
             Error,
             "VGF device lost during execution; tearing down the VGF "
@@ -1550,7 +1550,13 @@ VkResult vkml_allocate_basics(
   };
   VkPhysicalDeviceDataGraphFeaturesARM available_graph{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM, &available_11};
+  VkPhysicalDeviceFeatures2 available_2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &available_graph,
+  };
 #if defined(VK_ARM_data_graph_neural_accelerator_statistics)
+  const bool skip_neural_statistics_feature_check =
+      env_flag_enabled(kVgfSkipNeuralStatisticsFeatureCheckEnv);
   VkPhysicalDeviceDataGraphNeuralAcceleratorStatisticsFeaturesARM
       available_neural_statistics{
           .sType =
@@ -1558,14 +1564,14 @@ VkResult vkml_allocate_basics(
           .pNext = &available_graph,
           .dataGraphNeuralAcceleratorStatistics = VK_FALSE,
       };
-  void* available_features_pnext = &available_neural_statistics;
-#else
-  void* available_features_pnext = &available_graph;
+  if (!skip_neural_statistics_feature_check) {
+    available_2.pNext = &available_neural_statistics;
+  } else {
+    ET_LOG(
+        Info,
+        "Skipping checking whether neural statistics is supported since EXECUTORCH_VGF_SKIP_NEURAL_STATISTICS_FEATURE_CHECK is enabled");
+  }
 #endif
-  VkPhysicalDeviceFeatures2 available_2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = available_features_pnext,
-  };
   vkGetPhysicalDeviceFeatures2(*physical_device, &available_2);
 
   if (!vgf_data_graph_features_supported(available_graph)) {
@@ -1765,7 +1771,8 @@ VkResult vkml_allocate_basics(
       VK_TRUE;
   const bool enable_neural_statistics_device = request_neural_statistics &&
       neural_statistics_extension_available &&
-      neural_statistics_feature_available;
+      (skip_neural_statistics_feature_check ||
+       neural_statistics_feature_available);
 
   if (request_neural_statistics && !neural_statistics_extension_available) {
     ET_LOG(
@@ -1774,7 +1781,8 @@ VkResult vkml_allocate_basics(
         kVgfNeuralStatisticsEnableEnv,
         VK_ARM_DATA_GRAPH_NEURAL_ACCELERATOR_STATISTICS_EXTENSION_NAME);
   } else if (
-      request_neural_statistics && !neural_statistics_feature_available) {
+      request_neural_statistics && !skip_neural_statistics_feature_check &&
+      !neural_statistics_feature_available) {
     ET_LOG(
         Info,
         "%s was requested but dataGraphNeuralAcceleratorStatistics is not supported",

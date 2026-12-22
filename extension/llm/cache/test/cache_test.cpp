@@ -15,10 +15,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <executorch/runtime/core/error.h>
@@ -241,6 +243,80 @@ TEST_F(CacheTest, Q4Gs32Zpf16CodecPacksAndRoundsToEven) {
   }
 }
 
+// NVFP4 rows: all head_dim / 2 code bytes first (value 2m in the low nibble of
+// byte m), then one E4M3 scale per group of 16. Ties round to even, codes
+// saturate at 6, a negative value keeps its sign, and a group whose scale
+// rounds to 0 stores +0 codes.
+TEST_F(CacheTest, NVFP4CodecPacksAndRoundsToEven) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 48;
+  ASSERT_EQ(encoded_row_bytes(KVStorage::NVFP4, 128), 72u);
+  EXPECT_FALSE(encoded_row_bytes(KVStorage::NVFP4, 40));
+
+  // Group 0: amax 6 gives scale 1, so the values are their own E2M1 inputs.
+  // Group 1: every value tiny and negative, so the scale is 0 and the codes +0.
+  // Group 2: past 6 * 448 the scale saturates at 448 and the codes at 6.
+  std::array<float, kDim> row = {
+      0.0f,
+      0.25f,
+      0.5f,
+      0.75f,
+      1.0f,
+      1.25f,
+      1.5f,
+      1.75f,
+      2.0f,
+      2.5f,
+      3.0f,
+      3.5f,
+      4.0f,
+      5.0f,
+      6.0f,
+      -0.1f};
+  for (int j = 16; j < 32; ++j) {
+    row[j] = -1e-9f;
+  }
+  for (int j = 32; j < kDim; ++j) {
+    row[j] = j % 2 == 0 ? 3000.0f : -3000.0f;
+  }
+  std::array<uint8_t, 27> bytes{};
+  ASSERT_TRUE(encode_row(KVStorage::NVFP4, row.data(), bytes.data(), kDim));
+  const std::array<uint8_t, 27> expected = {
+      0x00, 0x21, 0x22, 0x43, 0x44, 0x65, 0x66, 0x87, 0,
+      0,    0,    0,    0,    0,    0,    0,    0xF7, 0xF7,
+      0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0x38, 0x00, 0x7E};
+  EXPECT_EQ(bytes, expected);
+  std::array<float, kDim> out{};
+  ASSERT_TRUE(decode_row(KVStorage::NVFP4, bytes.data(), out.data(), kDim));
+  const std::array<float, 16> group0 = {
+      0.0f,
+      0.0f,
+      0.5f,
+      1.0f,
+      1.0f,
+      1.0f,
+      1.5f,
+      2.0f,
+      2.0f,
+      2.0f,
+      3.0f,
+      4.0f,
+      4.0f,
+      4.0f,
+      6.0f,
+      -0.0f};
+  for (int j = 0; j < 16; ++j) {
+    EXPECT_EQ(out[j], group0[j]) << j;
+    EXPECT_EQ(std::signbit(out[j]), std::signbit(group0[j])) << j;
+    EXPECT_EQ(out[16 + j], 0.0f) << j;
+    EXPECT_FALSE(std::signbit(out[16 + j])) << j;
+    EXPECT_EQ(out[32 + j], j % 2 == 0 ? 2688.0f : -2688.0f) << j;
+  }
+}
+
 // Each storage type's row facts sit with the type itself.
 TEST_F(CacheTest, StorageTraitsDescribeEachType) {
   using executorch::extension::llm::cache::fills_storage_groups;
@@ -260,6 +336,12 @@ TEST_F(CacheTest, StorageTraitsDescribeEachType) {
   EXPECT_STREQ(
       kv_storage_traits(KVStorage::Q4_GS32_ZPF16)->name, "q4_gs32_zpf16");
   EXPECT_STREQ(kv_storage_traits(KVStorage::Q4_1)->name, "q4_1");
+  ASSERT_TRUE(kv_storage_traits(KVStorage::NVFP4));
+  EXPECT_STREQ(kv_storage_traits(KVStorage::NVFP4)->name, "nvfp4");
+  EXPECT_EQ(kv_storage_traits(KVStorage::NVFP4)->group_size, 16);
+  EXPECT_EQ(kv_storage_traits(KVStorage::NVFP4)->group_bytes, 9);
+  EXPECT_TRUE(fills_storage_groups(KVStorage::NVFP4, 48));
+  EXPECT_FALSE(fills_storage_groups(KVStorage::NVFP4, 40));
   EXPECT_TRUE(fills_storage_groups(KVStorage::FP32, 48));
   EXPECT_FALSE(kv_storage_traits(static_cast<KVStorage>(99)));
   EXPECT_FALSE(fills_storage_groups(static_cast<KVStorage>(99), 64));
@@ -1181,6 +1263,114 @@ TEST_F(CacheTest, DFlashCellRowsUseOwnerOrderAndPerQueryWindow) {
   EXPECT_EQ(row(*windowed, 7), "......11");
   EXPECT_EQ(cache.place_step(2, args.positions.data(), 8), windowed);
   EXPECT_EQ(cache.free_cells(), 24);
+}
+
+namespace {
+class QueryRowsCellCache : public CellCache {
+ public:
+  QueryRowsCellCache(const CacheGeometry& geometry, const CacheConfig& cfg)
+      : CellCache(geometry, cfg) {
+    mask_query_rows_only();
+  }
+};
+} // namespace
+
+TEST_F(CacheTest, DFlashQueryOnlyMaskIsTheFullMasksQueryRows) {
+  // Two steps, the second after each owner's block is rewound, so the pool
+  // has holes; on a flat and a windowed layer the query-only mask must be
+  // the full mask's query rows.
+  CacheGeometry geometry{{flat_layer(), ring_layer(2)}};
+  geometry.dflash_block_size = 2;
+  CellCache full(geometry, config(32));
+  QueryRowsCellCache compact(geometry, config(32));
+  const auto run = [](CellCache& cache) {
+    std::vector<CellStep> steps;
+    const int32_t a = *cache.seq_new(), b = *cache.seq_new();
+    const auto forward = [&](const StepArgs& args) {
+      EXPECT_TRUE(cache.declare_step(args.seq_ids));
+      for (int layer = 0; layer < 2; ++layer) {
+        const CellStep* step = cache.place_step(
+            layer,
+            args.positions.data(),
+            static_cast<int>(args.positions.size()));
+        EXPECT_NE(step, nullptr);
+        if (step != nullptr) {
+          steps.push_back(*step);
+        }
+      }
+      cache.end_step();
+    };
+    forward(flatten_step({{b, 0, 5}, {a, 0, 3}}));
+    EXPECT_TRUE(cache.rewind(b, 3));
+    EXPECT_TRUE(cache.rewind(a, 1));
+    forward(flatten_step({{a, 1, 3}, {b, 3, 4}}));
+    return steps;
+  };
+  const std::vector<CellStep> want = run(full);
+  const std::vector<CellStep> got = run(compact);
+  ASSERT_EQ(got.size(), want.size());
+  for (size_t s = 0; s < got.size(); ++s) {
+    EXPECT_FALSE(want[s].query_rows_only);
+    EXPECT_TRUE(got[s].query_rows_only);
+    EXPECT_EQ(got[s].query_rows, want[s].query_rows);
+    EXPECT_EQ(got[s].read_len, want[s].read_len);
+    std::vector<uint8_t> selected;
+    for (const int32_t row : want[s].query_rows) {
+      const auto* bits = want[s].mask_bits.data() + row * want[s].read_len;
+      selected.insert(selected.end(), bits, bits + want[s].read_len);
+    }
+    EXPECT_EQ(got[s].mask_bits, selected) << "step " << s;
+  }
+}
+
+// Without the opt-in, a DFlash step keeps a mask row for every token, each
+// the mask's definition over the cells the steps hold, holes included: an
+// engine that does not opt in sees the masks it saw before.
+TEST_F(CacheTest, DFlashDefaultMaskHasARowPerToken) {
+  CacheGeometry geometry{{flat_layer(), ring_layer(2)}};
+  geometry.dflash_block_size = 2;
+  CellCache cache(geometry, config(32));
+  const int32_t a = *cache.seq_new(), b = *cache.seq_new();
+  // The sequence and position each held cell stores.
+  std::map<int32_t, std::pair<int32_t, int32_t>> held;
+  const auto forward = [&](const StepArgs& args) {
+    const int n = static_cast<int>(args.positions.size());
+    ASSERT_TRUE(cache.declare_step(args.seq_ids));
+    for (const int window : {0, 2}) {
+      const CellStep* step =
+          cache.place_step(window == 0 ? 0 : 1, args.positions.data(), n);
+      ASSERT_NE(step, nullptr);
+      for (int i = 0; window == 0 && i < n; ++i) {
+        held[step->cells[i]] = {args.seq_ids[i], args.positions[i]};
+      }
+      EXPECT_FALSE(step->query_rows_only);
+      std::vector<uint8_t> expected(static_cast<size_t>(n) * step->read_len, 0);
+      for (int i = 0; i < n; ++i) {
+        for (const auto& [cell, key] : held) {
+          const auto& [seq, pos] = key;
+          const int32_t query = args.positions[i];
+          if (seq == args.seq_ids[i] &&
+              (window == 0 || (pos > query - window && pos - query < window))) {
+            expected[static_cast<size_t>(i) * step->read_len + cell] = 1;
+          }
+        }
+      }
+      EXPECT_EQ(step->mask_bits, expected) << "window " << window;
+    }
+    cache.end_step();
+  };
+  forward(flatten_step({{b, 0, 5}, {a, 0, 3}}));
+  EXPECT_TRUE(cache.rewind(b, 3));
+  EXPECT_TRUE(cache.rewind(a, 1));
+  for (auto it = held.begin(); it != held.end();) {
+    const auto& [seq, pos] = it->second;
+    if ((seq == b && pos >= 3) || (seq == a && pos >= 1)) {
+      it = held.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  forward(flatten_step({{a, 1, 3}, {b, 3, 4}}));
 }
 
 // This test exercises the experimental cell-cache API by design.

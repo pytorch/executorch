@@ -215,6 +215,13 @@ fbcode_target(_kind = runtime.python_library,
 )
 
 fbcode_target(_kind = runtime.python_library,
+    name = "constant_inputs",
+    srcs = ["constant_inputs.py"],
+    typing = True,
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(_kind = runtime.python_library,
     name = "common",
     srcs = [
         "common.py",

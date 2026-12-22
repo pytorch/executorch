@@ -1,0 +1,26 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+sample:
+  name: ExecuTorch BundleIO
+  description: Execute bundled programs with embedded or debugger-staged inputs
+common:
+  tags:
+    - executorch
+    - ml
+  harness: console
+  harness_config:
+    type: multi_line
+    regex:
+      - "BundleIO verification PASS"
+      - "Model run PASS"
+tests:
+  sample.executorch.bundleio:
+    extra_args:
+      - ET_PTE_FILE_PATH=../../../extension/module/test/resources/bundled_program.bpte
+      # GCC reports warnings in ExecuTorch's portable kernels.
+      - CONFIG_COMPILER_WARNINGS_AS_ERRORS=n
+    platform_allow:
+      - mps4/corstone320/fvp
