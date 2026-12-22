@@ -204,6 +204,61 @@ class TagMemoryMetaPass(ExportPass):
         # Return false by default
         return False
 
+    def _bool_prefers_texture(self, node: torch.fx.Node) -> bool:
+        # Bool buffers need optional 8-bit storage support, so prefer a
+        # texture only if the producer and every user accept one. Otherwise
+        # narrowing just inserts a transition clone and keeps the buffer.
+        # Texture limits already exclude textures in buffer-only configs.
+        if self.is_valid_op_node(node):
+            if node.target == operator.getitem:
+                return False
+            repsets = get_op_features(node.target).make_op_repsets(
+                node, self.texture_limits
+            )
+            if not repsets.get_out_repset(0).texture_is_valid():
+                return False
+        elif node.op == "call_function":
+            return False
+        for user in node.users:
+            if user.op == "output":
+                continue
+            if (
+                not self.is_valid_op_node(user)
+                or user.target
+                in (operator.getitem, exir_ops.edge.aten.clone.default)
+                or node in user.kwargs.values()
+            ):
+                return False
+            repsets = get_op_features(user.target).make_op_repsets(
+                user, self.texture_limits
+            )
+            for i, arg in enumerate(user.args):
+                if arg is node or (
+                    isinstance(arg, (list, tuple)) and node in arg
+                ):
+                    if not repsets.get_arg_repset(i).texture_is_valid():
+                        return False
+        return True
+
+    def make_op_repsets(self, op_node: torch.fx.Node) -> utils.OpRepSets:
+        features: OpFeatures = get_op_features(op_node.target)
+        op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+        if (
+            utils.is_single_tensor_node(op_node)
+            and utils.tensor_node_is_bool(op_node)
+            and self._bool_prefers_texture(op_node)
+        ):
+            op_repsets.try_constrain_with_out_repset(utils.ANY_TEXTURE)
+        for i, arg in enumerate(op_node.args):
+            if (
+                utils.is_tensor_node(arg)
+                and utils.is_single_tensor_node(arg)
+                and utils.tensor_node_is_bool(arg)
+                and self._bool_prefers_texture(arg)
+            ):
+                op_repsets.try_constrain_with_arg_repset(i, utils.ANY_TEXTURE)
+        return op_repsets
+
     def get_node_cached_repsets(self, op_node: torch.fx.Node) -> utils.OpRepSets:
         """
         Implements a cache layer for getting the OpRepSets for a given operator node.
@@ -233,8 +288,7 @@ class TagMemoryMetaPass(ExportPass):
                     self.texture_limits,
                 )
             else:
-                features: OpFeatures = get_op_features(op_node.target)  # noqa
-                op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+                op_repsets = self.make_op_repsets(op_node)
 
             op_node.meta["etvk_node_repsets"] = op_repsets
             return op_repsets
@@ -494,8 +548,7 @@ class TagMemoryMetaPass(ExportPass):
 
         # Get a "fresh" OpRepSets object instead of using the cache. Do this because this
         # class instance will go through the constraining process which may modify it.
-        features: OpFeatures = get_op_features(op_node.target)
-        op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+        op_repsets = self.make_op_repsets(op_node)
 
         self.constrain_op_repsets(op_repsets)
 
