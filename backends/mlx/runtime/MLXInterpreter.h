@@ -230,8 +230,28 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
     case 2: { // Tid (tensor of indices)
       const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      // Clamped like ScatterNode: mlx::take would read out of range. On an
-      // empty axis, mlx::take itself rejects a non-empty index.
+      constexpr size_t kMaxHostTakeElements = 4096;
+      // Draft positions are read back by update_and_attend. Avoid a GPU
+      // round trip only if both arrays are already safe to read on the host.
+      // A detached array can still have an outstanding GPU event.
+      if (x.ndim() == 1 && indices.ndim() == 1 && size > 0 &&
+          x.size() <= kMaxHostTakeElements &&
+          indices.size() <= kMaxHostTakeElements && x.dtype() == int64 &&
+          indices.dtype() == int64 && x.is_available() &&
+          indices.is_available() && x.flags().row_contiguous &&
+          indices.flags().row_contiguous) {
+        const auto* xp = x.data<int64_t>();
+        const auto* ip = indices.data<int64_t>();
+        const size_t n_out = indices.size();
+        std::vector<int64_t> gathered(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+          const int64_t idx = std::clamp<int64_t>(ip[i], -size, size - 1);
+          gathered[i] = xp[idx < 0 ? idx + size : idx];
+        }
+        st.set_tensor(
+            n.out, array(gathered.data(), {static_cast<int>(n_out)}, int64));
+        break;
+      }
       const auto clamped = clamp_indices(indices, size, s);
       st.set_tensor(n.out, take(x, clamped, axis, s));
       break;

@@ -6,8 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// An index-op guard that no lowered program can trigger today, so it is
-// driven with hand-built nodes.
+// Hand-built nodes exercise paths that aren't visible in exported outputs.
 
 #include "MLXInterpreter.h"
 
@@ -48,5 +47,75 @@ TEST(MLXIndexOpsTest, GatherRejectsWideSliceOnIndexedAxis) {
     } catch (const std::logic_error& e) {
       ADD_FAILURE() << "an MLX op was built before the guard: " << e.what();
     }
+  }
+}
+
+TEST(MLXIndexOpsTest, TakeKeepsPendingInputsOnDevice) {
+  MLXProgram program;
+  program.num_input_tensors = 2;
+  program.num_output_tensors = 1;
+  ConstantData constants;
+  MutableBufferData buffers;
+  ExecutionState state;
+  state.bind(program, constants, buffers);
+  TakeNode node;
+  node.x = Tid{0};
+  node.index.kind = 2;
+  node.index.tid = Tid{1};
+  node.axis = 0;
+  node.out = Tid{2};
+
+  const auto stream = mx::default_stream(mx::Device::gpu);
+  for (bool pending_indices : {false, true}) {
+    auto x = mx::array({10, 20}, mx::int64);
+    auto indices = mx::array({1, 0}, mx::int64);
+    auto& pending = pending_indices ? indices : x;
+    // Reproduce async_eval's detached-but-not-ready state without racing
+    // a real GPU submission. Only build the lazy result, never wait on it.
+    mx::Event event(stream);
+    event.set_value(1);
+    pending.attach_event(event);
+    pending.set_status(mx::array::Status::evaluated);
+    ASSERT_FALSE(pending.has_primitive());
+    ASSERT_FALSE(pending.is_available());
+    state.set_tensor(node.x, x);
+    state.set_tensor(node.index.tid, indices);
+    ops::exec_take(node, state, stream);
+    EXPECT_TRUE(state.const_tensor_ref(node.out).has_primitive());
+  }
+}
+
+TEST(MLXIndexOpsTest, TakeSmallMaterializedInt64RunsOnHost) {
+  MLXProgram program;
+  program.num_input_tensors = 2;
+  program.num_output_tensors = 1;
+  ConstantData constants;
+  MutableBufferData buffers;
+  ExecutionState state;
+  state.bind(program, constants, buffers);
+
+  const std::vector<int64_t> values = {10, 20, 30, 40};
+  const std::vector<int64_t> indices = {-10, -1, 0, 2, 99};
+  state.set_tensor(Tid{0}, mx::array(values.data(), {4}, mx::int64));
+  state.set_tensor(Tid{1}, mx::array(indices.data(), {5}, mx::int64));
+
+  TakeNode node;
+  node.x = Tid{0};
+  node.index.kind = 2;
+  node.index.tid = Tid{1};
+  node.axis = 0;
+  node.out = Tid{2};
+
+  // Passing mx::Device::cpu verifies no MLX op is queued (ExecuTorch builds
+  // MLX without its CPU backend, so queueing an op there throws).
+  ops::exec_take(node, state, mx::Device::cpu);
+  const auto& out = state.const_tensor_ref(Tid{2});
+  ASSERT_FALSE(out.has_primitive());
+  ASSERT_EQ(out.dtype(), mx::int64);
+  ASSERT_EQ(out.shape(), mx::Shape({5}));
+  const auto* got = out.data<int64_t>();
+  const std::vector<int64_t> expected = {10, 40, 10, 30, 40};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(got[i], expected[i]) << "at index " << i;
   }
 }
