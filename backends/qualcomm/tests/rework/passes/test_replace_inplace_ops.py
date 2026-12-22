@@ -61,6 +61,11 @@ def test_in_place_write_through_view(request, kwargs):
             nodes = {n.target: n for n in quantized.graph.nodes}
             assert torch.ops.aten.copy_.default not in nodes
             assert _is_dequantize(nodes[torch.ops.aten.copy.default].args[1])
-            assert _is_dequantize(nodes[torch.ops.aten.conv2d.default].args[0])
+            conv_input = nodes[torch.ops.aten.conv2d.default].args[0]
+            assert _is_dequantize(conv_input)
+            # The zero-filled base is quantized with the scatter's output qparams.
+            base = nodes[torch.ops.aten.slice_scatter.default].args[0]
+            assert _is_dequantize(base)
+            assert base.args[1:3] == conv_input.args[1:3], f"scale={scale}"
             sqnr = compute_error(module(x), quantized(x)).item()
             assert sqnr > 20, f"scale={scale}: SQNR {sqnr:.2f}"

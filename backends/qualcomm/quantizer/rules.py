@@ -174,6 +174,15 @@ def annotate_slice_scatter(node: Node, quantization_config: QuantizationConfig) 
         # Zero is exact at any scale, so a zero-filled base takes the value's
         # qparams without being observed: a moving-average observer that sees
         # the zeros first would pull the range toward 0.
+        if len(base.users) > 1:
+            # Another user of the fill (the view copy_ wrote through) comes
+            # first in the graph, so implicit sharing would hand this edge
+            # that user's observer. A private fill keeps the derived spec.
+            with node.graph.inserting_before(node):
+                own_base = node.graph.node_copy(base)
+            own_base.meta.pop(Q_ANNOTATION_KEY, None)
+            node.replace_input_with(base, own_base)
+            base = own_base
         base_qspec = DerivedQuantizationSpec(
             derived_from=[(value, node)],
             derive_qparams_fn=lambda obs_or_fqs: obs_or_fqs[0].calculate_qparams(),

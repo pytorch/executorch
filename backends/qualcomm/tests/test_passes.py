@@ -4537,10 +4537,11 @@ class TestPasses(unittest.TestCase):
                 conv = nodes[torch.ops.aten.conv2d.default]
                 self.assertTrue(is_dequantize(copy.args[1]))
                 self.assertTrue(is_dequantize(conv.args[0]))
-                self.assertEqual(
-                    conv.args[0].args[0].args[0].target,
-                    torch.ops.aten.slice_scatter.default,
-                )
+                scatter = conv.args[0].args[0].args[0]
+                self.assertEqual(scatter.target, torch.ops.aten.slice_scatter.default)
+                # The zero-filled base is quantized with the scatter's output qparams.
+                self.assertTrue(is_dequantize(scatter.args[0]))
+                self.assertEqual(scatter.args[0].args[1:3], conv.args[0].args[1:3])
                 self.assertGreater(compute_error(eager(x), m(x)).item(), 20)
 
 
