@@ -22,7 +22,10 @@ from executorch.examples.llm_server.python.chat_template import (
 )
 from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
 from executorch.examples.llm_server.python.hud.metrics import Turn
-from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+from executorch.examples.llm_server.python.protocol import (
+    ChatCompletionRequest,
+    ChatMessage,
+)
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.serving_chat import (
     add_default_max_tokens_argument,
@@ -57,6 +60,7 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
     ToolOutputBudget,
+    ToolOutputError,
     ToolSchema,
 )
 
@@ -385,12 +389,43 @@ class MuseGlimmerServingChat(ServingChat):
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
 
+    def _uses_atem(self) -> bool:
+        return self._tool_detector_cls is not None and issubclass(
+            self._tool_detector_cls, AtemToolCallDetector
+        )
+
+    @staticmethod
+    def _template_tools(req: ChatCompletionRequest):
+        if req.tool_choice == "none":
+            return None
+        if not req.requires_tool_call:
+            return req.tools
+        if not req.tools:
+            raise APIError(
+                400,
+                "Forced tool_choice requires nonempty tools.",
+                "invalid_request_error",
+                "invalid_value",
+            )
+        if req.tool_choice == "required":
+            return req.tools
+        for tool in req.tools:
+            if req.tool_choice == {
+                "type": "function",
+                "function": {"name": tool["function"]["name"]},
+            }:
+                return [tool]
+        raise APIError(
+            400,
+            "Named tool_choice must select a declared function by name.",
+            "invalid_request_error",
+            "invalid_value",
+        )
+
     def _parse_tools(
         self, req, text, finish_reason, raw_text, context, request_stopped
     ):
-        if self._tool_detector_cls is not None and issubclass(
-            self._tool_detector_cls, AtemToolCallDetector
-        ):
+        if self._uses_atem():
             detector = self._tool_detector_cls()
             parsed = detector.detect_and_parse(
                 raw_text,
@@ -398,6 +433,15 @@ class MuseGlimmerServingChat(ServingChat):
                 finish_reason=finish_reason,
                 truncated=request_stopped,
             )
+            if req.requires_tool_call and not parsed.calls:
+                raise ToolOutputError("Expected at least one complete tool call")
+            if isinstance(req.tool_choice, dict) and any(
+                call.name != req.tool_choice["function"]["name"]
+                for call in parsed.calls
+            ):
+                raise ToolOutputError(
+                    "Model called a function other than the named tool_choice"
+                )
             if any(
                 emitted != self._format_tool_name(resolved)
                 for emitted, resolved in getattr(detector, "emitted_names", ())
@@ -487,8 +531,9 @@ class MuseGlimmerServingChat(ServingChat):
         # The inherited create() owns the transaction around preparation and
         # response cleanup; only image-aware prompt construction differs here.
         req = self._normalize_reasoning(req)
-        self._reject_unsupported_params(req)
+        self._reject_unsupported_params(req, allow_forced_tools=self._uses_atem())
         self._reject_unsupported_images(req)
+        template_tools = self._template_tools(req)
         tool_context = ToolContext()
         if self._tools_active(req):
             budget = ToolOutputBudget()
@@ -509,8 +554,17 @@ class MuseGlimmerServingChat(ServingChat):
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
         order_repeated_tool_results(messages, format_name=self._format_tool_name)
+        if req.requires_tool_call:
+            # Guide this turn without prefilling the recipient (which would skip
+            # reasoning) or adding a synthetic message to the client's history.
+            messages = [
+                *messages,
+                ChatMessage(
+                    role="developer",
+                    content="You must call at least one of the provided tools on this turn.",
+                ),
+            ]
         req = req.model_copy(update={"messages": messages})
-        template_tools = None if req.tool_choice == "none" else req.tools
         template_kwargs = dict(req.chat_template_kwargs or {})
         template_kwargs.pop("return_reasoning", None)
         prompt = self._template.render(

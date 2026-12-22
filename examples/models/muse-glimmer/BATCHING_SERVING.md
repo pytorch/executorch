@@ -202,6 +202,19 @@ All active tool schemas must pass validation, including tools with `strict=false
 and tools the model does not call. Malformed schemas (for example, a property with
 `"required": true`), Draft 4 or 6, and unknown `$schema` dialects are rejected.
 Disabled tools (`tool_choice="none"`) are not validated.
+
+With `--tool-parser atem`, set `tool_choice` to `"required"` to require at
+least one call, or to `{"type":"function","function":{"name":"lookup"}}`
+to allow only calls to `lookup` and require at least one. Use the declared
+client name, not the model's qualified spelling. Both modes require nonempty
+`tools`. Invalid selections return HTTP 400 before generation. The adapter
+shows only the selected function for a named choice and guides the current
+turn without skipping reasoning. This is not constrained decoding: a missing,
+truncated or mismatched call set returns `invalid_tool_output` rather than
+falling back to `auto`. Streaming may emit reasoning, but holds visible content
+and calls until validation succeeds. A failure after streaming starts sends an
+SSE error and `[DONE]`, not a successful finish. The server does not retry.
+
 Validators are compiled once per request and never fetch schemas. Install the
 serving requirements, including `jsonschema` and `regex`.
 Schemas without `$schema` use Draft 2020-12; legacy tuple `items` need an explicit
