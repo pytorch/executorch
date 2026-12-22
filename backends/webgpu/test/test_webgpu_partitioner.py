@@ -421,6 +421,30 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 ]
                 self.assertNotIn("aten.hardsigmoid.default", ops)
 
+    def test_declined_op_without_decomposition_stays_on_cpu(self) -> None:
+        # upsample_nearest2d stays whole whatever the partitioner answers, so a
+        # declined one must not fail the check for leftover preserved ops.
+        upsample = exir_ops.edge.aten.upsample_nearest2d.vec
+        exported_program = torch.export.export(
+            ElementwiseModule(
+                lambda x: torch.nn.functional.interpolate(
+                    x, scale_factor=2.0, mode="nearest"
+                )
+            ),
+            (torch.randn(1, 4, 4, 4),),
+        )
+        partitioners: List[Partitioner] = [
+            VulkanPartitioner(operator_blocklist={upsample}),
+            WebGPUPartitioner(operator_blocklist=[upsample]),
+        ]
+        for partitioner in partitioners:
+            with self.subTest(partitioner=type(partitioner).__name__):
+                edge = to_edge_transform_and_lower(
+                    exported_program, partitioner=[partitioner]
+                )
+                targets = [node.target for node in edge.exported_program().graph.nodes]
+                self.assertIn(upsample, targets)
+
     def test_preserved_op_in_cond_branch_is_decomposed(self) -> None:
         # Only the top-level graph is partitioned, so a preserved op in a
         # torch.cond branch must decompose, or the export fails on it.

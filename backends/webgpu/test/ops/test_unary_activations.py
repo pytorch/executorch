@@ -131,12 +131,13 @@ TRIG_LARGE = {"sin_large": torch.sin, "cos_large": torch.cos}
 
 # Unary ops whose fp16 programs the WebGPU backend must refuse at load: their
 # shaders read array<f32>, so an fp16 operand would be misread, not computed.
-# gelu has its own handler (Gelu.cpp), the others share add_unary_op.
+# gelu and leaky_relu have their own handlers, the others share add_unary_op.
 UNARY_FP16_NEGATIVE = {
     "hardsigmoid": F.hardsigmoid,
     "hardswish": F.hardswish,
     "abs": torch.abs,
     "gelu": F.gelu,
+    "leaky_relu": F.leaky_relu,
 }
 
 
