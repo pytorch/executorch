@@ -494,20 +494,6 @@ void add_linear_qw_node(
 // High level operator impl
 //
 
-// Every quantized linear shader reads the weight scales in the output dtype,
-// but an fp16 model quantized from a bf16 or fp32 checkpoint may keep fp32
-// scales. Convert them while prepacking instead of letting the shader
-// misinterpret the bytes.
-static ValueRef prepack_weight_scales_as(
-    ComputeGraph& graph,
-    const ValueRef data,
-    const vkapi::ScalarType dtype) {
-  const ValueRef tensor = graph.add_tensor(
-      graph.sizes_of(data), dtype, utils::kBuffer, utils::kWidthPacked);
-  add_prepack_standard_node(graph, data, tensor);
-  return tensor;
-}
-
 void quantized_linear_impl(
     ComputeGraph& graph,
     const QuantizationConfig& input_quant_config,
@@ -536,8 +522,16 @@ void quantized_linear_impl(
 
   const ValueRef packed_weight =
       prepack_quantized_linear_weight(graph, weight_quant_config, weight_data);
-  const ValueRef packed_weight_scales = prepack_weight_scales_as(
-      graph, weight_scales_data, graph.dtype_of(output));
+  // Every quantized linear shader reads the weight scales and the bias in the
+  // output dtype, but an fp16 model quantized from a bf16 or fp32 checkpoint
+  // may keep them in fp32. Convert them while prepacking instead of letting
+  // the shader misinterpret the bytes.
+  const ValueRef packed_weight_scales = prepack_standard_as(
+      graph,
+      weight_scales_data,
+      graph.dtype_of(output),
+      utils::kBuffer,
+      utils::kWidthPacked);
   // Weight affine quant not supported at the moment
   const ValueRef packed_weight_zeros = kDummyValueRef;
 
@@ -551,8 +545,12 @@ void quantized_linear_impl(
 
   ValueRef packed_bias = dummy_bias.vref;
   if (graph.val_is_not_none(bias_data)) {
-    packed_bias =
-        prepack_standard(graph, bias_data, utils::kBuffer, utils::kWidthPacked);
+    packed_bias = prepack_standard_as(
+        graph,
+        bias_data,
+        graph.dtype_of(output),
+        utils::kBuffer,
+        utils::kWidthPacked);
   }
 
   // Use weight only quantized linear if at least one is true:

@@ -501,8 +501,13 @@ void add_q4gsw_linear_w_4x8_node(
   ValueRef packed_bias = dummy_bias.vref;
   uint32_t apply_bias = 0;
   if (graph.val_is_not_none(bias_data)) {
-    packed_bias =
-        prepack_standard(graph, bias_data, utils::kBuffer, utils::kWidthPacked);
+    // The kernels read the bias in the output dtype.
+    packed_bias = prepack_standard_as(
+        graph,
+        bias_data,
+        graph.dtype_of(output),
+        utils::kBuffer,
+        utils::kWidthPacked);
     apply_bias = 1;
   }
 
@@ -578,8 +583,13 @@ void add_q4gsw_linear_tin_w_4x8_node(
   ValueRef packed_bias = dummy_bias.vref;
   uint32_t apply_bias = 0;
   if (graph.val_is_not_none(bias_data)) {
-    packed_bias =
-        prepack_standard(graph, bias_data, utils::kBuffer, utils::kWidthPacked);
+    // The kernels read the bias in the output dtype.
+    packed_bias = prepack_standard_as(
+        graph,
+        bias_data,
+        graph.dtype_of(output),
+        utils::kBuffer,
+        utils::kWidthPacked);
     apply_bias = 1;
   }
 

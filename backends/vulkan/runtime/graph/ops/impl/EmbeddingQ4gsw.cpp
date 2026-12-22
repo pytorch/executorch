@@ -125,7 +125,9 @@ void embedding_q4gsw(ComputeGraph& graph, const std::vector<ValueRef>& args) {
   ValueRef group_size_ref = args[2];
   ValueRef indices = args[3];
   ValueRef is_linear_weight_ref = args[4];
-  ValueRef out = args[5];
+  // args[5] is the optional output_dtype, absent from older .pte files. The
+  // kernel takes its output dtype from `out`, which is always the last arg.
+  ValueRef out = args.back();
 
   int32_t group_size = graph.extract_scalar<int32_t>(group_size_ref);
   int32_t is_linear_weight =

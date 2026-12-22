@@ -247,6 +247,19 @@ ValueRef prepack_standard(
   return tensor;
 }
 
+ValueRef prepack_standard_as(
+    ComputeGraph& graph,
+    const ValueRef tensor_data,
+    const vkapi::ScalarType dtype,
+    const utils::StorageType storage_type,
+    const utils::GPUMemoryLayout layout) {
+  VK_CHECK_COND(graph.val_is_tref(tensor_data));
+  const ValueRef tensor = graph.add_tensor(
+      graph.sizes_of(tensor_data), dtype, storage_type, layout);
+  add_prepack_standard_node(graph, tensor_data, tensor);
+  return tensor;
+}
+
 ValueRef prepack_standard_hw_transposed(
     ComputeGraph& graph,
     const ValueRef tensor_data,

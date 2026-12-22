@@ -450,6 +450,9 @@ def linear_q8ta_q8csw(
     weight_scales: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
 ):
+    # The fusion pads the scales and bias to a multiple of 4 output channels.
+    out_channels = weights.shape[0]
+    weight_scales = weight_scales[:out_channels]
     weight_zeros = torch.zeros_like(weight_scales, dtype=torch.int32)
     weights = torch.ops.quantized_decomposed.dequantize_per_channel(
         weights,
@@ -465,7 +468,7 @@ def linear_q8ta_q8csw(
     # Perform linear operation
     out = torch.nn.functional.linear(x, weights)
     if bias is not None:
-        out = out + bias.to(x.dtype)
+        out = out + bias[:out_channels].to(x.dtype)
 
     return out
 
@@ -503,6 +506,8 @@ def q8ta_linear(
     bias: Optional[torch.Tensor] = None,
     activation: str = "none",
 ):
+    # The fusion pads the scales and bias to a multiple of 4 output channels.
+    weight_scales = weight_scales[: weights.shape[0]]
     weight_zeros = torch.zeros_like(weight_scales, dtype=torch.int32)
     weights = torch.ops.quantized_decomposed.dequantize_per_channel(
         weights,
@@ -568,6 +573,8 @@ def q8ta_linear_gemv(
     bias: Optional[torch.Tensor] = None,
     activation: str = "none",
 ):
+    # The fusion pads the scales and bias to a multiple of 4 output channels.
+    weight_scales = weight_scales[: weights.shape[0]]
     weight_zeros = torch.zeros_like(weight_scales, dtype=torch.int32)
     weights = torch.ops.quantized_decomposed.dequantize_per_channel(
         weights,
@@ -1159,6 +1166,7 @@ def embedding_q4gsw_impl(
     group_size: int,
     indices: torch.Tensor,
     is_linear_weight: bool = False,
+    output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     # Unpack 4-bit values from packed uint8 tensor
     # Packing convention: packed_byte = (even_val + 8) << 4 | (odd_val + 8)
@@ -1195,15 +1203,15 @@ def embedding_q4gsw_impl(
 
     unpacked_groups = unpacked.reshape(weight.shape[0], num_groups, group_size)
     dequantized = unpacked_groups.float() * scales.float()
-    # Output in the scales' dtype; the fusion pattern casts to the model dtype
-    # when they differ.
-    dequantized = dequantized.reshape(weight.shape[0], -1).to(weight_scales.dtype)
+    if output_dtype is None:
+        output_dtype = weight_scales.dtype
+    dequantized = dequantized.reshape(weight.shape[0], -1).to(output_dtype)
     return torch.nn.functional.embedding(indices, dequantized)
 
 
 name = "embedding_q4gsw"
 lib.define(
-    f"{name}(Tensor weight, Tensor weight_scales, int group_size, Tensor indices, bool is_linear_weight = False) -> Tensor"
+    f"{name}(Tensor weight, Tensor weight_scales, int group_size, Tensor indices, bool is_linear_weight = False, ScalarType? output_dtype = None) -> Tensor"
 )
 lib.impl(name, embedding_q4gsw_impl, "CompositeExplicitAutograd")
 embedding_q4gsw_op = getattr(getattr(torch.ops, namespace), name)

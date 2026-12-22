@@ -102,7 +102,9 @@ void embedding_q4gsw_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const int group_size_id = args.at(2);
   const int indices_id = args.at(3);
   const int is_linear_weight_id = args.at(4);
-  const int out_id = args.at(5);
+  // args[5] is the optional output_dtype, absent from older .pte files. The
+  // output is always the last arg.
+  const int out_id = args.back();
 
   WGPUDevice device = graph.device();
 

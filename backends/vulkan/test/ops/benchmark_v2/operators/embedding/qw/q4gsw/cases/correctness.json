@@ -348,5 +348,44 @@
         {"tensor": {"name": "output", "sizes": [1, 2047, 2048], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
       ]
     ]
+  },
+  {
+    "name": "embedding_q4gsw correctness with output_dtype arg",
+    "operator": "et_vk.embedding_q4gsw.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.002, "rtol": 0.001},
+    "sweep_variables": {"v_STORAGE": ["buffer", "texture3d"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "weight", "sizes": [32, 32], "dtype": "uint8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [0, 255]}}},
+        {"tensor": {"name": "scales", "sizes": [32, 2], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"int": 32},
+        {"tensor": {"name": "indices", "sizes": [2, 3], "dtype": "int32", "storage": "v_STORAGE", "layout": "width", "data": {"abs_mod": {"bounds": [-10, 10], "mod": 32}}}},
+        {"bool": true},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 3, 64], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "weight", "sizes": [32, 32], "dtype": "uint8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [0, 255]}}},
+        {"tensor": {"name": "scales", "sizes": [32, 2], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"int": 32},
+        {"tensor": {"name": "indices", "sizes": [2, 3], "dtype": "int32", "storage": "v_STORAGE", "layout": "width", "data": {"abs_mod": {"bounds": [-10, 10], "mod": 32}}}},
+        {"bool": true},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 3, 64], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ],
+      [
+        {"tensor": {"name": "weight", "sizes": [32, 32], "dtype": "uint8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [0, 255]}}},
+        {"tensor": {"name": "scales", "sizes": [32, 2], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"int": 32},
+        {"tensor": {"name": "indices", "sizes": [2, 3], "dtype": "int32", "storage": "v_STORAGE", "layout": "width", "data": {"abs_mod": {"bounds": [-10, 10], "mod": 32}}}},
+        {"bool": true},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 3, 64], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
   }
 ]
