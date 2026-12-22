@@ -164,10 +164,11 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
    * terminate the current generation process.
    *
    * A stop() during a turn ends the turn's generation: generate() emits no
-   * token after it sees the stop. A turn is one generate() call together with
-   * the prefill() calls before it that it continues, so a stop() during those
-   * prefill() calls, or between them and the generate(), also counts. Prefill
-   * work in the turn still runs. A stop() outside a turn does nothing.
+   * token, nor the echoed prompt, after it sees the stop. A turn is one
+   * generate() call together with the prefill() calls before it that it
+   * continues, so a stop() during those prefill() calls, or between them and
+   * the generate(), also counts. Prefill work in the turn still runs. A stop()
+   * outside a turn does nothing.
    */
   void stop() override;
 

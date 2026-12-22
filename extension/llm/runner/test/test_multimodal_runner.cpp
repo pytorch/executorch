@@ -143,6 +143,27 @@ TEST_F(MultimodalRunnerTest, StopBetweenPrefillAndGenerateEndsTheGenerate) {
   EXPECT_EQ(generate("describe it"), 0);
 }
 
+// A generate() that starts already stopped does not echo its prompt either.
+TEST_F(MultimodalRunnerTest, StoppedTurnDoesNotEchoThePrompt) {
+  std::vector<MultimodalInput> image;
+  image.emplace_back(MultimodalInput(std::string("image stand-in")));
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = true;
+  std::vector<std::string> emitted;
+  auto record = [&](const std::string& piece) { emitted.push_back(piece); };
+
+  ASSERT_TRUE(runner_->prefill(image).ok());
+  runner_->stop();
+  EXPECT_EQ(runner_->generate("describe it", config, record), Error::Ok);
+  EXPECT_THAT(emitted, IsEmpty());
+
+  // The next turn echoes as usual.
+  EXPECT_EQ(runner_->generate("describe it", config, record), Error::Ok);
+  ASSERT_EQ(emitted.size(), 11);
+  EXPECT_EQ(emitted[0], "describe it");
+}
+
 // reset() drops the pending prefill, so a stop() after it does nothing.
 TEST_F(MultimodalRunnerTest, StopAfterResetDoesNothing) {
   std::vector<MultimodalInput> image;

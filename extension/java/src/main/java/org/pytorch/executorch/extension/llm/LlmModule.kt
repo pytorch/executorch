@@ -847,8 +847,12 @@ private constructor(
 
   /**
    * Stop the current turn: the generate() that is running, or the next generate() when it
-   * continues prefill calls made since the last generate(). Prefill work still runs, but no
-   * further token is emitted. Does nothing when no generate() runs and no prefill is pending.
+   * continues prefill calls made since the last generate(). Prefill work still runs, and a decode
+   * step that is already running still emits its token, but nothing is emitted after that. Does
+   * nothing when no generate() runs and no prefill is pending.
+   *
+   * This describes the default text and multimodal runners. The Qualcomm and MediaTek runners
+   * handle stop() in their own way.
    */
   fun stop() {
     if (mDestroyed) return

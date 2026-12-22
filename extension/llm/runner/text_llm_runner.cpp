@@ -191,8 +191,8 @@ Error TextLLMRunner::generate(
           max_context_len);
     }
 
-    // print prompts
-    if (config.echo) {
+    // print prompts, unless a stop() already ended this turn
+    if (config.echo && !text_token_generator_->stop_requested()) {
       wrapped_callback(prompt);
     }
 

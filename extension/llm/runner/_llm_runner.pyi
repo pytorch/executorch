@@ -400,7 +400,8 @@ class TextLLMRunner:
 
         Ends the generate() that is running, or the next generate() when it
         continues prefill() calls made since the last generate(). Prefill work
-        still runs, but no further token is emitted. Does nothing when no
+        still runs, and a decode step that is already running still emits its
+        token, but nothing is emitted after that. Does nothing when no
         generate() runs and no prefill is pending.
         """
         ...
@@ -533,7 +534,8 @@ class MultimodalRunner:
 
         Ends the generate() that is running, or the next generate() when it
         continues prefill() calls made since the last generate(). Prefill work
-        still runs, but no further token is emitted. Does nothing when no
+        still runs, and a decode step that is already running still emits its
+        token, but nothing is emitted after that. Does nothing when no
         generate() runs and no prefill is pending.
         """
         ...

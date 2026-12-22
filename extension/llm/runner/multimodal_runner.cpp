@@ -197,7 +197,9 @@ Error MultimodalRunner::generate(
   // Process multimodal inputs in order
   for (size_t i = 0; i < inputs.size(); ++i) {
     const MultimodalInput& input = inputs[i];
-    if (config.echo && i == inputs.size() - 1 && input.is_text()) {
+    // Echo the prompt, unless a stop() already ended this turn.
+    if (config.echo && i == inputs.size() - 1 && input.is_text() &&
+        !text_token_generator_->stop_requested()) {
       wrapped_callback(input.get_text());
     }
     int32_t bos = 0;

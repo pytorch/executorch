@@ -10,6 +10,7 @@
 
 #include <executorch/extension/llm/runner/io_manager/io_manager.h>
 #include <executorch/extension/llm/runner/irunner.h>
+#include <executorch/extension/llm/runner/stop_control.h>
 #include <executorch/extension/llm/runner/test/runner_test_helpers.h>
 #include <executorch/extension/llm/runner/text_llm_runner.h>
 #include <executorch/extension/llm/runner/text_prefiller.h>
@@ -30,6 +31,7 @@ using namespace ::testing;
 using executorch::extension::llm::GenerationConfig;
 using executorch::extension::llm::LogitProcessor;
 using executorch::extension::llm::Stats;
+using executorch::extension::llm::StopControl;
 using executorch::extension::llm::TextDecoderRunner;
 using executorch::extension::llm::TextLLMRunner;
 using executorch::extension::llm::TextPrefiller;
@@ -488,6 +490,79 @@ TEST_F(TextRunnerStopTest, StopBetweenPrefillAndGenerateEndsTheGenerate) {
   runner->stop();
 
   EXPECT_EQ(generate(*runner, ""), 0);
+}
+
+// A generate() that starts already stopped does not echo its prompt either.
+TEST_F(TextRunnerStopTest, StoppedTurnDoesNotEchoThePrompt) {
+  auto runner = build();
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = true;
+  std::vector<std::string> emitted;
+  auto record = [&](const std::string& piece) { emitted.push_back(piece); };
+
+  ASSERT_TRUE(runner->prefill("system prompt", 1, 0).ok());
+  runner->stop();
+  EXPECT_EQ(runner->generate("question", config, record), Error::Ok);
+  EXPECT_THAT(emitted, IsEmpty());
+
+  // The next turn echoes as usual.
+  EXPECT_EQ(runner->generate("question", config, record), Error::Ok);
+  ASSERT_EQ(emitted.size(), 11);
+  EXPECT_EQ(emitted[0], "question");
+}
+
+// A stop() during a decode step lets that step emit its token, and nothing
+// after it.
+TEST_F(TextRunnerStopTest, StopDuringADecodeStepEmitsOnlyThatStepsToken) {
+  auto runner = build();
+  EXPECT_CALL(*decoder_, step(_, _))
+      .WillOnce([&](executorch::extension::TensorPtr&, int64_t) {
+        runner->stop();
+        return Result<executorch::aten::Tensor>(tensor);
+      });
+
+  // The token from prefill, and the one from the step.
+  EXPECT_EQ(generate(*runner, "test prompt"), 2);
+}
+
+// StopControl passes a stop() on only during a turn: from its first call until
+// the call that leaves no prefill pending, or a reset.
+TEST_F(TextRunnerStopTest, StopControlPassesOnAStopOnlyDuringATurn) {
+  auto generator = createTextTokenGenerator(tokenizer_, decoder_, &stats_);
+  StopControl control;
+  std::optional<uint64_t> pending;
+
+  control.stop(*generator);
+  EXPECT_FALSE(generator->stop_requested()) << "before any call";
+  { StopControl::Call generate(control, *generator, pending); }
+  control.stop(*generator);
+  EXPECT_FALSE(generator->stop_requested()) << "after the turn";
+  {
+    StopControl::Call prefill(control, *generator, pending);
+    pending = 4;
+  }
+  control.reset();
+  control.stop(*generator);
+  EXPECT_FALSE(generator->stop_requested()) << "after a reset";
+  pending.reset();
+  {
+    StopControl::Call prefill(control, *generator, pending);
+    pending = 4;
+  }
+  control.stop(*generator);
+  EXPECT_TRUE(generator->stop_requested()) << "with a prefill pending";
+  {
+    StopControl::Call generate(control, *generator, pending);
+    EXPECT_TRUE(generator->stop_requested()) << "in the call that continues it";
+    pending.reset();
+  }
+  {
+    StopControl::Call generate(control, *generator, pending);
+    EXPECT_FALSE(generator->stop_requested()) << "in the next turn";
+    control.stop(*generator);
+    EXPECT_TRUE(generator->stop_requested()) << "during a call";
+  }
 }
 
 // reset() drops the pending prefill, so a stop() after it does nothing.
