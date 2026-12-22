@@ -10,6 +10,9 @@
 #ifdef EXECUTORCH_BUILD_NATIVE
 #include <executorch/runtime/platform/runtime.h>
 #endif
+#ifdef EXECUTORCH_BUILD_MLX
+#include <mlx/memory.h>
+#endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
 #include <chrono>
@@ -405,6 +408,15 @@ create_muse_glimmer_batching_runtime(
         return prepare_muse_glimmer_input(
             context, std::move(input), spec, encode_mutex.get());
       });
+#ifdef EXECUTORCH_BUILD_MLX
+  if (backend.backend == "mlx") {
+    // The batching binaries own the process-wide allocator policy, not the
+    // individual target and draft delegates. MLX trims reusable buffers on
+    // allocation, so this is a soft limit, not a cap on live KV or RSS.
+    constexpr size_t kBufferCacheBytes = 512 * 1024 * 1024;
+    ::mlx::core::set_cache_limit(kBufferCacheBytes);
+  }
+#endif
   return result;
 }
 } // namespace executorch::extension::llm
