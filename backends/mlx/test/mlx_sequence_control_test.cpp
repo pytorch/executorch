@@ -681,33 +681,24 @@ TEST(
       std::runtime_error);
 }
 
-TEST(MLXSequenceCacheStorageTest, ReportsCheckedPayloadForQuantizedFlatCache) {
-  // One prefix entry: C active sessions, C captures and one saved checkpoint.
-  // Construction checks the shape without writing K/V or allocating its rows.
-  constexpr int context = 917504;
+TEST(MLXSequenceCacheStorageTest, ReportsCheckedShapeForQuantizedFlatCache) {
+  // The guard checks the logical K or V shape, not the smaller quantized one.
+  // Construction writes no K/V, so neither capacity allocates its rows.
+  constexpr int kSlotsAtLimit = 1 << 23; // 2 heads * 128 dims * 2 bytes
   auto args = flat_config(
-      context * 9, 1, 2, 128, static_cast<int>(ScalarType::BFloat16));
+      kSlotsAtLimit, 1, 2, 128, static_cast<int>(ScalarType::BFloat16));
   args.config.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16};
-  auto build = [&] {
-    return cache::CacheFactory::global().build(
-        kMLXBackendId, cache::kind::kBatched, args.geometry, args.config);
-  };
-  ASSERT_TRUE(build().ok()); // C=4
-  args.config.capacity = context * 17; // C=8
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+
+  args.config.capacity = kSlotsAtLimit + 1;
   try {
-    (void)build();
+    MLXSequenceCache oversized(args.geometry, args.config);
     FAIL() << "Expected the checked K or V tensor to exceed the limit";
   } catch (const std::runtime_error& e) {
-    const std::string message = e.what();
-    for (const char* detail :
-         {"K or V",
-          "bfloat16 shape=(1,2,15597568,128)",
-          "7985954816 bytes",
-          "per-tensor limit 4294967296 bytes",
-          "--context",
-          "--concurrency"}) {
-      EXPECT_NE(message.find(detail), std::string::npos) << message;
-    }
+    EXPECT_STREQ(
+        e.what(),
+        "sequence storage (K or V): checked bfloat16 shape=(1,2,8388609,128): "
+        "4294967808 bytes > per-tensor limit 4294967296 bytes");
   }
 }
 

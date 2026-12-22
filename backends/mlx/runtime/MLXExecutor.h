@@ -721,8 +721,7 @@ constexpr size_t kMaxAllocationBytes =
 inline void check_allocation_bounded(
     const ::mlx::core::Shape& shape,
     ::mlx::core::Dtype dtype,
-    const char* context,
-    const char* limit_hint = "") {
+    const char* context) {
   size_t elem_size = ::mlx::core::size_of(dtype);
   size_t numel = 1;
   for (auto d : shape) {
@@ -737,7 +736,7 @@ inline void check_allocation_bounded(
     std::ostringstream msg;
     msg << context << ": checked " << dtype << " shape=" << shape << ": "
         << total_bytes << " bytes > per-tensor limit " << kMaxAllocationBytes
-        << " bytes" << limit_hint;
+        << " bytes";
     throw std::runtime_error(msg.str());
   }
 }
