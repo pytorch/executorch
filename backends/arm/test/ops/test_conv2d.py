@@ -1159,3 +1159,37 @@ def test_convolution_2d_tosa_FP_shape():
         tosa_extensions=["shape"],
     )
     pipeline.run()
+
+
+@common.parametrize(
+    "per_channel_quantization", {"per_channel": True, "per_tensor": False}
+)
+def test_convolution_2d_tosa_INT_dynamic_shapes(per_channel_quantization):
+    model = Conv2d(
+        in_channels=3,
+        out_channels=5,
+        kernel_size=3,
+        stride=2,
+        padding=1,
+    )
+    pipeline = TosaPipelineINT[input_t](
+        model,
+        (torch.rand(1, 3, 8, 10),),
+        aten_op,
+        exir_op,
+        per_channel_quantization=per_channel_quantization,
+        dynamic_shapes=(
+            {
+                2: torch.export.Dim("height", min=4, max=16),
+                3: torch.export.Dim("width", min=4, max=16),
+            },
+        ),
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
+    )
+    pipeline.change_args(
+        "run_method_and_compare_outputs",
+        inputs=(torch.rand(1, 3, 9, 11),),
+        qtol=1,
+    )
+    pipeline.run()

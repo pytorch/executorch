@@ -7,6 +7,7 @@ from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
+from executorch.backends.transforms.symbolic_shape_utils import materialize_symints
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
 
@@ -37,11 +38,23 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
         self.large_stride_pool_padding = large_stride_pool_padding
 
     def _is_dynamic_padding(
-        self, padding: list[int | ProxyValue] | tuple[int | ProxyValue, ...]
+        self,
+        padding: (
+            list[int | ProxyValue | torch.SymInt]
+            | tuple[int | ProxyValue | torch.SymInt, ...]
+        ),
     ) -> bool:
         return isinstance(padding, (list, tuple)) and any(
-            isinstance(p, ProxyValue) for p in padding
+            isinstance(p, (ProxyValue, torch.SymInt)) for p in padding
         )
+
+    def _default_padding_value(self, op, dtype: torch.dtype, meta) -> int | float:
+        if op == exir_ops.backend.tosa.MAX_POOL2D.default:
+            if dtype == torch.float8_e4m3fn:
+                return torch.finfo(dtype).min
+            return float("-inf") if dtype.is_floating_point else torch.iinfo(dtype).min
+        input_qparams = meta.data.get("input_qparams", {})
+        return input_qparams[0].get_zp_per_tensor() if 0 in input_qparams else 0
 
     def call_operator(self, op, args, kwargs, meta, updated=False) -> ProxyValue:
         if op not in self.target_ops:
@@ -62,6 +75,18 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
         )
         if not self._is_dynamic_padding(padding) and not static_pool_padding:
             return super().call_operator(op, args, kwargs, meta, updated)
+
+        padding = list(padding)
+        for index, value in enumerate(padding):
+            if isinstance(value, torch.SymInt):
+                materialized = materialize_symints(self.tracer.graph, [value])[0]
+                padding[index] = (
+                    ProxyValue(
+                        materialized.meta["val"], self.tracer.proxy(materialized)
+                    )
+                    if isinstance(materialized, torch.fx.Node)
+                    else materialized
+                )
 
         # Create a pad op before the convolution/pool op.
         input_tensor = args[0]
@@ -110,9 +135,7 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
 
         pad_value = args[6] if len(args) == 8 else None
         if pad_value is None:
-            pad_value = (
-                torch.iinfo(input_tensor.data.dtype).min if static_pool_padding else 0
-            )
+            pad_value = self._default_padding_value(op, input_tensor.data.dtype, meta)
         if not isinstance(pad_value, ProxyValue):
             pad_value = super().call_operator(
                 exir_ops.backend.tosa.CONST.default,
