@@ -36,13 +36,11 @@ test_valid_strings = [
     ("TOSA-1.0+FP+INT+bf16+fft+int4+cf", Tosa_1_00),
     ("TOSA-1.0+FP+INT+fft+int4+cf+8k", Tosa_1_00),
     ("TOSA-1.1.0+INT+shape+int64+u55", Tosa_1_1),
-    ("TOSA-1.1.0+FP+shape+int64+random+blockscale_ue5m3+mxfp", Tosa_1_1),
     (
         "TOSA-1.1.0+FP+shape+int64+random+mx_common+mx_fp8e4m3fn+matmul_t",
         Tosa_1_1,
     ),
     ("TOSA-1.1+FP+INT+shape+int64+random", Tosa_1_1),
-    ("TOSA-1.1+FP+INT+shape+int64+blockscale_ue5m3+mxfp+u55", Tosa_1_1),
     (
         "TOSA-1.1+FP+INT+shape+int64+mx_common+mx_fp8e4m3fn+matmul_t+u55",
         Tosa_1_1,
@@ -66,11 +64,9 @@ test_valid_extensions = {
             "var",
             "cf",
             "random",
-            "mxfp",
             "mx_common",
             *_MX_FORMAT_EXTENSIONS,
             "matmul_t",
-            "blockscale_ue5m3",
         ],
     },
 }
@@ -83,7 +79,8 @@ test_invalid_strings = [
     "TOSA-1.0.0+FP+CF+bf16",
     "TOSA-1.0.0+BF16+fft+int4+cf+INT",
     "TOSA-1.0+FP+shape",
-    "TOSA-1.1+INT+blockscale_ue5m3",
+    "TOSA-1.1+FP+mxfp",
+    "TOSA-1.1+FP+blockscale_ue5m3",
     "TOSA-1.1+shape+random",
     "TOSA-1.1+FP+FP+INT",
 ]
@@ -129,7 +126,6 @@ class TestTosaSpecification(unittest.TestCase):
 
         assert spec.support_extension("mx_common")
         assert spec.support_extension(extension)
-        assert not spec.support_extension("mxfp")
         assert str(spec) == version_string
 
     @parameterized.expand(_MX_FORMAT_EXTENSIONS)
@@ -150,14 +146,6 @@ class TestTosaSpecification(unittest.TestCase):
     def test_new_extensions_require_tosa_1_1(self, extension: str):
         with self.assertRaises(ValueError):
             TosaSpecification.create_from_string(f"TOSA-1.0+FP+{extension}")
-
-    def test_legacy_mxfp_extension(self):
-        spec = TosaSpecification.create_from_string("TOSA-1.1+FP+mxfp")
-
-        assert spec.support_extension("mxfp")
-        assert not spec.support_extension("mx_common")
-        assert not any(spec.support_extension(ext) for ext in _MX_FORMAT_EXTENSIONS)
-        assert str(spec) == "TOSA-1.1+FP+mxfp"
 
     def test_supports_new_1_1_extensions(self):
         fp_spec = TosaSpecification.create_from_string(

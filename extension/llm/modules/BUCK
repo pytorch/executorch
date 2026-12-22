@@ -60,3 +60,11 @@ fbcode_target(_kind = runtime.python_library,
         ":kv_cache",
     ]
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "rope",
+    srcs = ["rope.py"],
+    visibility = ["PUBLIC"],
+    deps = ["//caffe2:torch"],
+)

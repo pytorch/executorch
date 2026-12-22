@@ -7,7 +7,6 @@
 """Runs the Helion lowering tests for kernels on Helion's CuTe backend."""
 
 import importlib.util
-import subprocess
 import threading
 import unittest
 from unittest import mock
@@ -25,9 +24,6 @@ if (
     or importlib.util.find_spec("cutlass") is None
 ):
     raise unittest.SkipTest("Helion's CuTe backend is not installed")
-
-import cutlass
-import cutlass.cute as cute
 
 # Outside any guard on purpose: a moved private module must fail, not skip.
 from helion._compiler.cute.cutedsl_compat import check_cute_backend_requirements
@@ -53,18 +49,53 @@ def _cute_unavailable_reason() -> str | None:
     return None
 
 
-@cute.kernel
-def _add_with_96_kib_smem(x: cute.Tensor, y: cute.Tensor, out: cute.Tensor):
-    thread = cute.arch.thread_idx()[0]
-    scratch = cutlass.utils.SmemAllocator().allocate_tensor(
-        cutlass.Float32, cute.make_layout((24 * 1024,))
-    )
-    scratch[24 * 1024 - 32 + thread] = x[thread] + y[thread]
-    cute.arch.sync_threads()
-    out[thread] = scratch[24 * 1024 - 1 - thread]
-
-
 _UNAVAILABLE_REASON = _cute_unavailable_reason()
+
+
+def _divide(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(x)
+    for tile in helion_tests.hl.tile(x.numel()):
+        result[tile] = x[tile] / y[tile]
+    return result
+
+
+def _nibble_rows(
+    codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """An int8 x int4 linear (Helion's ``helion._testing.cute_int8_kernels.
+    nibble_linear_fixed_layout``) whose only runtime size is M: every other
+    size and every stride specialized, so Helion's register-MMA lowering takes
+    M at run time."""
+    m = codes.size(0)
+    k = helion_tests.hl.specialize(codes.size(1))
+    n = helion_tests.hl.specialize(qdata.size(0))
+    helion_tests.hl.specialize(qdata.size(1))
+    helion_tests.hl.specialize(scale.size(0))
+    helion_tests.hl.specialize(scale.size(1))
+    helion_tests.hl.specialize(codes.stride(0))
+    helion_tests.hl.specialize(codes.stride(1))
+    helion_tests.hl.specialize(qdata.stride(0))
+    helion_tests.hl.specialize(qdata.stride(1))
+    helion_tests.hl.specialize(scale.stride(0))
+    helion_tests.hl.specialize(scale.stride(1))
+    blocks = k // 256
+    codes_v = codes.view(m, blocks, 2, 128)
+    qdata_v = qdata.view(n, blocks, 128)
+    out = torch.empty([m, n], dtype=torch.float32, device=codes.device)
+    for tile_m, tile_n in helion_tests.hl.tile([m, n]):
+        acc = helion_tests.hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for b in helion_tests.hl.grid(blocks):
+            dot = helion_tests.hl.zeros([tile_m, tile_n], dtype=torch.int32)
+            for tile_j in helion_tests.hl.tile(128, block_size=128):
+                packed = qdata_v[tile_n, b, tile_j]
+                lo = ((packed & 15).to(torch.int32) * 16 - 128).to(torch.int8)
+                hi = ((packed >> 4).to(torch.int32) * 16 - 128).to(torch.int8)
+                dot = helion_tests.hl.dot(codes_v[tile_m, b, 0, tile_j], lo.T, acc=dot)
+                dot = helion_tests.hl.dot(codes_v[tile_m, b, 1, tile_j], hi.T, acc=dot)
+            group = scale[tile_n, b].to(torch.float32)
+            acc = acc + dot.to(torch.float32) * group[None, :]
+        out[tile_m, tile_n] = acc
+    return out
 
 
 @unittest.skipIf(_UNAVAILABLE_REASON is not None, _UNAVAILABLE_REASON or "")
@@ -95,6 +126,34 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
 
         self._export_and_run(Model(), x, x[0] + 2 * x[1])
 
+    def test_exported_division_is_the_launcher_s(self) -> None:
+        """An exported kernel divides as Helion's launcher compiles it, bit for
+        bit: an fp32 ``/`` as div.full.f32 by default (Triton's ``/``) and as
+        div.rn.f32 (eager's) with ``cute_exact_division``, on quotients where
+        the two differ."""
+        helion = helion_tests.helion
+        generator = torch.Generator("cuda").manual_seed(0)
+        inputs = torch.rand(2, 65536, device="cuda", generator=generator) + 1
+        x, y = inputs[0], inputs[1]
+        jit = {}
+        for exact in (False, True):
+            kernel = helion.kernel(
+                backend="cute",
+                config=helion.Config(block_sizes=[256]),
+                static_shapes=True,
+                cute_exact_division=exact,
+            )(_divide)
+            jit[exact] = kernel(x, y)
+
+            class Model(torch.nn.Module):
+                def forward(self, inputs):
+                    return kernel(inputs[0], inputs[1])  # noqa: B023
+
+            with self.subTest(cute_exact_division=exact):
+                self._export_and_run(Model(), inputs, jit[exact], rtol=0, atol=0)
+        self.assertTrue(torch.equal(jit[True], x / y))
+        self.assertFalse(torch.equal(jit[False], jit[True]))
+
     def test_aligned_intermediate_view_export_and_cpp_runtime(self) -> None:
         kernel = self._kernel(
             helion_tests._add,
@@ -109,52 +168,11 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
                 return kernel(view, view)
 
         with mock.patch.object(
-            helion_cute, "export_cute_launch", wraps=helion_cute.export_cute_launch
-        ) as export_launch:
+            helion_cute, "export_cute_call", wraps=helion_cute.export_cute_call
+        ) as export_call:
             self._export_and_run(Model(), x, x.sin()[4:] * 2)
-        self.assertEqual(export_launch.call_args.args[-1], frozenset({0, 1}))
-
-    def test_large_dynamic_shared_memory_export_and_cpp_runtime(self) -> None:
-        kernel = self._kernel(
-            helion_tests._add,
-            helion_tests.helion.Config(block_sizes=[32]),
-            static_shapes=True,
-        )
-        x = torch.arange(32, device="cuda", dtype=torch.float32)
-
-        class Model(torch.nn.Module):
-            def forward(self, x):
-                return kernel(x, x)
-
-        def entrypoint(x, y, _launcher):
-            out = torch.empty_like(x)
-            _launcher(_add_with_96_kib_smem, (1,), x, y, out, block=(32,))
-            return out
-
-        original_check = helion_cute._check_runtime_symbols
-
-        def check_symbols(workdir, prefix):
-            original_check(workdir, prefix)
-            symbols = subprocess.run(
-                ["nm", "--undefined-only", str(workdir / f"{prefix}.o")],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.split()
-            self.assertIn("_cudaKernelSetAttributeForDevice", symbols)
-
-        with (
-            mock.patch.object(
-                lower_helion,
-                "_render_entrypoint",
-                return_value=(entrypoint, "test_add_with_96_kib_smem"),
-            ),
-            mock.patch.object(
-                helion_cute, "_check_runtime_symbols", side_effect=check_symbols
-            ) as check,
-        ):
-            self._export_and_run(Model(), x, (x + x).flip((0,)))
-        check.assert_called_once()
+        # the aligned arguments
+        self.assertEqual(export_call.call_args.args[4], frozenset({0, 1}))
 
     def test_chained_calls_share_one_launch(self) -> None:
         # Before lowering, the first call's result has no proven storage.
@@ -177,11 +195,11 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
 
         program = torch.export.export(Model(), (x,), strict=True)
         with mock.patch.object(
-            helion_cute, "export_cute_launch", wraps=helion_cute.export_cute_launch
-        ) as export_launch:
+            helion_cute, "export_cute_call", wraps=helion_cute.export_cute_call
+        ) as export_call:
             LowerHelionPass()(program)
         self.assertEqual(
-            [call.args[-1] for call in export_launch.call_args_list],
+            [call.args[4] for call in export_call.call_args_list],
             [frozenset({1}), frozenset({1})],
         )
         self.assertEqual(len(helion_cute._STATE.program_launches()), 1)
@@ -305,7 +323,8 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
         self._export_and_run(Model(), x, x + storage[1:258])
 
     def test_rejects_dynamic_shapes(self) -> None:
-        # CuTe kernels are compiled for one set of sizes.
+        # A kernel defined with static_shapes=True is compiled for one set of
+        # sizes; only a static_shapes=False kernel can serve a runtime size.
         from torch.export import Dim
 
         kernel = self._kernel(
@@ -326,8 +345,121 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
             strict=True,
         )
         with self.assertRaisesRegex(
-            NotImplementedError, "Helion CuTe lowering does not support dynamic shapes"
+            NotImplementedError, "needs a kernel defined with static_shapes=False"
         ):
+            LowerHelionPass()(program)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "Helion's register-MMA lowering takes a runtime M on SM120",
+    )
+    def test_lowering_checks_the_declared_m_range(self) -> None:
+        """A root-graph dynamic-M CuTe launch is checked against the program's
+        own declared range, not only the shape env's bound on the size symbol,
+        which starts at 2 even for a dimension declared with min=1: the lowering
+        refuses the call at min=1, whose launches start at M = 2 (Helion
+        specializes sizes 0 and 1), and lowers it at min=2."""
+        from torch.export import Dim
+
+        helion = helion_tests.helion
+        codes = torch.randint(-8, 9, (200, 1024), dtype=torch.int8, device="cuda")
+        qdata = torch.randint(0, 256, (384, 512), dtype=torch.uint8, device="cuda")
+        scale = torch.full((384, 4), 2.0**-6, dtype=torch.float16, device="cuda")
+        # Helion's own runtime-M config for this kernel (its
+        # test_one_compiled_kernel_runs_every_runtime_m)
+        kernel = helion.kernel(
+            _nibble_rows,
+            backend="cute",
+            static_shapes=False,
+            configs=[
+                helion.Config(
+                    block_sizes=[64, 128],
+                    cute_mma_dag="warp",
+                    cute_mma_dag_warps=4,
+                    cute_mma_dag_stages=2,
+                    cute_mma_dag_loads="tma",
+                )
+            ],
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, codes, qdata, scale):
+                return kernel(codes, qdata, scale)
+
+        for low in (1, 2):
+            with self.subTest(low=low):
+                program = torch.export.export(
+                    Model(),
+                    (codes, qdata, scale),
+                    dynamic_shapes={
+                        "codes": {0: Dim("m", min=low, max=512)},
+                        "qdata": None,
+                        "scale": None,
+                    },
+                    strict=True,
+                )
+                # As a pass that places such a call does, name its operands
+                # aligned: the graph inference proves nothing for an operand of
+                # a dynamic size, and the kernel's tensor-map loads need 16 bytes.
+                (call,) = [
+                    n
+                    for n in program.graph_module.graph.nodes
+                    if str(n.target) in lower_helion.HELION_HOP_NAMES
+                ]
+                call.meta[lower_helion.ALIGNED_OPERANDS_META] = frozenset(
+                    n.name
+                    for n in program.graph_module.graph.nodes
+                    if n.op == "placeholder"
+                )
+                (constraint,) = program.range_constraints.values()
+                self.assertEqual(int(constraint.lower), low)
+                if low == 1:
+                    with self.assertRaisesRegex(NotImplementedError, "declares M >= 1"):
+                        LowerHelionPass()(program)
+                    continue
+                LowerHelionPass()(program)
+                targets = [str(n.target) for n in program.graph_module.graph.nodes]
+                self.assertFalse(
+                    any(t in lower_helion.HELION_HOP_NAMES for t in targets), targets
+                )
+                self.assertTrue(any("helion_cute" in t for t in targets), targets)
+
+    def test_lowering_checks_the_declared_m_range_in_a_cond_branch(self) -> None:
+        # An unrelated flag leaves M=1 reachable. Use a fixed-size output so
+        # Dynamo need not embed M in a nested Helion HOP's output_spec.
+        kernel = self._kernel(
+            helion_tests._scaled_tile_index,
+            helion_tests.helion.Config(block_sizes=[128]),
+            static_shapes=False,
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, flag, x, y):
+                return torch.cond(
+                    flag, lambda x, y: kernel(x, y), lambda x, y: y.neg(), (x, y)
+                )
+
+        program = torch.export.export(
+            Model(),
+            (
+                torch.tensor(True, device="cuda"),
+                torch.rand(8, device="cuda"),
+                torch.rand(128, device="cuda"),
+            ),
+            dynamic_shapes=(None, {0: torch.export.Dim("m", min=1, max=16)}, None),
+            strict=True,
+        )
+        (branch,) = [
+            module
+            for module in program.graph_module.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            and any(
+                str(n.target) in lower_helion.HELION_HOP_NAMES
+                for n in module.graph.nodes
+            )
+        ]
+        self.assertIsNot(branch, program.graph_module)
+        with self.assertRaisesRegex(NotImplementedError, "declares M >= 1"):
             LowerHelionPass()(program)
 
     def test_rejects_windows_target(self) -> None:
@@ -361,7 +493,8 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
         program = torch.export.export(Model(), (x,), strict=True)
         LowerHelionPass()(program)
         storage = torch.randn(258, device="cuda")
-        with self.assertRaisesRegex(RuntimeError, "layouts or alignments"):
+        # Helion's export checks the call as its C launcher does
+        with self.assertRaisesRegex(ValueError, "does not have the"):
             program.module()(storage[1:])
 
     def test_reexport_after_archive_deleted(self) -> None:

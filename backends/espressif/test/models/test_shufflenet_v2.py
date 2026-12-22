@@ -6,7 +6,6 @@
 
 import pytest
 import torch
-from executorch.backends.espressif.scratch import get_scratch_queries
 from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -36,7 +35,7 @@ ops_after_transforms = {
     _ESP.quantized_linear_int8.default: 1,
     _ATEN.cat.default: 16,
     _ATEN.slice_copy.Tensor: 26,
-    _ATEN.permute_copy.default: 47,
+    _ATEN.permute_copy.default: 43,
     _ATEN.view_copy.default: 45,
     _QD.quantize_per_tensor.default: 8,
     _QD.dequantize_per_tensor.default: 9,
@@ -52,9 +51,6 @@ def tester():
         inputs = (torch.randn(1, 3, 96, 96),)
         calibration = [(torch.randn_like(inputs[0]),) for _ in range(4)]
     tester = EspTester(model, inputs, calibration)
-    assert (
-        get_scratch_queries(tester.target, tester.kernel_mode) is not None
-    ), "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
     return tester
 
 

@@ -15,11 +15,15 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .chat_template import ChatTemplate
+from .chat_template import (
+    add_template_config_arguments,
+    ChatTemplate,
+    template_config_kwargs,
+)
 from .hud.worker_logs import capture_worker_logs
 from .multiplexed_worker_client import spawn_multiplexed_worker
 from .server import build_app
-from .serving_chat import ServingChat
+from .serving_chat import add_default_max_tokens_argument, ServingChat
 from .session_runtime import SessionRuntime
 from .tool_parsers import HermesDetector
 
@@ -101,6 +105,8 @@ def _parse_args(argv=None):
         "--hf-tokenizer",
         help="HF chat-template source; defaults to the tokenizer directory",
     )
+    add_template_config_arguments(parser)
+    add_default_max_tokens_argument(parser)
     parser.add_argument("--model-id", default="executorch")
     parser.add_argument(
         "--assistant-header",
@@ -192,6 +198,7 @@ def main(argv=None) -> None:
     template = ChatTemplate(
         hf_tokenizer_path=args.hf_tokenizer,
         assistant_header=args.assistant_header,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
 
@@ -244,6 +251,7 @@ def main(argv=None) -> None:
                     template,
                     args.model_id,
                     max_context=args.max_context,
+                    default_max_tokens=args.default_max_tokens,
                     tool_detector_cls=HermesDetector,
                     api_dialect=args.api_dialect,
                     streaming_preflight_timeout=args.streaming_preflight_timeout,

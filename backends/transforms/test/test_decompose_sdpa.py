@@ -26,18 +26,22 @@ def test_decompose_sdpa_preserves_source_ancestry_and_partition_identity(strict)
     graph_module = export(Model(), inputs, strict=strict).module()
     sdpa = torch.ops.aten.scaled_dot_product_attention.default
     parents = {
-        node.name: list(node.meta.get("source_fn_stack", []))
-        for node in graph_module.graph.nodes
-        if node.target == sdpa
+        node.name: node for node in graph_module.graph.nodes if node.target == sdpa
     }
+    for handle, parent in enumerate(parents.values(), start=41):
+        parent.meta["debug_handle"] = handle
+        parent.meta["stack_trace"] = f"attention call {handle}"
     expected = graph_module(*inputs)
     DecomposeScaledDotProductAttention()(graph_module)
     descendants = {name: [] for name in parents}
     for node in graph_module.graph.nodes:
         stack = node.meta.get("source_fn_stack", [])
-        for name, prefix in parents.items():
+        for name, parent in parents.items():
             if (name, sdpa) in stack:
                 descendants[name].append(node)
+                assert node.meta["debug_handle"] == parent.meta["debug_handle"]
+                assert node.meta["stack_trace"] == parent.meta["stack_trace"]
+                prefix = parent.meta.get("source_fn_stack", [])
                 assert stack[: len(prefix)] == prefix
                 assert stack[-1] == (node.name, node.target)
     assert all(descendants.values())
