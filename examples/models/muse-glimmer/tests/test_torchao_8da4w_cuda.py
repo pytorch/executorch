@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -1061,16 +1062,23 @@ class Torchao8da4wLoaderTest(unittest.TestCase):
 
     def test_mlx_transform_norm_gains(self):
         """The MLX 8da4w transform keeps the loader's norm gains,
-        bf16(bf16(w) + center) in FP32. The MLX packed linear is stubbed, so
-        this runs without the MLX backend."""
+        bf16(bf16(w) + center) in FP32. Both the standard and Helion MLX packed
+        linears are stubbed so this runs without the MLX backend."""
         name = "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear"
         packed_int4_linear = types.ModuleType(name)
         packed_int4_linear.packed_8da4w_linear = bf16_linear
+        helion = types.ModuleType(
+            "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion"
+        )
+        helion.kernels_loaded = lambda: False
+        helion.packed_8da4w_linear_helion = None
         with tempfile.TemporaryDirectory() as ckpt:
             write_8da4w_checkpoint(ckpt, CONFIG)
             model, _ = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
             state = load_state(ckpt)
-        with patch.dict(sys.modules, {name: packed_int4_linear}):
+        with patch.dict(
+            sys.modules, {name: packed_int4_linear, helion.__name__: helion}
+        ):
             common.transform_torchao_model_for_mlx(model)
         gains = norm_gains(model)
         self.assertEqual(len(gains), 4 * CONFIG.n_layers + 1)

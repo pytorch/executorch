@@ -5,14 +5,14 @@
 
 """Tests of the Neutron target selection logic in `backends/nxp/tests/target_selection.py`.
 
-Each test runs a separate pytest session in a temporary directory, with a small conftest that wires up the hooks
-exactly like `backends/nxp/tests/conftest.py` does. The `target_selection` module is loaded from its file, so these
-sessions do not need the rest of the NXP test infrastructure.
+Each test loads target_selection as a pytest plugin in a separate session, as the Buck compiler manager test does.
+Only the plugin is copied into the temporary directory, so the session needs no other NXP test infrastructure.
 """
 
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -20,33 +20,6 @@ import textwrap
 import pytest
 
 _TARGET_SELECTION_PATH = pathlib.Path(__file__).parent.parent / "target_selection.py"
-
-_CONFTEST = textwrap.dedent(
-    """
-    import importlib.util
-    import os
-
-    _spec = importlib.util.spec_from_file_location(
-        "_target_selection_under_test", os.environ["TARGET_SELECTION_PATH"]
-    )
-    _target_selection = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_target_selection)
-
-    target = _target_selection.target
-
-
-    def pytest_addoption(parser):
-        _target_selection.add_neutron_target_option(parser)
-
-
-    def pytest_configure(config):
-        _target_selection.configure_neutron_target(config)
-
-
-    def pytest_collection_modifyitems(config, items):
-        _target_selection.select_tests_for_neutron_target(config, items)
-    """
-)
 
 _TEST_MODULE = textwrap.dedent(
     """
@@ -90,7 +63,7 @@ def _run_pytest(
     env_target: str | None = None,
     expected_target: str = "imxrt700",
 ) -> subprocess.CompletedProcess:
-    (tmp_path / "conftest.py").write_text(_CONFTEST)
+    shutil.copy(_TARGET_SELECTION_PATH, tmp_path)
     (tmp_path / "test_module.py").write_text(test_module)
 
     env = os.environ.copy()
@@ -99,7 +72,6 @@ def _run_pytest(
     env.pop("NEUTRON_TARGET", None)
     if env_target is not None:
         env["NEUTRON_TARGET"] = env_target
-    env["TARGET_SELECTION_PATH"] = str(_TARGET_SELECTION_PATH)
     env["EXPECTED_TARGET"] = expected_target
 
     return subprocess.run(
@@ -113,6 +85,8 @@ def _run_pytest(
             str(tmp_path),
             "-p",
             "no:cacheprovider",
+            "-p",
+            "target_selection",
             "-v",
             *args,
             str(tmp_path),

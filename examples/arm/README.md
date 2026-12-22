@@ -129,6 +129,9 @@ The sample manages firmware setup and swaps models without rebuilding it.
   conditioning and pruning flow for Ethos-U85.
 - [quantizer_tutorial.ipynb](quantizer_tutorial.ipynb) - Quantizer tutorial
   for TOSA, Ethos-U, and VGF quantizers.
+- [mxfp_example.ipynb](mxfp_example.ipynb) - MXFP quantization and
+  lowering to TOSA 1.1. The Arm MXFP API is experimental and may change
+  in future releases.
 
 ### Application examples
 
