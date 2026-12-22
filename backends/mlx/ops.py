@@ -4246,6 +4246,113 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return out
 
 
+@REGISTRY.register(target=[torch.ops.aten.elu.default])
+def _elu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.elu.default - exponential linear unit.
+
+    elu(x) = scale * x                                   if x >= 0
+           = scale * alpha * (exp(input_scale * x) - 1)  otherwise
+    """
+    args = P.args(n)
+    require_args(args, 1, 4, "aten.elu")
+    require_kwargs(P.kwargs(n), set(), "aten.elu")
+    x = args[0]
+    dtype = n.args[0].meta["val"].dtype
+    if not dtype.is_floating_point:
+        raise NotImplementedError(f"aten.elu on {dtype} is not supported")
+    # Like eager, compute float16 and bfloat16 in float32 and round the result
+    # once, and round each parameter to the compute dtype before alpha * scale.
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    alpha = torch.tensor(float(args[1]) if len(args) > 1 else 1.0, dtype=compute_dtype)
+    scale = torch.tensor(float(args[2]) if len(args) > 2 else 1.0, dtype=compute_dtype)
+    input_scale = torch.tensor(
+        float(args[3]) if len(args) > 3 else 1.0, dtype=compute_dtype
+    )
+    neg_coef = (alpha * scale).item()
+    pos_coef = scale.item()
+    neg_input_coef = input_scale.item()
+
+    if compute_dtype != dtype:
+        _, x_compute = P.make_tmp_slot()
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(x),
+                out=P.slot_to_tid(x_compute),
+                scalar_type=torch_dtype_to_scalar_type(compute_dtype),
+            )
+        )
+        x = x_compute
+
+    zero_slot = emit_lifted_constant(P, 0.0, compute_dtype)
+    _, cond_slot = P.make_tmp_slot()
+    # Like eager, take the linear branch at 0. That gives eager's sign of a
+    # zero and keeps the NaN of 0 * inf out when alpha or input_scale is inf.
+    P.emit(
+        GreaterEqualNode(
+            a=P.slot_to_tid(x),
+            b=P.slot_to_tid(zero_slot),
+            out=P.slot_to_tid(cond_slot),
+        )
+    )
+
+    neg_in = x
+    if neg_input_coef != 1.0:
+        neg_input_coef_slot = emit_lifted_constant(P, neg_input_coef, compute_dtype)
+        _, neg_in = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(neg_input_coef_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(neg_in),
+            )
+        )
+    _, neg_slot = P.make_tmp_slot()
+    P.emit(Expm1Node(x=P.slot_to_tid(neg_in), out=P.slot_to_tid(neg_slot)))
+    if neg_coef != 1.0:
+        neg_coef_slot = emit_lifted_constant(P, neg_coef, compute_dtype)
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(neg_coef_slot),
+                b=P.slot_to_tid(neg_slot),
+                out=P.slot_to_tid(neg_slot),
+            )
+        )
+
+    pos = x
+    if pos_coef != 1.0:
+        pos_coef_slot = emit_lifted_constant(P, pos_coef, compute_dtype)
+        _, pos = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(pos_coef_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(pos),
+            )
+        )
+
+    out = P.make_or_get_slot(n)
+    result = out
+    if compute_dtype != dtype:
+        _, result = P.make_tmp_slot()
+    P.emit(
+        WhereNode(
+            condition=P.slot_to_tid(cond_slot),
+            x=P.slot_to_tid(pos),
+            y=P.slot_to_tid(neg_slot),
+            out=P.slot_to_tid(result),
+        )
+    )
+    if compute_dtype != dtype:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(result),
+                out=P.slot_to_tid(out),
+                scalar_type=torch_dtype_to_scalar_type(dtype),
+            )
+        )
+    return out
+
+
 @REGISTRY.register(target=[torch.ops.aten._log_softmax.default])
 def _log_softmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten._log_softmax.default - log of softmax.
@@ -4856,6 +4963,57 @@ def _min_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     out = P.make_or_get_slot(n)
     P.emit(MinNode(x=P.slot_to_tid(x), out=P.slot_to_tid(out), axes=[], keepdims=False))
     return out
+
+
+def _make_max_min_dim_handler(reduce_cls: Any, arg_cls: Any, op_name: str):
+    """Create a handler for aten.max.dim / aten.min.dim: (values, indices) along dim."""
+
+    def handler(P: MLXProgramBuilder, n: Node) -> Tuple[Slot, ...]:
+        args = P.args(n)
+        require_args(args, 2, 3, op_name)
+        require_kwargs(P.kwargs(n), set(), op_name)
+        x, dim = args[0], args[1]
+        keepdim = args[2] if len(args) > 2 else False
+        if n.args[0].meta["val"].dim() == 0:
+            # MLX rejects any axis on a 0-D array.
+            raise ValueError(f"{op_name} on a 0-D input is not supported")
+        values, indices = P.make_or_get_slots(n)
+        used = used_getitem_indices(n)
+        if 0 in used:
+            # On a tie of -0.0 and 0.0, MLX can return the other zero, while
+            # eager returns x[indices].
+            P.emit(
+                reduce_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(values),
+                    axes=[dim],
+                    keepdims=keepdim,
+                )
+            )
+        if 1 in used:
+            _, positions = P.make_tmp_slot()
+            P.emit(
+                arg_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(positions),
+                    axis=dim,
+                    keepdims=keepdim,
+                )
+            )
+            _emit_index_output(P, positions, indices, n.meta["val"][1].dtype)
+        return values, indices
+
+    handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
+    handler.__doc__ = f"Handle {op_name} (values and indices along a dim)."
+    return handler
+
+
+REGISTRY.register(target=[torch.ops.aten.max.dim])(
+    _make_max_min_dim_handler(MaxNode, ArgmaxNode, "aten.max.dim")
+)
+REGISTRY.register(target=[torch.ops.aten.min.dim])(
+    _make_max_min_dim_handler(MinNode, ArgminNode, "aten.min.dim")
+)
 
 
 @REGISTRY.register(target=[torch.ops.aten.argmax.default])
@@ -6044,6 +6202,10 @@ def _flip_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 # aliases out == self when self is a dead temp (see
 # _make_inplace_passthrough_handler). Registered last, after every functional
 # handler above is defined. REINPLACEABLE_EXTRA_BASE_OVERLOADS feeds passes.py.
+# elu is left out on purpose. The reinplace pass does not check what the
+# delegate takes, so a reinplaceable op left on the CPU, such as a float64
+# relu or exp, becomes relu_ or exp_, and the program fails to load because
+# the CPU has no kernel for it.
 # ---------------------------------------------------------------------------
 REINPLACEABLE_EXTRA_BASE_OVERLOADS: List[Tuple[str, str]] = []
 for _base, _overload in (

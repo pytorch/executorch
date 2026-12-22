@@ -9,10 +9,20 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 oncall("executorch")
 
 fbcode_target(_kind = runtime.python_library,
+    name = "reference_model",
+    srcs = ["reference_model.py"],
+    deps = [
+        "//executorch/backends/arm/test:tosa_reference_model_worker",
+        "fbsource//third-party/pypi/numpy:numpy",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_library,
     name = "schemas",
     srcs = ["schemas/__init__.py"],
     resources = [
         "schemas/tosa_1.0.fbs",
+        "schemas/tosa_1.1.fbs",
     ],
     visibility = ["PUBLIC"],
 )
@@ -55,6 +65,7 @@ fbcode_target(_kind = runtime.python_library,
         "mapping.py",
     ],
     deps = [
+        ":dtypes",
         "fbsource//third-party/tosa_tools:serializer",
         "//caffe2:torch",
         ":specification",
@@ -129,5 +140,45 @@ fbcode_target(_kind = runtime.python_library,
         "//executorch/backends/arm/operator_support:operator_support",
         "//executorch/backends/arm/_passes:passes",
         "//executorch/exir:lib",
+    ],
+)
+
+
+fbcode_target(_kind = runtime.python_library,
+    name = "dtypes",
+    srcs = ["dtypes.py"],
+)
+
+fbcode_target(_kind = runtime.python_library,
+    name = "writer",
+    srcs = ["writer.py"],
+    deps = [
+        "//caffe2:torch",
+        ":dtypes",
+        ":specification",
+        ":tosa_mx_tensor",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_library,
+    name = "op_metadata",
+    srcs = ["op_metadata.py"],
+    deps = [
+        "//caffe2:torch",
+        ":dtypes",
+        ":specification",
+        ":tosa_mx_tensor",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_library,
+    name = "emitter",
+    srcs = ["emitter.py"],
+    deps = [
+        "//caffe2:torch",
+        ":op_metadata",
+        ":writer",
+        ":dtypes",
+        ":specification",
     ],
 )

@@ -313,6 +313,78 @@ class DFlashExportOptionsTest(TestCase):
                 self.assertTrue(torch.equal(result[2:], candidates))
 
 
+class DFlashModelOptDraftOptionsTest(TestCase):
+    """``--draft-modelopt``: the API and CLI options it takes and refuses."""
+
+    def test_positional_api_keeps_its_order(self) -> None:
+        names = list(inspect.signature(export_dflash.export_dflash).parameters)
+        self.assertEqual(
+            names[:6],
+            [
+                "output_dir",
+                "target_gguf",
+                "target_mlx",
+                "draft_gguf",
+                "draft_mlx",
+                "max_seq_len",
+            ],
+        )
+        parameter = inspect.signature(export_dflash.export_dflash).parameters[
+            "draft_modelopt"
+        ]
+        self.assertIs(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        with patch.object(
+            export_dflash, "_draft_loader", side_effect=RuntimeError("stop")
+        ) as loader:
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                export_dflash.export_dflash(
+                    "out", "target.gguf", None, "draft.gguf", None, 8192
+                )
+        self.assertEqual(loader.call_args.args[:3], ("draft.gguf", None, None))
+
+    def test_draft_loader_refusals(self) -> None:
+        for drafts, backend, offgraph, message in (
+            ((None, None, None), "cuda", True, "exactly one"),
+            (("d.gguf", None, "dir"), "cuda", True, "exactly one"),
+            ((None, None, "dir"), "mlx", True, "CUDA backend"),
+            ((None, None, "dir"), "cuda", False, "off-graph"),
+        ):
+            with self.subTest(drafts=drafts, backend=backend, offgraph=offgraph):
+                with self.assertRaisesRegex(ValueError, message):
+                    export_dflash._draft_loader(*drafts, backend, offgraph)
+
+    def test_draft_loader_refuses_fp32_prefill_output(self) -> None:
+        with patch.dict("os.environ", {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}):
+            with self.assertRaisesRegex(ValueError, "ET_CUDA_NVFP4_PREFILL_OUTPUT"):
+                export_dflash._draft_loader(None, None, "dir", "cuda", True)
+        with patch.dict("os.environ", {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "input"}):
+            export_dflash._draft_loader(None, None, "dir", "cuda", True)
+
+    def test_cli(self) -> None:
+        base = ["export_dflash", "--target-gguf", "target.gguf"]
+        base += ["--draft-modelopt", "dir"]
+        for args, ok in (
+            (["--backend", "cuda", "--use-offgraph-kv-cache"], True),
+            (["--backend", "cuda"], False),
+            (["--backend", "mlx", "--use-offgraph-kv-cache"], False),
+        ):
+            stderr = io.StringIO()
+            with (
+                self.subTest(args=args),
+                patch("sys.argv", base + args),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(export_dflash, "export_dflash") as export,
+                contextlib.redirect_stderr(stderr),
+            ):
+                if ok:
+                    export_dflash.main()
+                    self.assertEqual(export.call_args.kwargs["draft_modelopt"], "dir")
+                else:
+                    with self.assertRaises(SystemExit):
+                        export_dflash.main()
+                    self.assertIn("--draft-modelopt requires", stderr.getvalue())
+
+
 class DFlashNVFP4AttnActTest(TestCase):
     """``--nvfp4-attn-act`` is export_solo's: its values and its default."""
 

@@ -815,6 +815,11 @@ if(EXECUTORCH_BUILD_COREAI)
           DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
   )
 endif()
+if(EXECUTORCH_BUILD_VGF)
+  string(APPEND _executorch_backend_dependencies
+         "include(\"\${CMAKE_CURRENT_LIST_DIR}/vgf-dependencies.cmake\")\n"
+  )
+endif()
 configure_file(
   tools/cmake/executorch-backend-dependencies.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/executorch-backend-dependencies.cmake @ONLY
