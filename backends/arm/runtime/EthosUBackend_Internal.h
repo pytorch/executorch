@@ -9,12 +9,6 @@
 
 #pragma once
 
-// Workaround for runtime/core/portable_type/c10/c10/util/Float16-math.h
-#if defined(__GNUC__) && defined(__ZEPHYR__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdouble-promotion"
-#endif
-
 #include <executorch/backends/arm/runtime/EthosUIOPlan.h>
 #include <executorch/backends/arm/runtime/VelaBinStream.h>
 #include <executorch/runtime/backend/interface.h>
@@ -22,10 +16,6 @@
 #include <executorch/runtime/core/span.h>
 #include <cstddef>
 #include <cstdint>
-
-#if defined(__GNUC__) && defined(__ZEPHYR__)
-#pragma GCC diagnostic pop
-#endif
 
 #if defined(ET_EVENT_TRACER_ENABLED)
 #include <executorch/runtime/core/event_tracer.h>

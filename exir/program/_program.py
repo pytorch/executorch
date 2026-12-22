@@ -141,6 +141,15 @@ from executorch.exir._program_utils import (  # noqa: E402
     _get_updated_range_constraints,
 )
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
 
 def _transform(
     self,
@@ -291,9 +300,9 @@ def _lift_constant_get_attr_node(
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True
             )
+            set_fake_constant(const_placeholder_node.meta["val"], constant_tensor)
         else:
             const_placeholder_node.meta["val"] = constant_tensor
-        const_placeholder_node.meta["val"].constant = constant_tensor
         node.replace_all_uses_with(const_placeholder_node)
         ep.graph.erase_node(node)
 
@@ -2142,6 +2151,11 @@ class ExecutorchProgramManager:
     def write_tensor_data_to_file(self, outdir) -> None:
         """
         Writes the serialized ExecuTorch data files to the directory at `outdir`.
+
+        Raises:
+            RuntimeError: File-backed data to write changed. The .ptd file being
+                written keeps what was written before the error.
+            OSError: A file could not be read or written.
         """
         assert self._tensor_data is not None
         for filename, cord in self._tensor_data.items():
@@ -2157,11 +2171,17 @@ class ExecutorchProgramManager:
 
         Raises:
             ValueError: `path` does not end with ".pte".
-            OSError: The write failed.
+            RuntimeError: File-backed data for the .pte or a .ptd file changed. If
+                it changed before the call, `path` is left as it was.
+            OSError: A file could not be read or written.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
+        # Also the .ptd data, since callers write the .ptd files after the .pte.
+        for cord in [self._pte_data, *self._tensor_data.values()]:
+            for data in cord.file_backed_buffers():
+                data._checked_stat()
         with open(path, "wb") as file:
             self.write_to_file(file)
         logging.info(f"Saved exported program to {path}")

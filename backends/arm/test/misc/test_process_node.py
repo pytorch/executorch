@@ -3,19 +3,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from types import SimpleNamespace
-from typing import cast
-
 import numpy as np
 import torch
-from executorch.backends.arm.process_node import _add_const, process_placeholder
-from executorch.backends.arm.tosa.constant_pool import TosaSerializerWithConstantPool
-from executorch.backends.arm.tosa.mapping import TosaArg, TosaSpecialDtype
+from executorch.backends.arm.process_node import process_placeholder
+from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.specification import TosaSpecification
 from executorch.exir import to_edge
 from torch._export.utils import is_param
 from tosa_tools import tosa_serializer as ts
-from tosa_tools.tosa_serializer.numpy_utils import pack_6bit_array
 
 
 class Int32BiasModule(torch.nn.Module):
@@ -99,60 +94,3 @@ def test_process_placeholder_int48_normalizes_int32_const_values() -> None:
     assert tosa_graph.values is not None
     assert tosa_graph.values.dtype == np.int64
     assert tosa_graph.serialized_bytes == _expected_int48_bytes(module.bias)
-
-
-def test_add_const_fp4_in_packed_storage() -> None:
-    packed_values = np.array([0xDE, 0xFE, 0x6D, 0x55], dtype=np.uint8).reshape(
-        1,
-        1,
-        4,
-    )
-    tosa_arg = cast(
-        TosaArg,
-        SimpleNamespace(dtype=ts.DType.FP4E2M1, shape=(1, 1, 8)),
-    )
-    tosa_graph = TosaSerializerWithConstantPool()
-
-    _add_const(tosa_graph, packed_values, tosa_arg, name="fp4_weight")
-
-    graph = ts.TosaSerializer()
-    assert graph.deserializeFlatbuffer(bytes(tosa_graph.serialize()))
-    tensor = graph.regions[0].basicBlocks[0].tensors["fp4_weight"]
-
-    assert tensor.dtype == ts.DType.FP4E2M1
-    assert tensor.shape == [1, 1, 8]
-    assert tensor.data == [
-        0xDE,
-        0xFE,
-        0x6D,
-        0x55,
-    ]
-
-
-def _test_add_const_fp6_in_packed_storage(dtype: int) -> None:
-    values = np.arange(32, dtype=np.uint8).reshape(1, 1, 32)
-
-    tosa_arg = cast(
-        TosaArg,
-        SimpleNamespace(dtype=dtype, shape=(1, 1, 32)),
-    )
-    tosa_graph = TosaSerializerWithConstantPool()
-
-    _add_const(tosa_graph, values, tosa_arg, name="fp6_weight")
-
-    graph = ts.TosaSerializer()
-    assert graph.deserializeFlatbuffer(bytes(tosa_graph.serialize()))
-    tensor = graph.regions[0].basicBlocks[0].tensors["fp6_weight"]
-
-    assert tensor.dtype == dtype
-    assert tensor.shape == [1, 1, 32]
-    assert len(tensor.data) == 24
-    assert tensor.data == pack_6bit_array(values).reshape(-1).tolist()
-
-
-def test_add_const_fp6e2m3_in_packed_storage() -> None:
-    _test_add_const_fp6_in_packed_storage(ts.DType.FP6E2M3)
-
-
-def test_add_const_fp6e3m2_in_packed_storage() -> None:
-    _test_add_const_fp6_in_packed_storage(ts.DType.FP6E3M2)

@@ -39,6 +39,21 @@ from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch.fx.node import map_arg
 
 
@@ -211,7 +226,7 @@ class PropagateViewCopyPermutePass(ExportPass, ABC):
         kwargs = map_arg(node.kwargs, lambda input_node: input_node.meta["val"])
         fake_mode = next(
             (
-                value.fake_mode
+                get_fake_mode(value)
                 for input_node in node.all_input_nodes
                 if isinstance((value := input_node.meta.get("val")), FakeTensor)
             ),
@@ -796,6 +811,39 @@ class PropagateViewCopyPermuteUpPass(PropagateViewCopyPermutePass):
             return None if node_args is None else (node_args, next_node.args)
 
         permute_map = PermuteMap(node)
+        swapped = self._remap_permute_across_slice_or_reduction(
+            node, next_node, permute_map
+        )
+        if swapped is None:
+            return None
+
+        # Sibling slices can share a transpose above their common input.
+        # A cat returned directly from the graph cannot be rewritten by
+        # region fusion, so it cannot restore the original output transpose.
+        if len(next_node.all_input_nodes[0].users) > 1 and any(
+            user.target == exir_ops.edge.aten.cat.default
+            and any(consumer.op == "output" for consumer in user.users)
+            for user in node.users
+        ):
+            return swapped
+
+        # Do not turn reshape-only cat inputs into real transposes that
+        # region fusion would move back below the cat.
+        before = next_node.meta.get("val")
+        after = next_node.all_input_nodes[0].meta.get("val")
+        is_reshape = CanonicalizeViewCopyPermutePass._is_singleton_permutation
+        if (
+            isinstance(before, torch.Tensor)
+            and isinstance(after, torch.Tensor)
+            and is_reshape(before.shape, permute_map.permute_dims)
+            and not is_reshape(after.shape, swapped[0][1])
+        ):
+            return None
+        return swapped
+
+    def _remap_permute_across_slice_or_reduction(
+        self, node: torch.fx.Node, next_node: torch.fx.Node, permute_map: PermuteMap
+    ) -> Any | None:
         args = self._dim_arg(next_node.args[1])
         if args is None:
             return None
@@ -1025,7 +1073,7 @@ class PropagateViewCopyPermuteUpPass(PropagateViewCopyPermutePass):
             return False
 
         # Add permutes to all cat inputs, update cat arg, and remove old output permute
-        new_inputs = []
+        permuted_inputs: dict[torch.fx.Node, torch.fx.Node] = {}
         for input_node in cat_inputs:
             input_val = input_node.meta["val"]
             output_shape = [input_val.shape[dim] for dim in permute_args[0]]
@@ -1036,9 +1084,12 @@ class PropagateViewCopyPermuteUpPass(PropagateViewCopyPermutePass):
                 )
             permute.meta = dict(input_node.meta)
             permute.meta["val"] = input_val.new_empty(tuple(output_shape))
-            new_inputs.append(permute)
+            permuted_inputs[input_node] = permute
 
-        next_node.args = (new_inputs, new_cat_dim, *next_node.args[2:])
+        # all_input_nodes deduplicates tensors, but cat([x, y, x]) needs all three.
+        tensors = next_node.args[0] if next_node.args else next_node.kwargs["tensors"]
+        next_node.args = (map_arg(tensors, permuted_inputs.__getitem__), new_cat_dim)
+        next_node.kwargs = {}
         next_node.meta = dict(node.meta)
         for cat_user in cat_users:
             cat_user.replace_all_uses_with(next_node)

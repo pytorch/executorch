@@ -139,6 +139,8 @@ An example runtime application is available in [examples/arm/executor_runner](ht
 The example application is recommended to use for testing basic functionality of your lowered models, as well as a starting point for developing runtime integrations for your own targets.
 For an in-depth explanation of the architecture of the executor_runner and the steps required for doing such an integration, please refer to [Ethos-U porting guide](https://github.com/pytorch/executorch/blob/main/examples/arm/ethos-u-porting-guide.md).
 
+For a Cortex-M application that uses the Ethos-U backend with CMSIS or Zephyr, see {doc}`/cortex-m-deployment`.
+
 ### Example: Image classification flow
 
 [`examples/arm/image_classification_example_ethos_u`](https://github.com/pytorch/executorch/tree/main/examples/arm/image_classification_example_ethos_u)

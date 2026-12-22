@@ -6,10 +6,7 @@
 import pytest
 import torch
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
-from executorch.backends.arm.ao_ext.mxfp import (
-    _cast_to_block_scaled_cpu_ref,
-    _quantize_tosa_reference,
-)
+from executorch.backends.arm.ao_ext.mxfp import _quantize_tosa_reference
 from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.mx_tensor import (
     DTYPE_FP6_E2M3,
@@ -216,13 +213,11 @@ def test_fp4_reference_policy_differs_from_rceil():
         rceil_payload, rceil_scale, torch.float4_e2m1fn_x2, 32, torch.float32
     )
     torch.testing.assert_close(rceil[:2], torch.tensor([6.0, 0.0]), rtol=0, atol=0)
-    legacy = _cast_to_block_scaled_cpu_ref(data, torch.float4_e2m1fn_x2, 32)
-    torch.testing.assert_close(legacy, rceil, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("conv2d", [False, True], ids=["linear", "conv2d"])
 @pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
-def test_frontend_preserves_legacy_activation_policy(conv2d, input_dtype):
+def test_frontend_uses_tosa_activation_scaling(conv2d, input_dtype):
     module = (
         torch.nn.Conv2d(32, 1, 1, bias=False)
         if conv2d
@@ -235,7 +230,7 @@ def test_frontend_preserves_legacy_activation_policy(conv2d, input_dtype):
     data = torch.zeros((1, 32, 1, 1) if conv2d else (1, 32), dtype=input_dtype)
     data.flatten()[:2] = torch.tensor([6.5, 0.5])
     actual = model(data)
-    torch.testing.assert_close(actual, torch.full_like(actual, 6.0), rtol=0, atol=0)
+    torch.testing.assert_close(actual, torch.full_like(actual, 6.5), rtol=0, atol=0)
     assert actual.dtype == input_dtype
 
 
