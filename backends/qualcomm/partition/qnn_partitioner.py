@@ -549,11 +549,11 @@ class QnnPartitioner(Partitioner):
         Determines which op should not be decomposed during partitioning.
         The list of operators is obtained from `get_skip_decomp_table()`.
         The filter function (`filter_fn`) can be used to further refine which nodes are not decomposed. (advanced use case)
-        On HTP, kept-whole ops that `_drop_partitions_without_runtime_inputs`
-        would leave on CPU, as far as can be told before they are decomposed,
-        are decomposed too. Quantized ops stay whole, and exir cannot
-        decompose some ops, such as elu and the scatter variants, so such an op
-        still fails as before.
+        On HTP, kept-whole ops that `_drop_constant_outputs` or
+        `_drop_partitions_without_runtime_inputs` would leave on CPU, as far as
+        can be told before they are decomposed, are decomposed too. Quantized
+        ops stay whole, and exir cannot decompose some ops, such as elu and the
+        scatter variants, so such an op still fails as before.
         """
         do_not_decompose = get_skip_decomp_table()
         # On the lowered program exir reports every kept-whole op left there

@@ -153,10 +153,8 @@ class ConstantBranches(torch.nn.Module):
 
 class MaskedReader(ConstantBranches):
     def forward(self, x):
-        # Nothing after the masked select reaches QNN: the sum reads a
-        # data-dependent size, and the runtime asserts that export adds for
-        # that size have no tensor output. So the linear shares the add's
-        # partition and stays whole.
+        # The masked select runs on CPU and reads the linear, which reads only
+        # constants, so the linear stays on CPU and is decomposed.
         linear = torch.nn.functional.linear(self.table, self.weight)
         return x + linear, linear[self.mask].sum()
 
@@ -200,9 +198,8 @@ class CastSplit(NoRuntimeInput):
 
 class ConstantOutput(NoRuntimeInput):
     def forward(self, x):
-        # No path links this linear to the ops that read x, but the partitioner
-        # also merges such ops, so the linear stays whole. The getitems of the
-        # split stay with it, since QNN takes it.
+        # This linear reads only constants and is a graph output, so it stays
+        # on CPU and is decomposed.
         linear = torch.nn.functional.linear(self.table, self.weight)
         return x + 1, *x.split(8, dim=-1), linear
 
@@ -285,8 +282,8 @@ class EluBesideLinear(NoRuntimeInput):
 
 class SharedConstant(NoRuntimeInput):
     def forward(self, x):
-        # Like CastSplitLinked, but the linear reads a value that the add
-        # reads.
+        # The linear is a graph output, so it and the value it shares with the
+        # add stay on CPU, and the linear is decomposed.
         low, high = (x + 1).to(torch.bfloat16).split(8, dim=-1)
         table = self.table * 2
         linear = torch.nn.functional.linear(table, self.weight)
@@ -295,8 +292,7 @@ class SharedConstant(NoRuntimeInput):
 
 class UnlinkedSplit(NoRuntimeInput):
     def forward(self, x):
-        # No QNN op comes before this split, so its getitems cannot keep the
-        # linear out of the add's partition. It stays whole.
+        # As ConstantOutput, with a CPU split beside it.
         low, high = x.to(torch.bfloat16).split(8, dim=-1)
         linear = torch.nn.functional.linear(self.table, self.weight)
         return x + 1, low, high, linear
@@ -2688,7 +2684,8 @@ class TestPasses(unittest.TestCase):
         class DetourBranch(ConstantBranch):
             def forward(self, x):
                 # The linear reaches the add only through CPU casts, so it is
-                # decomposed, but the partition of x + 1 takes its pieces.
+                # decomposed. Its pieces read only constants and a CPU cast
+                # reads them, so they stay on CPU too.
                 linear = torch.nn.functional.linear(self.table, self.weight)
                 cast = (x + 1).to(torch.bfloat16).float()
                 return linear.to(torch.bfloat16).float() + cast
@@ -2698,8 +2695,7 @@ class TestPasses(unittest.TestCase):
             soc_model=QcomChipset.SM8650,
             backend_options=generate_htp_compiler_spec(use_fp16=True),
         )
-        # HTP accepts the pieces of a decomposed linear that a partition takes.
-        for model, takes_pieces in ((ConstantBranch(), False), (DetourBranch(), True)):
+        for model, takes_pieces in ((ConstantBranch(), False), (DetourBranch(), False)):
             with self.subTest(model=type(model).__name__):
                 try:
                     edge = to_edge_transform_and_lower_to_qnn(
@@ -2756,15 +2752,7 @@ class TestPasses(unittest.TestCase):
             generate_htp_compiler_spec(use_fp16=True)
         )
         sample_input = (torch.randn(4, 16),)
-        for model in (
-            MaskedReader(),
-            ConstantOutput(),
-            CastSplitLinked(),
-            LinearOfInput(),
-            SharedConstant(),
-            UnlinkedSplit(),
-            MutatedTable(),
-        ):
+        for model in (CastSplitLinked(), LinearOfInput(), MutatedTable()):
             with self.subTest(model=type(model).__name__), stubbed_qnn_backend():
                 edge = to_edge_transform_and_lower_to_qnn(
                     model.eval(),
@@ -2773,6 +2761,36 @@ class TestPasses(unittest.TestCase):
                     passes_job=passes_job_without_constant_folding(),
                 )
                 self.assertIn(exir_ops.edge.aten.linear.default, delegated_ops(edge))
+
+    def test_htp_decomposes_kept_whole_constant_outputs(self):
+        # QNN folds a value that reads only constants into a static tensor, so
+        # one read outside QNN stays on CPU and must be decomposed.
+        compiler_specs = stubbed_compiler_specs(
+            generate_htp_compiler_spec(use_fp16=True)
+        )
+        sample_input = (torch.randn(4, 16),)
+        for model in (
+            MaskedReader(),
+            ConstantOutput(),
+            SharedConstant(),
+            UnlinkedSplit(),
+        ):
+            with self.subTest(model=type(model).__name__):
+                with stubbed_qnn_backend():
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        model.eval(),
+                        sample_input,
+                        compiler_specs,
+                        passes_job=passes_job_without_constant_folding(),
+                    )
+                top_level_ops = [
+                    node.target
+                    for node in edge.exported_program().graph.nodes
+                    if node.op == "call_function"
+                ]
+                self.assertNotIn(exir_ops.edge.aten.linear.default, top_level_ops)
+                self.assertNotIn(exir_ops.edge.aten.linear.default, delegated_ops(edge))
+                edge.to_executorch()
 
     def test_htp_keeps_quantized_ops_whole(self):
         compiler_specs = stubbed_compiler_specs(
