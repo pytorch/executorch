@@ -99,6 +99,14 @@ void constant_pad_nd_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const uint64_t out_numel =
       utils::check_fp32(out, "constant_pad_nd", "output");
   utils::check_fp32(in, "constant_pad_nd", "input");
+  // The value is written as fp32, whose bits match an integer's only for 0.
+  if (in.is_int || out.is_int) {
+    if (value != 0.0f) {
+      throw std::runtime_error(
+          "WebGPU constant_pad_nd: integer tensors support a zero value only");
+    }
+    value = 0.0f; // -0.0 has the bits of INT_MIN.
+  }
 
   // Adaptive 1D->2D dispatch: wg=clamp(device,256) + 2D-spill past the 65535
   // ceiling. stride_x lets the shader decode idx = gid.y*stride_x + gid.x.
