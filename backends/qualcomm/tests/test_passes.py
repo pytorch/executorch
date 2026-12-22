@@ -916,9 +916,9 @@ class TestPasses(unittest.TestCase):
                 strict=False,
             )
         ).exported_program()
-        graph_module = LayoutTransform(edge_program, insert_permute=True)(
-            edge_program.graph_module
-        ).graph_module
+        graph_module = LayoutTransform(insert_permute=True)(
+            edge_program
+        ).exported_program.graph_module
 
         self.assertTrue(
             any(
