@@ -169,6 +169,34 @@ class RemoveRedundantTransposesPassTest(unittest.TestCase):
         m = TestModule2()
         self._check(m, (x,), key, 3, 2)
 
+    def test_permute_removal_requires_inverse(self):
+        class RepeatedCycle(torch.nn.Module):
+            def forward(self, x):
+                x = torch.permute(x, [0, 2, 3, 1])
+                x = torch.permute(x, [0, 2, 3, 1])
+                return x + 1
+
+        class InversePair(torch.nn.Module):
+            def forward(self, x):
+                x = torch.permute(x, [0, 2, 3, 1])
+                x = torch.permute(x, [0, -1, 1, 2])
+                return x + 1
+
+        key = "torch.ops.aten.permute.default"
+        for m, x, after_count in (
+            (RepeatedCycle(), torch.rand((1, 2, 3, 4)), 2),
+            (RepeatedCycle(), torch.rand((1, 3, 3, 3)), 2),
+            (InversePair(), torch.rand((1, 2, 3, 4)), 0),
+        ):
+            with self.subTest(module=type(m).__name__, shape=tuple(x.shape)):
+                gm = self._export(m, (x,))
+                expected = gm(x)
+                pass_res = RemoveRedundantTransposes()(gm)
+                FileCheck().check_count(key, after_count, exactly=True).run(
+                    pass_res.graph_module.code
+                )
+                torch.testing.assert_close(pass_res.graph_module(x), expected)
+
 
 class ReplaceSDPAWithCustomSDPAPassTest(unittest.TestCase):
     class TestModule(torch.nn.Module):

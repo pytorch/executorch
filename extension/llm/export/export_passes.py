@@ -83,7 +83,8 @@ class RemoveRedundantTransposes(ExportPass):
             ):
                 # Check if the next node is also a transpose node
                 permute_users = list(node.users.keys())
-                dim_list = node.args[1]
+                ndim = node.args[0].meta["val"].ndim
+                dim_list = [d % ndim for d in node.args[1]]
 
                 for user in permute_users:
                     if (
@@ -91,10 +92,12 @@ class RemoveRedundantTransposes(ExportPass):
                         and user.target == torch.ops.aten.permute.default
                     ):
                         # Get the arguments of the current and next transpose nodes
-                        user_dim_list = user.args[1]
+                        user_dim_list = [d % ndim for d in user.args[1]]
 
-                        # Check if the two permutes undo each other
-                        if dim_list == user_dim_list:
+                        # The pair is a no-op only if the second permute is the
+                        # inverse of the first; equal lists undo each other only
+                        # when the permutation is its own inverse.
+                        if [dim_list[d] for d in user_dim_list] == list(range(ndim)):
                             graph_changed = True
                             user.replace_all_uses_with(node.args[0])
 
