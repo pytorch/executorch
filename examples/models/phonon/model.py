@@ -33,7 +33,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from executorch.examples.models.llama.rope import rotate_half
+from executorch.examples.models.llama.rope import hf_rope, hf_rope_qk
 from torch import nn
 
 # Checkpoint tensors the official runtime drops: a training-only loss weighting
@@ -225,15 +225,6 @@ def rope_inv_freq(head_dim: int, max_period: float) -> torch.Tensor:
     half = head_dim // 2
     i = torch.arange(half, dtype=torch.float32)
     return 1.0 / torch.pow(torch.tensor(max_period, dtype=torch.float32), i / half)
-
-
-def hf_rope(x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor):
-    """Rotate [batch, heads, sequence, channels] with HF's FP32 phases."""
-    freqs = positions[..., None].float() * inv_freq.float()
-    angles = torch.cat([freqs, freqs], -1)
-    cos = angles.cos().to(x.dtype).unsqueeze(1)
-    sin = angles.sin().to(x.dtype).unsqueeze(1)
-    return x * cos + rotate_half(x) * sin
 
 
 def interleaved_to_half_split(in_proj: torch.Tensor, num_heads: int) -> torch.Tensor:
@@ -695,6 +686,7 @@ class FlowLMStep(nn.Module):
         self.register_buffer(
             "rope_inv_freq", rope_inv_freq(cfg.head_dim, cfg.max_period)
         )
+        # Slicing FP32 positions avoids a runtime arange and cast on WebGPU.
         self.register_buffer(
             "rope_positions", torch.arange(cfg.max_context, dtype=torch.float32)
         )
@@ -720,8 +712,7 @@ class FlowLMStep(nn.Module):
         torch._check(start >= 0)
         torch._check(start + seq <= cfg.max_context)
         pos = self.rope_positions.narrow(0, start, seq)
-        q = hf_rope(q.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
+        q, k = hf_rope_qk(q, k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         return torch.ops.llama.sdpa_with_kv_cache(
             q,
             k,
@@ -740,8 +731,8 @@ class FlowLMStep(nn.Module):
         cfg = self.cfg
         seq = q.shape[1]
         pos = input_pos + torch.arange(seq, dtype=torch.long, device=input_pos.device)
-        q = hf_rope(q.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), pos[None], self.rope_inv_freq).transpose(1, 2)
+        q = hf_rope(q, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
+        k = hf_rope(k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         k_cache, v_cache = getattr(self, f"k_cache_{i}"), getattr(self, f"v_cache_{i}")
         k_cache.index_copy_(2, pos, k.transpose(1, 2))
         v_cache.index_copy_(2, pos, v.transpose(1, 2))
@@ -856,8 +847,7 @@ class MimiDecodeStep(nn.Module):
         q = qkv[:, :d].reshape(1, t, h, hd)
         k = qkv[:, d : 2 * d].reshape(1, t, h, hd)
         v = qkv[:, 2 * d :].reshape(t, h, hd)
-        q = hf_rope(q.transpose(1, 2), positions, self.inv_freq).transpose(1, 2)
-        k = hf_rope(k.transpose(1, 2), positions, self.inv_freq).transpose(1, 2)
+        q, k = hf_rope_qk(q, k, positions, self.inv_freq, unsqueeze_dim=2)
         q, k = q.reshape(t, h, hd), k.reshape(t, h, hd)
         keys = torch.cat([k_state.reshape(h, w, hd), k.permute(1, 0, 2)], 1)
         values = torch.cat([v_state.reshape(h, w, hd), v.permute(1, 0, 2)], 1)

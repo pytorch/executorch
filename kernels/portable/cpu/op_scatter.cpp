@@ -42,9 +42,10 @@ void scatter_src_helper(
     dim += nonzero_dim(in);
   }
 
+  // Must start as zeros: a 0-dim index has no coordinate and uses src[0].
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  size_t ix_coord[kTensorDimensionLimit] = {};
   for (const auto ix : c10::irange(index.numel())) {
-    // @lint-ignore CLANGTIDY facebook-hte-CArray
-    size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
     size_t src_ix = coordinateToIndex(src, ix_coord);

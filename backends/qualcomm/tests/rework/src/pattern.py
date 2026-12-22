@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from executorch.backends.qualcomm import _passes
-from executorch.backends.qualcomm._passes.fuse_batch_norm_with_conv import (
+from executorch.backends.qualcomm._passes import (
     FuseBatchNormWithConv as FuseBatchNormWithConvQnn,
 )
 
@@ -30,6 +30,7 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
     QnnExecuTorchBackendType,
 )
 from executorch.backends.qualcomm.tests.rework.conftest import (
+    calibrate,
     check_exception,
     EXCEPTION_FROM_PASSES,
 )
@@ -4432,13 +4433,32 @@ class FuseBatchNormWithConv:
             return self.bn2(self.pw(x))
 
     class _ConvTranspose2dBn(torch.nn.Module):
-        """A transposed conv must NOT be folded: its weight is
-        [in, out/groups, *kernel], so scaling dim 0 hits the wrong axis."""
-
-        def __init__(self, cin=4, cout=8):
+        def __init__(self, cin=4, cout=8, groups=1, bias=True, dilation=1):
             super().__init__()
-            self.conv = torch.nn.ConvTranspose2d(cin, cout, 3)
+            self.conv = torch.nn.ConvTranspose2d(
+                cin, cout, 3, groups=groups, bias=bias, dilation=dilation
+            )
             self.bn = torch.nn.BatchNorm2d(cout)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose1dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose1d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm1d(8)
+            self.eval()
+
+        def forward(self, x):
+            return self.bn(self.conv(x))
+
+    class _ConvTranspose3dBn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose3d(4, 8, 3)
+            self.bn = torch.nn.BatchNorm3d(8)
             self.eval()
 
         def forward(self, x):
@@ -4464,10 +4484,14 @@ class FuseBatchNormWithConv:
     def _seed_batch_norms(module: torch.nn.Module) -> torch.nn.Module:
         """Small running variances give the large BatchNorm scales that hurt
         HTP fp16; folding them away is the point of the pass."""
-        for m in module.modules():
-            if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+        with torch.no_grad():
+            for m in module.modules():
+                if not isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+                    continue
                 m.running_mean.uniform_(-2, 2)
                 m.running_var.uniform_(1e-3, 1e-2)
+                m.weight.uniform_(0.5, 2)
+                m.bias.uniform_(-1, 1)
         return module
 
     @staticmethod
@@ -4501,6 +4525,11 @@ class FuseBatchNormWithConv:
         )
         for msg, module, shape, conv_count in cases:
             with subtests.test(msg=msg):
+                if (
+                    backend_type == QnnExecuTorchBackendType.kLpaiBackend
+                    and isinstance(module, FuseBatchNormWithConv._Conv3dBn)
+                ):
+                    pytest.skip("LPAI quantizer has no aten.conv3d.default annotation")
                 gm = pass_pipeline.lower_edge_ep(
                     module=FuseBatchNormWithConv._seed_batch_norms(module),
                     sample_input=(torch.randn(*shape),),
@@ -4514,22 +4543,109 @@ class FuseBatchNormWithConv:
                 assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
                 assertions.assert_target_count(gm, conv, conv_count)
 
-        # Folding a transposed conv would scale the wrong weight axis, so the
-        # pass has to leave its BatchNorm standing.
-        with subtests.test(msg="conv_transpose2d_bn_is_skipped"):
-            module = FuseBatchNormWithConv._seed_batch_norms(
-                FuseBatchNormWithConv._ConvTranspose2dBn()
-            )
-            gm = pass_pipeline.lower_edge_ep(
-                module=module,
-                sample_input=(torch.randn(1, 4, 8, 8),),
-                target_pass=target_pass,
-                backend_type=backend_type,
-                compile_spec=compile_spec,
-                quantizer=quantizer,
-            ).graph_module
-            assertions.assert_target_count(gm, conv, 1)
-            assertions.assert_target_count(gm, FuseBatchNormWithConv._BN_OPS, 1)
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_transposed(
+        subtests,
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        torch.manual_seed(0)
+        target_pass = FuseBatchNormWithConvQnn
+        conv = exir_ops.edge.aten.convolution.default
+        transpose_cases = (
+            (
+                "conv_transpose1d_bn",
+                FuseBatchNormWithConv._ConvTranspose1dBn(),
+                (1, 4, 8),
+            ),
+            (
+                "conv_transpose2d_bn_unequal_channels",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=4, cout=8),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose2d_bn_equal_channels",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=8),
+                (1, 8, 8, 8),
+            ),
+            (
+                "conv_transpose2d_bn_no_bias",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=4, bias=False),
+                (1, 8, 8, 8),
+            ),
+            (
+                "grouped_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=12, groups=2),
+                (1, 8, 8, 8),
+            ),
+            (
+                "depthwise_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=8, groups=8),
+                (1, 8, 8, 8),
+            ),
+            (
+                "dilated_conv_transpose2d_bn",
+                FuseBatchNormWithConv._ConvTranspose2dBn(dilation=2),
+                (1, 4, 8, 8),
+            ),
+            (
+                "conv_transpose3d_bn",
+                FuseBatchNormWithConv._ConvTranspose3dBn(),
+                (1, 4, 6, 6, 6),
+            ),
+        )
+        for msg, module, shape in transpose_cases:
+            with subtests.test(msg=msg):
+                if (
+                    backend_type == QnnExecuTorchBackendType.kLpaiBackend
+                    and isinstance(module, FuseBatchNormWithConv._ConvTranspose3dBn)
+                ):
+                    pytest.skip(
+                        "LPAI quantizer has no aten.conv_transpose3d.input annotation"
+                    )
+                if quantizer is not None and module.conv.groups > 1:
+                    pytest.skip(
+                        "torchao prepare_pt2e cannot fold grouped ConvTranspose "
+                        "weights with BatchNorm's per-output-channel scale"
+                    )
+                sample_input = (torch.randn(*shape),)
+                module = FuseBatchNormWithConv._seed_batch_norms(module)
+                if quantizer is None:
+                    expected = module(*sample_input)
+                else:
+                    with calibrate(module, [sample_input], quantizer) as quantized:
+                        module = quantized
+                    assertions.assert_target_count_at_least(
+                        module,
+                        torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                        1,
+                    )
+                    assertions.assert_target_count_at_least(
+                        module,
+                        torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+                        1,
+                    )
+                edge_ep = pass_pipeline.lower_edge_ep(
+                    module=module,
+                    sample_input=sample_input,
+                    target_pass=target_pass,
+                    backend_type=backend_type,
+                    compile_spec=compile_spec,
+                    quantizer=None,
+                )
+                gm = edge_ep.graph_module
+                assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
+                assertions.assert_target_count(gm, conv, 1)
+                # FoldQDQ removes activation rounding before this pass, so PTQ
+                # checks structure; only the FP pipeline has an eager oracle.
+                if quantizer is None:
+                    torch.testing.assert_close(
+                        edge_ep.module()(*sample_input), expected
+                    )
 
 
 class FuseConsecutiveCast:
@@ -4890,6 +5006,51 @@ class InsertIOQDQ:
                     )
             case _:
                 raise AssertionError(f"unhandled backend_type: {backend_type}")
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_wide_activation_container_dtype_normalized(
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        from executorch.backends.qualcomm.export_utils import make_quantizer
+        from executorch.backends.qualcomm.quantizer.quantizer import QuantDtype
+
+        # use_16a8w declares activation boundaries with a torch.int32 container
+        # holding a uint16 range (PyTorch has no native uint16). InsertIOQDQ
+        # (shared by HTP/GPU) deduces/corrects that container to uint16, same
+        # as LpaiPartitionFallbackSupport's boundary Q/DQ insertion.
+        wide_quantizer = make_quantizer(
+            backend=backend_type, quant_dtype=QuantDtype.use_16a8w
+        )
+        module = InsertIOQDQ._Basic()
+        inputs = (torch.randn(1, 4),)
+        target_pass = _passes.InsertIOQDQ
+        gm = pass_pipeline.lower_preprocess_gm(
+            module=module,
+            sample_input=inputs,
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            target_pass=target_pass,
+            quantizer=wide_quantizer,
+        )
+        q_op = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
+        dq_op = exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
+        assertions.assert_target_count(gm, q_op, 1)
+        assertions.assert_target_count(gm, dq_op, 1)
+        # Q's output *is* the quantized value, so its dtype must normalize to uint16.
+        assertions.assert_target_dtype(gm, q_op, torch.uint16)
+        # DQ's output is always the dequantized float value; the declared
+        # container dtype instead lives in its "dtype" schema argument.
+        dq_node = next(
+            n for n in gm.graph.nodes if n.op == "call_function" and n.target == dq_op
+        )
+        dtype_idx = [a.name for a in dq_op._schema.arguments].index("dtype")
+        assert (
+            dq_node.args[dtype_idx] == torch.uint16
+        ), f"{dq_node} expected dtype arg torch.uint16, got {dq_node.args[dtype_idx]}"
 
 
 class InsertRequantize:
@@ -5302,6 +5463,224 @@ class LpaiPartitionFallbackSupport:
                     assertions.assert_meta_key_on_named_node(
                         gm, dq_out.name, QCOM_BYPASS_NODE
                     )
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test_16a8w_normalizes_container_dtype(
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+    ):
+        from executorch.backends.qualcomm.export_utils import make_quantizer
+        from executorch.backends.qualcomm.quantizer.quantizer import QuantDtype
+
+        # use_16a8w declares activation boundaries with a torch.int32 container
+        # holding a uint16 range (PyTorch has no native uint16).
+        # LpaiPartitionFallbackSupport's boundary Q/DQ insertion must
+        # deduce/correct that container to uint16, same as InsertIOQDQ
+        # (HTP/GPU, see test_wide_activation_container_dtype_normalized).
+        wide_quantizer = make_quantizer(
+            backend=backend_type, quant_dtype=QuantDtype.use_16a8w
+        )
+        module = SimpleModel()
+        inputs = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+        target_pass = _passes.LpaiPartitionFallbackSupport
+
+        gm = pass_pipeline.lower_edge_ep(
+            module=module,
+            sample_input=inputs,
+            backend_type=backend_type,
+            compile_spec=compile_spec,
+            target_pass=target_pass,
+            quantizer=wide_quantizer,
+            skip_node_id_set=LpaiPartitionFallbackSupport._SKIP_NODE_ID_SET,
+        ).graph_module
+
+        def assert_dq_dtype_arg_normalized(dq):
+            # dq.meta["val"] is only a copy of its input Q node's meta["val"]
+            # (see insert_dequant_node -> _create_q_or_dq_node, which only
+            # recomputes meta["val"] for a q_ops target); it doesn't reflect
+            # anything about this dq node itself. The CPU dequantize kernel
+            # asserts on the declared "dtype" schema argument instead, so
+            # that's the signal to check here (same as InsertIOQDQ's
+            # test_wide_activation_container_dtype_normalized).
+            dtype_idx = [a.name for a in dq.target._schema.arguments].index("dtype")
+            assert dq.args[dtype_idx] == torch.uint16, (
+                f"expected {dq.name}'s int32-declared uint16-range boundary "
+                f"to normalize to torch.uint16, got {dq.args[dtype_idx]}"
+            )
+
+        for name in LpaiPartitionFallbackSupport._SKIP_NODE_ID_SET:
+            fallback_node = next(n for n in gm.graph.nodes if n.name == name)
+            input_dqs = [
+                i
+                for i in fallback_node.all_input_nodes
+                if i.op == "call_function" and i.target in dq_ops
+            ]
+            assert input_dqs, f"expected DQ inputs feeding {name}, found none"
+            for dq in input_dqs:
+                assert_dq_dtype_arg_normalized(dq)
+                q = dq.args[0]
+                assert q.meta["val"].dtype == torch.uint16, (
+                    f"expected {q.name}'s int32-declared uint16-range "
+                    f"boundary to normalize to torch.uint16, got "
+                    f"{q.meta['val'].dtype}"
+                )
+
+        # preserve_io_qdq's output-boundary DQ (dq2, fed straight into the
+        # graph's output) -- this is where the original accuracy bug was
+        # found; the loop above only covers DQs feeding internal fallback
+        # nodes, not this one.
+        output_dqs = [
+            n
+            for n in gm.graph.output_node().all_input_nodes
+            if n.op == "call_function" and n.target in dq_ops
+        ]
+        assert output_dqs, "expected a DQ feeding the graph output, found none"
+        for dq in output_dqs:
+            assert_dq_dtype_arg_normalized(dq)
+
+
+class NormalizeDtype:
+    @staticmethod
+    def test(subtests):
+        from executorch.backends.qualcomm._passes.utils import _normalize_dtype
+        from executorch.backends.qualcomm.utils.constants import (
+            QCOM_DTYPE,
+            QCOM_QUANT_MAX,
+            QCOM_QUANT_MIN,
+        )
+
+        corrected_cases = [
+            (
+                "unsigned_full_uint16_range_deduces_uint16",
+                {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 65535, QCOM_DTYPE: torch.int32},
+                torch.uint16,
+            ),
+            (
+                "signed_int8_range_deduces_int8",
+                {QCOM_QUANT_MIN: -128, QCOM_QUANT_MAX: 127, QCOM_DTYPE: torch.int32},
+                torch.int8,
+            ),
+            (
+                "signed_int16_range_deduces_int16",
+                {
+                    QCOM_QUANT_MIN: -32768,
+                    QCOM_QUANT_MAX: 32767,
+                    QCOM_DTYPE: torch.int32,
+                },
+                torch.int16,
+            ),
+            (
+                "unsigned_4bit_range_deduces_uint8",
+                {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 15, QCOM_DTYPE: torch.int32},
+                torch.uint8,
+            ),
+            (
+                "signed_4bit_range_deduces_int8",
+                {QCOM_QUANT_MIN: -8, QCOM_QUANT_MAX: 7, QCOM_DTYPE: torch.int32},
+                torch.int8,
+            ),
+        ]
+        for label, quant_attrs, expected_dtype in corrected_cases:
+            with subtests.test(msg=label):
+                normalized = _normalize_dtype(quant_attrs)
+                assert normalized[QCOM_DTYPE] == expected_dtype
+                assert normalized is not quant_attrs
+
+        with subtests.test(msg="full_int32_bias_range_keeps_declared_dtype"):
+            quant_attrs = {
+                QCOM_QUANT_MIN: torch.iinfo(torch.int32).min,
+                QCOM_QUANT_MAX: torch.iinfo(torch.int32).max,
+                QCOM_DTYPE: torch.int32,
+            }
+            normalized = _normalize_dtype(quant_attrs)
+            assert normalized is quant_attrs
+            assert normalized[QCOM_DTYPE] == torch.int32
+
+
+class DeduceDtype:
+    @staticmethod
+    def test(subtests):
+        from executorch.backends.qualcomm.builders.utils import deduce_dtype
+        from executorch.backends.qualcomm.utils.constants import (
+            QCOM_DTYPE,
+            QCOM_QUANT_MAX,
+            QCOM_QUANT_MIN,
+        )
+
+        deduced_cases = [
+            (
+                "unsigned_full_uint16_range_deduces_uint16",
+                {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 65535},
+                torch.uint16,
+            ),
+            (
+                "signed_int8_range_deduces_int8",
+                {QCOM_QUANT_MIN: -128, QCOM_QUANT_MAX: 127},
+                torch.int8,
+            ),
+            (
+                "signed_int16_range_deduces_int16",
+                {QCOM_QUANT_MIN: -32768, QCOM_QUANT_MAX: 32767},
+                torch.int16,
+            ),
+            (
+                "unsigned_4bit_range_deduces_uint8",
+                {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 15},
+                torch.uint8,
+            ),
+            (
+                "signed_4bit_range_deduces_int8",
+                {QCOM_QUANT_MIN: -8, QCOM_QUANT_MAX: 7},
+                torch.int8,
+            ),
+        ]
+        for label, quant_infos, expected_dtype in deduced_cases:
+            with subtests.test(msg=label):
+                assert deduce_dtype(None, quant_infos) == expected_dtype
+
+        with subtests.test(msg="wide_range_falls_back_to_dtype_key"):
+            quant_infos = {
+                QCOM_QUANT_MIN: torch.iinfo(torch.int32).min,
+                QCOM_QUANT_MAX: torch.iinfo(torch.int32).max,
+                QCOM_DTYPE: torch.int32,
+            }
+            assert deduce_dtype(None, quant_infos) == torch.int32
+
+        with subtests.test(msg="wide_range_without_dtype_key_raises_value_error"):
+            quant_infos = {
+                QCOM_QUANT_MIN: torch.iinfo(torch.int32).min,
+                QCOM_QUANT_MAX: torch.iinfo(torch.int32).max,
+            }
+            with pytest.raises(ValueError):
+                deduce_dtype(None, quant_infos)
+
+        with subtests.test(msg="quant_infos_takes_precedence_over_tensor"):
+            quant_infos = {QCOM_QUANT_MIN: -128, QCOM_QUANT_MAX: 127}
+            tensor = torch.zeros(1, dtype=torch.float32)
+            assert deduce_dtype(tensor, quant_infos) == torch.int8
+
+        with subtests.test(msg="falls_back_to_tensor_dtype_when_quant_infos_is_none"):
+            tensor = torch.zeros(1, dtype=torch.float32)
+            assert deduce_dtype(tensor, None) == torch.float32
+
+        with subtests.test(msg="falls_back_to_tensor_dtype_when_quant_infos_is_empty"):
+            tensor = torch.zeros(1, dtype=torch.float32)
+            assert deduce_dtype(tensor, {}) == torch.float32
+
+        with subtests.test(msg="no_quant_infos_or_tensor_raises_value_error"):
+            with pytest.raises(ValueError):
+                deduce_dtype(None, None)
+
+        with subtests.test(msg="missing_quant_min_raises_key_error"):
+            with pytest.raises(KeyError):
+                deduce_dtype(None, {QCOM_QUANT_MAX: 127})
+
+        with subtests.test(msg="missing_quant_max_raises_key_error"):
+            with pytest.raises(KeyError):
+                deduce_dtype(None, {QCOM_QUANT_MIN: -128})
 
 
 class RecomposeHadamard:

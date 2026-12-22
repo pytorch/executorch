@@ -305,7 +305,8 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
       prefill_method_name,
       std::move(sampler),
       stats.get(),
-      metadata.at(kEnableDynamicShape));
+      metadata.at(kEnableDynamicShape),
+      /*use_model_token_dtype=*/true);
 
   // The decode stage gets its own decoder runner when the PTE exports a
   // separate decode method; otherwise both stages share text_decoder_runner.
@@ -318,7 +319,9 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
         io_manager.get(),
         kDecodeMethod,
         std::make_unique<Sampler>(vocab_size, init_temp),
-        stats.get());
+        stats.get(),
+        /*enable_dynamic_shape=*/true,
+        /*use_model_token_dtype=*/true);
   }
   TextDecoderRunner* decode_runner = decode_text_decoder_runner
       ? decode_text_decoder_runner.get()
@@ -407,7 +410,11 @@ std::unique_ptr<MultimodalRunner> create_multimodal_runner(
 
   // Create text_decoder_runner
   auto text_decoder_runner = std::make_unique<MultimodalDecoderRunner>(
-      module.get(), io_manager.get(), "forward", std::move(sampler));
+      module.get(),
+      io_manager.get(),
+      "forward",
+      std::move(sampler),
+      /*use_model_token_dtype=*/true);
 
   // Create multimodal_prefiller
   auto multimodal_prefiller = std::make_unique<MultimodalPrefiller>(

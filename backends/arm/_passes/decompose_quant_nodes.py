@@ -6,7 +6,7 @@
 from typing import cast, Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.backends.arm._passes.decompose_round_pass import DecomposeRoundPass
 from executorch.backends.arm.constants import (
@@ -20,7 +20,7 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import Node
 
 
-class DecomposeQuantNodesPass(ArmPass):
+class DecomposeQuantNodesPass(ArmOpTargetedPass):
     """Decompose scalar and tensor per-tensor Q/DQ into primitive edge ops."""
 
     _passes_required_after: Set[Type[ExportPass]] = {DecomposeRoundPass}
@@ -28,13 +28,12 @@ class DecomposeQuantNodesPass(ArmPass):
     _QUANT_OPS = (QUANT_PER_TENSOR_OP, QUANT_PER_TENSOR_OP_T)
     _DEQUANT_OPS = (DEQUANT_PER_TENSOR_OP, DEQUANT_PER_TENSOR_OP_T)
 
+    target_ops = _QUANT_OPS + _DEQUANT_OPS
+
     def call(self, graph_module: torch.fx.GraphModule):
         modified = False
         for node in list(graph_module.graph.nodes):
-            if node.op != "call_function" or node.target not in (
-                *self._QUANT_OPS,
-                *self._DEQUANT_OPS,
-            ):
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
 
             # Preserve an explicit Q/DQ boundary when it is immediately
@@ -106,12 +105,14 @@ class DecomposeQuantNodesPass(ArmPass):
                         exir_ops.edge.aten.full.default,
                         args=((1,) * input_rank, scalar_scale),
                         kwargs={"dtype": fp_dtype},
+                        from_node=node,
                     )
                     zp_value = create_node(
                         graph_module.graph,
                         exir_ops.edge.aten.full.default,
                         args=((1,) * input_rank, zero_point),
                         kwargs={"dtype": fp_dtype if is_quant else torch.int32},
+                        from_node=node,
                     )
 
                 if is_quant:
