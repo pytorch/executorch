@@ -34,7 +34,7 @@ import operator
 import typing
 import warnings
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, cast, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, cast, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import executorch.exir.memory as memory
 import executorch.extension.pytree as ex_pytree
@@ -262,6 +262,9 @@ class _Emitter(torch.fx.Interpreter):
         # Marks the placeholder node with its order so that we can match them with the corresponding
         # Abstract Value coming from top level.
         self.placeholder_count = 0
+        # Placeholders bound to a value of the parent graph. Their planned memory is never
+        # written, so views of them must not be elided.
+        self.bound_placeholders: Set[torch.fx.Node] = set()
 
         self.concrete_output_ids: List[_AbstractValue] = []
         self.debug_handle_map: Dict[int, Union[int, List[int]]] = {}
@@ -1312,22 +1315,16 @@ class _Emitter(torch.fx.Interpreter):
     def _emit_view(self, args: Tuple[_Argument, ...]) -> _EmitterValue:
         assert len(args) == 2
 
-        # Elide the view if it is static and memory planned
+        # Elide the view if it is static and memory planned, unless its base is bound to a
+        # value of the parent graph.
         spec = self.node.meta["spec"]
         is_static = spec.is_static_shape_tensor
         is_memory_planned = (spec.mem_id is not None) and (spec.mem_offset is not None)
         is_memory_planned = is_memory_planned or (
             spec.const and spec.storage is not None
         )
-        # A placeholder of a control flow submodule can be bound to a value of the
-        # parent graph, so its planned memory may never be written.
-        base = self.node.args[0]
-        is_submodule_input = (
-            self.binding_input_values is not None
-            and isinstance(base, torch.fx.Node)
-            and base.op == "placeholder"
-        )
-        if is_static and is_memory_planned and not is_submodule_input:
+        base_is_bound = self.node.args[0] in self.bound_placeholders
+        if is_static and is_memory_planned and not base_is_bound:
             return self._emit_spec(spec)
 
         self_arg = self._emit_argument(args[0], torch.TensorType)  # pyre-ignore[6]
@@ -1877,6 +1874,8 @@ class _Emitter(torch.fx.Interpreter):
             )
             # pyre-fixme[16]: `Optional` has no attribute `__getitem__`.
             self.binding_input_values[self.placeholder_count] = value
+        else:
+            self.bound_placeholders.add(self.node)
         self.placeholder_count += 1
         return value
 
