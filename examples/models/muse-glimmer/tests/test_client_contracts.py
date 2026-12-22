@@ -7,6 +7,7 @@
 
 import asyncio
 import json
+import random
 
 import pytest
 
@@ -392,7 +393,9 @@ def test_fenced_end_markers_never_execute_examples(dialect, stream, split, prefi
     assert message["content"] == example
 
 
-async def _timed_tool_stream(serving, parts, *, q_type="string", **options):
+async def _timed_tool_stream(
+    serving, parts, *, q_type="string", require_q=True, **options
+):
     from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 
     step = 0
@@ -406,7 +409,8 @@ async def _timed_tool_stream(serving, parts, *, q_type="string", **options):
 
     serving._runtime.generate_stream = generate
     body = request(
-        {"properties": {"q": {"type": q_type}}, "required": ["q"]}, stream=True
+        {"properties": {"q": {"type": q_type}}, "required": ["q"] if require_q else []},
+        stream=True,
     )
     stream = await serving.create(ChatCompletionRequest(**body, **options))
     events = []
@@ -825,6 +829,140 @@ def test_ignore_eos_does_not_report_unaligned_reasoning_usage(
         usage = response.json()["usage"]
     assert usage["completion_tokens"] == len(ids)
     assert "completion_tokens_details" not in usage
+
+
+def _tool_reply(client, *, stream, include_reasoning=True):
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["include_reasoning"] = include_reasoning
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    message, finish = response_message(response, stream)
+    calls = [
+        (call["function"]["name"], json.loads(call["function"]["arguments"]))
+        for call in message.get("tool_calls") or []
+    ]
+    return (
+        message.get("content") or "",
+        message.get("reasoning_content") or "",
+        calls,
+        finish,
+    )
+
+
+_SPACED_TOOL_PARTS = [
+    "<|start|>assistant ",
+    " to=edit.edit<|message|>",
+    '<atem:invoke name="edit.edit"></atem:invoke>',
+    "<|eom|>to=user<|message|>answer",
+]
+
+
+@pytest.mark.parametrize("split", [1, 10000], ids=["characters", "whole"])
+def test_spaced_tool_header_yields_call_and_answer(split):
+    for stream in (False, True):
+        client, _ = client_for("".join(_SPACED_TOOL_PARTS), split)
+        assert _tool_reply(client, stream=stream, include_reasoning=False) == (
+            "answer",
+            "",
+            [("edit", {})],
+            "tool_calls",
+        )
+
+
+def test_spaced_tool_header_does_not_emit_assistant_before_validation():
+    _, serving = client_for("")
+    events = asyncio.run(
+        _timed_tool_stream(serving, _SPACED_TOOL_PARTS, require_q=False)
+    )
+    # The final chunk is the first one that contains any user-directed text.
+    assert _streamed_text(events, through=len(_SPACED_TOOL_PARTS) - 1) == ""
+    assert _streamed_text(events) == "answer"
+
+
+def test_same_line_fence_control_and_header_keep_paragraph():
+    prefix = "```<|end|>"
+    paragraph = (
+        "`x` is code.\nThe tag is `<atem:invoke`. Everything from here on is lost."
+    )
+    raw = prefix + " to=user<|message|>" + paragraph
+    for stream in (False, True):
+        client, _ = client_for(raw, 1)
+        assert _tool_reply(client, stream=stream) == (
+            prefix + "\n\n" + paragraph,
+            "",
+            [],
+            "stop",
+        )
+
+
+@pytest.mark.parametrize(
+    "with_call", [False, True], ids=["plain-answer", "answer-and-tool"]
+)
+@pytest.mark.parametrize("seed", [17, 31])
+def test_seeded_chunking_matches_buffered_tool_reply(with_call, seed):
+    raw = " to=self<|message|>Check the café.<|eom|> to=user<|message|>Use `q`."
+    if with_call:
+        raw += "<|eom|> to=edit.edit<|message|>" + _atem(
+            "edit.edit", [("q", "two words")]
+        )
+    buffered, _ = client_for(raw)
+    expected = _tool_reply(buffered, stream=False)
+    assert expected == (
+        "Use `q`.",
+        "Check the café.",
+        [("edit", {"q": "two words"})] if with_call else [],
+        "tool_calls" if with_call else "stop",
+    )
+    client, serving = client_for(raw, len(raw))
+    generate = serving._runtime.generate_stream
+    rng = random.Random(seed)
+
+    async def chunked(*args, **kwargs):
+        async for text in generate(*args, **kwargs):
+            pos = 0
+            while pos < len(text):
+                end = pos + rng.randint(1, 13)
+                yield text[pos:end]
+                pos = end
+
+    serving._runtime.generate_stream = chunked
+    assert _tool_reply(client, stream=True) == expected
+
+
+def test_filter_buffers_tool_enabled_content_until_eof():
+    from executorch.examples.llm_server.python.serving_chat import ServingChat
+
+    _, muse = client_for("")
+    serving = ServingChat(
+        muse._runtime,
+        muse._template,
+        "test-model",
+        tool_detector_cls=muse._tool_detector_cls,
+        tool_reasoning_parser_factory=muse._tool_reasoning_parser_factory,
+        content_filter=str.upper,
+    )
+    parts = ["two", " words"]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    assert _streamed_text(events, through=len(parts)) == ""
+    assert _streamed_text(events) == "TWO WORDS"
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_stream_holds_split_atem_close_until_validation():
+    _, serving = client_for("")
+    parts = [" to=user<|message|>Example: </atem", ":parameter> ends the value."]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    assert _streamed_text(events, through=len(parts)) == "Example:"
+    assert _streamed_text(events) == "Example: </atem:parameter> ends the value."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_stream_releases_inline_triple_backticks_before_newline():
+    _, serving = client_for("")
+    parts = [" to=user<|message|>```q", "``` here", " is prose."]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    assert _streamed_text(events, through=2) == "```q``` here"
+    assert _streamed_text(events) == "```q``` here is prose."
 
 
 def test_cleaned_empty_reasoning_body_has_zero_tokens(counting_template):

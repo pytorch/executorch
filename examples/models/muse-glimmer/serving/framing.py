@@ -21,6 +21,8 @@ CONTROLS = tuple(
 )
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
+_LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
+_BACKTICK_INFO_END = re.compile(r"`|\n|<\|eo[mt]\|>")
 _BODY_CONTROL_RE = re.compile(HEADER_RE.pattern + "|" + CONTROL_RE.pattern)
 
 
@@ -52,7 +54,30 @@ class FenceTracker:
             end += 1
         if end - pos < 3 and end < len(text):
             return False
-        return "\n" not in text[end:] and re.search(r"<\|eo[mt]\|>", text[end:]) is None
+        boundary = (
+            _BACKTICK_INFO_END if not self.in_fence and text[pos] == "`" else _LINE_END
+        )
+        return boundary.search(text, end) is None
+
+    def disputed_preamble(self, text, pos):
+        """Return the inline span through the tick that disqualified its fence.
+
+        Header discovery sees that tick, but prefix cleaning stops at the first
+        header. Only that truncated slice can quote otherwise standalone controls.
+        """
+        if self.in_fence or not self.at_fence_indent or not text.startswith("```", pos):
+            return ""
+        run = pos + 3
+        while run < len(text) and text[run] == "`":
+            run += 1
+        boundary = _BACKTICK_INFO_END.search(text, run)
+        if (
+            boundary
+            and boundary.group() == "`"
+            and HEADER_RE.search(text, run, boundary.start())
+        ):
+            return text[pos : boundary.end()]
+        return ""
 
     def scan(self, text, start, end):
         for pos in range(start, end):

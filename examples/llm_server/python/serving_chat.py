@@ -266,13 +266,18 @@ class _ToolResponse:
     remaining_content: Optional[str] = None
 
 
-def _reconcile_streamed_text(field, buffered, parts):
-    """Return the client-visible text for history and the suffix still to send."""
+def _remaining_stream_text(field, buffered, parts):
+    """A delta cannot be retracted; fail the turn if it isn't a buffered prefix."""
     emitted = "".join(parts)
-    if (buffered or "").startswith(emitted):
-        return buffered, (buffered or "")[len(emitted) :] or None
-    logger.warning("Streamed %s differs from buffered extraction", field)
-    return emitted, None
+    text = buffered or ""
+    if not text.startswith(emitted):
+        raise APIError(
+            500,
+            f"Streamed {field} differs from buffered extraction.",
+            "server_error",
+            "stream_parse_error",
+        )
+    return text[len(emitted) :] or None
 
 
 def _tool_content_prefix(
@@ -1745,7 +1750,7 @@ class ServingChat:
         yield chunk(DeltaMessage(), finish=finish)
 
     async def _stream_tool_output(
-        self, generation, stops, stop_hit, parts, parser, content_stop=None
+        self, req, generation, stops, stop_hit, parts, parser, content_stop=None
     ):
         if parser is None:
             text, stopped = await self._collect_until_stop(
@@ -1755,33 +1760,46 @@ class ServingChat:
             stop_hit[0] = stop_hit[0] or stopped
             return
 
-        async def capture():
-            seen = ""
-            async for token in generation:
-                parts.append(token)
-                if content_stop is not None:
-                    new_from = len(seen)
-                    seen += token
-                    if not stop_hit[0] and content_stop(seen, new_from):
-                        # Extraction handles this whole fragment, including any reasoning
-                        # before the stop. Never feed text past the boundary to the parser.
-                        stop()
-                        async for _ in generation:
-                            pass
-                        return
-                yield token
+        # Ignored EOS markers end the parsed turn, not generation. Keep watching
+        # the worker's stops even after we stop feeding the parser.
+        ignored_stops = self._visible_stops(req) if req.ignore_eos else []
+        parser_stops = stops + ignored_stops
+        if content_stop is not None:
+            # Until a split stop resolves, even its channel can be ambiguous.
+            parser_stops += self._request_stops(req)
+        seen = pending = ""
+        async for token in generation:
+            parts.append(token)
+            pending += token
+            new_from = len(seen)
+            if content_stop is not None:
+                seen += token
+            if _earliest_stop(pending, stops) is not None or (
+                content_stop is not None and content_stop(seen, new_from)
+            ):
+                stop_hit[0] = True
+                self._cancel_generation(generation)
+                async for _ in generation:
+                    pass
+                # Neither a partial stop nor parser-held framing is EOF text.
+                # Final extraction has the entire fragment containing the match.
+                return
 
-        def stop():
-            stop_hit[0] = True
-            self._cancel_generation(generation)
+            if parser is not None:
+                cut = _earliest_stop(pending, ignored_stops)
+                # A longer marker can still begin before the one just found.
+                end = _safe_emit_end(pending[:cut], parser_stops)
+                if end:
+                    for delta in parser.feed(pending[:end]):
+                        yield delta
+                if cut is None:
+                    pending = pending[end:]
+                    continue
+                parser = None
+            pending = pending[_safe_emit_end(pending, stops) :]
 
-        async for part in self._clean(capture(), stops, stop):
-            for delta in parser.feed(part):
-                yield delta
-        for delta in parser.finish():
-            # EOF content can wait for the authoritative extraction below.
-            if delta.reasoning_content:
-                yield DeltaMessage(reasoning_content=delta.reasoning_content)
+        # Don't flush pending raw text or parser-held framing. At EOF both
+        # fields come from extraction, including any worker-stripped stop trim.
 
     async def _stream_tool_response(
         self,
@@ -1801,12 +1819,14 @@ class ServingChat:
             if self._tool_reasoning_parser_factory
             else None
         )
-        if isinstance(parser, ToolStreamingParser) and req.ignore_eos:
+        if req.ignore_eos and not isinstance(parser, ToolStreamingParser):
+            # Legacy parsers have not opted in to emitting safe tool-turn prefixes.
             parser = None
         # User stops are resolved against visible spans during extraction. Until then
         # keep the answer buffered, but don't delay reasoning on an unmatched stop.
         stream_content = (
             isinstance(parser, ToolStreamingParser)
+            and not req.ignore_eos
             and self._content_filter is None
             and not self._request_stops(req)
         )
@@ -1820,6 +1840,7 @@ class ServingChat:
         pending = "" if stream_content else None
         initials = {s[0] for s in self._content_specials if s}
         async for delta in self._stream_tool_output(
+            req,
             generation,
             stops,
             stop_hit,
@@ -1853,15 +1874,12 @@ class ServingChat:
                 preamble=preamble,
             )
         )
-        response.reasoning, response.remaining_reasoning = _reconcile_streamed_text(
+        response.remaining_reasoning = _remaining_stream_text(
             "reasoning", response.reasoning, reasoning_parts
         )
-        buffered = response.content
-        response.content, response.remaining_content = _reconcile_streamed_text(
-            "content", buffered, content_parts
+        response.remaining_content = _remaining_stream_text(
+            "content", response.content, content_parts
         )
-        if response.content != buffered:
-            tool_context.skip_replay = True
 
     async def _stream(  # noqa: C901 - response paths share one cancellation boundary
         self,

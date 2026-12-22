@@ -5,7 +5,6 @@
 
 """Acceptance cases from the serving review, using the actual HTTP adapter."""
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -210,13 +209,14 @@ def test_detector_subclass_receives_cutoff_context():
     assert response.json()["choices"][0]["finish_reason"] == "length"
 
 
-def test_streamed_content_disagreement_is_not_replayed(caplog):
+@pytest.mark.parametrize("field", ["content", "reasoning_content"])
+def test_stream_disagreement_fails_without_recording_the_turn(field):
     from executorch.examples.llm_server.python.protocol import DeltaMessage
     from executorch.examples.llm_server.python.serving_chat import ToolStreamingParser
 
     class Parser(ToolStreamingParser):
         def feed(self, text):
-            return [DeltaMessage(content="different")]
+            return [DeltaMessage(**{field: "different"})]
 
         def finish(self):
             return []
@@ -226,56 +226,149 @@ def test_streamed_content_disagreement_is_not_replayed(caplog):
     serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
     body = request({}, True)
     body["session_id"] = "disagreement"
-    message, _ = response_message(client.post("/v1/chat/completions", json=body), True)
-    assert message["content"] == "different"
-    assert "Streamed content differs" in caplog.text
-    assert serving._transcript._turns["disagreement"][0]["ids"] is None
-
-
-def test_streamed_reasoning_disagreement_is_logged(caplog):
-    from executorch.examples.llm_server.python.protocol import DeltaMessage
-    from executorch.examples.models.muse_glimmer.tests.test_serve import (
-        _HarmonyTemplate,
-    )
-
-    class Parser:
-        def feed(self, text):
-            return []
-
-        def finish(self):
-            return [DeltaMessage(reasoning_content="different")]
-
-    client, serving = client_for(
-        " to=self<|message|>expected<|eom|> to=user<|message|>answer"
-    )
-    serving._tool_reasoning_parser_factory = Parser
-    serving._template = serving._transcript._template = _HarmonyTemplate()
-    serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
-    body = request({}, True)
-    body["session_id"] = "disagreement"
     response = client.post("/v1/chat/completions", json=body)
-    assert response.status_code == 200
-    assert "Streamed reasoning differs" in caplog.text
-    message, _ = response_message(response, True)
-    assert message["reasoning_content"] == "different"
-    assert (
-        serving._transcript._turns["disagreement"][0]["reasoning_fp"]
-        == hashlib.sha256(b"different").digest()
+    assert response.status_code == 200  # SSE headers were already sent.
+    records = [
+        line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    assert records[-1] == "[DONE]"
+    events = [json.loads(record) for record in records[:-1]]
+    assert events[-1]["error"]["code"] == "stream_parse_error"
+    choices = [choice for event in events for choice in event.get("choices", [])]
+    assert any(choice["delta"].get(field) == "different" for choice in choices)
+    assert not any(choice.get("finish_reason") for choice in choices)
+    assert not serving._transcript._turns
+
+
+@pytest.mark.parametrize(
+    "parts,expected",
+    [
+        (
+            [" to=self<|message|>Thinking", "<|eom|>", " to=user", "<|message|>HALT"],
+            "Thinking",
+        ),
+        ([" to=self<|message|>Think<", "|eom|> to=user<|message|>HALT"], "Think"),
+        ([" to=self<|message|>ThinkX", "YZ<|eom|> to=user<|message|>HALT"], "Think"),
+    ],
+    ids=["held-header", "held-marker", "held-worker-stop"],
+)
+def test_tool_stop_is_not_parser_eof(parts, expected):
+    import asyncio
+
+    from executorch.examples.models.muse_glimmer.tests.test_client_contracts import (
+        _streamed_text,
+        _timed_tool_stream,
     )
-    body["messages"].extend(
-        [
-            {
-                "role": "assistant",
-                "content": message["content"],
-                "reasoning_content": message["reasoning_content"],
-            },
-            {"role": "user", "content": "next"},
-        ]
+
+    _, serving = client_for("")
+    serving._stops = ["<|eot|>", "XYZ"]
+    parts[-1] += "<|eom|> to=self<|message|>too late"
+    events = asyncio.run(_timed_tool_stream(serving, parts, stop="HALT"))
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+    assert _streamed_text(events, "reasoning_content") == expected
+    assert not _streamed_text(events)
+
+
+@pytest.mark.parametrize("stop", [None, "HALT"])
+def test_ignore_eos_tool_stream_early_reasoning_only(stop):
+    import asyncio
+
+    from executorch.examples.models.muse_glimmer.tests.test_client_contracts import (
+        _streamed_text,
+        _timed_tool_stream,
     )
-    serving._runtime._outputs.append({"text": " to=user<|message|>next answer"})
-    assert client.post("/v1/chat/completions", json=body).status_code == 200
-    assert [
-        segment["ids"]
-        for segment in serving._runtime.prompts[-1].segments or []
-        if "ids" in segment
-    ] == [[1, 2, 3]]
+
+    _, serving = client_for("")
+    serving._runtime.supports_ignore_eos = True
+    serving._native_stops = ["NATIVE"]
+    cancelled = []
+    serving._runtime.stop = lambda: cancelled.append(True)
+    parts = [
+        " to=self<|message|>Plan",
+        " carefully.<|eom|> to=user<|message|>Answer",
+        "NAT",
+        "IVE<|eom|> to=self<|message|>post-stop",
+        "HA",
+        "LT",
+    ]
+    events = asyncio.run(_timed_tool_stream(serving, parts, ignore_eos=True, stop=stop))
+    assert _streamed_text(events, "reasoning_content", through=1) == "Plan"
+    assert not _streamed_text(events, through=len(parts))
+    assert _streamed_text(events, "reasoning_content") == "Plan carefully."
+    assert _streamed_text(events) == "Answer"
+    assert cancelled == ([True] if stop else [])
+
+
+def test_ignore_eos_does_not_delay_safe_reasoning_in_marker_chunk():
+    import asyncio
+
+    from executorch.examples.models.muse_glimmer.tests.test_client_contracts import (
+        _streamed_text,
+        _timed_tool_stream,
+    )
+
+    _, serving = client_for("")
+    serving._runtime.supports_ignore_eos = True
+    serving._native_stops = ["EOS", "ABEOSCD"]
+    parts = [" to=self<|message|>Plan.ABEOS", "CDhidden"]
+    events = asyncio.run(_timed_tool_stream(serving, parts, ignore_eos=True))
+    # The longer marker may still win at an earlier position than EOS.
+    assert _streamed_text(events, "reasoning_content", through=1) == "Plan."
+    assert _streamed_text(events, "reasoning_content") == "Plan."
+
+
+def test_legacy_tool_parser_cannot_leak_ignored_eos():
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    client, serving = client_for(" to=self<|message|>Plan.NATIVEtoo late")
+    serving._tool_reasoning_parser_factory = MuseGlimmerStreamParser
+    serving._runtime.supports_ignore_eos = True
+    serving._native_stops = ["NATIVE"]
+    body = dict(request({}, True), ignore_eos=True)
+    message, finish = response_message(
+        client.post("/v1/chat/completions", json=body), True
+    )
+    assert finish == "stop"
+    assert message["reasoning_content"] == "Plan."
+
+
+@pytest.mark.parametrize(
+    "tail", ["", "CDEsuffix"], ids=["worker-stripped", "in-stream"]
+)
+def test_ignore_eos_request_stop_inside_native_marker(tail):
+    client, serving = client_for(" to=self<|message|>Plan.AB" + tail, split=1)
+    serving._runtime.supports_ignore_eos = True
+    serving._native_stops = ["ABCDE"]
+    serving._runtime._outputs[0]["matched_stop"] = "CD"
+    body = dict(request({}, True), ignore_eos=True, stop="CD")
+    message, finish = response_message(
+        client.post("/v1/chat/completions", json=body), True
+    )
+    assert finish == "stop"
+    assert message["reasoning_content"] == "Plan."
+
+
+def test_visible_stop_prefix_cannot_expose_later_reasoning():
+    import asyncio
+
+    from executorch.examples.models.muse_glimmer.tests.test_client_contracts import (
+        _streamed_text,
+        _timed_tool_stream,
+    )
+
+    _, serving = client_for("")
+    # Extractors without source spans classify the start of a match by probe.
+    serving._visible_spans = lambda text: None
+    stop_head = "HALT<|eom|> to=self<|message|>secret"
+    events = asyncio.run(
+        _timed_tool_stream(
+            serving,
+            [" to=user<|message|>answer" + stop_head, "ENDlater"],
+            stop=stop_head + "END",
+        )
+    )
+    assert _streamed_text(events) == "answer"
+    assert not _streamed_text(events, "reasoning_content")
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"

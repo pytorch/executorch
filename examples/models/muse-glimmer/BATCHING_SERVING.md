@@ -570,8 +570,11 @@ and streamed responses.
 An invocation truncated by length or a request stop suppresses the entire
 incomplete call set and ends with `finish_reason=length` or `stop`, respectively;
 malformed completed calls still return
-`invalid_tool_output`. Streaming may already have delivered reasoning before that
-error. Tool calls are emitted only after the whole call set passes validation.
+`invalid_tool_output`. Streaming may already have delivered text or reasoning
+before that error. Tool calls are emitted only after the whole call set passes
+validation. If final extraction disagrees with text or reasoning already sent,
+the stream ends with a `stream_parse_error` event and `[DONE]`, without a success
+finish reason or a replayable turn.
 
 Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts the
 configured levels described above, and `exclude` controls response visibility. Disabling reasoning
