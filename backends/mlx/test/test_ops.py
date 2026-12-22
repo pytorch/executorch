@@ -8457,6 +8457,28 @@ class ScatterTest(OpTestCase):
             ),
             # zero indices along dim: output is self
             cls(shape=(4, 8), dim=1, num_indices=0),
+            # An empty index may have more rows than self or src.
+            cls(
+                shape=(2, 4),
+                dim=1,
+                num_indices=0,
+                index_shape=(3, 0),
+                expected_node_counts={"PutAlongAxisNode": 1},
+            ),
+            cls(
+                shape=(3, 4),
+                dim=1,
+                num_indices=0,
+                src_shape=(2, 0),
+                expected_node_counts={"PutAlongAxisNode": 1},
+            ),
+            # An empty scatter axis has no valid index to clamp to.
+            cls(
+                shape=(4, 0),
+                dim=1,
+                num_indices=0,
+                expected_node_counts={"PutAlongAxisNode": 1},
+            ),
             # scalar value (aten.scatter.value)
             cls(shape=(4, 8), dim=1, num_indices=3, value=2.5),
             cls(shape=(2, 4, 8), dim=0, num_indices=1, value=-1.0),
@@ -8619,6 +8641,55 @@ class ScatterTest(OpTestCase):
         ).contiguous()
         src = torch.tensor(item_value) if self.item else rand(src_shape)
         return (x, index, src)
+
+
+class ScatterItemModel(nn.Module):
+    def forward(self, x, index, narrow, wide, flag):
+        value = wide.item()
+        return (
+            x.scatter(1, index, narrow[0].item()),
+            x.scatter(1, index, value),
+            x.scatter(1, index, value + 2**32),
+            x.scatter(1, index, (value - 1) * 3 // -5 % (2**32 + 1)),
+            x.scatter(1, index, flag.item()),
+        )
+
+
+@register_test
+class ScatterItemTest(OpTestCase):
+    """Read the actual integer dtype and preserve its width until the fill."""
+
+    name = "scatter_item"
+    rtol = 0
+    atol = 0
+    expected_node_counts = {
+        "PutAlongAxisNode": 5,
+        "ItemIntNode": 3,
+        "FullNode": 5,
+        "AddIntNode": 1,
+    }
+
+    def create_model(self) -> nn.Module:
+        return ScatterItemModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (
+            torch.zeros(2, 4),
+            torch.tensor([[0, 2], [3, 1]]),
+            torch.ones(4, dtype=torch.uint8),
+            torch.tensor(5, dtype=torch.int64),
+            torch.tensor(False),
+        )
+
+    def create_test_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x, index, _, _, _ = self.create_inputs()
+        return (
+            x,
+            index,
+            torch.tensor([3, 2, 1, 0], dtype=torch.uint8),
+            torch.tensor(2**31, dtype=torch.int64),
+            torch.tensor(True),
+        )
 
 
 class ScatterValueReuseModel(nn.Module):

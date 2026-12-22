@@ -165,11 +165,34 @@ exec_addmm(const AddmmNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void
 exec_item_int(const ItemIntNode& n, ExecutionState& st, StreamOrDevice) {
-  // Intentional sync: item() requires a concrete scalar value for SymInt
-  // shape computation, so we must force GPU evaluation here.
+  // MLX item<T>() copies sizeof(T) bytes without converting the element.
   auto x = st.const_tensor_ref(n.x);
-  eval(x);
-  int item = x.item<int>();
+  int64_t item;
+  switch (x.dtype()) {
+    case bool_:
+      item = x.item<bool>();
+      break;
+    case uint8:
+      item = x.item<uint8_t>();
+      break;
+    case int8:
+      item = x.item<int8_t>();
+      break;
+    case int16:
+      item = x.item<int16_t>();
+      break;
+    case int32:
+      item = x.item<int32_t>();
+      break;
+    case uint32:
+      item = x.item<uint32_t>();
+      break;
+    case int64:
+      item = x.item<int64_t>();
+      break;
+    default:
+      throw std::invalid_argument("ItemInt requires an integer or bool tensor");
+  }
   st.set_value(n.out, item);
 }
 
@@ -222,8 +245,8 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 1: { // Vid (dynamic int)
-      int index = normalize_axis(
-          st.const_value_ref<int32_t>(n.index.vid), x.shape(axis), "Take");
+      int index =
+          normalize_axis(st.int32_value(n.index.vid), x.shape(axis), "Take");
       st.set_tensor(n.out, take(x, index, axis, s));
       break;
     }
@@ -284,7 +307,7 @@ inline void exec_rope(const RopeNode& n, ExecutionState& st, StreamOrDevice s) {
   // array& offset, ...) Call the appropriate one based on is_vid
   if (n.offset.is_vid) {
     // Scalar offset from Vid
-    int offset = st.const_value_ref<int32_t>(n.offset.vid);
+    int offset = st.int32_value(n.offset.vid);
     st.set_tensor(
         n.out,
         fast::rope(
@@ -641,59 +664,53 @@ inline void exec_add(const AddNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void
 exec_add_int(const AddIntNode& n, ExecutionState& st, StreamOrDevice) {
-  int64_t a = resolve_int(n.a, st);
-  int64_t b = resolve_int(n.b, st);
-  int64_t result = a + b;
-  if (result > std::numeric_limits<int32_t>::max() ||
-      result < std::numeric_limits<int32_t>::min()) {
+  int64_t result;
+  if (__builtin_add_overflow(
+          resolve_int64(n.a, st), resolve_int64(n.b, st), &result)) {
     throw std::runtime_error("add_int: overflow");
   }
-  st.set_value(n.out, static_cast<int32_t>(result));
+  st.set_value(n.out, result);
 }
 
 inline void exec_subtract_int(
     const SubtractIntNode& n,
     ExecutionState& st,
     StreamOrDevice) {
-  int64_t a = resolve_int(n.a, st);
-  int64_t b = resolve_int(n.b, st);
-  int64_t result = a - b;
-  if (result > std::numeric_limits<int32_t>::max() ||
-      result < std::numeric_limits<int32_t>::min()) {
+  int64_t result;
+  if (__builtin_sub_overflow(
+          resolve_int64(n.a, st), resolve_int64(n.b, st), &result)) {
     throw std::runtime_error("subtract_int: overflow");
   }
-  st.set_value(n.out, static_cast<int32_t>(result));
+  st.set_value(n.out, result);
 }
 
 inline void exec_multiply_int(
     const MultiplyIntNode& n,
     ExecutionState& st,
     StreamOrDevice) {
-  int64_t a = resolve_int(n.a, st);
-  int64_t b = resolve_int(n.b, st);
-  int64_t result = a * b;
-  if (result > std::numeric_limits<int32_t>::max() ||
-      result < std::numeric_limits<int32_t>::min()) {
+  int64_t result;
+  if (__builtin_mul_overflow(
+          resolve_int64(n.a, st), resolve_int64(n.b, st), &result)) {
     throw std::runtime_error("multiply_int: overflow");
   }
-  st.set_value(n.out, static_cast<int32_t>(result));
+  st.set_value(n.out, result);
 }
 
 inline void exec_floor_divide_int(
     const FloorDivideIntNode& n,
     ExecutionState& st,
     StreamOrDevice) {
-  int32_t a = resolve_int(n.a, st);
-  int32_t b = resolve_int(n.b, st);
+  int64_t a = resolve_int64(n.a, st);
+  int64_t b = resolve_int64(n.b, st);
   if (b == 0) {
     throw std::runtime_error("floor_divide_int: division by zero");
   }
-  if (a == std::numeric_limits<int32_t>::min() && b == -1) {
-    throw std::runtime_error("floor_divide_int: overflow (INT32_MIN / -1)");
+  if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+    throw std::runtime_error("floor_divide_int: overflow (INT64_MIN / -1)");
   }
   // Floor division for integers (Python semantics: rounds towards negative
   // infinity)
-  int32_t result = a / b;
+  int64_t result = a / b;
   // Adjust for floor division when signs differ and there's a remainder
   if ((a % b != 0) && ((a < 0) != (b < 0))) {
     result -= 1;
@@ -703,13 +720,14 @@ inline void exec_floor_divide_int(
 
 inline void
 exec_mod_int(const ModIntNode& n, ExecutionState& st, StreamOrDevice) {
-  int32_t a = resolve_int(n.a, st);
-  int32_t b = resolve_int(n.b, st);
+  int64_t a = resolve_int64(n.a, st);
+  int64_t b = resolve_int64(n.b, st);
   if (b == 0) {
     throw std::runtime_error("mod_int: division by zero");
   }
   // Python modulo semantics: result has same sign as divisor
-  int32_t result = a % b;
+  // INT64_MIN % -1 would overflow the division even though the remainder is 0.
+  int64_t result = b == -1 ? 0 : a % b;
   if ((result != 0) && ((result < 0) != (b < 0))) {
     result += b;
   }
@@ -1180,16 +1198,16 @@ inline void exec_put_along_axis(
   const int axis =
       normalize_axis(n.axis, static_cast<int>(x.ndim()), "PutAlongAxis");
   const int size = x.shape(axis);
-  if (size == 0) {
-    // x is empty, so there is nowhere to write.
+  const auto& indices = st.const_tensor_ref(n.indices);
+  // ATen skips shape checks for empty indices. MLX would still broadcast.
+  if (size == 0 || indices.size() == 0) {
     st.set_tensor(n.out, x);
     return;
   }
   // Clamped like ScatterNode: mlx::put_along_axis would write out of range.
-  const auto indices =
-      clip(st.const_tensor_ref(n.indices), array(-size), array(size - 1), s);
+  const auto clamped = clamp_indices(indices, size, s);
   const auto& values = st.const_tensor_ref(n.values);
-  st.set_tensor(n.out, put_along_axis(x, indices, values, axis, s));
+  st.set_tensor(n.out, put_along_axis(x, clamped, values, axis, s));
 }
 
 inline void
@@ -2241,7 +2259,7 @@ inline void exec_random_bits(
   std::optional<array> key = std::nullopt;
   if (n.seed.has_value()) {
     key = random::key(
-        static_cast<uint64_t>(st.const_value_ref<int32_t>(n.seed.value())));
+        static_cast<uint64_t>(st.const_value_ref<int64_t>(n.seed.value())));
   }
   st.set_tensor(n.out, random::bits(shape, n.width, key, s));
 }

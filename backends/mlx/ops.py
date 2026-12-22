@@ -30,6 +30,7 @@ from executorch.backends.mlx.builder.op_helpers import (
     emit_quantized_biases,
     emit_shape,
     emit_sub_int,
+    get_aten_target_normalized,
     parse_dequant_node,
     regroup_affine_scales,
     to_mlx_qparams,
@@ -2822,6 +2823,26 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return out
 
 
+def _check_scatter_inputs(n: Node) -> Tuple[torch.Tensor, torch.Tensor]:
+    x_meta = n.args[0].meta.get("val")
+    index_meta = n.args[2].meta.get("val")
+    if x_meta is None or index_meta is None:
+        raise ValueError("aten.scatter requires input and index shape metadata")
+    ndim = len(x_meta.shape)
+    if ndim == 0 or len(index_meta.shape) != ndim:
+        raise NotImplementedError(
+            f"aten.scatter: index must have the same non-zero rank as input, got "
+            f"{len(index_meta.shape)} vs {ndim}"
+        )
+    # MLX's Metal scatter kernels reject 8-byte element types at run time.
+    if x_meta.dtype.itemsize == 8:
+        raise NotImplementedError(
+            f"aten.scatter: {x_meta.dtype} input is not supported"
+        )
+    require_static_int(n.args[1], "dim", "aten.scatter")
+    return x_meta, index_meta
+
+
 @REGISTRY.register(target=[torch.ops.aten.scatter.src, torch.ops.aten.scatter.value])
 def _scatter_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.scatter: out = self; out[index[i][j]][j] = src[i][j] for dim=0.
@@ -2838,36 +2859,29 @@ def _scatter_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     along ``dim`` aten leaves the result unspecified; MLX keeps one of the
     writes.
 
-    Unlike eager, a bad index does not raise: the runtime clamps it to
-    [-size, size - 1] as for gather, so the write stays inside self.
+    Eager rejects indices outside [0, size - 1]. As for gather, the runtime
+    clamps them to [-size, size - 1] and a negative index counts from the end.
+    If the scatter axis is empty, the runtime returns the input unchanged.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter")
     require_kwargs(P.kwargs(n), set(), "aten.scatter")
     x, dim, index, src = args
 
-    x_meta = n.args[0].meta.get("val")
-    index_meta = n.args[2].meta.get("val")
-    if x_meta is None or index_meta is None:
-        raise ValueError("aten.scatter requires input and index shape metadata")
-    ndim = len(x_meta.shape)
-    if ndim == 0 or len(index_meta.shape) != ndim:
-        raise NotImplementedError(
-            f"aten.scatter: index must have the same non-zero rank as input, got "
-            f"{len(index_meta.shape)} vs {ndim}"
-        )
-    # MLX's Metal scatter kernels reject 8-byte element types at run time.
-    if x_meta.dtype.itemsize == 8:
-        raise NotImplementedError(
-            f"aten.scatter: {x_meta.dtype} input is not supported"
-        )
-    dim = dim % ndim
+    x_meta, index_meta = _check_scatter_inputs(n)
+    dim = dim % len(x_meta.shape)
 
     if isinstance(src, Slot) and src.id_type == IdType.Tensor:
         src_meta = n.args[3].meta.get("val")
         if src_meta is None:
             raise ValueError("aten.scatter requires src shape metadata")
         src, _ = emit_leading_block(P, src, src_meta.shape, index, index_meta.shape)
+    elif (
+        isinstance(src, Slot)
+        and src.id_type == IdType.SymBool
+        and (src.id_space == IdSpace.Input or not P.node_info[n.args[3]].supported)
+    ):
+        raise NotImplementedError("aten.scatter cannot bind a boolean scalar input")
     else:
         src = emit_lifted_constant(P, src, x_meta.dtype)
 
@@ -3053,8 +3067,23 @@ def _sym_size_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
 @REGISTRY.register(target=[torch.ops.aten.item.default])
 def _item_handler(P: MLXProgramBuilder, n: Node) -> Slot:
-    if not isinstance(n.meta["val"], torch.SymInt):
-        raise ValueError("item only supported if it returns a SymInt")
+    # A boolean scatter fill can stay in the delegate as 0 or 1. Other
+    # SymBool users cannot pass a BoolValueSlot across a delegate boundary.
+    val = n.meta["val"]
+    if isinstance(val, torch.SymBool):
+        for user in n.users:
+            if P.node_info[user].handler == REGISTRY.get_noop_handler():
+                continue
+            if (
+                user.op != "call_function"
+                or get_aten_target_normalized(user.target)
+                != torch.ops.aten.scatter.value
+            ):
+                raise NotImplementedError("boolean item requires scatter.value users")
+            # A CPU scatter would make this item a delegate output.
+            _check_scatter_inputs(user)
+    elif not isinstance(val, torch.SymInt):
+        raise ValueError("item requires a SymInt or a boolean scatter fill")
     args = P.args(n)
     require_args(args, 1, 1, "aten.item")
     require_kwargs(P.kwargs(n), set(), "aten.item")

@@ -29,6 +29,16 @@ from torch.export.exported_program import InputKind, InputSpec, TensorArgument
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils import _pytree as pytree
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
+
 # Avoid propagating constants for `exir.ops.edge.aten.full.default`.
 # Propagating aten.full can significantly increase compiled model size.
 _DEFAULT_SKIP_TARGETS_NO_QUANT = {exir_ops.edge.aten.full.default}
@@ -377,7 +387,7 @@ def replace_with_constant_node(
     const_placeholder_node.meta["val"] = fake_mode.from_tensor(
         prop_constant_tensor, static_shapes=True
     )
-    const_placeholder_node.meta["val"].constant = prop_constant_tensor
+    set_fake_constant(const_placeholder_node.meta["val"], prop_constant_tensor)
 
     # Replace the original node with the new constant node.
     node.replace_all_uses_with(const_placeholder_node)

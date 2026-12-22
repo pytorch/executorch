@@ -1032,6 +1032,20 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "gather: invalid dimension 0"):
             run(Index(), torch.zeros(2, 3, 0), torch.tensor([0]), torch.tensor([0]))
 
+    def test_bool_item_shared_with_cpu_scatter_exports(self):
+        class Mixed(nn.Module):
+            def forward(self, x, index, flag):
+                fill = flag.item()
+                return x.scatter(0, index, fill), x.long().scatter(0, index, fill)
+
+        # The int64 scatter stays on the CPU. Do not make its boolean fill
+        # an output of the MLX partition, which cannot return a BoolValueSlot.
+        inputs = (torch.zeros(4), torch.tensor([0, 1]), torch.tensor(True))
+        program = _lower(Mixed(), inputs)
+        self.assertEqual(_delegate_count(program), 1)
+        self.assertIn("aten.scatter.value_out", _cpu_ops(program))
+        self.assertTrue(program.buffer)
+
     def test_unsupported_forms_run_on_the_cpu(self):
         class IndexPut(nn.Module):
             def __init__(self, accumulate=False):
@@ -1048,6 +1062,10 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         class Gather(nn.Module):
             def forward(self, x, index):
                 return torch.gather(x + 1, 0, index)
+
+        class Scatter(nn.Module):
+            def forward(self, x, index, src):
+                return (x + 1).scatter(0, index, src)
 
         index = torch.tensor([4, 1, 4])
         cases = {
@@ -1080,15 +1098,33 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                 (torch.arange(5.0), torch.tensor(2)),
                 "index of rank 0",
             ),
+            "scatter_int64": (
+                Scatter(),
+                (
+                    torch.arange(8).reshape(4, 2),
+                    torch.tensor([[3, 0], [1, 2]]),
+                    torch.full((2, 2), -1),
+                ),
+                "torch.int64 input is not supported",
+            ),
+            "scatter_0d": (
+                Scatter(),
+                (torch.tensor(2.0), torch.tensor(0), torch.tensor(5.0)),
+                "same non-zero rank",
+            ),
         }
-        refused_ops = (torch.ops.aten.index_put.default, torch.ops.aten.gather.default)
+        refused_ops = {
+            torch.ops.aten.index_put.default: "aten.index_put.out",
+            torch.ops.aten.gather.default: "aten.gather.out",
+            torch.ops.aten.scatter.src: "aten.scatter.src_out",
+        }
         for name, (model, inputs, reason) in cases.items():
             with self.subTest(name):
                 # Refused on purpose, not by a handler that crashed.
                 builder = MLXProgramBuilder(get_fake_program(export(model, inputs)))
                 builder.check_support_only()
-                [info] = [
-                    info
+                [(cpu_op, info)] = [
+                    (refused_ops[node.target], info)
                     for node, info in builder.node_info.items()
                     if node.target in refused_ops
                 ]
@@ -1097,8 +1133,7 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
                 program = _lower(model, inputs)
                 self.assertEqual(_delegate_count(program), 1)
-                op = "gather" if isinstance(model, Gather) else "index_put"
-                self.assertEqual(_cpu_ops(program), {f"aten.{op}.out"})
+                self.assertEqual(_cpu_ops(program), {cpu_op})
                 method = (
                     Runtime.get().load_program(program.buffer).load_method("forward")
                 )
@@ -1106,34 +1141,6 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                 self.assertTrue(
                     torch.equal(method.execute(list(inputs))[0], model(*inputs))
                 )
-
-
-class TestMLXPartitionerScatterDeclines(unittest.TestCase):
-    """Declined scatter calls run on CPU; the neighbouring add stays on MLX."""
-
-    class Scatter(nn.Module):
-        def forward(self, x, index, src):
-            return (x + 1).scatter(0, index, src)
-
-    def _assert_declined(self, inputs):
-        counts, delegates, err = _run(self.Scatter().eval(), inputs)
-        self.assertEqual(counts.get("PutAlongAxisNode", 0), 0)
-        self.assertEqual(counts.get("AddNode", 0), 1)
-        self.assertEqual(delegates, 1)
-        self.assertEqual(err, 0)
-
-    def test_scatter_int64_self(self):
-        # mlx ScatterAxis::eval_gpu has no kernel for 8-byte element types.
-        self._assert_declined(
-            (
-                torch.arange(8).reshape(4, 2),
-                torch.tensor([[3, 0], [1, 2]]),
-                torch.full((2, 2), -1),
-            )
-        )
-
-    def test_scatter_zero_dim(self):
-        self._assert_declined((torch.tensor(2.0), torch.tensor(0), torch.tensor(5.0)))
 
 
 class Sdpa(nn.Module):

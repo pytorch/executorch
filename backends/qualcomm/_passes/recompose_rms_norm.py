@@ -30,7 +30,7 @@ from torch._functorch._aot_autograd.descriptors import (
     ParamAOTInput,
     PlainAOTInput,
 )
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensor, maybe_get_fake_constant
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,7 @@ def _get_scalar(value, lifted_tensor_constants=None):
         if value is None:
             node_val = node.meta.get("val")
             if isinstance(node_val, FakeTensor):
-                value = node_val.constant
+                value = maybe_get_fake_constant(node_val)
     if isinstance(value, torch.Tensor):
         if value.numel() != 1:
             return None
@@ -163,7 +163,7 @@ def _writes_only_fresh_activations(node, buffer_names):
             or len(producer.returns) != 1
             or producer.returns[0].alias_info is not None
             or not isinstance(tensor, FakeTensor)
-            or tensor.constant is not None
+            or maybe_get_fake_constant(tensor) is not None
         ):
             return False
     return True

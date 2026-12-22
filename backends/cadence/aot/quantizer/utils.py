@@ -23,6 +23,19 @@ from torch.fx.passes.utils.source_matcher_utils import (
 from torchao.quantization.pt2e import ObserverOrFakeQuantize
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 def copy_node_metadata(dest_node: fx.Node, src_node: fx.Node) -> None:
     for key in ["nn_module_stack", "stack_trace", "source_fn_stack"]:
@@ -150,7 +163,7 @@ def create_zero_bias_int32(
     )
 
     if "val" in weight_node.meta:
-        fake_mode = weight_node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(weight_node.meta["val"])
         if fake_mode is not None:
             with fake_mode:
                 fake_bias = torch.zeros([bias_shape], dtype=torch.int32)

@@ -660,6 +660,7 @@ test_runtime_vgf() {
         return 1
     fi
     "${vulkan_validation_runner}" "${shared_runner}" "${shared_export_dir}"
+    "${vulkan_validation_runner}" "${shared_runner}" "${shared_export_dir}" --check-registration
     "${vulkan_validation_runner}" "${shared_runner}" "${vulkan_first_export_dir}" --shared-vulkan-first
     "${vulkan_validation_runner}" "${shared_runner}" "${shared_export_dir}" --legacy
     "${vulkan_validation_runner}" "${shared_runner}" "${vulkan_first_export_dir}" --legacy-vulkan-first

@@ -444,6 +444,7 @@ TEST(CudaDFlashCuda, DeviceRowsGrowAppendAndTruncate) {
   ASSERT_TRUE(rows.append(borrowed, 1, cudaStreamPerThread));
   EXPECT_EQ(read_rows(rows), std::vector<std::uint8_t>({1, 2, 7, 8}));
   df::DeviceRows moved(std::move(rows));
+  // NOLINTNEXTLINE(bugprone-use-after-move)
   EXPECT_EQ(rows.rows(), 0);
   EXPECT_EQ(read_rows(moved), std::vector<std::uint8_t>({1, 2, 7, 8}));
   EXPECT_FALSE(moved.append(nullptr, 1, cudaStreamPerThread));
