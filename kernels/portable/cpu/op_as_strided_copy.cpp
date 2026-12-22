@@ -48,7 +48,7 @@ Tensor& as_strided_copy_out(
 
   size_t offset = storage_offset.has_value() ? storage_offset.value() : 0;
 
-  ET_SWITCH_ALL_TYPES(in.scalar_type(), ctx, __func__, CTYPE, [&] {
+  ET_SWITCH_ALL_TYPES(in.scalar_type(), ctx, "as_strided_copy.out", CTYPE, [&] {
     as_strided_copy<CTYPE>(in, size, stride, offset, out);
   });
 

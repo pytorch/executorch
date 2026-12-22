@@ -15,6 +15,7 @@ class DepthwiseConv2dVisitor(Conv2dVisitor):
     """Provide a visitor that serializes TOSA ``DEPTHWISE_CONV2D``."""
 
     target = "tosa.DEPTHWISE_CONV2D.default"
+    mx_dtypes = ()
 
     def _get_tosa_op(self):
         return ts.Op.DEPTHWISE_CONV2D

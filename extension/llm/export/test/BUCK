@@ -49,3 +49,13 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/extension/llm/export:model_metadata",
     ],
 )
+
+fbcode_target(_kind = runtime.python_test,
+    name = "test_nvfp4",
+    srcs = ["test_nvfp4.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/export:nvfp4",
+        "//executorch/extension/llm/export:quant",
+    ],
+)

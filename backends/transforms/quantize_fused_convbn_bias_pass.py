@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 
+from typing import Any
+
 import torch
 from torch import fx
 from torch._export.utils import (
@@ -17,6 +19,15 @@ from torch._export.utils import (
 from torch._guards import detect_fake_mode
 from torch.export.exported_program import InputKind, InputSpec, TensorArgument
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
 
 
 # --- ExportedProgram param helpers ---
@@ -56,7 +67,7 @@ def _set_param_ep(exported_program, node_or_name, tensor, insert_before=None):
                 f"Node {node.name} is not a parameter or lifted tensor constant"
             )
         node.meta["val"] = fake_mode.from_tensor(tensor, static_shapes=True)
-        node.meta["val"].constant = tensor
+        set_fake_constant(node.meta["val"], tensor)
         return node
 
     # Create a new parameter from string name
@@ -77,7 +88,7 @@ def _set_param_ep(exported_program, node_or_name, tensor, insert_before=None):
     )
     exported_program.state_dict[name] = torch.nn.Parameter(tensor, requires_grad=False)
     new_placeholder.meta["val"] = fake_mode.from_tensor(tensor, static_shapes=True)
-    new_placeholder.meta["val"].constant = tensor
+    set_fake_constant(new_placeholder.meta["val"], tensor)
     return new_placeholder
 
 

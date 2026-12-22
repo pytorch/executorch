@@ -19,6 +19,10 @@ class ArmRecipeType(RecipeType):
     Its non-delegated Cortex-M/CMSIS-NN path is a separate backend and is not
     reachable from these recipes.
 
+    Quantized recipes also accept ``fuse_consecutive_linears=True`` to fold
+    eligible consecutive FP32 linear layers before calibration. The default is
+    off; calibrate and check accuracy with the option enabled.
+
     Ethos-U recipes accept the following kwargs:
         macs (int): MAC count for the family, validated against the accelerator
             configurations the installed Vela accepts -- today 32/64/128/256 for

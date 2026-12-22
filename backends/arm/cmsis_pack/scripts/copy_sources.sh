@@ -16,8 +16,6 @@
 #                     --pack-staging <path>
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PACK_DIR="$(cd "$SCRIPT_DIR/../../cmsis_pack" && pwd)"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
@@ -87,20 +85,6 @@ for d in core executor kernel platform backend; do
 done
 strip_non_essential "${PACK_SRC}/src/runtime"
 
-# Apply pack-local patch to runtime/platform/default/minimal.cpp.
-# Marks each et_pal_* fallback ET_WEAK on its definition; required for
-# GCC 13/14/15 and armclang 6.24 (see the patch header for details).
-# Using `patch` rather than overlaying a full pristine copy makes the
-# delta self-documenting and surfaces conflicts loudly if upstream
-# minimal.cpp changes.
-MINIMAL_PATCH="${PACK_DIR}/contributions/runtime/platform/default/minimal.cpp.patch"
-if [[ ! -f "$MINIMAL_PATCH" ]]; then
-    echo "ERROR: minimal.cpp.patch not found at $MINIMAL_PATCH" >&2
-    exit 1
-fi
-patch --quiet --strip=1 --directory="${PACK_SRC}/src" \
-      --input="$MINIMAL_PATCH"
-
 cp -r "${PACK_SRC}/src/runtime" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying kernel sources..."
@@ -111,6 +95,7 @@ for d in portable quantized prim_ops; do
     fi
 done
 strip_non_essential "${PACK_SRC}/src/kernels"
+
 cp -r "${PACK_SRC}/src/kernels" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying extension sources..."
@@ -121,6 +106,9 @@ for d in data_loader memory_allocator runner_util tensor; do
     fi
 done
 strip_non_essential "${PACK_SRC}/src/extension"
+# The Cortex-M pack does not use the Windows mmap shim.
+rm -f -- "${PACK_SRC}/src/extension/data_loader/mman_windows.cpp" \
+         "${PACK_SRC}/src/extension/data_loader/mman_windows.h"
 cp -r "${PACK_SRC}/src/extension" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying schema sources..."
@@ -189,6 +177,15 @@ C10_DIR="${PACK_SRC}/src/runtime/core/portable_type/c10/c10"
 TORCH_DIR="${PACK_SRC}/src/runtime/core/portable_type/c10/torch"
 [[ -d "$C10_DIR" ]]   && cp -r "$C10_DIR"   "${PACK_SRC}/include/"
 [[ -d "$TORCH_DIR" ]] && cp -r "$TORCH_DIR" "${PACK_SRC}/include/"
+
+# The runtime includes LLVM-derived headers, which retain the LLVM exception.
+LLVM_LICENSE="${EXECUTORCH_ROOT}/examples/espressif/idf_component_template/THIRD_PARTY_LICENSES/llvm-LICENSE.TXT"
+if [[ ! -f "$LLVM_LICENSE" ]]; then
+    echo "ERROR: LLVM license not found at $LLVM_LICENSE" >&2
+    exit 1
+fi
+mkdir -p "${PACK_SRC}/licenses"
+cp "$LLVM_LICENSE" "${PACK_SRC}/licenses/LLVM.txt"
 
 echo "  Copying backend sources..."
 mkdir -p "${PACK_SRC}/src/backends/arm"

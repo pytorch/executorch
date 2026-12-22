@@ -20,7 +20,7 @@ if __name__ == "__main__":
         inputs,
         verbosity=sys.argv[2],
         debug_mode=sys.argv[3] or None,
-        initialize_variable_tensor_from_numpy=False,
+        initialize_variable_tensor_from_numpy=sys.argv[4] == "1",
         is_unbuffered=True,
     )
     if status != reference_model.GraphStatus.TOSA_VALID:
