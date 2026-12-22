@@ -489,7 +489,9 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 ```
 
 `--data-path` is required. Image artifacts read `pos_embed.bin` beside
-`model.pte`, or `--pos-embed-path`. Every resident session reserves `--max-context` cells of the
+`model.pte`, or `--pos-embed-path`. `--no-image` serves an image artifact as
+text only: the worker never loads `vision_encoder` or its weights and refuses
+image prompts. Every resident session reserves `--max-context` cells of the
 pool: requests, `--prefix-cache-entries` snapshots, and the resolved number of
 capture slots when snapshots are enabled. `--prefix-capture-slots 0` (the default)
 matches request concurrency, including with `--prefix-checkpoint-prompt-end every`;
@@ -512,7 +514,10 @@ regrow the cache, copying live KV history and recapturing CUDA graphs.
 
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
-and `--max-draft-owners`), then add `--dflash` to the serve command above. The
+and `--max-draft-owners`), then add `--dflash` to the serve command above.
+Without `--dflash` the same artifact serves Solo decoding and never loads the
+draft methods, so one export with a vision encoder and a draft covers Solo and
+DFlash, each with images on or off (`--no-image`). The
 CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.

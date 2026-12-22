@@ -532,6 +532,26 @@ def test_cuda_worker_takes_the_vision_table(arguments, tmp_path):
     assert flags["--pos_embed_path"] == str(table)
 
 
+@pytest.mark.parametrize(
+    "options,image", [([], None), (["--image"], None), (["--no-image"], "false")]
+)
+def test_cuda_images_are_on_unless_turned_off(arguments, tmp_path, options, image):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "cuda", "--data-path", str(data)] + options
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags.get("--image") == image
+
+
+def test_no_image_requires_cuda(arguments, capsys):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--no-image"])
+    assert error.value.code == 2
+    assert "--no-image requires --backend cuda" in capsys.readouterr().err
+
+
 def test_kv_storage_reaches_the_worker_only_when_set(arguments):
     default = serve_batching._worker_command(serve_batching._parse_args(arguments))
     assert not any(flag.startswith("--kv_") for flag in default)

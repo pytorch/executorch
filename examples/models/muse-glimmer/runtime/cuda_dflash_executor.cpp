@@ -680,7 +680,18 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
     std::int32_t max_context,
     std::shared_ptr<MuseGlimmerModelEmbeddings>* embeddings) {
   ET_ASSIGN_OR_RETURN(names, target.module().method_names());
-  const bool has_vision = names.count("vision_encoder") != 0;
+  const bool program_has_vision = names.count("vision_encoder") != 0;
+  ET_CHECK_OR_RETURN_ERROR(
+      program_has_vision || config.pos_embed_path.empty(),
+      InvalidArgument,
+      "Muse Glimmer CUDA: the program has no vision_encoder, but --pos-embed-path was given (%s)",
+      config.pos_embed_path.c_str());
+  const bool has_vision = program_has_vision && config.enable_vision;
+  if (program_has_vision && !has_vision) {
+    ET_LOG(
+        Info,
+        "Muse Glimmer CUDA: images are off; vision_encoder stays unloaded");
+  }
   const auto hidden =
       static_cast<std::int32_t>(target.embeddings_hidden_size());
   muse_glimmer_abi::VisionCapabilities vision;
@@ -716,11 +727,6 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
           kMuseGlimmerImageEndTokenId,
           vision.has_video});
   if (!has_vision) {
-    ET_CHECK_OR_RETURN_ERROR(
-        config.pos_embed_path.empty(),
-        InvalidArgument,
-        "Muse Glimmer CUDA: the program has no vision_encoder, but --pos-embed-path was given (%s)",
-        config.pos_embed_path.c_str());
     return spec;
   }
   auto path = config.pos_embed_path;

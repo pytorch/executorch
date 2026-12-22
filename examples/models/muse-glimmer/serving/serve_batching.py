@@ -81,6 +81,13 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 def _add_vision_arguments(parser):
     parser.add_argument(
+        "--image",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="--backend cuda: serve images when the program has a vision encoder; "
+        "--no-image serves text only and never loads the encoder.",
+    )
+    parser.add_argument(
         "--native-vision-ptn",
         help="Optional Native image encoder PTN, exported from the base's model.",
     )
@@ -366,6 +373,8 @@ def _check_vision_provenance(parser, args):
 
 
 def _validate_vision_flags(parser, args):
+    if not args.image and args.backend != "cuda":
+        parser.error("--no-image requires --backend cuda")
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")
@@ -517,6 +526,7 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("image", None if args.image else "false"),
         ("kv_storage", args.kv_storage),
         ("kv_quant_impl", args.kv_quant_impl),
         ("native_device", args.native_device),
