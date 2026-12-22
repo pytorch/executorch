@@ -69,6 +69,15 @@ class TestMaxDim(unittest.TestCase):
         def forward(self, x):
             return self.conv2(torch.max(self.conv1(x), dim=self.dim, keepdim=True)[0])
 
+    class ConvMax(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+            self.conv = torch.nn.Conv2d(3, 8, 3)
+
+        def forward(self, x):
+            return torch.max(self.conv(x), dim=self.dim, keepdim=False)[0]
+
     def _test_max_values(
         self, module, inputs, xnnpack_nodes, dynamic_shapes=None, num_runs=1
     ):
@@ -85,11 +94,13 @@ class TestMaxDim(unittest.TestCase):
             .run_method_and_compare_outputs(num_runs=num_runs)
         )
 
-    def test_fp32_max_dim_no_indices_every_dim(self):
-        for rank in range(1, 7):
-            inputs = (torch.randn((2, 3, 4, 5, 6, 7)[:rank]),)
+    def test_max_dim_no_indices_every_dim(self):
+        for dtype, rank in itertools.product(
+            (torch.float32, torch.float16), range(1, 7)
+        ):
+            inputs = (torch.randn((2, 3, 4, 5, 6, 7)[:rank]).to(dtype),)
             for dim, keepdim in itertools.product(range(-rank, rank), (True, False)):
-                with self.subTest(rank=rank, dim=dim, keepdim=keepdim):
+                with self.subTest(dtype=dtype, rank=rank, dim=dim, keepdim=keepdim):
                     self._test_max_values(
                         self.MaxValues(dim, keepdim),
                         inputs,
@@ -119,6 +130,20 @@ class TestMaxDim(unittest.TestCase):
             with self.subTest(dim=dim):
                 self._test_max_values(
                     self.ConvMaxConv(dim),
+                    inputs,
+                    {"XNNStaticMax": 1, "XNNStaticTranspose": 2},
+                )
+
+    def test_fp32_max_dim_no_indices_after_conv_no_keepdim(self):
+        """
+        Without keepdim the max goes back to NCHW, so the conv output is
+        transposed before it.
+        """
+        inputs = (torch.randn(2, 3, 10, 12),)
+        for dim in range(4):
+            with self.subTest(dim=dim):
+                self._test_max_values(
+                    self.ConvMax(dim),
                     inputs,
                     {"XNNStaticMax": 1, "XNNStaticTranspose": 2},
                 )

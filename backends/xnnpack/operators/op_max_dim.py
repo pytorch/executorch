@@ -48,8 +48,15 @@ class MaxDim(NodeVisitor):
         self.define_nodes_tensor_inputs_outputs(node, xnn_graph, vals_to_ids)
         input_node = get_input_node(node, 0)
 
+        is_nhwc = node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False)
+        check_or_raise(
+            input_node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False)
+            == is_nhwc,
+            "Internal layout error: ChannelsLastTaggedReshapePass gave max.dim an "
+            "input whose layout differs from its output",
+        )
         dim = cast(int, node.args[1]) % input_node.meta["val"].dim()
-        if node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False):
+        if is_nhwc:
             dim = PERM_NCHW_TO_NHWC.index(dim)
         keepdim = len(node.args) > 2 and bool(node.args[2])
 
