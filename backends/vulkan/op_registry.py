@@ -2204,6 +2204,15 @@ def register_native_batch_norm_legit_no_stats():
 # =============================================================================
 
 
+def _check_group_norm_is_4d(node: torch.fx.Node) -> bool:
+    """Only support group norm on a 4d input.
+
+    The kernel reads the channels from the third dim from the right, so the
+    values of an [N, C, L] or [N, C] input would be wrong.
+    """
+    return node.args[0].meta["val"].dim() == 4
+
+
 @update_features(exir_ops.edge.aten.native_group_norm.default)
 def register_native_group_norm():
     return OpFeatures(
@@ -2215,6 +2224,7 @@ def register_native_group_norm():
             utils.CONTIGUOUS_BUFFER,
         ],
         supports_prepacking=True,
+        are_node_inputs_supported_fn=_check_group_norm_is_4d,
     )
 
 

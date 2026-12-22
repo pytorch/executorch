@@ -3144,6 +3144,15 @@ class TestVulkanBackend(unittest.TestCase):
                     sample_inputs,
                 )
 
+    def test_vulkan_backend_group_norm_not_4d(self):
+        for shape in ((2, 8), (2, 8, 16)):
+            with self.subTest(shape=shape):
+                self.lower_module_and_test_output(
+                    torch.nn.GroupNorm(4, 8),
+                    (torch.randn(shape),),
+                    expect_no_delegates=True,
+                )
+
     def test_vulkan_backend_different_required_reprs(self):
         class ComplexModule(torch.nn.Module):
             """
