@@ -1253,6 +1253,303 @@ class QuantAbsorptionTest(unittest.TestCase):
         )
         self.assertEqual(linear_nodes[0].meta["val"].dtype, torch.uint8)
 
+    def _build_linear_fanning_out_to_bmms(
+        self, v_dequant_scale: float = 0.5
+    ) -> ExportedProgram:
+        """Build the q, k and v slices of one linear feeding two bmms:
+
+        linear(Q(0.5, -3)) ┬→ slice → DQ → Q(0.6) ───────────→ bmm ─→ bmm
+                           ├→ slice → permute → DQ → Q(0.4) ──┘      │
+                           └→ slice → DQ → Q(0.2) ──────────────────┘
+        """
+        builder = ProgramBuilder()
+        x = builder.placeholder("x", torch.randn(2, 4, 4))
+        weight = builder.placeholder("weight", torch.randn(12, 4))
+        out_qparams = create_per_tensor_qparams(builder, scale=0.5, zero_point=-3)
+        linear = builder.call_operator(
+            op=exir_ops.edge.fused_quant.linear.default,
+            args=(
+                x,
+                weight,
+                None,
+                None,
+                None,
+                torch.float32,
+                0,
+                0,
+                None,
+                None,
+                torch.float32,
+                0,
+                0,
+                None,
+                None,
+                torch.uint8,
+                0,
+                0,
+                *out_qparams,
+            ),
+        )
+
+        def slice_at(start: int) -> torch.fx.Node:
+            return builder.call_operator(
+                op=exir_ops.edge.aten.slice_copy.Tensor,
+                args=(linear, 2, start, start + 4),
+            )
+
+        def requantize(
+            node: torch.fx.Node, dequant_scale: float, scale: float
+        ) -> torch.fx.Node:
+            dequant = builder.call_operator(
+                op=exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+                args=(node,),
+                kwargs={
+                    "scale": dequant_scale,
+                    "zero_point": -3,
+                    "quant_min": -128,
+                    "quant_max": 127,
+                    "dtype": torch.int8,
+                },
+            )
+            return builder.call_operator(
+                op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                args=(dequant,),
+                kwargs={
+                    "scale": scale,
+                    "zero_point": 0,
+                    "quant_min": -128,
+                    "quant_max": 127,
+                    "dtype": torch.int8,
+                },
+            )
+
+        def bmm(
+            inp: torch.fx.Node,
+            other: torch.fx.Node,
+            inp_scale: float,
+            other_scale: float,
+        ) -> torch.fx.Node:
+            return builder.call_operator(
+                op=exir_ops.edge.fused_quant.bmm.default,
+                args=(
+                    inp,
+                    other,
+                    *create_per_tensor_qparams(
+                        builder, scale=inp_scale, dtype=torch.float32
+                    ),
+                    *create_per_tensor_qparams(
+                        builder, scale=other_scale, dtype=torch.float32
+                    ),
+                    *create_per_tensor_qparams(builder),
+                ),
+            )
+
+        key = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(slice_at(4), [0, 2, 1]),
+        )
+        scores = bmm(
+            requantize(slice_at(0), 0.5, 0.6), requantize(key, 0.5, 0.4), 0.6, 0.4
+        )
+        value = requantize(slice_at(8), v_dequant_scale, 0.2)
+        builder.output([bmm(scores, value, 1.0, 0.2)])
+        return builder.get_program()
+
+    def test_absorb_fan_out_through_slices(self) -> None:
+        ep = self._build_linear_fanning_out_to_bmms()
+
+        result = QuantAbsorptionPass(absorb_with_fork=True)(ep)
+
+        self.assertTrue(result.modified)
+        graph = result.exported_program.graph
+        (linear,) = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.linear.default
+        )
+        out_qparams = get_qparams_from_node(linear, "out")
+        assert out_qparams is not None
+        self.assertAlmostEqual(0.6, get_scale(result.exported_program, out_qparams))
+        self.assertEqual(0, get_zero_point(result.exported_program, out_qparams))
+        dequants = graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        )
+        self.assertEqual(
+            [(0.6, 0), (0.6, 0)],
+            [
+                (get_arg(dq, "scale", float), get_arg(dq, "zero_point", int))
+                for dq in dequants
+            ],
+        )
+        quants = graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        )
+        self.assertEqual([0.4, 0.2], [get_arg(q, "scale", float) for q in quants])
+        scores, _ = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.bmm.default
+        )
+        self.assertEqual(
+            exir_ops.edge.aten.slice_copy.Tensor,
+            get_arg(scores, "inp", torch.fx.Node).target,
+        )
+        result.exported_program.validate()
+
+    def test_absorb_fan_out_requantizes_into_symmetric_bmm_inputs(self) -> None:
+        ep = self._build_linear_fanning_out_to_bmms()
+
+        result = QuantAbsorptionPass(
+            absorb_with_fork=True,
+            absorb_into_inputs=True,
+            symmetric_quant_input_ops=frozenset(
+                {exir_ops.edge.fused_quant.bmm.default}
+            ),
+        )(ep)
+
+        self.assertTrue(result.modified)
+        graph = result.exported_program.graph
+        for target in (
+            exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        ):
+            self.assertEqual([], graph.find_nodes(op="call_function", target=target))
+        scores, attention = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.bmm.default
+        )
+        for bmm, name, source in (
+            (scores, "inp", exir_ops.edge.aten.slice_copy.Tensor),
+            (scores, "other", exir_ops.edge.aten.permute_copy.default),
+            (attention, "other", exir_ops.edge.aten.slice_copy.Tensor),
+        ):
+            self.assertEqual(source, get_arg(bmm, name, torch.fx.Node).target)
+            qparams = get_qparams_from_node(bmm, name)
+            assert qparams is not None
+            self.assertAlmostEqual(0.6, get_scale(result.exported_program, qparams))
+            self.assertEqual(0, get_zero_point(result.exported_program, qparams))
+        result.exported_program.validate()
+
+    def test_no_absorb_fan_out_without_fork_flag(self) -> None:
+        ep = self._build_linear_fanning_out_to_bmms()
+
+        result = QuantAbsorptionPass(
+            absorb_into_inputs=True,
+            symmetric_quant_input_ops=frozenset(
+                {exir_ops.edge.fused_quant.bmm.default}
+            ),
+        )(ep)
+
+        self.assertFalse(result.modified)
+
+    def test_no_absorb_fan_out_when_dequants_differ(self) -> None:
+        ep = self._build_linear_fanning_out_to_bmms(v_dequant_scale=0.25)
+
+        result = QuantAbsorptionPass(absorb_with_fork=True)(ep)
+
+        self.assertFalse(result.modified)
+
+    def _build_fused_linear_with_dequant_read_by_quants(
+        self, *quants: tuple[float, torch.dtype]
+    ) -> ExportedProgram:
+        """Build a linear whose dequantize is read by one quantize per entry:
+
+        fused_quant.linear(Q(0.5)) → DQ(0.5) ┬→ Q(quants[0])
+                                             └→ Q(quants[1]) ...
+        """
+        builder = ProgramBuilder()
+        x = builder.placeholder("x", torch.randn(1, 8))
+        linear = builder.call_operator(
+            op=exir_ops.edge.fused_quant.linear.default,
+            args=(
+                x,
+                x,
+                None,
+                None,
+                None,
+                torch.float32,
+                0,
+                0,
+                None,
+                None,
+                torch.float32,
+                0,
+                0,
+                None,
+                None,
+                torch.uint8,
+                0,
+                0,
+                *create_per_tensor_qparams(builder, scale=0.5),
+            ),
+        )
+        dequant = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            args=(linear,),
+            kwargs={
+                "scale": 0.5,
+                "zero_point": 0,
+                "quant_min": -128,
+                "quant_max": 127,
+                "dtype": torch.int8,
+            },
+        )
+        builder.output(
+            [
+                builder.call_operator(
+                    op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                    args=(dequant,),
+                    kwargs={
+                        "scale": scale,
+                        "zero_point": 0,
+                        "quant_min": torch.iinfo(dtype).min,
+                        "quant_max": torch.iinfo(dtype).max,
+                        "dtype": dtype,
+                    },
+                )
+                for scale, dtype in quants
+            ]
+        )
+        return builder.get_program()
+
+    def test_absorb_dequant_read_by_several_quants(self) -> None:
+        ep = self._build_fused_linear_with_dequant_read_by_quants(
+            (0.6, torch.int8), (0.4, torch.int8)
+        )
+
+        result = QuantAbsorptionPass(absorb_with_fork=True)(ep)
+
+        self.assertTrue(result.modified)
+        graph = result.exported_program.graph
+        (linear,) = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.linear.default
+        )
+        out_qparams = get_qparams_from_node(linear, "out")
+        assert out_qparams is not None
+        self.assertAlmostEqual(0.6, get_scale(result.exported_program, out_qparams))
+        (dequant,) = graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        )
+        self.assertEqual(linear, get_arg(dequant, "input", torch.fx.Node))
+        self.assertEqual(0.6, get_arg(dequant, "scale", float))
+        (quant,) = graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        )
+        self.assertEqual(dequant, get_arg(quant, "input", torch.fx.Node))
+        self.assertEqual(0.4, get_arg(quant, "scale", float))
+        result.exported_program.validate()
+
+    def test_no_absorb_when_largest_scale_quant_does_not_cover_others(self) -> None:
+        # uint8 at scale 0.6 covers [0, 153] and int8 at scale 0.4 covers
+        # [-51.2, 50.8], so absorbing the uint8 quantize would clip the int8
+        # branch's negative values.
+        ep = self._build_fused_linear_with_dequant_read_by_quants(
+            (0.6, torch.uint8), (0.4, torch.int8)
+        )
+
+        result = QuantAbsorptionPass(absorb_with_fork=True)(ep)
+
+        self.assertFalse(result.modified)
+
     def _build_dequant_quant_pool(
         self,
         *,
@@ -1302,6 +1599,11 @@ class QuantAbsorptionTest(unittest.TestCase):
             consumer_input = builder.call_operator(
                 op=exir_ops.edge.aten.permute_copy.default,
                 args=(quant, [0, 2, 1, 3]),
+            )
+        elif input_passthrough == "slice":
+            consumer_input = builder.call_operator(
+                op=exir_ops.edge.aten.slice_copy.Tensor,
+                args=(quant, 1, 0, 2),
             )
         elif input_passthrough is not None:
             raise ValueError(f"Unsupported input passthrough: {input_passthrough}")
@@ -1552,6 +1854,36 @@ class QuantAbsorptionTest(unittest.TestCase):
         assert input_qparams is not None
         self.assertAlmostEqual(0.25, get_scale(result.exported_program, input_qparams))
         self.assertEqual(0, get_zero_point(result.exported_program, input_qparams))
+        result.exported_program.validate()
+
+    def test_absorbs_consumer_input_through_slice_copy(self) -> None:
+        ep, inp = self._build_dequant_quant_pool(input_passthrough="slice")
+
+        result = QuantAbsorptionPass(absorb_into_inputs=True)(ep)
+
+        self.assertTrue(result.modified)
+        (actual,) = result.exported_program.module()(inp)
+        expected = self._direct_pool(torch.ops.aten.slice_copy.Tensor(inp, 1, 0, 2))
+        self.assertTrue(torch.equal(expected, actual))
+
+        graph = result.exported_program.graph
+        self.assertEqual(
+            [],
+            graph.find_nodes(
+                op="call_function",
+                target=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            ),
+        )
+        (slice_node,) = graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.slice_copy.Tensor
+        )
+        self.assertEqual("placeholder", slice_node.args[0].op)
+        self.assertEqual(torch.uint8, slice_node.meta["val"].dtype)
+        (pool,) = graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.fused_quant.avg_pool2d_channels_last.default,
+        )
+        self.assertIs(slice_node, get_arg(pool, "inp", torch.fx.Node))
         result.exported_program.validate()
 
     def test_does_not_absorb_through_shared_input_passthrough(self) -> None:

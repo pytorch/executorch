@@ -58,7 +58,7 @@ def _build_probe(out):
                 False,
             ),
             (
-                "  const auto& params = *it->second.sampling;",
+                "  return row_sampling::sample_logits_row(",
                 "  scheduling_test::logits(logits.const_data_ptr<float>(), spec_->vocab_size, row, session, prediction_position);\n",
                 False,
             ),

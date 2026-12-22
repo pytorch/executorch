@@ -31,6 +31,8 @@ sdpa_compute_attn_weights_tiled:
           suffix: half
   shader_variants:
     - NAME: sdpa_compute_attn_weights_tiled
+    - NAME: sdpa_compute_attn_weights_tiled_bias
+      HAS_BIAS: true
     - NAME: fused_sdpa_qk_tiled
       MODE: fused
       OUT_DTYPE: float

@@ -440,3 +440,46 @@ def test_explicit_unknown_candidate_is_rejected_before_parent_expansion(
         )
 
     assert built_modules == []
+
+
+def test_task_metrics_use_all_samples_and_graph_capture_uses_subset(
+    monkeypatch,
+) -> None:
+    model = ToyModel()
+    samples = [torch.tensor([[1.0, -2.0]]), torch.tensor([[0.5, 1.5]])]
+    exported = _export(model, samples[0])
+    baseline = _export(_rounded_copy(model), samples[0])
+    assessment = assess_vgf_quantization_across_graph(exported, baseline, samples[:1])
+    graph_sample_counts = []
+
+    def capture(reference, mixed, inputs, *, strict):
+        graph_sample_counts.append(len(inputs))
+        return assess_vgf_quantization_across_graph(
+            reference, mixed, inputs, strict=strict
+        )
+
+    monkeypatch.setattr(
+        "executorch.backends.arm.vgf.quantization_sensitivity.assess_vgf_quantization_across_graph",
+        capture,
+    )
+
+    def score(reference, int8, measured):
+        assert reference.shape == int8.shape == measured.shape == (4,)
+        return {"max_change": float((measured - int8).abs().max().item())}
+
+    report = analyze_vgf_quantization_sensitivity(
+        source_model=model,
+        fp32_model=exported,
+        baseline_quantized_model=baseline,
+        baseline_assessment=assessment,
+        representative_inputs=samples,
+        graph_assessment_inputs=samples[:1],
+        build_mixed_quantized_model=lambda fqn: baseline,
+        candidate_module_fqns=("b",),
+        task_metric_fn=score,
+    )
+    assert graph_sample_counts == [1]
+    assert report.baseline_task_metrics == {"max_change": 0.0}
+    (intervention,) = report.interventions
+    assert intervention.task_metrics == {"max_change": 0.0}
+    assert not intervention.intervention_verified

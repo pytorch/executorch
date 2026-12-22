@@ -119,6 +119,7 @@ def test_tool_call_nonstreaming(make_client):
     ).json()
     choice = body["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
     tc = choice["message"]["tool_calls"][0]
     assert tc["type"] == "function"
     assert tc["function"]["name"] == "get_weather"

@@ -692,7 +692,8 @@ def inputs(target: HelionTarget) -> Dict[str, str]:
     it, decides ``target``'s source: each kernel its variants launch, the
     variants, and the capture, registry and generator code."""
     variants = cache_variants(target)
-    out = {"target": _digest(repr((target.name, target.chip, variants)))}
+    chip = (target.chip, *target.also_runs_on) if target.also_runs_on else target.chip
+    out = {"target": _digest(repr((target.name, chip, variants)))}
     for ref in {launch.kernel for v in variants for launch in v.launches}:
         out[f"kernel {ref.function}"] = _digest(kernel_code(ref.module, ref.function))
     for name, module in CODE.items():
@@ -710,8 +711,9 @@ def capture_gpu() -> str:
 
 
 def helion_commit() -> str:
-    """The installed Helion's commit, from its git checkout (``-dirty`` with
-    local changes to the package) or from pip's record of a git install."""
+    """The imported Helion's commit, from its git checkout (``-dirty`` with
+    local changes to the package) or from pip's record of a git install, which
+    must be the install the imported package comes from."""
     spec = importlib.util.find_spec("helion")
     if spec is None or spec.origin is None:
         raise RuntimeError("Helion is not installed")
@@ -730,9 +732,21 @@ def helion_commit() -> str:
         dirty = git("status", "--porcelain", "--untracked-files=no", "--", "helion")
         return git("rev-parse", "HEAD") + ("-dirty" if dirty else "")
     try:
-        record = importlib.metadata.distribution("helion").read_text("direct_url.json")
+        dist = importlib.metadata.distribution("helion")
     except importlib.metadata.PackageNotFoundError:
-        record = None
+        dist = None
+    origin = Path(spec.origin).resolve()
+    if dist is not None and not any(
+        f.as_posix() == "helion/__init__.py"
+        and Path(dist.locate_file(f)).resolve() == origin
+        for f in dist.files or ()
+    ):
+        raise RuntimeError(
+            f"the Helion imported from {origin} is not the pip install whose "
+            "record names its commit: put that install or a git checkout first "
+            "on the path"
+        )
+    record = dist.read_text("direct_url.json") if dist is not None else None
     commit = json.loads(record or "{}").get("vcs_info", {}).get("commit_id")
     if not commit:
         raise RuntimeError(
@@ -863,6 +877,7 @@ def emit(
         f"constexpr std::string_view {name} = {_raw(value)};"
         for value, name in texts.items()
     ]
+    also = target.also_runs_on
     return "\n".join(
         [
             "// @"
@@ -870,7 +885,8 @@ def emit(
             f"// {module}; regenerate rather than edit.",
             "//",
             f"// Target {target.name}: {len(chains)} off-graph cache attention chains,",
-            f"// pinned for {target.chip}.",
+            f"// pinned for {target.chip}"
+            + (f", and run on {' and '.join(also)} too." if also else "."),
             *(["//", *provenance.lines()] if provenance else []),
             "",
             '#include "MLXCacheKernels.h"',
@@ -893,7 +909,7 @@ def emit(
             f"    {json.dumps(target.chip)},",
             "    {",
             *body,
-            "    }});",
+            "    }" + (f",\n    {_strings(also)}" if also else "") + "});",
             "",
             "} // namespace",
             "",

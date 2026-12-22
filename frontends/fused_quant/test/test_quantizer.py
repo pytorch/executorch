@@ -357,6 +357,30 @@ class ConvolutionQuantizerTest(unittest.TestCase):
             self.assertTrue(is_per_channel_quant_node(weight), str(weight.target))
             self.assertEqual(axis, get_arg(weight, "axis", int))
 
+    def test_one_config_gives_grouped_transposed_per_tensor_weights(self) -> None:
+        """Without weighted_config, a grouped transposed convolution gets the
+        weights per tensor, including from a weight spec with default bounds."""
+        torch.manual_seed(0)
+        per_channel = _qconfig(weight_per_channel=True)
+        assert per_channel.weight is not None
+        config = dataclasses.replace(
+            per_channel,
+            weight=dataclasses.replace(
+                per_channel.weight, quant_min=None, quant_max=None
+            ),
+        )
+
+        graph_module = _quantize(
+            nn.ConvTranspose2d(4, 8, 3, groups=2),
+            (torch.randn(1, 4, 6, 6),),
+            FusedQuantQuantizer(get_core_aten_quantizers(config)),
+        )
+
+        (conv,) = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.convolution.default
+        )
+        self.assertTrue(is_per_tensor_quant_node(get_arg(conv, "weight", fx.Node)))
+
     def test_grouped_transposed_config_needs_per_tensor_weights(self) -> None:
         per_tensor = _qconfig(weight_per_channel=False)
         per_channel = _qconfig(weight_per_channel=True)

@@ -45,14 +45,15 @@ class MLXBatchedCache : public cache::Cache,
   MLXBatchedCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg)
-      : geometry_(geometry), cfg_(cfg) {
-    // Validate creation parameters at the sequence boundary.
-    (void)MLXSequenceCache(geometry_, cfg_);
+      : geometry_(geometry), capacity_(cfg.capacity), row_cfg_(cfg) {
+    row_cfg_.capacity =
+        std::min(capacity_, cfg.max_sequence_tokens.value_or(capacity_));
+    (void)MLXSequenceCache(geometry_, row_cfg_);
   }
 
   // Total persistent logical tokens across all sequences, including forks.
   int capacity() const override {
-    return cfg_.capacity;
+    return capacity_;
   }
 
   void clear() override {
@@ -101,7 +102,7 @@ class MLXBatchedCache : public cache::Cache,
       const Span& last = spans[group.back()];
       const auto growth =
           rows_.at(last.seq_id).admission_growth(last.group_at + last.q_len);
-      if (!growth || (required += *growth) > cfg_.capacity) {
+      if (!growth || (required += *growth) > capacity_) {
         return false;
       }
     }
@@ -119,7 +120,7 @@ class MLXBatchedCache : public cache::Cache,
   std::optional<int32_t> seq_new() override {
     const auto id = free_id();
     if (id) {
-      rows_.try_emplace(*id, geometry_, cfg_);
+      rows_.try_emplace(*id, geometry_, row_cfg_);
     }
     return id;
   }
@@ -135,7 +136,7 @@ class MLXBatchedCache : public cache::Cache,
         upto ? std::min(*upto, it->second.length()) : it->second.length();
     // Checked here so the constructor is only given a position it can honour.
     if (keep <= 0 || !it->second.can_fork(keep) ||
-        reserved_tokens() + keep > cfg_.capacity) {
+        reserved_tokens() + keep > capacity_) {
       return std::nullopt;
     }
 
@@ -186,6 +187,7 @@ class MLXBatchedCache : public cache::Cache,
     validate_step(positions, q, k, v);
     const auto query_spans = make_query_spans(layer, q.shape(2));
     const auto& queries = query_spans.empty() ? spans_ : query_spans;
+    const Tensor split_q = splittable_queries(q, s);
 
     place_step(positions);
 
@@ -207,7 +209,7 @@ class MLXBatchedCache : public cache::Cache,
                          .attend(
                              layer,
                              span_positions,
-                             gather(q, group, queries, s),
+                             gather(split_q, group, queries, s),
                              gather(k, group, spans_, s),
                              gather(v, group, spans_, s),
                              scale,
@@ -251,6 +253,7 @@ class MLXBatchedCache : public cache::Cache,
         !make_query_spans(layer, q.shape(2)).empty()) {
       return std::nullopt;
     }
+    const Tensor split_q = splittable_queries(q, s);
     std::vector<MLXSequenceCache::Staged> staged;
     staged.reserve(groups_.size());
     for (const auto& group : groups_) {
@@ -262,7 +265,7 @@ class MLXBatchedCache : public cache::Cache,
                            std::vector<int32_t>(
                                positions.begin() + span.at,
                                positions.begin() + span.at + span.q_len),
-                           gather(q, group, spans_, s),
+                           gather(split_q, group, spans_, s),
                            gather(k, group, spans_, s),
                            gather(v, group, spans_, s),
                            scale,
@@ -300,6 +303,20 @@ class MLXBatchedCache : public cache::Cache,
     size_t group;
     int group_at;
   };
+
+  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
+  // row-contiguous, and MLX's attention and the chains' kernels copy it; sliced
+  // from a token-major copy of the step's queries, it is.
+  Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
+    if (groups_.size() < 2 || q.shape(2) != static_cast<int>(groups_.size())) {
+      return q;
+    }
+    const std::vector<int> swap{0, 2, 1, 3};
+    return ::mlx::core::transpose(
+        ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
+        swap,
+        s);
+  }
 
   static Tensor tokens(const Tensor& t, int off, int len, StreamOrDevice s) {
     if (off == 0 && len == t.shape(2)) {
@@ -468,7 +485,8 @@ class MLXBatchedCache : public cache::Cache,
   }
 
   cache::CacheGeometry geometry_;
-  cache::CacheConfig cfg_;
+  const int capacity_;
+  cache::CacheConfig row_cfg_;
   std::map<int32_t, MLXSequenceCache> rows_;
   std::vector<Span> spans_;
   std::vector<std::vector<size_t>> groups_;

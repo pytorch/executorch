@@ -217,12 +217,15 @@ def make_client():
         supports_ignore_eos=True,
         default_stop_strings=("<|im_end|>",),
         streaming_parser_factory=None,
+        tool_reasoning_parser_factory=None,
         content_filter=None,
         special_tokens=None,
         api_dialect="openai",
         evict_idle_sessions=False,
         matched_stop="",
         reports_matched_stop=True,
+        supports_image=None,
+        default_max_tokens=None,
     ):
         fake = FakeRunner(
             tokens,
@@ -235,6 +238,7 @@ def make_client():
             reports_matched_stop=reports_matched_stop,
         )
         fake.supports_ignore_eos = supports_ignore_eos
+        fake.supports_image = supports_image
         fake.default_stop_strings = (
             None if default_stop_strings is None else list(default_stop_strings)
         )
@@ -254,9 +258,11 @@ def make_client():
             tool_detector_cls=HermesDetector,
             reasoning_extractor=reasoning_extractor,
             streaming_parser_factory=streaming_parser_factory,
+            tool_reasoning_parser_factory=tool_reasoning_parser_factory,
             content_filter=content_filter,
             api_dialect=api_dialect,
             evict_idle_sessions=evict_idle_sessions,
+            default_max_tokens=default_max_tokens,
         )
         return TestClient(build_app(serving, "test-model")), fake
 

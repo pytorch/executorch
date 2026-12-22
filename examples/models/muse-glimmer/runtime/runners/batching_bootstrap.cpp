@@ -12,8 +12,10 @@
 #endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -45,6 +47,13 @@ DEFINE_int32(
     0,
     "Native backend: rows every DFlash session of a step verifies together, "
     "each drafting at most its share less one; zero: no limit");
+DEFINE_bool(
+    dflash_stats,
+    false,
+    "Native backend, diagnostic only: for each DFlash generation that "
+    "produces output, print its draft tokens proposed and accepted, its "
+    "verify steps and the running totals to stderr, at the session's next "
+    "generation or close");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -58,26 +67,31 @@ DEFINE_string(backend, "native", "Executor backend");
 DEFINE_string(
     native_device,
     "cpu",
-    "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
+    "Native ggml device: cpu, gpu[:index], or a backend selector such as "
+    "cuda:0 or rocm:0");
 DEFINE_string(
     native_kv_dtype,
     "auto",
     "Native backend KV cache: auto (fp16 on a GPU, fp32 on the CPU), fp32 or "
-    "fp16");
+    "fp16. An explicit fp32 on a GPU stores F32, which flash attention reads "
+    "as F16: twice the memory, the same output");
 DEFINE_string(
     kv_storage,
     "",
-    "CUDA and MLX: the off-graph KV storage of the full-attention layers, "
-    "fp32 (unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
-    "unquantized); empty takes the program's on CUDA and fp32 on MLX. A CUDA "
-    "program fixes its storage when it is exported, so other storage is "
-    "refused");
+    "CUDA, MLX and native: the off-graph KV storage of the full-attention "
+    "layers, fp32 (unquantized), q4_gs32_zpf16, q4_1 or nvfp4 (CUDA only; "
+    "the windowed layers stay unquantized); empty takes the program's on CUDA "
+    "and unquantized on MLX and native. A CUDA program fixes its storage when "
+    "it is exported, so other storage is refused. Native takes fp32 "
+    "(unquantized) or q4_1; its unquantized layers and the DFlash draft store "
+    "--native_kv_dtype");
 DEFINE_string(
     kv_quant_impl,
     "auto",
-    "CUDA and MLX: how quantized KV layers are stored, auto (compressed) or "
-    "emulated (rounded, stored as floats); the CUDA cache stores them packed "
-    "and refuses emulated for them");
+    "CUDA, MLX and native: how quantized KV layers are stored, auto "
+    "(compressed) or emulated (rounded, stored as floats); the CUDA cache "
+    "stores them packed and refuses emulated for them, and the native worker "
+    "offers Q4_1 packed only, refusing emulated when a layer stores Q4_1");
 DEFINE_int32(
     native_cpu_threads,
     0,
@@ -92,7 +106,21 @@ DEFINE_bool(
     false,
     "Native backend, testing only: require F32 off-graph attention inputs "
     "(ggml CPU with an FP32 cache)");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Native backend: directory a ggml built to load its backends at runtime "
+    "loads them from; empty uses this executable's directory");
+DEFINE_bool(
+    native_list_devices,
+    false,
+    "Native backend: print ggml's devices, and why any backend has none, as "
+    "one JSON line, then exit; the status is nonzero without a CPU device");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
+DEFINE_int64(
+    kv_column_compaction_delay_ms,
+    executorch::extension::llm::cache::kDefaultColumnCompactionDelay.count(),
+    "CUDA column compaction quiet interval; -1 disables, 0 allows the next idle check");
 DEFINE_int32(
     max_session_tokens,
     0,
@@ -122,18 +150,38 @@ DEFINE_uint64(
     "Maximum input JSONL frame bytes");
 DEFINE_int32(
     max_vision_patches,
-    4096,
-    "Vision patch cap, further limited by artifact");
+    0,
+    "Vision patch cap, at most the artifact's limit; 0 uses that limit");
 DEFINE_int64(
     max_image_pixels,
     16 * 1024 * 1024,
     "Maximum decoded image pixels");
+DEFINE_int64(
+    max_video_pixels,
+    executorch::extension::llm::kMaxMuseGlimmerVideoPixels,
+    "Maximum combined resized media pixels when a prompt contains video");
+DEFINE_string(native_vision_ptn, "", "Native image encoder PTN (optional).");
 DEFINE_uint64(bos_id, 200000, "BOS token ID");
 DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 
 namespace executorch::extension::llm {
+namespace detail {
+std::optional<std::chrono::milliseconds>
+kv_column_compaction_delay_from_flags() {
+  const auto delay = FLAGS_kv_column_compaction_delay_ms;
+  if (delay < -1) {
+    throw std::invalid_argument(
+        "--kv_column_compaction_delay_ms must be -1 or nonnegative");
+  }
+  return delay == -1 ? std::nullopt
+                     : std::make_optional(std::chrono::milliseconds{delay});
+}
+} // namespace detail
+
 std::unique_ptr<MuseGlimmerBatchingRuntime>
-create_muse_glimmer_batching_runtime() {
+create_muse_glimmer_batching_runtime(
+    std::optional<int> offgraph_initial_capacity,
+    bool reject_truncated_completion) {
 #ifdef EXECUTORCH_BUILD_NATIVE
   executorch::runtime::runtime_init();
 #endif
@@ -141,18 +189,29 @@ create_muse_glimmer_batching_runtime() {
     for (const char* flag :
          {"native_device",
           "native_kv_dtype",
+          "native_vision_ptn",
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
           "native_f32_attention_kv_for_testing",
+          "backend_dir",
           "dflash_draft",
           "dflash_on_cpu",
-          "dflash_max_verify_rows"}) {
+          "dflash_max_verify_rows",
+          "dflash_stats"}) {
       if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
         throw std::invalid_argument(
             std::string("--") + flag + " requires --backend=native");
       }
     }
   }
+  if (FLAGS_backend != "cuda" &&
+      !gflags::GetCommandLineFlagInfoOrDie("kv_column_compaction_delay_ms")
+           .is_default) {
+    throw std::invalid_argument(
+        "--kv_column_compaction_delay_ms requires --backend=cuda");
+  }
+  const auto column_compaction_delay =
+      detail::kv_column_compaction_delay_from_flags();
   const bool every_prompt_end = FLAGS_prefix_checkpoint_prompt_end == "every";
   if (!every_prompt_end && FLAGS_prefix_checkpoint_prompt_end != "initial") {
     throw std::invalid_argument(
@@ -168,26 +227,33 @@ create_muse_glimmer_batching_runtime() {
         "--prefix_checkpoint_prompt_end=every requires "
         "--prefix_cache_entries > 0");
   }
+  if (FLAGS_max_vision_patches != 0 && FLAGS_max_vision_patches < 4) {
+    throw std::invalid_argument(
+        "--max_vision_patches must be 0 (the model's limit) or at least 4");
+  }
   std::optional<cache::KVStorage> kv_storage;
   for (const cache::KVStorage storage :
        {cache::KVStorage::FP32,
         cache::KVStorage::Q4_GS32_ZPF16,
-        cache::KVStorage::Q4_1}) {
+        cache::KVStorage::Q4_1,
+        cache::KVStorage::NVFP4}) {
     if (FLAGS_kv_storage == cache::kv_storage_traits(storage)->name) {
       kv_storage = storage;
     }
   }
   if (!kv_storage && !FLAGS_kv_storage.empty()) {
     throw std::invalid_argument(
-        "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+        "--kv_storage must be fp32, q4_gs32_zpf16, q4_1 or nvfp4");
   }
   if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
   }
   if ((kv_storage || FLAGS_kv_quant_impl != "auto") &&
-      FLAGS_backend != "cuda" && FLAGS_backend != "mlx") {
+      FLAGS_backend != "cuda" && FLAGS_backend != "mlx" &&
+      FLAGS_backend != "native") {
     throw std::invalid_argument(
-        "--kv_storage and --kv_quant_impl require --backend=cuda or mlx");
+        "--kv_storage and --kv_quant_impl require --backend=cuda, mlx or "
+        "native");
   }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_max_decode_sequences <= 0 ||
@@ -199,13 +265,16 @@ create_muse_glimmer_batching_runtime() {
       FLAGS_max_input_frame_bytes == 0 ||
       FLAGS_max_input_frame_bytes > 32 * 1024 * 1024 ||
       FLAGS_max_image_pixels <= 0 ||
-      FLAGS_max_image_pixels > 16 * 1024 * 1024) {
+      FLAGS_max_image_pixels > 16 * 1024 * 1024 ||
+      FLAGS_max_video_pixels <= 0 ||
+      FLAGS_max_video_pixels > kMaxMuseGlimmerVideoPixels) {
     throw std::invalid_argument(
         "required model/tokenizer or bounded batching limits are invalid");
   }
   serving::ServingRuntimeConfig serving;
   serving.max_sessions = FLAGS_max_sessions;
   serving.max_requests = FLAGS_max_inflight_requests;
+  serving.reject_truncated_completion = reject_truncated_completion;
   serving.max_pending_operations = FLAGS_max_inflight_requests;
   serving.prefix_cache_capacity = FLAGS_prefix_cache_entries;
   serving.max_prefix_captures = FLAGS_prefix_capture_slots;
@@ -242,14 +311,17 @@ create_muse_glimmer_batching_runtime() {
   backend.max_vision_patches = FLAGS_max_vision_patches;
   backend.image_limits.max_encoded_bytes = FLAGS_max_image_bytes;
   backend.image_limits.max_image_pixels = FLAGS_max_image_pixels;
+  backend.image_limits.max_video_pixels = FLAGS_max_video_pixels;
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
   backend.dflash_draft_path = FLAGS_dflash_draft;
   backend.dflash_on_cpu = FLAGS_dflash_on_cpu;
   backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
+  backend.dflash_stats = FLAGS_dflash_stats;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
+  backend.native_vision_path = FLAGS_native_vision_ptn;
   backend.kv_storage = kv_storage;
   backend.kv_quant_impl = FLAGS_kv_quant_impl == "emulated"
       ? cache::KVQuantImpl::Emulated
@@ -259,6 +331,9 @@ create_muse_glimmer_batching_runtime() {
       FLAGS_native_dequantize_weight_only_for_testing;
   backend.native_f32_attention_kv_for_testing =
       FLAGS_native_f32_attention_kv_for_testing;
+  backend.native_backend_dir = FLAGS_backend_dir;
+  backend.offgraph_initial_capacity = offgraph_initial_capacity;
+  backend.kv_column_compaction_delay = column_compaction_delay;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(
@@ -274,6 +349,21 @@ create_muse_glimmer_batching_runtime() {
          }) {
       check_special_token(name, expected);
     }
+  }
+  if (result->backend.preparation->has_video) {
+    serving.prepare_in_background = [](const serving::PromptInput& input) {
+      return std::any_of(
+          input.segments.begin(),
+          input.segments.end(),
+          [](const auto& segment) {
+            return segment.try_get_raw_video() != nullptr;
+          });
+    };
+    check_special_token("<|vid_start|>", kMuseGlimmerVideoStartTokenId);
+    check_special_token("<|vid_end|>", kMuseGlimmerVideoEndTokenId);
+    check_special_token(
+        "<|vid_frame_separator|>", kMuseGlimmerVideoFrameSepTokenId);
+    check_special_token("<|video|>", kMuseGlimmerVideoPatchTokenId);
   }
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.
@@ -306,10 +396,14 @@ create_muse_glimmer_batching_runtime() {
       std::move(scheduler),
       *result->tokenizer,
       serving,
-      [spec = result->backend.preparation](
+      [spec = result->backend.preparation,
+       encode_mutex = serving.prepare_in_background
+           ? std::make_shared<std::mutex>()
+           : nullptr](
           const serving::PromptPreparationContext& context,
           serving::PromptInput input) {
-        return prepare_muse_glimmer_input(context, std::move(input), spec);
+        return prepare_muse_glimmer_input(
+            context, std::move(input), spec, encode_mutex.get());
       });
   return result;
 }
