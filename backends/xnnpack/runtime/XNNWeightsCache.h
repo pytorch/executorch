@@ -19,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -288,6 +289,10 @@ class XNNWeightsCache {
   void release_entry(void* packed_data_ptr);
   void full_unload();
   size_t insert_unnamed(size_t offset, size_t size, uint32_t seed);
+  // Name the packing of this kernel and bias is cached under; nullopt when
+  // the kernel, or a non-null bias, has no name.
+  std::optional<std::string> packed_name(
+      const xnn_weights_cache_look_up_key* cache_key) const;
   // Runtime Allocator used to reserve memory for packed weights
   MemoryAllocator* runtime_allocator_{nullptr};
 
@@ -349,8 +354,9 @@ class XNNWeightsCache {
   // in mmap_regions_, so delete_packed_data() can munmap when ref_count==0.
   std::unordered_map<void*, size_t> file_ptr_to_region_index_;
 
-  // Set by look_up when the kernel pointer is not in unpacked_data_to_name_
-  // (i.e., the constant is unnamed / embedded in the delegate blob). Checked
+  // Set by look_up when the kernel pointer, or a non-null bias pointer, is
+  // not in unpacked_data_to_name_ (i.e., the constant is unnamed / embedded
+  // in the delegate blob, or lost its name to a qualifier conflict). Checked
   // by reserve_space to route unnamed constants to heap instead of the
   // file-backed mmap — unnamed entries can never be found by name on reload,
   // so persisting them to disk wastes space and triggers spurious saves.

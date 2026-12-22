@@ -723,6 +723,43 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingIsOwnedByItsRuntime) {
   ASSERT_TRUE(cache.get_packed_data_names().empty());
 }
 
+// The cache key of a kernel packed with a bias is the kernel's name followed by
+// the bias's. A bias without a name, here one that shares its address with a
+// filter whose consumers disagreed on the qualifier, must not leave the
+// kernel's name alone as the key: that is the key of the same kernel packed
+// without a bias.
+TEST_F(XNNWeightsCacheTest, BiasWithoutNamePacksUnnamed) {
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  xnn_weights_cache_provider* provider = cache.get();
+  Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+  Result<const uint8_t*> shared = cache.load_unpacked_data("bias");
+  ASSERT_TRUE(kernel.ok());
+  ASSERT_TRUE(shared.ok());
+  cache.qualify_unpacked_name(shared.get(), "|a");
+  cache.qualify_unpacked_name(shared.get(), "|b");
+
+  const size_t without_bias = packUnder(provider, kernel.get(), 1);
+  xnn_weights_cache_look_up_key without_bias_key = keyFor(kernel.get());
+
+  const uint8_t unregistered[4] = {};
+  for (const uint8_t* bias : {shared.get(), unregistered}) {
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    key.bias = bias;
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    void* space = provider->reserve_space(provider->context, 64);
+    memset(space, 2, 64);
+    const size_t with_bias =
+        provider->look_up_or_insert(provider->context, &key, space, 64);
+    ASSERT_NE(with_bias, SIZE_MAX);
+    ASSERT_NE(with_bias, without_bias);
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_EQ(
+        provider->look_up(provider->context, &without_bias_key), without_bias);
+  }
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
 // A packing of another length under a hit name is a mismatch too, decided
 // without reading past the shorter one. Both are stored and the name retired.
 TEST_F(XNNWeightsCacheTest, LookUpOrInsertTreatsSizeDifferenceAsMismatch) {

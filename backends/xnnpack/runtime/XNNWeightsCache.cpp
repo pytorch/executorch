@@ -510,27 +510,36 @@ Error XNNWeightsCache::delete_packed_data(
   return Error::Ok;
 }
 
+std::optional<std::string> XNNWeightsCache::packed_name(
+    const xnn_weights_cache_look_up_key* cache_key) const {
+  auto kernel = unpacked_data_to_name_.find(cache_key->kernel);
+  if (kernel == unpacked_data_to_name_.end()) {
+    return std::nullopt;
+  }
+  if (cache_key->bias == nullptr) {
+    return kernel->second;
+  }
+  // A bias without a name cannot be told apart from no bias, or from another
+  // bias, by the kernel's name alone. That includes a bias sharing its address
+  // with a filter whose name qualify_unpacked_name dropped.
+  auto bias = unpacked_data_to_name_.find(cache_key->bias);
+  if (bias == unpacked_data_to_name_.end()) {
+    return std::nullopt;
+  }
+  return kernel->second + bias->second;
+}
+
 size_t XNNWeightsCache::look_up(
     XNNWeightsCache* context,
     const xnn_weights_cache_look_up_key* cache_key) {
-  const void* unpacked_weights_ptr = cache_key->kernel;
-  const void* unpacked_bias_ptr = cache_key->bias;
   context->last_lookup_seed_mismatch_ = false;
   context->last_lookup_conflicted_ = false;
-  auto entry = context->unpacked_data_to_name_.find(unpacked_weights_ptr);
-  if (entry == context->unpacked_data_to_name_.end()) {
-    context->last_lookup_unnamed_ = true;
+  const std::optional<std::string> name = context->packed_name(cache_key);
+  context->last_lookup_unnamed_ = !name;
+  if (!name) {
     return SIZE_MAX;
   }
-  context->last_lookup_unnamed_ = false;
-  std::string weight_bias_name = entry->second;
-
-  if (unpacked_bias_ptr != nullptr) {
-    auto bias_entry = context->unpacked_data_to_name_.find(unpacked_bias_ptr);
-    if (bias_entry != context->unpacked_data_to_name_.end()) {
-      weight_bias_name.append(bias_entry->second);
-    }
-  }
+  const std::string& weight_bias_name = *name;
 
   auto packed_weight_entry =
       context->name_to_packed_data_metadata_.find(weight_bias_name);
@@ -682,18 +691,10 @@ size_t XNNWeightsCache::look_up_or_insert(
     const xnn_weights_cache_look_up_key* cache_key,
     void* ptr,
     size_t size) {
-  auto entry = context->unpacked_data_to_name_.find(cache_key->kernel);
-  std::string weight_bias_name;
+  const std::optional<std::string> name = context->packed_name(cache_key);
   auto existing = context->name_to_packed_data_metadata_.end();
-  if (entry != context->unpacked_data_to_name_.end()) {
-    weight_bias_name = entry->second;
-    if (cache_key->bias != nullptr) {
-      auto bias_entry = context->unpacked_data_to_name_.find(cache_key->bias);
-      if (bias_entry != context->unpacked_data_to_name_.end()) {
-        weight_bias_name.append(bias_entry->second);
-      }
-    }
-    existing = context->name_to_packed_data_metadata_.find(weight_bias_name);
+  if (name) {
+    existing = context->name_to_packed_data_metadata_.find(*name);
   }
   const bool held_by_current_runtime =
       existing != context->name_to_packed_data_metadata_.end() &&
@@ -723,7 +724,7 @@ size_t XNNWeightsCache::look_up_or_insert(
   context->packed_data_ptrs_.push_back(ptr);
   context->packed_data_sizes_.push_back(size);
 
-  if (entry == context->unpacked_data_to_name_.end()) {
+  if (!name) {
     ET_LOG(
         Info,
         "Warning: Unpacked weight and bias were not registered with names, "
@@ -750,7 +751,7 @@ size_t XNNWeightsCache::look_up_or_insert(
         Info,
         "look_up_or_insert: packed bytes differ for '%s'; storing an unnamed "
         "packing and retiring the name",
-        weight_bias_name.c_str());
+        name->c_str());
     existing->second.conflicted = true;
     // The look_up above marked the entry as used by this runtime, which runs
     // on the unnamed packing instead.
@@ -769,8 +770,7 @@ size_t XNNWeightsCache::look_up_or_insert(
       0; // ref_count is only incremented after finalizing for runtime
   packed_data_metadata.in_current_runtime = true;
   packed_data_metadata.seed = cache_key->seed;
-  context->name_to_packed_data_metadata_[weight_bias_name] =
-      packed_data_metadata;
+  context->name_to_packed_data_metadata_[*name] = packed_data_metadata;
   return next_offset;
 }
 
