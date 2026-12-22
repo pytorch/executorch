@@ -124,8 +124,8 @@ class ElementwiseModule(torch.nn.Module):
 
 # Modules that WebGPU delegates in fp32 and the Vulkan registry also advertises
 # in fp16: the function, an input shape, and the op WebGPU takes for an fp32
-# input. hardswish, upsample_nearest2d and pixel_shuffle are also kept whole by
-# the Vulkan partitioner.
+# input. hardsigmoid, hardswish, upsample_nearest2d and pixel_shuffle are also
+# kept whole by the Vulkan partitioner.
 _FP16_MODULES: Dict[
     str, Tuple[Callable[[torch.Tensor], torch.Tensor], Tuple[int, ...], object]
 ] = {
@@ -138,6 +138,11 @@ _FP16_MODULES: Dict[
     "cos": (torch.cos, (4, 8), exir_ops.edge.aten.cos.default),
     "exp": (torch.exp, (4, 8), exir_ops.edge.aten.exp.default),
     "gelu": (torch.nn.functional.gelu, (4, 8), exir_ops.edge.aten.gelu.default),
+    "hardsigmoid": (
+        torch.nn.functional.hardsigmoid,
+        (4, 8),
+        exir_ops.edge.aten.hardsigmoid.default,
+    ),
     "hardswish": (
         torch.nn.functional.hardswish,
         (4, 8),

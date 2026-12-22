@@ -276,6 +276,7 @@ _WEBGPU_OP_FEATURES: Dict[OpKey, OpFeatures] = {
 # The edge forms of the ops that ops_to_not_decompose keeps whole: Vulkan's
 # kept ops, and silu.
 _KEPT_EDGE_OPS: Dict[torch._ops.OpOverload, OpKey] = {
+    torch.ops.aten.hardsigmoid.default: exir_ops.edge.aten.hardsigmoid.default,
     torch.ops.aten.hardswish.default: exir_ops.edge.aten.hardswish.default,
     torch.ops.aten.pixel_shuffle.default: exir_ops.edge.aten.pixel_shuffle.default,
     torch.ops.aten.silu.default: exir_ops.edge.aten.silu.default,
