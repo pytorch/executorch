@@ -77,7 +77,6 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
         exir_ops.edge.aten.upsample_nearest2d.vec,
         exir_ops.edge.et_xnnpack.depth_to_space_2d.default,
         exir_ops.edge.aten.max_pool2d.default,
-        exir_ops.edge.aten.amax.default,
         exir_ops.edge.aten.max.dim,
         exir_ops.edge.aten.avg_pool2d.default,
     }
@@ -322,6 +321,9 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
         # as given, which index the NCHW layout.
         if node.target == exir_ops.edge.aten.mean.dim:
             return not is_global_avg_pool_mean(node)
+        # Without keepdim the output of amax has no channels last layout.
+        if node.target == exir_ops.edge.aten.amax.default:
+            return not (len(node.args) > 2 and node.args[2])
 
         return node.target in self.memory_sensitive_ops_nchw
 
