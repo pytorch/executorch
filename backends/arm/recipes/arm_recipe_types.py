@@ -19,9 +19,14 @@ class ArmRecipeType(RecipeType):
     Its non-delegated Cortex-M/CMSIS-NN path is a separate backend and is not
     reachable from these recipes.
 
-    Quantized recipes also accept ``fuse_consecutive_linears=True`` to fold
-    eligible consecutive FP32 linear layers before calibration. The default is
-    off; calibrate and check accuracy with the option enabled.
+    Quantized recipes accept these pre-calibration options, all off by default:
+        expose_conv_bn_fusion (bool): Cancel inverse permutes between Conv1d
+            and BatchNorm so that PT2E can fuse them.
+        fuse_consecutive_linears (bool): Fold eligible consecutive FP32 linears.
+        fuse_depthwise_conv_affine (bool): Fold eligible channelwise 1x1
+            convolutions into adjacent convolutions.
+
+    Calibrate and check accuracy with the chosen options enabled.
 
     Ethos-U recipes accept the following kwargs:
         macs (int): MAC count for the family, validated against the accelerator

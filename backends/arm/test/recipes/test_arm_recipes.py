@@ -495,6 +495,62 @@ class TestTosaAOTRoundTrip(_ArmRecipeTestCase):
                 delegates, _ = self._instruction_kinds(session.get_executorch_program())
                 self.assertEqual(len(delegates), 1)
 
+    def test_tosa_int8_depthwise_affine_opt_in(self) -> None:
+        from executorch.export import export
+
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 4, 3, padding=1),
+            torch.nn.Conv2d(4, 4, 1, groups=4),
+        )
+        inputs = (torch.randn(1, 3, 8, 8),)
+        for enabled, expected in ((False, 2), (True, 1)):
+            with self.subTest(enabled=enabled):
+                recipe = ExportRecipe.get_recipe(
+                    ArmRecipeType.TOSA_INT8, fuse_depthwise_conv_affine=enabled
+                )
+                recipe.release_intermediate_artifacts = False
+                session = export(
+                    model=model, example_inputs=[inputs], export_recipe=recipe
+                )
+                graph = session.get_exported_program().graph
+                self.assertEqual(
+                    sum(
+                        node.target == torch.ops.aten.conv2d.default
+                        for node in graph.nodes
+                    ),
+                    expected,
+                )
+                delegates, _ = self._instruction_kinds(session.get_executorch_program())
+                self.assertEqual(len(delegates), 1)
+
+    def test_tosa_int8_conv_bn_fusion_opt_in(self) -> None:
+        from executorch.export import export
+
+        class InversePermutes(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.permute(0, 2, 1).permute(0, 2, 1)
+
+        model = torch.nn.Sequential(
+            torch.nn.Conv1d(3, 4, 3), InversePermutes(), torch.nn.BatchNorm1d(4)
+        )
+        recipe = ExportRecipe.get_recipe(
+            ArmRecipeType.TOSA_INT8, expose_conv_bn_fusion=True
+        )
+        recipe.release_intermediate_artifacts = False
+        session = export(
+            model=model,
+            example_inputs=[(torch.randn(2, 3, 9),)],
+            export_recipe=recipe,
+        )
+        targets = {node.target for node in session.get_exported_program().graph.nodes}
+        self.assertNotIn(torch.ops.aten.permute.default, targets)
+        self.assertNotIn(torch.ops.aten.batch_norm.default, targets)
+        self.assertNotIn(
+            torch.ops.aten._native_batch_norm_legit_no_training.default, targets
+        )
+        delegates, _ = self._instruction_kinds(session.get_executorch_program())
+        self.assertEqual(len(delegates), 1)
+
     def test_tosa_int8_export(self) -> None:
         # INT8 path: boundary quantize/dequantize remain outside the delegate
         # and ReplaceQuantNodesPass rewrites them to cortex_m::*.
