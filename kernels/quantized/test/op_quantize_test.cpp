@@ -390,6 +390,47 @@ TEST(OpQuantizeOutTest, ZeroPointFarFromQuantRange) {
            7}));
 }
 
+TEST(OpQuantizeOutTest, QuantRangeNarrowerThanDtype) {
+  TensorFactory<ScalarType::Float> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+  TensorFactory<ScalarType::Byte> tfo_byte;
+
+  // Nine elements cover the vector loop (eight) and the scalar tail (one).
+  Tensor out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -200), 1.0, 0, -127, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -127));
+
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 100), 1.0, 0, -8, 7, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 7));
+
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -100), 1.0, 0, -8, 7, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -8));
+
+  Tensor out_byte = tfo_byte.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 100), 1.0, 0, 0, 15, ScalarType::Byte, out_byte);
+  EXPECT_TENSOR_EQ(out_byte, tfo_byte.full({9}, 15));
+
+  out = tfo.zeros({2, 9});
+  quantize_per_channel_out(
+      tf.full({2, 9}, 100),
+      tf_double.make({2}, {1.0, 0.5}),
+      tf_long.make({2}, {0, -1}),
+      0,
+      -8,
+      7,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.full({2, 9}, 7));
+}
+
 TEST(OpQuantizeOutTest, QuantizePerChannel) {
   TensorFactory<ScalarType::Float> tf_float;
   TensorFactory<ScalarType::Double> tf_double;
