@@ -1,0 +1,31 @@
+base:
+  model_id: lfm3_1_7b
+  params: examples/models/lfm3/config/1_7b_config.json
+  metadata: '{"get_bos_id": 124894, "get_eos_ids": [124900]}'
+
+model:
+  use_kv_cache: true
+  use_ring_kv_cache: false
+  use_sdpa_with_kv_cache: true
+  enable_dynamic_shape: true
+  dtype_override: fp32
+
+export:
+  max_seq_length: 1024
+  max_context_length: 1024
+  output_name: lfm3_1_7b_vulkan
+
+quantization:
+  qmode: 8da4w
+  group_size: 32
+  embedding_quantize: "4,32"
+  promote_to_fp32: true
+  use_hqq: false
+  embedding_use_hqq: true
+
+backend:
+  vulkan:
+    enabled: true
+    force_fp16: true
+    alias_buffer_mutations: true
+    skip_decode_activation_qparams: true
