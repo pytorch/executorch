@@ -11,13 +11,17 @@ from unittest import mock
 import torch
 from executorch.examples.models.lfm3.convert_weights import lfm_3_to_meta
 from executorch.examples.models.lfm3.dflash2 import decode, speculate
+from executorch.examples.models.lfm3.dflash2.build_draft_vocab import build_draft_vocab
 from executorch.examples.models.lfm3.dflash2.convert_draft import (
     convert_dflash2_state_dict,
     interleaved_to_half_split,
     lfm3_dflash2_config,
     load_converted_state_dict,
 )
-from executorch.examples.models.lfm3.dflash2.proposer import DraftProposer
+from executorch.examples.models.lfm3.dflash2.proposer import (
+    DraftProposer,
+    reduced_lm_head,
+)
 from executorch.examples.models.lfm3.dflash2.target import (
     TargetWithTaps,
     use_rewindable_short_convs,
@@ -362,6 +366,55 @@ class CachedDecodeTest(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             decode.prefill(self.cached, [], chunk=4)
+
+
+class DraftVocabTest(unittest.TestCase):
+    """A drafter restricted to some tokens; verification keeps the output exact."""
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.uncached = tiny_target()
+        model = use_rewindable_short_convs(generic_model(max_context_len=64), BLOCK)
+        self.cached = TargetWithTaps(model, TAPS)
+        self.model, self.draft = model, tiny_draft()
+        self.prompt = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46]
+        self.reference = speculate.plain_greedy(self.uncached, self.prompt, 30, set())
+
+    def proposer(self, vocab=None) -> DraftProposer:
+        head = self.model.output
+        if vocab is not None:
+            head = reduced_lm_head(self.model.output.weight, vocab)
+        return DraftProposer(
+            self.draft, self.model.tok_embeddings, head, 64, vocab
+        ).eval()
+
+    def propose(self, proposer: DraftProposer) -> list[int]:
+        _, taps = self.uncached(torch.tensor([self.prompt]))
+        speculate.reset_draft_cache(proposer.draft)
+        anchor = torch.tensor([self.prompt[-1]])
+        return proposer(anchor, taps[:, :-1], torch.tensor([0])).tolist()
+
+    @torch.no_grad()
+    def test_full_vocab_in_any_order_matches_unrestricted(self) -> None:
+        shuffled = torch.randperm(VOCAB)
+        self.assertEqual(
+            self.propose(self.proposer(shuffled)), self.propose(self.proposer())
+        )
+
+    @torch.no_grad()
+    def test_proposals_stay_in_vocab_and_decoding_stays_exact(self) -> None:
+        vocab = torch.arange(0, VOCAB, 3)
+        proposer = self.proposer(vocab)
+        self.assertTrue(set(self.propose(proposer)) <= set(vocab.tolist()))
+        out, _ = decode.speculative_greedy(
+            self.cached, proposer, self.prompt, 30, set(), chunk=4
+        )
+        self.assertEqual(out, self.reference)
+
+    def test_build_draft_vocab_keeps_frequent_then_low_ids(self) -> None:
+        vocab = build_draft_vocab([[7, 7, 9, 5], [9, 7, 11]], vocab_size=12, size=6)
+        self.assertEqual(vocab, [0, 1, 5, 7, 9, 11])
+        self.assertEqual(build_draft_vocab([[7, 7, 9]], 12, 1), [7])
 
 
 if __name__ == "__main__":

@@ -25,16 +25,21 @@ from executorch.examples.models.lfm3.convert_weights import (
     lfm_3_to_meta,
     load_checkpoint,
 )
+from executorch.examples.models.lfm3.dflash2.build_draft_vocab import load_draft_vocab
 from executorch.examples.models.lfm3.dflash2.convert_draft import (
     load_lfm3_dflash2_draft,
 )
-from executorch.examples.models.lfm3.dflash2.proposer import DraftProposer
+from executorch.examples.models.lfm3.dflash2.proposer import (
+    DraftProposer,
+    reduced_lm_head,
+)
 from executorch.examples.models.lfm3.dflash2.target import (
     TargetWithTaps,
     use_rewindable_short_convs,
 )
 from executorch.examples.models.llama.llama_transformer import construct_transformer
 from executorch.examples.models.llama.model_args import ModelArgs
+from torch import nn
 from torch.export import Dim
 
 _CONFIG = Path(__file__).parent.parent / "config" / "1_7b_config.json"
@@ -104,6 +109,10 @@ def main() -> None:
     )
     parser.add_argument("--qgroup-size", type=int, default=64)
     parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument(
+        "--draft-vocab",
+        help="JSON list of token ids the drafter may propose (build_draft_vocab.py)",
+    )
     args = parser.parse_args()
 
     import executorch.exir as exir
@@ -136,6 +145,12 @@ def main() -> None:
         dtype,
     )
     del weights
+    lm_head = target.model.output
+    draft_vocab = None
+    if args.draft_vocab:
+        # LFM3 ties its LM head to the embeddings; take the rows before quantizing.
+        draft_vocab = load_draft_vocab(args.draft_vocab)
+        lm_head = reduced_lm_head(target.model.tok_embeddings.weight, draft_vocab)
     if args.qlinear != "none":
         quantize_model_(
             target,
@@ -144,16 +159,18 @@ def main() -> None:
             qembedding_config=args.qlinear,
             qembedding_group_size=args.qgroup_size,
         )
-        quantize_model_(
-            draft,
-            qlinear_config=args.qlinear,
-            qlinear_group_size=args.qgroup_size,
-        )
+        for module in (draft, lm_head) if draft_vocab is not None else (draft,):
+            quantize_model_(
+                nn.Sequential(module),
+                qlinear_config=args.qlinear,
+                qlinear_group_size=args.qgroup_size,
+            )
     proposer = DraftProposer(
         draft,
         target.model.tok_embeddings,
-        target.model.output,
+        lm_head,
         args.max_context_len,
+        draft_vocab,
     ).eval()
 
     taps_dim = len(draft.config.target_layers) * draft.config.dim

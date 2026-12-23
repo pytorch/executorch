@@ -7,6 +7,7 @@
 """The DFlash2 drafter as one exportable method that returns token ids."""
 
 import copy
+from typing import Optional
 
 import torch
 from executorch.examples.models.muse_glimmer.model.dflash_model import DFlashDraftModel
@@ -34,6 +35,11 @@ class DraftProposer(nn.Module):
     ``max_context_len`` is the drafter's KV cache length. The drafter runs
     through ``draft_forward``, which is ``DFlashDraftModel.forward`` with the
     bound export needs and precomputed RoPE frequencies.
+
+    With ``draft_vocab`` (token ids, see ``reduced_lm_head``), ``lm_head`` scores
+    only those tokens and the drafter can only propose them. Verification is
+    unchanged, so the output stays exact; a target token outside the set just
+    ends the accepted run early.
     """
 
     def __init__(
@@ -42,6 +48,7 @@ class DraftProposer(nn.Module):
         embeddings: nn.Module,
         lm_head: nn.Module,
         max_context_len: int,
+        draft_vocab: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         if draft.candidate_selector is None:
@@ -50,6 +57,11 @@ class DraftProposer(nn.Module):
         self.embeddings = copy.deepcopy(embeddings)
         self.lm_head = copy.deepcopy(lm_head)
         self.max_context_len = max_context_len
+        if draft_vocab is not None:
+            if draft_vocab.numel() < draft.config.selector_top_k:
+                raise ValueError("draft_vocab is smaller than the selector's top_k")
+            draft_vocab = draft_vocab.long()
+        self.register_buffer("draft_vocab", draft_vocab, persistent=False)
         # Computed here as DFlashDraftModel.forward computes it, so the values
         # are the same; inside the export, pow with a Python base would become
         # aten.pow.Scalar, which MLX does not lower. A plain attribute, not a
@@ -76,6 +88,10 @@ class DraftProposer(nn.Module):
         hidden = self.draft_forward(self.embeddings(block), new_taps, input_pos)[:, 1:]
         logits = self.lm_head(hidden).float()
         unary, candidates = torch.topk(logits, self.draft.config.selector_top_k)
+        if self.draft_vocab is not None:
+            candidates = torch.index_select(
+                self.draft_vocab, 0, candidates.reshape(-1)
+            ).view(candidates.shape)
         scores = self.draft.candidate_selector(candidates, unary, hidden, block[:, 0])
         previous = torch.zeros(1, dtype=torch.long, device=anchor.device)
         chosen = []
@@ -108,3 +124,11 @@ class DraftProposer(nn.Module):
         for layer in draft.layers:
             x = layer(x, ctx, cos, sin, ctx_start, total_ctx)
         return draft.norm(x)
+
+
+def reduced_lm_head(weight: torch.Tensor, draft_vocab: torch.Tensor) -> nn.Linear:
+    """An LM head over ``draft_vocab`` only, from the rows of an unquantized
+    ``[vocab, dim]`` output (or tied embedding) weight."""
+    head = nn.Linear(weight.shape[1], draft_vocab.numel(), bias=False)
+    head.weight = nn.Parameter(weight.detach()[draft_vocab.long()].clone())
+    return head.to(weight.dtype)

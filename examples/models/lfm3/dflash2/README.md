@@ -105,6 +105,40 @@ decoding at near ties (here on all four prompts at block 8, and on two at block
 An unquantized fp32 export (`--qlinear none --dtype fp32`) matched plain decoding
 token for token on every prompt tried.
 
+## Reduced draft vocabulary
+
+The drafter scores each position against LFM3's full LM head, a large part of
+its cost. `--draft-vocab` gives it a head over a subset of
+tokens instead: it can only propose those, and verification is unchanged, so a
+target token outside the set just ends the accepted run early.
+
+`build_draft_vocab.py` keeps the most frequent tokens in some text and fills the
+rest with the lowest unseen ids (early BPE merges, mostly common ones). Text close
+to what the model will write works best, such as its own answers to
+representative prompts:
+
+```bash
+python -m executorch.examples.models.lfm3.dflash2.build_draft_vocab \
+  --size 32768 --output draft_vocab.json samples/*.txt
+python -m executorch.examples.models.lfm3.dflash2.export_mlx \
+  --draft-vocab draft_vocab.json --output lfm3_dflash2_mlx_v32k.pte
+```
+
+With 32,768 tokens counted from LFM3's greedy answers to 820 generated prompts
+(code, math, explanations; none of the four above), on the same M4 Pro at block 8:
+
+| Prompt | Full vocabulary: tokens/cycle | Speedup | 32k vocabulary: tokens/cycle | Speedup |
+|---|---|---|---|---|
+| Code | 4.13 | 1.91x | 4.06 | 2.21x |
+| Math | 5.69 | 2.66x | 5.57 | 2.88x |
+| Explanation | 2.25 | 1.05x | 2.23 | 1.17x |
+| Summary | 2.98 | 1.39x | 2.64 | 1.41x |
+
+On an iPhone 17 Pro the drafter drops from 9.4 ms to 5.6 ms per block and
+speculative decoding goes from 1.59x to 1.74x. Text the list does not cover (other
+languages, other domains) accepts fewer tokens, so build it from text like the
+model's real workload.
+
 ## C++ runner
 
 `runner/` has the same decoding loop in C++, on the `Module` API. Build
