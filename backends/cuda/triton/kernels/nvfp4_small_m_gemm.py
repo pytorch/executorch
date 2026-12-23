@@ -79,6 +79,7 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
 )
@@ -174,15 +175,34 @@ def _gemv_rows(
     tl.store(Y + offsets, acc, (rows[:, None] < M) & (n[None, :] < N))
 
 
-def _e2m1_permute_asm(high_bytes, low_bytes, fma, select=False):
+def _e2m1_permute_asm(high_bytes, low_bytes, fma, select=False, packed=False):
     """PTX turning four bytes of E2M1 code pairs into their 16-bit values
     times a 16-bit scale ($5, $6: the scales of bytes 0-1 and 2-3).
     PRMT looks up each code's high and low byte (sign bit cleared), a third
     PRMT replicates the sign bits, and two more interleave the bytes into
     the (low code, high code) outputs; the FMA adds -0. With ``select`` the
     codes 3, 5 and 7 take their scale from $7, $8 instead: a PRMT lookup
-    builds a 16-bit lane mask per output word and LOP3 picks the scale."""
-    if select:
+    builds a 16-bit lane mask per output word and LOP3 picks the scale. With
+    ``packed`` each output holds the (low code, high code) values of one byte
+    instead, and PRMT picks each value's scale from $5-$8."""
+    if packed:
+        # Produce the low and high nibble of each byte together. PRMT
+        # selectors 0x10 and 0x54 take the first BF16 from scale or scale15.
+        # For the next byte, 0x32 and 0x76 take the second BF16 instead.
+        scales = """
+        mov.b32 t0, 0x54101010;
+        mov.b32 t1, 0x54105410;
+        prmt.b32 k, t0, t1, m;
+        prmt.b32 kh, t0, t1, mh;
+        prmt.b32 s0, $5, $7, k;
+        prmt.b32 s2, $6, $8, kh;
+        shr.u32 k, k, 16;
+        shr.u32 kh, kh, 16;
+        or.b32 k, k, 0x2222;
+        or.b32 kh, kh, 0x2222;
+        prmt.b32 s1, $5, $7, k;
+        prmt.b32 s3, $6, $8, kh;"""
+    elif select:
         scales = """
         mov.b32 t0, 0xFF000000;
         mov.b32 t1, 0xFF00FF00;
@@ -202,6 +222,16 @@ def _e2m1_permute_asm(high_bytes, low_bytes, fma, select=False):
         mov.b32 s1, $6;
         mov.b32 s2, $5;
         mov.b32 s3, $6;"""
+    if packed:
+        pairs = """        prmt.b32 $0, lw, hw, 0x5140;
+        prmt.b32 $1, lw, hw, 0x7362;
+        prmt.b32 $2, lw2, hw2, 0x5140;
+        prmt.b32 $3, lw2, hw2, 0x7362;"""
+    else:
+        pairs = """        prmt.b32 $0, lw, hw, 0x6240;
+        prmt.b32 $1, lw2, hw2, 0x6240;
+        prmt.b32 $2, lw, hw, 0x7351;
+        prmt.b32 $3, lw2, hw2, 0x7351;"""
     return tl.constexpr(
         f"""{{
         .reg .b32 m, mh, a, hw, lw, hw2, lw2, sg, sg2, h0, h1, l0, l1, z;
@@ -222,10 +252,7 @@ def _e2m1_permute_asm(high_bytes, low_bytes, fma, select=False):
         prmt.b32 sg2, a, $4, 0xFBEA;
         lop3.b32 hw, hw, sg, 0x80808080, 0xF8;
         lop3.b32 hw2, hw2, sg2, 0x80808080, 0xF8;
-        prmt.b32 $0, lw, hw, 0x6240;
-        prmt.b32 $1, lw2, hw2, 0x6240;
-        prmt.b32 $2, lw, hw, 0x7351;
-        prmt.b32 $3, lw2, hw2, 0x7351;{scales}
+{pairs}{scales}
         fma.rn.{fma} $0, $0, s0, z;
         fma.rn.{fma} $1, $1, s1, z;
         fma.rn.{fma} $2, $2, s2, z;
@@ -242,6 +269,9 @@ _E2M1_F16 = _e2m1_permute_asm((0x3E3C3800, 0x46444240), (0, 0), "f16x2")
 # Their powers of two 0, 0.5, 1, 1, 2, 2, 4, 4 as BF16 bytes.
 _E2M1_POW2_BF16 = _e2m1_permute_asm(
     (0x3F3F3F00, 0x40404040), (0x80800000, 0x80800000), "bf16x2", select=True
+)
+_E2M1_PACKED_BF16 = _e2m1_permute_asm(
+    (0x3F3F3F00, 0x40404040), (0x80800000, 0x80800000), "bf16x2", packed=True
 )
 
 
@@ -270,12 +300,24 @@ def _decode_permute(q, scale):
 
 
 @triton.jit
-def _decode_permute_scaled(q, scale, scale15):
+def _decode_permute_scaled(q, scale, scale15, PACKED: tl.constexpr):
     """Bytes of two E2M1 codes, their block's (block scale x global scale)
     rounded once to BF16 and that scale x 1.5 rounded once -> the (low, high)
     BF16 weights, each E2M1 x (block scale x global scale) rounded once: a
     power of two times ``scale15`` for the codes 1.5, 3 and 6, times
     ``scale`` for the others (exact products in BF16's normal range)."""
+    if PACKED:
+        pair = tl.inline_asm_elementwise(
+            _E2M1_PACKED_BF16,
+            "=r,=r,=r,=r,r,r,r,r,r",
+            [q, scale, scale15],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=4,
+        )
+        lo = pair.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        hi = (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        return lo, hi
     return tl.inline_asm_elementwise(
         _E2M1_POW2_BF16,
         "=r,=r,=r,=r,r,r,r,r,r",
@@ -306,7 +348,7 @@ def _prune_w4a16(configs, named_args, **kwargs):
         ]
         for st in (2, 3)
     ],
-    key=["M", "N", "K", "SPLIT_K", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
+    key=["M", "N", "K", "SPLIT_K", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE", "PACKED"],
     prune_configs_by={"early_config_prune": _prune_w4a16},
     do_bench=autotune_do_bench,
 )
@@ -330,6 +372,7 @@ def _w4a16_permute(
     UNIT_SCALE: tl.constexpr = False,
     ACT_SCALE: tl.constexpr = False,
     DIV_PTS: tl.constexpr = False,
+    PACKED: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -370,11 +413,15 @@ def _w4a16_permute(
         elif PERMUTE:
             # Block scale x global scale in FP32, one rounding to BF16 for
             # each power-of-two class of codes.
-            sf = _block_factor(_e4m3_f16(b) * 256.0, pts, DIV_PTS)
+            if PACKED:
+                block_scale = b.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            else:
+                block_scale = _e4m3_f16(b) * 256.0
+            sf = _block_factor(block_scale, pts, DIV_PTS)
             s1 = tl.broadcast_to(sf.to(tl.bfloat16)[:, :, None], (BN, G, 8))
             s15 = tl.broadcast_to((sf * 1.5).to(tl.bfloat16)[:, :, None], (BN, G, 8))
             lo, hi = _decode_permute_scaled(
-                q, tl.reshape(s1, (BN, BK // 2)), tl.reshape(s15, (BN, BK // 2))
+                q, tl.reshape(s1, (BN, BK // 2)), tl.reshape(s15, (BN, BK // 2)), PACKED
             )
         else:
             sb = tl.reshape(tl.broadcast_to(b[:, :, None], (BN, G, 8)), (BN, BK // 2))
@@ -495,6 +542,7 @@ def launch_w4a16(
         lambda meta: (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split),
         (x, qdata, scale, w, g, partial, m, n, k, split),
         6,
+        PACKED=is_sm100(),
         PERMUTE=torch.version.hip is None and (unit_scale or x.dtype == torch.bfloat16),
         ROW_PTS=w.numel() != 1,
         UNIT_SCALE=unit_scale,
