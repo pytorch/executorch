@@ -39,6 +39,7 @@ CODES_GIVEN = (
     ("w4a8_qmvc_v8_m4_r4", Q1, 4),
     ("w4a8_fragq", F1, 8),
     ("w4a8_fragq2", F0, 8),
+    ("w4a8_fragq2h", F0, 8),
     ("w4a8_fragq7", F0, 5),
 )
 
@@ -122,10 +123,21 @@ def quantized(kernel, config, rows, n=N, k=K, group=GROUP):
     }
 
 
+#: Kernels that round each dequantized weight to FP16 for half MMAs.
+HALF_WEIGHT_KERNELS = ("w4a8_fragq2h",)
+
+
+def half_weights(spec):
+    """Whether the GEMM of pipeline ``spec`` (its last launch) runs on weights
+    rounded to FP16."""
+    return spec["launches"][-1]["kernel"].split(":")[1] in HALF_WEIGHT_KERNELS
+
+
 class Weights:
     """Random unsigned INT4 codes with their group's FP16 scale and offset:
     the operator's planes (the coefficients group-major) and their values in
-    float64."""
+    float64, exact (``w``) and as the half-MMA kernels round them: to FP32,
+    then to FP16 (``w16``)."""
 
     def __init__(self, n, k, group):
         import mlx.core as mx
@@ -138,14 +150,15 @@ class Weights:
         q = torch.stack((codes & 15, codes >> 4), -1).reshape(n, groups, group)
         w = (q.double() + offset[..., None].double()) * scale[..., None].double()
         self.n, self.k, self.w = n, k, w.flatten(1)
+        self.w16 = self.w.float().half().double()
         self.planes = {
             "codes": mx.array(codes.numpy()),
             "scale": mx.array(scale.T.contiguous().numpy()),
             "offset": mx.array(offset.T.contiguous().numpy()),
         }
 
-    def formula(self, xq, s):
-        return (xq.double() @ self.w.T) * s.double()[:, None]
+    def formula(self, xq, s, half=False):
+        return (xq.double() @ (self.w16 if half else self.w).T) * s.double()[:, None]
 
 
 def run(spec, rows, planes, tag):
@@ -207,7 +220,7 @@ def check_formula(weights, calls):
         where = f"{spec['launches'][-1]['kernel']} at {rows} rows"
         torch.testing.assert_close(
             result(spec, written, rows, weights.n),
-            weights.formula(xq, s),
+            weights.formula(xq, s, half=half_weights(spec)),
             rtol=2**-8,
             atol=1e-3,
             msg=lambda m, where=where: f"{where}: {m}",
@@ -239,7 +252,7 @@ def check_formula_from_x(weights, calls):
         where = f"{spec['launches'][-1]['kernel']} at {rows} rows"
         torch.testing.assert_close(
             result(spec, written, rows, weights.n),
-            weights.formula(codes.half(), scale),
+            weights.formula(codes.half(), scale, half=half_weights(spec)),
             rtol=2**-8,
             atol=1e-3,
             msg=lambda m, where=where: f"{where}: {m}",

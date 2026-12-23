@@ -19,9 +19,11 @@ words, four codes a word, with the group's FP16 scale and offset:
   and the coefficients as ``[K / G, N / R, R]``.
 - ``w4a8_qmve_v8_m1_r4``: the 1-row matvec quantizing the BF16 activation
   itself.
-- ``w4a8_fragq``, ``w4a8_fragq2``, ``w4a8_fragq7``: fragment GEMMs, FP16 MMAs
-  on the codes decoded through FP16, the words as ``[N, K / 4]`` and the
-  coefficients group-major ``[K / G, N]``.
+- ``w4a8_fragq``, ``w4a8_fragq2``, ``w4a8_fragq7``: fragment GEMMs on FP32
+  MMA operands (the codes, and the weights dequantized in FP32), the words as
+  ``[N, K / 4]`` and the coefficients group-major ``[K / G, N]``.
+- ``w4a8_fragq2h``: ``w4a8_fragq2`` on FP16 MMA operands, for half fragment
+  MMAs on GPUs without NAX.
 - ``w4a8_quant``: the per-token INT8 quantization of a BF16 activation, its
   codes as FP16 with an FP32 row scale."""
 
@@ -239,6 +241,39 @@ def w4a8_fragq2(
             bias = off[grp, tile_n].to(torch.float32).T * scg
             deq = q.to(torch.float32) * scg + bias
             acc = torch.addmm(acc, xq[tile_m, tile_k].to(torch.float32), deq.T)
+        out[tile_m, tile_n] = (acc * s[tile_m].to(torch.float32)[:, None]).to(
+            torch.bfloat16
+        )
+    return out
+
+
+def w4a8_fragq2h(
+    xq: torch.Tensor,
+    s: torch.Tensor,
+    w16: torch.Tensor,
+    sc: torch.Tensor,
+    off: torch.Tensor,
+) -> torch.Tensor:
+    """w4a8_fragq2 on FP16 MMA operands: the codes as given (exact FP16 integers) and each weight dequantized in FP32
+    as w4a8_fragq2 does, then rounded once to FP16, so a GPU without NAX can run the products as half fragment MMAs
+    (``metal_fragment_native_dtype``) rather than float ones. The accumulator and the row-scale epilogue stay FP32.
+    The rounding moves each weight by at most half an FP16 ulp at its magnitude: relative 2**-11 in FP16's normal
+    range, absolute 2**-25 below it.
+    """
+    m, k = xq.size()
+    n = w16.size(0)
+    gs = k // sc.size(0)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=xq.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            word = w16[tile_n, tile_k.index // 4].to(torch.int32)
+            q = (word >> ((tile_k.index % 4) * 4)[None, :]) & 0xF
+            grp = tile_k.index // gs
+            scg = sc[grp, tile_n].to(torch.float32).T
+            bias = off[grp, tile_n].to(torch.float32).T * scg
+            deq = (q.to(torch.float32) * scg + bias).to(torch.float16)
+            acc = torch.addmm(acc, xq[tile_m, tile_k], deq.T)
         out[tile_m, tile_n] = (acc * s[tile_m].to(torch.float32)[:, None]).to(
             torch.bfloat16
         )
