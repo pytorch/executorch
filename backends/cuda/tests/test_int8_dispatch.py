@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from executorch.backends.cuda.quantize_op_dispatch.int8_dispatch import _unit_dq_mm_int8
 from torch.export import Dim
+from torchao.quantization import Int8DynamicActivationIntxWeightConfig, quantize_
 from torchao.quantization.quantize_.workflows.intx.intx_unpacked_to_int8_tensor import (
     IntxUnpackedToInt8Tensor,
 )
@@ -128,6 +129,14 @@ class TestCpuDispatch(unittest.TestCase):
             F.linear(x, t)
         self.assertEqual(calls, [])
         self.assertEqual(dequantize.call_count, 1)
+
+    def test_export_preserves_dynamic_activation_quantization(self):
+        model = nn.Linear(32, 8)
+        quantize_(model, Int8DynamicActivationIntxWeightConfig(weight_dtype=torch.int4))
+        program = torch.export.export(model, (torch.randn(2, 32),))
+        targets = [node.target for node in program.graph.nodes]
+        self.assertIn(torch.ops.torchao.quantize_affine.default, targets)
+        self.assertEqual(targets.count(torch.ops.torchao.dequantize_affine.default), 2)
 
 
 class _Linear(nn.Module):
