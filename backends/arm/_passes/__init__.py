@@ -6,6 +6,9 @@
 # LICENSE file in the root directory of this source tree.
 
 
+# Register the source operators before the MXFP passes resolve their targets.
+import executorch.backends.arm.ao_ext  # noqa: F401
+
 from . import arm_pass_utils  # noqa
 from .arm_pass import ArmOpTargetedPass, ArmPass  # noqa  # usort: skip
 from executorch.backends.transforms.fuse_identical_input_transforms_pass import (  # noqa
@@ -203,6 +206,7 @@ from .normalize_while_initial_args_pass import NormalizeWhileInitialArgsPass  # 
 from .prepare_gather_indices_pass import PrepareGatherIndicesPass  # noqa
 from .prepare_integer_clamp_pass import PrepareIntegerClampPass  # noqa
 from .promote_bool_operands_pass import PromoteBoolOperandsPass  # noqa
+from .propagate_mxfp_casts_pass import PropagateMXFPCastsPass  # noqa
 from .propagate_view_copy_permute_pass import (  # noqa
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,

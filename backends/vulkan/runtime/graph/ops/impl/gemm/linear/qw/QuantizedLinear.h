@@ -8,10 +8,16 @@
 
 #pragma once
 
+#include <stdint.h>
+#include <vector>
+
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
+#include <executorch/backends/vulkan/runtime/graph/containers/Value.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/ExecuteNode.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/GemmCommon.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/utils/QuantizationConfig.h>
+#include <executorch/backends/vulkan/runtime/vk_api/DispatchGrid.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Shader.h>
 
 namespace vkcompute {
 
@@ -39,6 +45,15 @@ void resize_linear_qw_node(
     ComputeGraph* graph,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& extra_args);
+
+constexpr int64_t kAdrenoQ4gswGemvMinN = 2048;
+
+bool can_use_adreno_q4gsw_gemv(ComputeGraph* graph, const ValueRef out);
+
+vkapi::ShaderInfo pick_linear_qw_shader(
+    ComputeGraph* graph,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args);
 
 GlobalWorkGrid quantized_linear_gwg(
     ComputeGraph* graph,

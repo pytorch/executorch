@@ -225,6 +225,11 @@ class XNNStaticMean(XNNStaticReduce):
 
 
 @dataclass
+class XNNStaticMax(XNNStaticReduce):
+    pass
+
+
+@dataclass
 class XNNStaticSum(XNNStaticReduce):
     pass
 
@@ -456,6 +461,7 @@ XNodeUnion = Union[
     XNNApproxGelu,
     XNNDepthToSpace2d,
     XNNStaticMean,
+    XNNStaticMax,
     XNNStaticSum,
 ]
 
@@ -489,6 +495,7 @@ class XNNDatatype(IntEnum):
     xnn_datatype_int32 = 12
     xnn_datatype_pfp32 = 13
     xnn_datatype_bf16 = 14
+    xnn_datatype_qcint2 = 15
 
 
 @dataclass

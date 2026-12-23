@@ -361,9 +361,16 @@ class MLXProgramBuilder:
             return IntOrVid.from_vid(self.slot_to_vid(v))
         return IntOrVid.from_literal(int(v))
 
-    def to_float_or_vid(self, v: Union[float, int, Slot]) -> FloatOrVid:
+    def to_float_or_vid(
+        self, v: Union[float, int, Slot], dtype: Optional[torch.dtype] = None
+    ) -> FloatOrVid:
         if isinstance(v, Slot):
             return FloatOrVid.from_vid(self.slot_to_vid(v))
+        # For an int dtype, raise to keep the op on the CPU, so the int is not
+        # rounded. A bool fill needs only v != 0, which a double keeps.
+        if dtype not in (None, torch.bool) and not dtype.is_floating_point:
+            if isinstance(v, int) and float(v) != v:
+                raise ValueError(f"{v} does not fit a double exactly")
         return FloatOrVid.from_literal(float(v))
 
     def to_int_or_vid_or_tid(self, v: Union[int, Slot]) -> IntOrVidOrTid:

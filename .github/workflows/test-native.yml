@@ -7,6 +7,7 @@ on:
       - .github/workflows/_docker-image.yml
       - .ci/docker/**
       - .ci/scripts/test-native.sh
+      - .ci/scripts/setup-vulkan-linux-deps.sh
       - .ci/scripts/test_native_llm_runner.py
       - .ci/scripts/test_native_muse_glimmer.py
       - .ci/scripts/ggml_gpu_only.py
@@ -22,6 +23,11 @@ on:
       - examples/models/muse-glimmer/CMakeLists.txt
       - examples/models/muse-glimmer/CMakePresets.json
       - examples/models/muse-glimmer/runtime/**
+      - examples/models/muse-glimmer/tests/native_vision_bridge_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_encoder_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_test_fixture.h
+      - examples/models/muse-glimmer/tests/test_native_vision_inputs.cpp
+      - examples/models/muse-glimmer/vision/preprocess.h
       - examples/llm_server/cpp/multiplexed_worker.cpp
       - examples/llm_server/cpp/multiplexed_worker.h
       - .gitmodules
@@ -137,6 +143,7 @@ jobs:
           packages=(libzip)
           if [[ "${NATIVE_COMPONENT}" == "vulkan" ]]; then
             packages+=(shaderc)
+            source .ci/scripts/setup-vulkan-linux-deps.sh swiftshader-only
           fi
           conda create -y -p /tmp/native-deps -c conda-forge "${packages[@]}"
           export CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}"

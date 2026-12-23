@@ -23,6 +23,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     FakeTensorConverter,
     FakeTensorMode,
+    maybe_get_fake_mode,
 )
 from torch.export.graph_signature import (
     ExportGraphSignature,
@@ -62,7 +63,10 @@ def _fake_mode_from_node(node: torch.fx.Node) -> FakeTensorMode:
     val = node.meta["val"]
     if isinstance(val, (tuple, list)):
         val = next(v for v in val if isinstance(v, FakeTensor))
-    return val.fake_mode
+    mode = maybe_get_fake_mode(val)
+    if mode is None:
+        raise RuntimeError("Expected fake tensor metadata to determine the fake mode")
+    return mode
 
 
 def _get_fake_tensor_mode(graph: torch.fx.Graph, data: torch.Tensor) -> torch.Tensor:
@@ -151,9 +155,16 @@ def get_constant(ep: ExportedProgram, node: torch.fx.Node) -> Optional[torch.Ten
     """Return the tensor backing a lifted constant placeholder, or None.
 
     Unlike get_param_tensor, non-constant nodes yield None instead of raising, and
-    parameters are unwrapped to plain tensors.
+    parameters are unwrapped to plain tensors. A buffer the program mutates is not a
+    constant: its tensor holds only the initial value.
     """
-    if node.op != "placeholder" or not is_param_node(ep, node):
+    signature = ep.graph_signature
+    if (
+        node.op != "placeholder"
+        or not is_param_node(ep, node)
+        or signature.inputs_to_buffers.get(node.name)
+        in signature.buffers_to_mutate.values()
+    ):
         return None
     tensor = get_param_tensor(ep, node)
     return tensor.data if isinstance(tensor, torch.nn.Parameter) else tensor

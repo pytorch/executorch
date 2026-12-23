@@ -11,6 +11,7 @@ import io
 import logging
 import os
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
 
 import torch
@@ -140,6 +141,15 @@ from executorch.exir._program_utils import (  # noqa: E402
     _get_updated_graph_signature,
     _get_updated_range_constraints,
 )
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
 
 
 def _transform(
@@ -291,9 +301,9 @@ def _lift_constant_get_attr_node(
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True
             )
+            set_fake_constant(const_placeholder_node.meta["val"], constant_tensor)
         else:
             const_placeholder_node.meta["val"] = constant_tensor
-        const_placeholder_node.meta["val"].constant = constant_tensor
         node.replace_all_uses_with(const_placeholder_node)
         ep.graph.erase_node(node)
 
@@ -2139,15 +2149,29 @@ class ExecutorchProgramManager:
         """
         self._pte_data.write_to_file(open_file)
 
-    def write_tensor_data_to_file(self, outdir) -> None:
-        """
-        Writes the serialized ExecuTorch data files to the directory at `outdir`.
-        """
+    def _tensor_data_files(self) -> Iterator[tuple[str, Cord]]:
         assert self._tensor_data is not None
         for filename, cord in self._tensor_data.items():
             if not filename.endswith(".ptd"):
                 filename += ".ptd"
-            with open(os.path.join(outdir, f"{filename}"), "wb") as f:
+            yield filename, cord
+
+    @property
+    def tensor_data_filenames(self) -> tuple[str, ...]:
+        """Filenames written by write_tensor_data_to_file, in write order."""
+        return tuple(name for name, _ in self._tensor_data_files())
+
+    def write_tensor_data_to_file(self, outdir) -> None:
+        """
+        Writes the serialized ExecuTorch data files to the directory at `outdir`.
+
+        Raises:
+            RuntimeError: File-backed data to write changed. The .ptd file being
+                written keeps what was written before the error.
+            OSError: A file could not be read or written.
+        """
+        for filename, cord in self._tensor_data_files():
+            with open(os.path.join(outdir, filename), "wb") as f:
                 logging.info(f"Writing data file to {filename}")
                 cord.write_to_file(f)
 
@@ -2157,11 +2181,17 @@ class ExecutorchProgramManager:
 
         Raises:
             ValueError: `path` does not end with ".pte".
-            OSError: The write failed.
+            RuntimeError: File-backed data for the .pte or a .ptd file changed. If
+                it changed before the call, `path` is left as it was.
+            OSError: A file could not be read or written.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
+        # Also the .ptd data, since callers write the .ptd files after the .pte.
+        for cord in [self._pte_data, *self._tensor_data.values()]:
+            for data in cord.file_backed_buffers():
+                data._checked_stat()
         with open(path, "wb") as file:
             self.write_to_file(file)
         logging.info(f"Saved exported program to {path}")

@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -8,7 +9,8 @@
 
 A tiny random checkpoint in the 8da4w format (model.pt + params.json) is
 loaded with ``load_torchao_model`` and compared with its eager reference
-tensors, transformed for CUDA and exported off the graph.
+tensors, with and without the FP32 SwiGLU, transformed for CUDA and exported
+off the graph.
 
     python -m pytest examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py
 """
@@ -18,8 +20,10 @@ import copy
 import importlib.util
 import io
 import json
+import math
 import os
 import re
+import sys
 import tempfile
 import types
 import unittest
@@ -37,8 +41,12 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
 from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
     load_torchao_model,
 )
-from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
+from executorch.examples.models.muse_glimmer.model.model import (
+    MuseGlimmerConfig,
+    MuseGlimmerModel,
+)
 from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+    Int4WeightInt8ActTensor,
     quantize_per_token_int8,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
@@ -67,6 +75,7 @@ CONFIG = MuseGlimmerConfig(
     global_attn_cfg="[16,16,16,0]",
     max_seq_len=64,
 )
+QUERY_SCALE = 43.7840518911 / math.sqrt(CONFIG.head_dim)
 # qkv_proj, o_proj and down_proj per layer, and the lm_head.
 LINEARS = 3 * CONFIG.n_layers + 1
 MAX_STEP = 16
@@ -114,8 +123,15 @@ def silu_mul(y):
     return F.silu(y[..., :half]) * y[..., half:]
 
 
+def silu_mul_fp32(y):
+    half = y.shape[-1] // 2
+    gate = y[..., :half].float()
+    silu = gate * torch.sigmoid(gate)
+    return (silu * y[..., half:].float()).to(y.dtype)
+
+
 def exact_gated_linear(x, codes, scale, offset):
-    return silu_mul(exact_linear(x, codes, scale, offset))
+    return silu_mul_fp32(exact_linear(x, codes, scale, offset))
 
 
 def bf16_linear(x, codes, scale, offset):
@@ -131,7 +147,48 @@ def bf16_linear(x, codes, scale, offset):
 
 
 def bf16_gated_linear(x, codes, scale, offset):
-    return silu_mul(bf16_linear(x, codes, scale, offset))
+    return silu_mul_fp32(bf16_linear(x, codes, scale, offset))
+
+
+def swiglu_flag(node):
+    """The ``swiglu_fp32`` argument of an exported gate/up op node."""
+    names = [argument.name for argument in node.target._schema.arguments]
+    index = names.index("swiglu_fp32")
+    if "swiglu_fp32" in node.kwargs:
+        return node.kwargs["swiglu_fp32"]
+    return node.args[index] if index < len(node.args) else False
+
+
+def check_query_scaled_before_rope(test, program):
+    """Every attention of an edge program multiplies its FP32 query by the
+    FP32 query scale, and attends at 1/sqrt(head_dim)."""
+    signature = program.graph_signature
+    # The partitioned program holds the lifted constants as buffers.
+    names = {
+        **signature.inputs_to_lifted_tensor_constants,
+        **signature.inputs_to_buffers,
+    }
+    values = {**program.state_dict, **program.constants}
+    scales = [
+        values[names[node.args[1].name]]
+        for node in program.graph.nodes
+        if node.target == exir_ops.edge.aten.mul.Tensor
+        and getattr(node.args[1], "name", None) in names
+        and node.args[0].meta["val"].dtype == torch.float32
+    ]
+    query_scale = torch.tensor(QUERY_SCALE)
+    test.assertEqual(
+        sum(
+            s.dtype == torch.float32 and torch.equal(s.cpu(), query_scale)
+            for s in scales
+        ),
+        CONFIG.n_layers,
+    )
+    attend = exir_ops.edge.kvcache.update_and_attend.default
+    test.assertEqual(
+        [node.args[5] for node in program.graph.nodes if node.target == attend],
+        [1 / math.sqrt(CONFIG.head_dim)] * CONFIG.n_layers,
+    )
 
 
 def relative_error(actual, expected):
@@ -151,8 +208,11 @@ class Cuda8da4wTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.ckpt = cls.tmp.name
-        write_8da4w_checkpoint(cls.ckpt, CONFIG)
+        cls.ckpt = os.path.join(cls.tmp.name, "swiglu_fp32")
+        cls.default_ckpt = os.path.join(cls.tmp.name, "default")
+        for path, swiglu_fp32 in ((cls.ckpt, True), (cls.default_ckpt, False)):
+            os.makedirs(path)
+            write_8da4w_checkpoint(path, replace(CONFIG, swiglu_fp32=swiglu_fp32))
 
     @classmethod
     def tearDownClass(cls):
@@ -173,8 +233,8 @@ class Cuda8da4wTest(unittest.TestCase):
             )
         }
 
-    def load(self, linear=None, gated_linear=None):
-        model, _ = load_torchao_model(self.ckpt, max_seq_len=CONFIG.max_seq_len)
+    def load(self, linear=None, gated_linear=None, ckpt=None):
+        model, _ = load_torchao_model(ckpt or self.ckpt, max_seq_len=CONFIG.max_seq_len)
         if linear is not None:
             replace_8da4w_weights(
                 model,
@@ -204,16 +264,32 @@ class Cuda8da4wTest(unittest.TestCase):
     def test_transform_reproduces_the_reference(self):
         """The shared transform with the reference tensors' BF16 math, the
         CUDA call's hooks included, reproduces the eager reference model: the
-        transform keeps the model's structure (norms, gating, embedding)."""
+        transform keeps the model's structure (norms, gating, embedding). The
+        same holds for the eager reference's default gating, which rounds
+        silu(gate) to BF16 and gives different logits. The eager BF16 GEMM
+        (FP32 accumulation) and the FP64 product round about one linear output
+        in 10^4 differently, which the FP32 gating passes on unrounded, hence
+        its looser bound."""
         for actual, want in zip(self.expected["bf16"], self.expected["reference"]):
-            self.assertLessEqual(relative_error(actual, want), 1e-6)
+            self.assertLessEqual(relative_error(actual, want), 1e-5)
 
-    def cuda_model(self):
+        def eager_order(x, codes, scale, offset):
+            return silu_mul(bf16_linear(x, codes, scale, offset))
+
+        default = self.logits(self.load(ckpt=self.default_ckpt).cuda())
+        hooks = self.logits(
+            self.load(bf16_linear, eager_order, ckpt=self.default_ckpt).cuda()
+        )
+        for actual, want, fp32 in zip(hooks, default, self.expected["reference"]):
+            self.assertLessEqual(relative_error(actual, want), 1e-6)
+            self.assertFalse(torch.equal(want, fp32))
+
+    def cuda_model(self, ckpt=None):
         from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
             replace_8da4w_weights_for_cuda,
         )
 
-        model, _ = load_torchao_model(self.ckpt, max_seq_len=CONFIG.max_seq_len)
+        model, _ = load_torchao_model(ckpt or self.ckpt, max_seq_len=CONFIG.max_seq_len)
         replace_8da4w_weights_for_cuda(model)
         return model.cuda()
 
@@ -223,7 +299,13 @@ class Cuda8da4wTest(unittest.TestCase):
         silu(gate) * up, the lm_head after the output norm), the INT8 codes
         and scales are bitwise the shared formula's, and the output is the
         exact integer W4A8 result within BF16 output rounding plus the
-        kernels' FP32 residual and accumulation slack."""
+        kernels' FP32 residual and accumulation slack. The gate/up kernels
+        take the FP32 SwiGLU exactly when the checkpoint's config sets it."""
+        for ckpt, swiglu_fp32 in ((self.ckpt, True), (self.default_ckpt, False)):
+            with self.subTest(swiglu_fp32=swiglu_fp32):
+                self._check_linears_on_real_inputs(ckpt, swiglu_fp32)
+
+    def _check_linears_on_real_inputs(self, ckpt, swiglu_fp32):
         from executorch.backends.cuda import (
             q4_zpf16_a8_linear as q4_zpf16_a8_linear_module,
         )
@@ -234,8 +316,10 @@ class Cuda8da4wTest(unittest.TestCase):
         inputs = {"linear": [], "gated": []}
 
         def recording(kind, op):
-            def record(x, qdata, scale, offset):
-                y = op(x, qdata, scale, offset)
+            def record(x, qdata, scale, offset, **options):
+                fp32 = kind == "gated" and swiglu_fp32
+                self.assertEqual(options, {"swiglu_fp32": True} if fp32 else {})
+                y = op(x, qdata, scale, offset, **options)
                 inputs[kind].append((x, qdata, scale, offset, y))
                 return y
 
@@ -253,7 +337,7 @@ class Cuda8da4wTest(unittest.TestCase):
                 recording("gated", q4_zpf16_a8_linear_module.q4_zpf16_a8_gated_linear),
             ),
         ):
-            model = self.cuda_model()
+            model = self.cuda_model(ckpt)
         with torch.no_grad():
             model(TOKENS[:, :12].cuda(), torch.arange(12, device="cuda"))
         self.assertEqual(len(inputs["linear"]), LINEARS)
@@ -275,7 +359,10 @@ class Cuda8da4wTest(unittest.TestCase):
                 else:
                     # Gate and up are rounded to BF16 before the gating, as
                     # the unfused linear's output would be.
-                    exact = silu_mul(exact.bfloat16().double())
+                    if swiglu_fp32:
+                        exact = silu_mul_fp32(exact.bfloat16()).double()
+                    else:
+                        exact = silu_mul(exact.bfloat16().double())
                     bound = exact.abs() * 2**-6 + exact.abs().amax() * 2**-12
                     bound += residual.amax() * 2**-21
                 error = (y.reshape(exact.shape).double() - exact).abs()
@@ -289,14 +376,25 @@ class Cuda8da4wTest(unittest.TestCase):
         )
 
     def test_transformed_model(self):
+        """The transformed model scales every query before RoPE and holds every
+        norm gain as bf16(bf16(gain - center) + center) in FP32."""
         model = self.cuda_model()
-        norms = [
-            m.weight
+        norms = {
+            name: m.weight
             for name, m in model.named_modules()
             if name.endswith("norm") and hasattr(m, "weight")
-        ]
+        }
         self.assertEqual(len(norms), 4 * CONFIG.n_layers + 1)
-        self.assertTrue(all(w.dtype == torch.float32 for w in norms))
+        self.assertTrue(all(w.dtype == torch.float32 for w in norms.values()))
+        state = load_state(self.ckpt)
+        for name, gain in norms.items():
+            center = 0.0 if name == "output_norm" else 1.0
+            stored = state[f"{name}.weight"]
+            expected = ((stored - center).bfloat16() + center).float()
+            self.assertTrue(torch.equal(gain.cpu(), expected), name)
+        for layer in model.layers:
+            self.assertEqual(layer.self_attn.q_scale, QUERY_SCALE)
+            self.assertEqual(layer.self_attn.attn_scale, 1 / math.sqrt(CONFIG.head_dim))
         with torch.no_grad():
             prefill = model(TOKENS[:, :12].cuda(), torch.arange(12, device="cuda"))
             decode = model(TOKENS[:, 12:].cuda(), torch.tensor([12], device="cuda"))
@@ -432,14 +530,21 @@ class Cuda8da4wTest(unittest.TestCase):
 class Cuda8da4wExportTest(unittest.TestCase):
     def test_single_sequence_export(self):
         """Every linear quantizes its input once and runs the kernel of its
-        method's M bound; nothing dequantizes a weight; norm gains stay FP32."""
+        method's M bound, the gate/up kernels with the FP32 SwiGLU exactly when
+        the checkpoint's config sets it; nothing dequantizes a weight; norm
+        gains stay FP32; every attention scales its query before RoPE."""
+        for swiglu_fp32 in (False, True):
+            with self.subTest(swiglu_fp32=swiglu_fp32):
+                self._check_single_sequence_export(swiglu_fp32)
+
+    def _check_single_sequence_export(self, swiglu_fp32):
         from executorch.exir.lowered_backend_module import get_lowered_submodules
 
         with (
             tempfile.TemporaryDirectory() as ckpt,
             tempfile.TemporaryDirectory() as out,
         ):
-            write_8da4w_checkpoint(ckpt, CONFIG)
+            write_8da4w_checkpoint(ckpt, replace(CONFIG, swiglu_fp32=swiglu_fp32))
             model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
             program = export_cuda_batching(
                 model,
@@ -468,6 +573,8 @@ class Cuda8da4wExportTest(unittest.TestCase):
                 op = re.search(r"triton\W+(\w+)", str(node.target))
                 if op:
                     ops[op.group(1)] = ops.get(op.group(1), 0) + 1
+                if op and op.group(1) == gated:
+                    self.assertIs(swiglu_flag(node), swiglu_fp32)
             self.assertEqual(
                 ops,
                 {
@@ -487,7 +594,11 @@ class Cuda8da4wExportTest(unittest.TestCase):
                 k: v for k, v in inner.state_dict.items() if k.endswith("norm.weight")
             }
             self.assertEqual(len(norms), 4 * CONFIG.n_layers + 1, name)
-            self.assertTrue(all(v.dtype == torch.float32 for v in norms.values()))
+            # FP32 gains holding the rounded BF16 values.
+            for v in norms.values():
+                self.assertEqual(v.dtype, torch.float32)
+                self.assertTrue(torch.equal(v, v.bfloat16().float()))
+            check_query_scaled_before_rope(self, inner)
 
     def test_single_sequence_q4_gs32_zpf16_kv_export(self):
         """With 8da4w weights the full-attention layers store q4_gs32_zpf16 K/V: every
@@ -539,6 +650,7 @@ class Cuda8da4wExportTest(unittest.TestCase):
                     [dtype == "q4_gs32_zpf16" for dtype in kv_dtypes],
                     [layer["policy"] == "flat" for layer in manifest["layers"]],
                 )
+                check_query_scaled_before_rope(self, lowered[1].original_module)
             loaded = Runtime.get().load_program(
                 os.path.join(out, "model.pte"), verification=Verification.Minimal
             )
@@ -791,6 +903,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         )
         from executorch.examples.models.muse_glimmer.vision.precompute import (
             MuseGlimmerVisionConfig,
+            precompute_video_inputs,
             precompute_vision_inputs,
         )
         from executorch.extension.llm.export.gguf import ExportableGGUFTensor
@@ -811,6 +924,8 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(1)
             vision_cfg = MuseGlimmerVisionConfig(
+                enable_video=not with_draft,
+                pos_emb_ij=not with_draft,
                 n_layers=1,
                 mlp_hidden=64,
                 adapter_dim=64,
@@ -859,6 +974,20 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 with torch.no_grad():
                     expected = vision(*inputs.as_args()).float().contiguous()
                 expected.numpy().tofile(os.path.join(out, "vision_reference.bin"))
+                if vision_cfg.enable_video:
+                    for width in (56, 112):
+                        pixels = torch.arange(56 * width * 3).view(56, width, 3) % 256
+                        pair = torch.stack([pixels, 255 - pixels]).permute(0, 3, 1, 2)
+                        pair = (pair.float() / 127.5 - 1).bfloat16().float()
+                        if width == 112:
+                            still = precompute_vision_inputs(pair[0], table, vision_cfg)
+                            with torch.no_grad():
+                                expected = vision(*still.as_args()).float().contiguous()
+                            expected.numpy().tofile(os.path.join(out, "image_112.bin"))
+                        inputs = precompute_video_inputs(pair, table, vision_cfg)
+                        with torch.no_grad():
+                            expected = vision(*inputs.as_args()).float().contiguous()
+                        expected.numpy().tofile(os.path.join(out, f"video_{width}.bin"))
             draft = None
             if with_draft:
                 model.activation_dtype = torch.bfloat16
@@ -900,6 +1029,164 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         )
 
 
+def load_state(ckpt):
+    with torch.serialization.safe_globals([Int4WeightInt8ActTensor]):
+        return torch.load(os.path.join(ckpt, "model.pt"), weights_only=True)
+
+
+def norm_gains(model):
+    return {
+        name: m.weight
+        for name, m in model.named_modules()
+        if name.endswith("norm") and hasattr(m, "weight")
+    }
+
+
+class Torchao8da4wLoaderTest(unittest.TestCase):
+    def test_norm_gains(self):
+        """The loader rounds each FP32 checkpoint gain ``w + center`` to
+        bf16(bf16(w) + center), center 0 for the output norm, held in FP32."""
+        with tempfile.TemporaryDirectory() as ckpt:
+            write_8da4w_checkpoint(ckpt, CONFIG)
+            model, _ = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
+            state = load_state(ckpt)
+        gains = norm_gains(model)
+        self.assertEqual(len(gains), 4 * CONFIG.n_layers + 1)
+        for name, gain in gains.items():
+            stored = state[f"{name}.weight"]
+            center = 0.0 if name == "output_norm" else 1.0
+            expected = ((stored - center).bfloat16() + center).float()
+            self.assertEqual(gain.dtype, torch.float32)
+            self.assertTrue(torch.equal(gain, expected), name)
+            self.assertFalse(torch.equal(expected, stored), name)
+
+    def test_mlx_transform_norm_gains(self):
+        """The MLX 8da4w transform keeps the loader's norm gains,
+        bf16(bf16(w) + center) in FP32. Both the standard and Helion MLX packed
+        linears are stubbed so this runs without the MLX backend."""
+        name = "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear"
+        packed_int4_linear = types.ModuleType(name)
+        packed_int4_linear.packed_8da4w_linear = bf16_linear
+        helion = types.ModuleType(
+            "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion"
+        )
+        helion.kernels_loaded = lambda: False
+        helion.packed_8da4w_linear_helion = None
+        with tempfile.TemporaryDirectory() as ckpt:
+            write_8da4w_checkpoint(ckpt, CONFIG)
+            model, _ = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
+            state = load_state(ckpt)
+        with patch.dict(
+            sys.modules, {name: packed_int4_linear, helion.__name__: helion}
+        ):
+            common.transform_torchao_model_for_mlx(model)
+        gains = norm_gains(model)
+        self.assertEqual(len(gains), 4 * CONFIG.n_layers + 1)
+        for norm, gain in gains.items():
+            stored = state[f"{norm}.weight"]
+            center = 0.0 if norm == "output_norm" else 1.0
+            expected = ((stored - center).bfloat16() + center).float()
+            self.assertEqual(gain.dtype, torch.float32)
+            self.assertTrue(torch.equal(gain, expected), norm)
+
+
+def interleaved_rope(x, positions, inv_freq):
+    """RoPE on adjacent pairs (2i, 2i + 1) of x [B, H, T, D], in FP32."""
+    phase = torch.outer(positions.float(), inv_freq)
+    cos, sin = phase.cos(), phase.sin()
+    pairs = x.float().unflatten(-1, (-1, 2))
+    even, odd = pairs[..., 0], pairs[..., 1]
+    rotated = torch.stack([even * cos - odd * sin, even * sin + odd * cos], -1)
+    return rotated.flatten(-2).to(x.dtype)
+
+
+@unittest.skipUnless(HAS_TRITON, "requires Triton")
+class CudaAttentionQueryScalingTest(unittest.TestCase):
+    def test_attention_forwards_scale_the_query_before_rope(self):
+        """The off-graph, length-aware and TurboQuant attention forwards hand
+        attention the normed query scaled before RoPE in BF16, bitwise as the
+        reference order computes it, and 1/sqrt(head_dim). Without QK norm
+        they hand attention the unscaled query and the folded scale."""
+        for use_qk_norm in (True, False):
+            with self.subTest(use_qk_norm=use_qk_norm):
+                self._check_forwards(replace(CONFIG, use_qk_norm=use_qk_norm))
+
+    def _check_forwards(self, config):
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            _lenaware_attention_forward,
+            _offgraph_attention_forward,
+            _turboquant_attention_forward,
+        )
+
+        class TurboQuantCache(torch.nn.Module):
+            centroids = rotation = None
+
+            def update(self, positions, k, v):
+                return k, k, v, v
+
+        torch.manual_seed(0)
+        model = MuseGlimmerModel(config)
+        for layer in model.layers:
+            layer.self_attn.qkv_proj.bfloat16()
+            layer.self_attn.o_proj.bfloat16()
+            layer.self_attn.kv_cache.bfloat16()
+        x = torch.randn(1, 5, config.dim).bfloat16()
+        positions = torch.arange(3, 8)
+        calls = []
+
+        def update_and_attend(q, k, v, positions, layer_idx, scale, dtype):
+            calls.append((q, scale))
+            return torch.zeros_like(q)
+
+        def sdpa(q, k, v, mask, dropout, causal, scale, gqa, kv_len):
+            calls.append((q, scale))
+            return torch.zeros_like(q)
+
+        def tq4_sdpa(q, *args):
+            calls.append((q, args[8]))
+            return torch.zeros_like(q)
+
+        for i, layer in enumerate(model.layers):
+            attn = layer.self_attn
+            attn.layer_idx = i
+            qkv = attn.qkv_proj(attn.qkv_proj_norm(x))
+            q = qkv[..., : attn.q_dim].view(1, 5, attn.n_heads, attn.head_dim)
+            if config.use_qk_norm:
+                q = F.rms_norm(q, (attn.head_dim,), eps=config.norm_eps)
+                q = q * QUERY_SCALE
+                scale = 1 / math.sqrt(attn.head_dim)
+            else:
+                scale = QUERY_SCALE / math.sqrt(attn.head_dim)
+            expected = q.transpose(1, 2)
+            if attn.use_rope:
+                expected = interleaved_rope(expected, positions, attn.inv_freq)
+            forwards = [_offgraph_attention_forward]
+            if not attn.is_sliding:
+                forwards += [
+                    _lenaware_attention_forward,
+                    _turboquant_attention_forward,
+                ]
+            for forward in forwards:
+                calls.clear()
+                with (
+                    patch.object(
+                        torch.ops.kvcache, "update_and_attend", update_and_attend
+                    ),
+                    patch.object(torch.ops.triton, "sdpa", sdpa),
+                    patch.object(torch.ops.triton, "tq4_sdpa", tq4_sdpa, create=True),
+                    (
+                        patch.object(attn, "kv_cache", TurboQuantCache())
+                        if forward is _turboquant_attention_forward
+                        else contextlib.nullcontext()
+                    ),
+                    torch.no_grad(),
+                ):
+                    forward(attn, x, positions, None)
+                ((actual, actual_scale),) = calls
+                self.assertTrue(torch.equal(actual, expected), (i, forward))
+                self.assertEqual(actual_scale, scale)
+
+
 class Cuda8da4wValidationTest(unittest.TestCase):
     def test_validation(self):
         validate = common.validate_torchao_export
@@ -911,6 +1198,14 @@ class Cuda8da4wValidationTest(unittest.TestCase):
             validate("cuda", torch.float16, use_offgraph_kv_cache=True)
         with self.assertRaisesRegex(NotImplementedError, "cpu"):
             validate("cpu", torch.bfloat16, use_offgraph_kv_cache=True)
+
+    def test_video_requires_offgraph_and_one_full_pooling_group(self):
+        for backend in ("mlx", "cuda"):
+            common.validate_video_vision_export(backend, True, 16)
+            with self.assertRaisesRegex(ValueError, "off-graph"):
+                common.validate_video_vision_export(backend, False, 16)
+            with self.assertRaisesRegex(ValueError, "16 vision patches"):
+                common.validate_video_vision_export(backend, True, 15)
 
     def test_cli_rejects_in_graph_vision(self):
         argv = [
@@ -933,10 +1228,21 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         self.assertIn("requires --use-offgraph-kv-cache", stderr.getvalue())
 
     def test_solo_cli_routes_vision_to_cuda_batching(self):
+        for video in (False, True):
+            with self.subTest(video=video):
+                self._check_solo_vision_cli(video)
+
+    def _check_solo_vision_cli(self, video):
         from executorch.examples.models.muse_glimmer.export import export_solo
         from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
+        )
 
-        target, vision, table = torch.nn.Identity(), object(), object()
+        target, table = torch.nn.Identity(), object()
+        vision = types.SimpleNamespace(
+            config=MuseGlimmerVisionConfig(pos_emb_ij=video, enable_video=video)
+        )
         argv = [
             "export_solo",
             "--torchao",
@@ -946,6 +1252,7 @@ class Cuda8da4wValidationTest(unittest.TestCase):
             "--use-offgraph-kv-cache",
             "--mmproj",
             "vision.gguf",
+            *(["--vision-video"] if video else []),
             "--max-vision-patches",
             "64",
             "--kv-layout",
@@ -970,7 +1277,10 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         ):
             main()
         load_vision.assert_called_once_with(
-            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+            "vision.gguf",
+            config=MuseGlimmerVisionConfig(pos_emb_ij=video, enable_video=video),
+            backend="cuda",
+            activation_dtype=torch.bfloat16,
         )
         export.assert_called_once()
         self.assertEqual(export.call_args.args[:2], (target, CONFIG))
@@ -982,6 +1292,11 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         self.assertEqual(kwargs["kv_cache_dtype"], "q4_gs32_zpf16")
 
     def test_dflash_cli_routes_vision_to_cuda_batching(self):
+        for video in (False, True):
+            with self.subTest(video=video):
+                self._check_dflash_vision_cli(video)
+
+    def _check_dflash_vision_cli(self, video):
         from executorch.examples.models.muse_glimmer.export import (
             export_dflash,
             export_solo,
@@ -989,6 +1304,9 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         from executorch.examples.models.muse_glimmer.loaders import (
             checkpoint_loader,
             dflash_loader,
+        )
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
         )
 
         target, draft = torch.nn.Identity(), torch.nn.Identity()
@@ -1005,6 +1323,7 @@ class Cuda8da4wValidationTest(unittest.TestCase):
             "--use-offgraph-kv-cache",
             "--mmproj",
             "vision.gguf",
+            "--vision-video" if video else "--vision-pos-emb-ij",
             "--max-vision-patches",
             "64",
             "--kv-layout",
@@ -1029,13 +1348,18 @@ class Cuda8da4wValidationTest(unittest.TestCase):
                 "load_mmproj_vision_model",
                 return_value=(vision, table, None),
             ) as load_vision,
+            patch.object(export_solo, "apply_nvfp4_attn_act") as apply,
             patch.object(export_solo, "export_cuda_batching") as export,
         ):
             export_dflash.main()
+        self.assertEqual(apply.call_args.args, (target, "cuda", None))
         self.assertEqual(load_target.call_args.args, ("target",))
         self.assertTrue(load_target.call_args.kwargs["defer_runtime_buffers"])
         load_vision.assert_called_once_with(
-            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+            "vision.gguf",
+            config=MuseGlimmerVisionConfig(pos_emb_ij=True, enable_video=video),
+            backend="cuda",
+            activation_dtype=torch.bfloat16,
         )
         export.assert_called_once()
         self.assertEqual(export.call_args.args[:2], (target, CONFIG))

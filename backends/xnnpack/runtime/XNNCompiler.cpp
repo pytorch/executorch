@@ -133,6 +133,8 @@ xnn_datatype getDataType(const DataType& data_type) {
       return xnn_datatype::xnn_datatype_pfp32;
     case DataType::xnn_datatype_bf16:
       return xnn_datatype::xnn_datatype_bf16;
+    case DataType::xnn_datatype_qcint2:
+      return xnn_datatype::xnn_datatype_qcint2;
     default:
       return xnn_datatype::xnn_datatype_invalid;
   }
@@ -146,6 +148,7 @@ bool isQuantizedDataType(const xnn_datatype data_type) {
     case xnn_datatype::xnn_datatype_qcint8:
     case xnn_datatype::xnn_datatype_qcint32:
     case xnn_datatype::xnn_datatype_qcint4:
+    case xnn_datatype::xnn_datatype_qcint2:
     case xnn_datatype::xnn_datatype_qdint8:
       return true;
     default:
@@ -2237,6 +2240,7 @@ _DEFINE_BINARY_NODE_NO_PARAMS(Maximum, xnn_binary_maximum)
 
 // Reduce Ops
 _DEFINE_REDUCE_NODE(StaticMean, xnn_reduce_mean)
+_DEFINE_REDUCE_NODE(StaticMax, xnn_reduce_max)
 _DEFINE_REDUCE_NODE(StaticSum, xnn_reduce_sum)
 
 DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
@@ -2285,6 +2289,7 @@ DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
     _DEFINE(Convert)
     _DEFINE(GlobalAvgPooling2d)
     _DEFINE(StaticMean)
+    _DEFINE(StaticMax)
     _DEFINE(StaticSum)
     _DEFINE(StaticReshape)
     _DEFINE(DepthToSpace2d)
@@ -2480,6 +2485,9 @@ std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
           continue;
         case XNodeUnion::XNNStaticMean:
           unary(node->xnode_union_as_XNNStaticMean());
+          continue;
+        case XNodeUnion::XNNStaticMax:
+          unary(node->xnode_union_as_XNNStaticMax());
           continue;
         case XNodeUnion::XNNStaticSum:
           unary(node->xnode_union_as_XNNStaticSum());

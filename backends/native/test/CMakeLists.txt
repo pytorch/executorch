@@ -102,6 +102,20 @@ endif()
 
 if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   add_executable(
+    native_vulkan_engine_test runtime/vulkan/test_vulkan_engine.cpp
+  )
+  target_link_libraries(
+    native_vulkan_engine_test PRIVATE native_vulkan_engine native_graph_schema
+                                      vulkan_graph_runtime GTest::gtest_main
+  )
+  add_test(NAME native_vulkan_engine_test COMMAND native_vulkan_engine_test)
+  target_compile_options(
+    native_vulkan_engine_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
+  add_executable(
     native_vulkan_passes_test
     runtime/vulkan/test_flatten_linear_batch.cpp
     runtime/vulkan/test_fuse_quantized_embedding.cpp
@@ -246,13 +260,16 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   )
 
   if(TARGET native_batching)
-    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
-    # llm/batching/export_toy_llm.py.
+    # Skips unless ET_NATIVE_BATCHING_PTN and ET_NATIVE_BATCHING_MULTIMODAL_PTN
+    # name the outputs of llm/batching/export_toy_llm.py, the second run with
+    # --multimodal.
     add_executable(native_batching_test llm/batching/test_native_executor.cpp)
     target_link_libraries(
-      native_batching_test PRIVATE native_batching native_ggml_engine
-                                   extension_llm_cache GTest::gtest_main
+      native_batching_test
+      PRIVATE native_batching native_ggml_engine native_graph_schema
+              extension_llm_cache GTest::gtest_main
     )
+    add_dependencies(native_batching_test native_graph_schema_gen)
     add_test(NAME native_batching_test COMMAND native_batching_test)
     target_compile_options(
       native_batching_test
@@ -328,6 +345,23 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   )
   # TODO: Enable once every case passes.
   set_tests_properties(native_ggml_sample_test PROPERTIES DISABLED TRUE)
+
+  # Runs one method of a PTN on input files; the image encoder tests run it as
+  # GGML_VISION_PTN_RUNNER.
+  add_executable(
+    native_ggml_ptn_runner
+    runtime/ptn_runner_main.cpp runtime/ggml/ggml_ptn_runner.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
+  )
+  target_link_libraries(
+    native_ggml_ptn_runner PRIVATE native_runtime native_package native_engine
+                                   native_ggml_engine ${_native_test_gflags}
+  )
+  target_compile_options(
+    native_ggml_ptn_runner
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
   # native_ggml_sample_test_act_quant lets ggml quantize the activations of
   # weight-only quantized linears, judged against golden-int8_act.
   # native_ggml_sample_test_no_linear judges the other ops without it, except
