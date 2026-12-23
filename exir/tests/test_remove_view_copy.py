@@ -414,6 +414,42 @@ class TestRemoveViewCopy(unittest.TestCase):
             graph_module.graph.output_node().meta["spec"][0], view_node.meta["spec"]
         )
 
+    def test_mutated_view_of_mutated_view_runtime(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, indices, values1, values2):
+                y = torch.relu(x).view(3, 4)
+                y = y.index_put((indices,), values1).view(4, 3)
+                y = y.index_put((indices,), values2)
+                return y, y.view(2, 6) + 1
+
+        inputs = (
+            torch.arange(12, dtype=torch.float32).reshape(4, 3),
+            torch.tensor([1]),
+            torch.full((1, 4), 100.0),
+            torch.full((1, 3), 200.0),
+        )
+        expected = TestModel()(*inputs)
+        for alloc_graph_output in (True, False):
+            with self.subTest(alloc_graph_output=alloc_graph_output):
+                program = to_edge(
+                    torch.export.export(TestModel(), inputs, strict=True)
+                ).to_executorch(
+                    config=ExecutorchBackendConfig(
+                        run_reinplace_pass=True,
+                        memory_planning_pass=MemoryPlanningPass(
+                            alloc_graph_output=alloc_graph_output
+                        ),
+                    )
+                )
+                runtime = _load_for_executorch_from_buffer(program.buffer)
+                actual = tuple(runtime.run_method("forward", inputs))
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+                # Only the second view has to stay a copy.
+                targets = [n.target for n in program.exported_program().graph.nodes]
+                self.assertEqual(targets.count(ops.edge.aten.index_put_.default), 2)
+                self.assertEqual(targets.count(memory.view), 2)
+
     def test_base_mutation_after_last_view_read_allows_replacement(self) -> None:
         class TestModel(nn.Module):
             def forward(self, x, indices, values):
