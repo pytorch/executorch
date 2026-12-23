@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for the prebuilt SwiftShader Vulkan driver, which
+# leaks internal allocations (e.g. command buffer bookkeeping) at exit.
+# Scoped to the driver module, as loaded through its libvk_swiftshader.so
+# soname, so that leaks allocated in ExecuTorch code remain visible.
+leak:libvk_swiftshader.so
