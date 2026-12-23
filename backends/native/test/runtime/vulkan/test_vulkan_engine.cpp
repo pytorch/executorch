@@ -277,9 +277,9 @@ struct IntOperand {
   bool is_list = false;
 };
 
-// output = target(input, operands...) over a [2, 2] input by default. A
-// `list_output` is a one-element Tensor[] return; otherwise `output` aliases
-// `input`.
+// Input and output share dtype. A list output wraps the result in a
+// one-element Tensor[]. A tensor output aliases the input unless aliases_input
+// is false.
 std::vector<uint8_t> make_unary_program(
     const char* target,
     const std::vector<int64_t>& output_shape,
@@ -287,25 +287,20 @@ std::vector<uint8_t> make_unary_program(
     bool list_output,
     const std::vector<int64_t>& input_shape = {2, 2},
     const std::vector<int64_t>& input_lower_bounds = {},
-    const std::vector<int64_t>& output_lower_bounds = {}) {
+    const std::vector<int64_t>& output_lower_bounds = {},
+    bool aliases_input = true,
+    fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
   flatbuffers::FlatBufferBuilder builder;
   const std::vector<flatbuffers::Offset<fbs::TensorValue>> tensor_values = {
       fbs::CreateTensorValueDirect(
           builder,
           "input",
-          create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              input_shape,
-              input_lower_bounds)),
+          create_tensor_meta(builder, dtype, input_shape, input_lower_bounds)),
       fbs::CreateTensorValueDirect(
           builder,
           "output",
           create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              output_shape,
-              output_lower_bounds)),
+              builder, dtype, output_shape, output_lower_bounds)),
   };
   const std::vector<flatbuffers::Offset<fbs::Output>> input_outputs = {
       fbs::CreateOutputDirect(builder, "input")};
@@ -318,7 +313,8 @@ std::vector<uint8_t> make_unary_program(
                         nullptr,
                         fbs::OutputValueKind::TENSOR_LIST,
                         &list_names)
-                  : fbs::CreateOutputDirect(builder, "output", "input")};
+                  : fbs::CreateOutputDirect(
+                        builder, "output", aliases_input ? "input" : nullptr)};
   std::vector<flatbuffers::Offset<fbs::NamedArgument>> op_inputs = {
       fbs::CreateNamedArgumentDirect(
           builder, "self", create_tensor_arg(builder, "input"))};
@@ -2786,10 +2782,13 @@ class CallProgram {
       const char* name,
       const char* target,
       const std::vector<int64_t>& sizes,
-      const std::vector<Arg>& args) {
-    tensor(name, sizes);
+      const std::vector<Arg>& args,
+      const char* alias_of = nullptr,
+      const std::vector<int32_t>& dim_order = {},
+      const std::vector<int64_t>& lower_bounds = {}) {
+    tensor(name, sizes, fbs::ScalarType::FLOAT, dim_order, lower_bounds);
     const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
-        fbs::CreateOutputDirect(builder_, name)};
+        fbs::CreateOutputDirect(builder_, name, alias_of)};
     nodes_.push_back(fbs::CreateNodeDirect(
         builder_, name, fbs::OpKind::CALL_FUNCTION, target, &args, &outputs));
   }
@@ -2843,9 +2842,13 @@ class CallProgram {
   void tensor(
       const char* name,
       const std::vector<int64_t>& sizes,
-      fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
+      fbs::ScalarType dtype = fbs::ScalarType::FLOAT,
+      const std::vector<int32_t>& dim_order = {},
+      const std::vector<int64_t>& lower_bounds = {}) {
     values_.push_back(fbs::CreateTensorValueDirect(
-        builder_, name, create_tensor_meta(builder_, dtype, sizes)));
+        builder_,
+        name,
+        create_tensor_meta(builder_, dtype, sizes, lower_bounds, dim_order)));
   }
   void placeholder(const char* name) {
     const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
@@ -3585,7 +3588,10 @@ TEST(VulkanEngineTest, SqueezesAScalarAsACopy) {
       {},
       {{"dim", {-1}, /*is_list=*/true}},
       /*list_output=*/false,
-      /*input_shape=*/{}));
+      /*input_shape=*/{},
+      {},
+      {},
+      /*aliases_input=*/false));
   const std::vector<float> input = {3.5f};
   compiled.executable->set_input(
       0, input.data(), input.size(), ScalarType::Float);
@@ -4324,6 +4330,28 @@ TEST(VulkanEngineTest, MaterializesStaticPaddedBufferView) {
   EXPECT_EQ(output, (std::vector<float>{4, 1, 8, 5}));
 }
 
+TEST(VulkanEngineTest, ReshapesUnpaddedBufferViewInLogicalOrder) {
+  CallProgram p;
+  p.input("input", {1, 2, 4, 2, 2});
+  const std::vector<int64_t> shape = {8, 2, 2};
+  p.call(
+      "view",
+      "torch.ops.aten.view.default",
+      shape,
+      {p.tensor_arg("self", "input"), p.ints_arg("size", shape)},
+      "input");
+  auto compiled = compile_program(p.finish({"view"}));
+  std::vector<float> input(32);
+  std::iota(input.begin(), input.end(), 0.0f);
+  compiled.executable->set_input(
+      0, input.data(), input.size(), ScalarType::Float);
+  compiled.executable->execute();
+  std::vector<float> output(input.size());
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  EXPECT_EQ(output, input);
+}
+
 TEST(VulkanEngineTest, MaterializesStaticRankChangingPaddedBufferViews) {
   for (const std::string& target :
        {"torch.ops.aten.unsqueeze.default",
@@ -4344,6 +4372,125 @@ TEST(VulkanEngineTest, MaterializesStaticRankChangingPaddedBufferViews) {
         0, output.data(), output.size(), ScalarType::Float);
     EXPECT_EQ(output, (std::vector<float>{4, 1, 8, 5}));
   }
+}
+
+TEST(VulkanEngineTest, SelectsColumnThroughTransposedBufferView) {
+  CallProgram p;
+  p.input("x", {4, 4});
+  p.input("index", {1}, fbs::ScalarType::LONG);
+  p.call(
+      "transposed",
+      "torch.ops.aten.transpose.int",
+      {4, 4},
+      {p.tensor_arg("self", "x"), p.int_arg("dim0", 0), p.int_arg("dim1", 1)},
+      "x",
+      {1, 0});
+  p.call(
+      "column",
+      "torch.ops.aten.select.int",
+      {4},
+      {p.tensor_arg("self", "transposed"),
+       p.int_arg("dim", 0),
+       p.int_arg("index", 0)},
+      "transposed");
+  // Indexing forces width-packed buffer storage for x and its views.
+  p.call(
+      "indexed",
+      "torch.ops.aten.index.Tensor",
+      {4, 1},
+      {p.tensor_arg("self", "x"), p.last_dim_indices_arg("index")});
+  auto compiled = compile_program(p.finish({"column", "indexed"}));
+  std::vector<float> input(16), column(4), indexed(4);
+  std::iota(input.begin(), input.end(), 0.0f);
+  const int64_t index = 0;
+  auto& exec = *compiled.executable;
+  exec.set_input(0, input.data(), input.size(), ScalarType::Float);
+  exec.set_input(1, &index, 1, ScalarType::Long);
+  exec.execute();
+  exec.get_output(0, column.data(), column.size(), ScalarType::Float);
+  exec.get_output(1, indexed.data(), indexed.size(), ScalarType::Float);
+  EXPECT_EQ(column, (std::vector<float>{0, 4, 8, 12}));
+  EXPECT_EQ(column, indexed);
+}
+
+TEST(VulkanEngineTest, IndexesViewsOfNoncontiguousBufferRoot) {
+  for (bool transpose : {false, true}) {
+    SCOPED_TRACE(transpose);
+    CallProgram p;
+    p.input("x", {4, 4});
+    p.input("index", {1}, fbs::ScalarType::LONG);
+    p.call(
+        "r",
+        "torch.ops.aten.relu.default",
+        {4, 4},
+        {p.tensor_arg("self", "x")},
+        nullptr,
+        {1, 0});
+    if (transpose) {
+      p.call(
+          "view",
+          "torch.ops.aten.transpose.int",
+          {4, 4},
+          {p.tensor_arg("self", "r"),
+           p.int_arg("dim0", 0),
+           p.int_arg("dim1", 1)},
+          "r");
+    } else {
+      p.call(
+          "view",
+          "torch.ops.aten.alias.default",
+          {4, 4},
+          {p.tensor_arg("self", "r")},
+          "r",
+          {1, 0},
+          {1, 4});
+    }
+    p.call(
+        "column",
+        "torch.ops.aten.index.Tensor",
+        {4, 1},
+        {p.tensor_arg("self", "view"), p.last_dim_indices_arg("index")});
+    auto compiled = compile_program(p.finish({"column"}));
+    std::vector<float> input(16);
+    std::iota(input.begin(), input.end(), 0.0f);
+    const int64_t index = 1;
+    auto& exec = *compiled.executable;
+    exec.set_input(0, input.data(), input.size(), ScalarType::Float);
+    exec.set_input(1, &index, 1, ScalarType::Long);
+    exec.execute();
+    std::vector<float> result(4);
+    exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+    const std::vector<float> expected = transpose
+        ? std::vector<float>{4, 5, 6, 7}
+        : std::vector<float>{1, 5, 9, 13};
+    EXPECT_EQ(result, expected);
+  }
+}
+
+TEST(VulkanEngineTest, TransposesAMaterializedTextureViewBackToItsInput) {
+  CallProgram p;
+  p.input("x", {4, 4});
+  p.call(
+      "t",
+      "torch.ops.aten.transpose.int",
+      {4, 4},
+      {p.tensor_arg("self", "x"), p.int_arg("dim0", 0), p.int_arg("dim1", 1)},
+      "x",
+      {1, 0});
+  p.call(
+      "tt",
+      "torch.ops.aten.transpose.int",
+      {4, 4},
+      {p.tensor_arg("self", "t"), p.int_arg("dim0", 0), p.int_arg("dim1", 1)},
+      "t");
+  auto compiled = compile_program(p.finish({"tt"}));
+  std::vector<float> input(16), result(16);
+  std::iota(input.begin(), input.end(), 0.0f);
+  auto& exec = *compiled.executable;
+  exec.set_input(0, input.data(), input.size(), ScalarType::Float);
+  exec.execute();
+  exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+  EXPECT_EQ(result, input);
 }
 
 TEST(VulkanEngineTest, MaterializesStaticPaddedBufferTransposes) {

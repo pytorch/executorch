@@ -82,14 +82,14 @@ void check_select_args(
   VK_CHECK_COND(
       out_dim == in_ndim - 1,
       "Output tensor dimension mismatch (expected ",
-      in_size_at_dim - 1,
+      in_ndim - 1,
       ", but got ",
       out_dim,
       ")");
 
   // Check that output tensor has correct sizes
   int64_t out_idx = 0;
-  for (int64_t i = 0; i < in_size_at_dim; ++i) {
+  for (int64_t i = 0; i < in_ndim; ++i) {
     if (i != dim) {
       VK_CHECK_COND(
           graph.size_at<int64_t>(out_idx, out) == graph.size_at<int64_t>(i, in),

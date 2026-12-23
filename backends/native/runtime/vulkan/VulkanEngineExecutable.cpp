@@ -18,6 +18,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,6 +39,7 @@
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/backends/native/runtime/graph/TensorMeta.h>
 #include <executorch/backends/native/runtime/graph/Value.h>
+#include <executorch/backends/native/runtime/graph/utils/Aliases.h>
 #include <executorch/backends/native/runtime/graph/utils/GraphUtils.h>
 #include <executorch/backends/native/runtime/utils/ReferenceGgufQuant.h>
 #include <executorch/backends/native/runtime/vulkan/VulkanConstantMaterializationTracker.h>
@@ -265,7 +267,8 @@ bool binds_output_storage(std::string_view key) {
 // later layout steps can leave unlike the input's.
 bool reads_self_as_output(std::string_view key) {
   return key == "aten.constant_pad_nd.default" ||
-      key == "aten.permute_copy.default" || key == "aten.repeat.default";
+      key == "aten.permute_copy.default" || key == "aten.repeat.default" ||
+      key == "aten.relu.default";
 }
 
 // Texture texels address [C * N, H, W] with W or H packed, and
@@ -444,6 +447,16 @@ bool is_metadata_only_view(std::string_view key) {
   };
   return key == "aten.view.default" ||
       std::ranges::find(kOps, key) != kOps.end();
+}
+
+bool same_element_order(const TensorMeta& a, const TensorMeta& b) {
+  return a.dim_order_hint == b.dim_order_hint ||
+      (a.is_contiguous() && b.is_contiguous());
+}
+
+bool same_static_indexing(const TensorMeta& view, const TensorMeta& source) {
+  return view.lower_bounds.empty() && source.lower_bounds.empty() &&
+      view.sizes == source.sizes && same_element_order(view, source);
 }
 
 void resize_to_input_sizes(
@@ -1161,12 +1174,29 @@ class VulkanEngineExecutable final : public EngineExecutable {
     if (layout_at(id) != layout_at(source_id)) {
       return true;
     }
-    if (storage_at(id) == utils::kBuffer) {
-      return buffer_padding_possible(source_id) || buffer_padding_possible(id);
-    }
-    // Texture views ignore dim order, so they cannot permute their source.
     const TensorMeta& meta = meta_of(id);
     const TensorMeta& source = meta_of(source_id);
+    if (same_static_indexing(meta, source)) {
+      return false;
+    }
+    // The root's physical indexing follows its ET-VK layout. Exported strides
+    // relative to a non-contiguous native root can address different elements.
+    if (!meta_of(alias_root(g(), source_id)).is_contiguous()) {
+      return true;
+    }
+    if (storage_at(id) == utils::kBuffer) {
+      if (!source.is_contiguous() || buffer_padding_possible(source_id) ||
+          buffer_padding_possible(id)) {
+        return true;
+      }
+      // Packing puts the packed axis innermost. A view with different indexing
+      // can use its exported strides only if that preserves element order.
+      return std::ranges::any_of(
+          source.sizes | std::views::reverse |
+              std::views::take(packed_dim(layout_at(source_id))),
+          [](int64_t size) { return size > 1; });
+    }
+    // Texture views ignore dim order, so they cannot permute their source.
     if (!meta.is_contiguous() ||
         remaps_texels(meta.sizes, source.sizes, layout_at(id))) {
       return true;
@@ -1185,37 +1215,24 @@ class VulkanEngineExecutable final : public EngineExecutable {
   }
 
   void materialize_packed_views() {
-    std::vector<ValueId> value_ids;
     for (const NodeId node_id : nodes_) {
-      const Node& node = g().node(node_id);
-      const std::string target = registry_key(node.target);
-      // A view pads its own sizes along its source's packed dim, which can
-      // disagree with the source's physical layout. An alias keeps its
-      // source's sizes and dim order, so it always agrees.
-      if (!node.is_call() || !is_metadata_only_view(target) ||
-          target == "aten.alias.default") {
+      Node& node = method_.graph.node(node_id);
+      if (!node.is_call() ||
+          !is_metadata_only_view(registry_key(node.target))) {
         continue;
       }
-      for_each_output_value(node, [&](ValueId output_id) {
-        const ValueId source_id = g().value(output_id).alias_id;
-        if (valid(source_id) && view_needs_copy(output_id, source_id)) {
-          value_ids.push_back(output_id);
+      for_each_output_value(node, [&](ValueId id) {
+        const Value& view = g().value(id);
+        if (valid(view.alias_id) && view_needs_copy(id, view.alias_id) &&
+            !vulkan::materialize_view_copy(method_.graph, node)) {
+          throw std::runtime_error(
+              storage_at(id) == utils::kBuffer
+                  ? "vulkan: buffer view '" + view.name +
+                      "' of a mutated tensor cannot alias its packed source"
+                  : "vulkan: texture view '" + view.name +
+                      "' of a mutated tensor would read the wrong texels");
         }
       });
-    }
-    vulkan::materialize_view_copies(method_.graph, value_ids);
-    // Views in mutated alias groups stay aliases, so one that needs a copy
-    // fails the load.
-    for (const ValueId id : value_ids) {
-      const Value& view = g().value(id);
-      if (valid(view.alias_id)) {
-        throw std::runtime_error(
-            storage_at(id) == utils::kBuffer
-                ? "vulkan: buffer view '" + view.name +
-                    "' of a mutated tensor cannot alias its padded source"
-                : "vulkan: texture view '" + view.name +
-                    "' of a mutated tensor would read the wrong texels");
-      }
     }
     validate_graph(method_.graph);
   }
@@ -1706,6 +1723,11 @@ class VulkanEngineExecutable final : public EngineExecutable {
               logical_nbytes(m) > logical_nbytes(source_meta)) {
             throw std::runtime_error(
                 "vulkan: alias must match its source dtype and fit within it");
+          }
+          if (storage_at(native_id) == utils::kBuffer &&
+              same_static_indexing(m, source_meta)) {
+            return graph_->add_tensor_view(
+                source, sizes, graph_->dim_order_of(source));
           }
           std::vector<int64_t> dim_order(
               m.dim_order_hint.begin(), m.dim_order_hint.end());
