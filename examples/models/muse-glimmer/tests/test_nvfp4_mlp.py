@@ -32,7 +32,14 @@ def nvfp4_weight(rows, dtype=torch.bfloat16):
 
 
 def make_mlp(nvfp4, dtype=torch.bfloat16):
-    config = SimpleNamespace(dim=192, ffn_dim=35, norm_eps=1e-6, fuse_gate_up=True)
+    config = SimpleNamespace(
+        dim=192,
+        ffn_dim=35,
+        norm_eps=1e-6,
+        fuse_gate_up=True,
+        swiglu_fp32=False,
+        fp32_norm_gains=False,
+    )
     module = MuseGlimmerMLP(config).to(dtype).eval()
     if nvfp4:
         module.gate_up_proj.weight = nvfp4_weight(70, dtype)
@@ -75,7 +82,14 @@ def test_fp16_mlp_takes_the_epilogue():
 def test_unfused_nvfp4_gate_up_raises():
     """Separate NVFP4 gate and up projections would round each before the
     SiLU-gating: installing the epilogues refuses them."""
-    config = SimpleNamespace(dim=192, ffn_dim=35, norm_eps=1e-6, fuse_gate_up=False)
+    config = SimpleNamespace(
+        dim=192,
+        ffn_dim=35,
+        norm_eps=1e-6,
+        fuse_gate_up=False,
+        swiglu_fp32=False,
+        fp32_norm_gains=False,
+    )
     mlp = MuseGlimmerMLP(config).bfloat16().eval()
     mlp.gate_proj.weight = nvfp4_weight(35)
     mlp.up_proj.weight = nvfp4_weight(35)

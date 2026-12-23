@@ -1365,6 +1365,10 @@ class TestProgramManagers(unittest.TestCase):
             with open(path, "wb") as f:
                 f.write(b"old")
             self.assertEqual(path, save_pte_program(et, path, directory))
+            self.assertEqual(
+                set(et.tensor_data_filenames),
+                set(os.listdir(directory)) - {"model.pte"},
+            )
             written = {}
             for name in os.listdir(directory):
                 with open(os.path.join(directory, name), "rb") as f:
@@ -1468,6 +1472,18 @@ class TestProgramManagers(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "in_ptd changed"):
                 save_pte_program(et, pte, directory)
             check_old_outputs()
+
+    def test_tensor_data_filenames_preserve_existing_suffix(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch(
+            ExecutorchBackendConfig(external_constants=lambda _: "weights.ptd")
+        )
+        self.assertEqual(("weights.ptd",), et.tensor_data_filenames)
+        with tempfile.TemporaryDirectory() as directory:
+            et.write_tensor_data_to_file(directory)
+            self.assertEqual(["weights.ptd"], os.listdir(directory))
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""

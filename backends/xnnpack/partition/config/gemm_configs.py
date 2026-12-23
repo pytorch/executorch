@@ -578,6 +578,10 @@ class ConvolutionConfig(GEMMConfig):
                 )
                 return None
 
+        if weight_quant_params is not None and weight_quant_params.is_qc2w:
+            why(node, "XNNPACK only supports 2-bit weights in fully connected layers")
+            return None
+
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
         if precision == ConfigPrecisionType.DYNAMIC_QUANT and (
             conv_dim != 2 or is_depthwise_conv(kernel_shape, groups, is_transpose)
