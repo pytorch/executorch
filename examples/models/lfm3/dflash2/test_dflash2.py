@@ -416,6 +416,10 @@ class DraftVocabTest(unittest.TestCase):
         self.assertEqual(vocab, [0, 1, 5, 7, 9, 11])
         self.assertEqual(build_draft_vocab([[7, 7, 9]], 12, 1), [7])
 
+    def test_build_draft_vocab_always_keeps_the_given_tokens(self) -> None:
+        vocab = build_draft_vocab([[7, 7, 9, 5]], vocab_size=12, size=3, always=[10, 7])
+        self.assertEqual(vocab, [7, 9, 10])
+
 
 if __name__ == "__main__":
     unittest.main()

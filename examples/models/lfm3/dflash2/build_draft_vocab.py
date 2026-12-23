@@ -6,10 +6,12 @@
 
 """Pick the tokens a reduced-vocabulary drafter may propose.
 
-Counts token frequencies in text files, keeps the ``--size`` most frequent and,
-when the text has fewer distinct tokens, fills the rest with the lowest unseen
-ids (early BPE merges, which are mostly common). Text close to what the model
-will generate works best, e.g. its own outputs on representative prompts.
+Keeps the tokenizer's added tokens (plain text has none, but every answer ends
+with one) and the most frequent tokens in some text files, ``--size`` in all.
+When the text has fewer distinct tokens, the lowest unseen ids fill the rest;
+these are a poor guess, so use enough text to avoid them. Text close to what
+the model will generate works best, e.g. its own outputs on representative
+prompts.
 
     python -m executorch.examples.models.lfm3.dflash2.build_draft_vocab \\
         --size 32768 --output draft_vocab.json samples/*.txt
@@ -18,6 +20,7 @@ will generate works best, e.g. its own outputs on representative prompts.
 import argparse
 import json
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -25,14 +28,22 @@ import torch
 
 
 def build_draft_vocab(
-    token_ids: Iterable[Sequence[int]], vocab_size: int, size: int
+    token_ids: Iterable[Sequence[int]],
+    vocab_size: int,
+    size: int,
+    always: Iterable[int] = (),
 ) -> list[int]:
     if not 0 < size <= vocab_size:
         raise ValueError(f"size must be in [1, {vocab_size}]")
+    chosen = sorted(set(always))
+    if len(chosen) > size:
+        raise ValueError(f"size is smaller than the {len(chosen)} tokens to keep")
+    seen = set(chosen)
     counts = Counter()
     for ids in token_ids:
         counts.update(ids)
-    chosen = [i for i, _ in counts.most_common() if i < vocab_size][:size]
+    frequent = (i for i, _ in counts.most_common() if i < vocab_size and i not in seen)
+    chosen += islice(frequent, size - len(chosen))
     seen = set(chosen)
     filler = (i for i in range(vocab_size) if i not in seen)
     chosen += [next(filler) for _ in range(size - len(chosen))]
@@ -56,7 +67,8 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
     texts = [Path(path).read_text() for path in args.texts]
     ids = [tokenizer.encode(text, add_special_tokens=False) for text in texts]
-    vocab = build_draft_vocab(ids, len(tokenizer), args.size)
+    added = tokenizer.get_added_vocab().values()
+    vocab = build_draft_vocab(ids, len(tokenizer), args.size, always=added)
     counted = sum(len(x) for x in ids)
     distinct = len({i for x in ids for i in x})
     Path(args.output).write_text(json.dumps(vocab))
