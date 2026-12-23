@@ -60,6 +60,7 @@
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/unary/UnaryOp.h>
 
 namespace ptn {
 namespace {
@@ -273,7 +274,7 @@ bool binds_output_storage(std::string_view key) {
 bool reads_self_as_output(std::string_view key) {
   return key == "aten.constant_pad_nd.default" ||
       key == "aten.permute_copy.default" || key == "aten.repeat.default" ||
-      vulkan::uses_unary_kernel(key);
+      vkcompute::uses_unary_kernel(key);
 }
 
 // Texture texels address [C * N, H, W] with W or H packed, and
