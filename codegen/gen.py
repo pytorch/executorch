@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import argparse
+import itertools
+import math
 import os
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +51,7 @@ from torchgen.api.types import CppSignature, CppSignatureGroup, CType, NamedCTyp
 from torchgen.context import (
     method_with_native_function,
     method_with_nested_native_function,
+    native_function_manager,
     with_native_function_and_index,
 )
 from torchgen.gen import (
@@ -61,6 +65,7 @@ from torchgen.gen import (
 from torchgen.model import (
     BackendIndex,
     BackendMetadata,
+    BaseType,
     DEFAULT_KERNEL_NAMESPACE,
     DispatchKey,
     FunctionSchema,
@@ -476,6 +481,170 @@ def get_ns_grouped_kernels(
     return ns_grouped_kernels
 
 
+def read_scalar_types(header: str | None = None) -> list[str]:
+    """The ScalarType enumerators, in value order, from scalar_type.h's
+    ET_FORALL_SCALAR_TYPES (by default, the one in this source tree)."""
+    header = header or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "../runtime/core/portable_type/scalar_type.h",
+    )
+    with open(header) as f:
+        text = f.read()
+    match = re.search(r"#define ET_FORALL_SCALAR_TYPES\(_\)((?:.*\\\n)+.*)", text)
+    if not match:
+        raise RuntimeError(f"ET_FORALL_SCALAR_TYPES not found in {header}")
+    body = re.sub(r"\\\s*\n", " ", match.group(1))
+    return re.findall(r"_\(\s*[^,]+,\s*(\w+)\s*\)", body)
+
+
+def _align_kernel_call(
+    entries: list[int],
+    tensor_args: list[bool],
+    droppable_args: list[bool],
+    num_returns: int,
+) -> list[int | None] | None:
+    """Maps a v1 key's tensor entries onto the kernel's arguments.
+
+    The key lists a dtype for each tensor argument (a list's first element),
+    then one for the return value; a None optional tensor or an empty list is
+    left out. Returns one dtype per argument (None where there is no tensor),
+    or None when the entries can't be placed unambiguously.
+    """
+    tensors = [i for i, is_tensor in enumerate(tensor_args) if is_tensor]
+    present = tensors
+    if len(entries) != len(tensors) + num_returns:
+        present = [i for i in tensors if not droppable_args[i]]
+        if len(present) == len(tensors) or len(entries) != len(present) + num_returns:
+            return None
+    dtypes: list[int | None] = [None] * len(tensor_args)
+    for i, dtype in zip(present, entries):
+        dtypes[i] = dtype
+    return dtypes
+
+
+def compute_selected_dtype_calls(
+    *,
+    native_functions: Sequence[NativeFunction],
+    selector: SelectiveBuilder,
+    kernel_index: ETKernelIndex,
+    scalar_type_header: str | None = None,
+) -> dict[str, str | list[str]]:
+    """Declares each selected kernel, names its ID, and emits one
+    visit(ID, {dtype per kernel parameter}) per recorded call, from
+    et_kernel_metadata's v1 keys. The one-entry keys of a kernel with more than
+    one tensor are ops_dict dtype names, which let each tensor have any of
+    them: they are emitted as every such call, up to 1024. A call that can't be
+    aligned to the kernel's parameters, more calls than that, and an operator
+    with a default or non-v1 key, are emitted as visit(ID, {}), which keeps
+    every dtype."""
+    declarations: dict[str, list[str]] = defaultdict(list)
+    ids: dict[str, str] = {}
+    calls: list[str] = []
+    scalar_types: list[str] = []
+    if selector.include_all_operators:
+        return {"declarations": "", "kernel_ids": [], "calls": calls}
+    for f in native_functions:
+        op_name = f"{f.namespace}::{f.func.name}"
+        keys = selector.et_kernel_metadata.get(op_name, [])
+        if not keys:
+            continue
+        kernels = kernel_index.get_kernels(f)
+        used = selector.et_get_selected_kernels(
+            op_name, [k.to_native_string() for k in kernels]
+        )
+        sig = ExecutorchCppSignature.from_native_function(f)
+        with native_function_manager(f):
+            arguments = f.func.arguments.flat_all
+            assert len(arguments) == len(sig.arguments(include_context=False))
+            fn_ptr = "{} (*)({})".format(
+                sig.returns_type().cpp_type(),
+                ", ".join(a.decl(func_ptr_cast=True) for a in sig.arguments()),
+            )
+            kernel_decls = {
+                m.kernel: sig.decl(name=m.kernel) for m in kernels.values() if m
+            }
+        tensor_args = [a.type.is_tensor_like() for a in arguments]
+        droppable_args = [
+            a.type.is_tensor_like() and not isinstance(a.type, BaseType)
+            for a in arguments
+        ]
+        # The emitter passes an out variant's outs once more as its return.
+        num_returns = (
+            1
+            if f.func.arguments.out
+            else sum(r.type.is_tensor_like() for r in f.func.returns)
+        )
+        # A default or non-v1 key keeps every dtype of the op's kernels.
+        aligned: list[list[int | None] | None] = [None]
+        if all(k.startswith("v1/") for k in keys):
+            entries = [
+                [int(x.split(";")[0]) for x in k.split("/")[1].split("|") if x]
+                for k in keys
+            ]
+            # ops_dict dtype names: every tensor may have any of them.
+            dtype_names = (
+                sorted({e[0] for e in entries if len(e) == 1})
+                if sum(tensor_args) + num_returns > 1
+                else []
+            )
+            aligned = [
+                _align_kernel_call(e, tensor_args, droppable_args, num_returns)
+                for e in entries
+                if not (dtype_names and len(e) == 1)
+            ]
+            if dtype_names:
+                slots: list[list[int | None]] = [
+                    (
+                        [*dtype_names, None]
+                        if droppable
+                        else [*dtype_names] if is_tensor else [None]
+                    )
+                    for is_tensor, droppable in zip(tensor_args, droppable_args)
+                ]
+                aligned += (
+                    [list(call) for call in itertools.product(*slots)]
+                    if math.prod(map(len, slots)) <= 1024
+                    else [None]
+                )
+        for kernel_key, metadata in kernels.items():
+            if not metadata or kernel_key.to_native_string() not in used:
+                continue
+            declarations[metadata.cpp_namespace].append(
+                f"{kernel_decls[metadata.kernel]};"
+            )
+            kernel = f"{metadata.cpp_namespace}::{metadata.kernel}"
+            kernel_id = f"std::integral_constant<{fn_ptr}, &{kernel}>"
+            alias = metadata.kernel
+            if ids.get(alias, kernel_id) != kernel_id:
+                alias = kernel.replace("::", "_")
+            ids[alias] = kernel_id
+            for dtypes in aligned:
+                if dtypes is None:
+                    calls.append(f"visit(selected_kernels::{alias}, {{}});")
+                    continue
+                scalar_types = scalar_types or read_scalar_types(scalar_type_header)
+                # The kernel's KernelRuntimeContext parameter comes first.
+                names = ", ".join(
+                    "ScalarType::" + ("Undefined" if d is None else scalar_types[d])
+                    for d in [None] + dtypes
+                )
+                calls.append(f"visit(selected_kernels::{alias}, {{{names}}});")
+    calls = list(dict.fromkeys(calls))
+    if scalar_types:
+        calls.insert(0, "using ScalarType = ::executorch::aten::ScalarType;")
+    return {
+        "declarations": get_native_function_declarations_from_ns_grouped_kernels(
+            ns_grouped_kernels={
+                ns: list(dict.fromkeys(decls)) for ns, decls in declarations.items()
+            },
+        ),
+        "kernel_ids": [
+            f"constexpr {kernel_id} {alias}{{}};" for alias, kernel_id in ids.items()
+        ],
+        "calls": calls,
+    }
+
+
 def gen_headers(
     *,
     native_functions: Sequence[NativeFunction],
@@ -485,6 +654,7 @@ def gen_headers(
     kernel_index: ETKernelIndex,
     cpu_fm: FileManager,
     use_aten_lib: bool,
+    scalar_type_header: str | None = None,
 ) -> None:
     """Generate headers.
 
@@ -577,6 +747,19 @@ def gen_headers(
                 **headers,
             ),
         )
+    cpu_fm.write(
+        "selected_dtype_calls.h",
+        lambda: (
+            {"declarations": "", "kernel_ids": [], "calls": []}
+            if use_aten_lib
+            else compute_selected_dtype_calls(
+                native_functions=native_functions,
+                selector=selector,
+                kernel_index=kernel_index,
+                scalar_type_header=scalar_type_header,
+            )
+        ),
+    )
 
 
 def gen_custom_ops(
@@ -883,6 +1066,7 @@ def generate(
     rocm: bool = False,
     dry_run: bool = False,
     output_dependencies: str | None = None,
+    scalar_type_header: str | None = None,
 ) -> None:
     """Generates the operator headers and registration sources into install_dir.
 
@@ -934,6 +1118,7 @@ def generate(
             kernel_index=kernel_index,
             cpu_fm=cpu_fm,
             use_aten_lib=use_aten_lib,
+            scalar_type_header=scalar_type_header,
         )
 
     if "sources" in outputs:
@@ -1039,6 +1224,12 @@ def main() -> None:
         help="Path to tags.yaml (default: torchgen's packaged copy).",
     )
     parser.add_argument(
+        "--scalar-type-header",
+        "--scalar_type_header",
+        help="Path to runtime/core/portable_type/scalar_type.h (default: the "
+        "one in this source tree).",
+    )
+    parser.add_argument(
         "--rocm",
         action="store_true",
         help="reinterpret CUDA as ROCm/HIP and adjust filepaths accordingly",
@@ -1089,6 +1280,7 @@ def main() -> None:
         rocm=options.rocm,
         dry_run=options.dry_run,
         output_dependencies=options.output_dependencies,
+        scalar_type_header=options.scalar_type_header,
     )
 
 

@@ -1,0 +1,60 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Test selection for dtype_selection_test.cpp, in gen_oplist's output format.
+# Built from ops_dict keys, so aten::sub.out has the one-dtype form ops_dict
+# writes for a bare dtype name.
+build_features: []
+custom_classes: []
+et_kernel_metadata:
+  aten::add.Scalar_out:
+  - v1/3;0|3;0|3;0
+  aten::add.out:
+  - v1/5;0|6;0|6;0|6;0
+  aten::cat.out:
+  - v1/5;0|5;0|5;0
+  aten::flip.out:
+  - v1/5;0|5;0|5;0
+  aten::mul.out:
+  - v1/5;0|6;0|6;0|6;0
+  aten::sub.out:
+  - v1/1;
+include_all_non_op_selectives: false
+include_all_operators: false
+kernel_metadata: {}
+operators:
+  aten::add.Scalar_out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::add.out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::cat.out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::flip.out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::mul.out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::sub.out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true

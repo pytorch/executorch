@@ -94,6 +94,13 @@
 #define ET_INLINE __attribute__((always_inline)) inline
 #endif
 
+// Inlines the calls in the statement it precedes, where the compiler can.
+#if defined(__clang__) && __clang_major__ >= 15
+#define ET_INLINE_CALL [[clang::always_inline]]
+#else
+#define ET_INLINE_CALL
+#endif
+
 // Restrict
 #if defined(_MSC_VER)
 #define ET_RESTRICT __restrict

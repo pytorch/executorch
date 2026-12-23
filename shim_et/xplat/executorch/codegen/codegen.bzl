@@ -323,6 +323,7 @@ def _prepare_genrule_and_lib(
         "--source-path=$(location //executorch/codegen:templates)",
         "--tags-path $(location {})/aten/src/ATen/native/tags.yaml".format(aten_src_path),
         "--aten_yaml_path $(location {})/aten/src/ATen/native/native_functions.yaml".format(aten_src_path),
+        "--scalar_type_header $(location //executorch/runtime/core/portable_type:scalar_type.h)",
         "--install_dir=${OUT}",
         # TODO(dbort): Add a second step that verifies that the set of
         # actually-generated files matches GENERATED_FILES.
@@ -335,7 +336,7 @@ def _prepare_genrule_and_lib(
     sources = MANUAL_REGISTRATION_SOURCES if manual_registration else GENERATED_SOURCES
 
     # The command will always generate these files.
-    genrule_outs = sources + OPERATOR_HEADERS + (CUSTOM_OPS_NATIVE_FUNCTION_HEADER if custom_ops_yaml_path else []) + MANUAL_REGISTRATION_HEADERS
+    genrule_outs = sources + OPERATOR_HEADERS + (CUSTOM_OPS_NATIVE_FUNCTION_HEADER if custom_ops_yaml_path else []) + MANUAL_REGISTRATION_HEADERS + ["selected_dtype_calls.h"]
 
     genrules = {}
     libs = {}
@@ -545,6 +546,7 @@ def copy_files(genrule_name, target, file_list):
 
 def get_portable_lib_deps():
     return [
+        "//executorch/runtime/kernel:dtype_selection",
         "//executorch/kernels/portable/cpu:math_constants",
         "//executorch/kernels/portable/cpu:scalar_utils",
         "//executorch/kernels/portable/cpu:vec_ops",
@@ -567,17 +569,26 @@ def get_optimized_lib_deps():
         "//executorch/extension/threadpool:threadpool",
     ] + get_vec_deps()
 
-def build_portable_header_lib(name, oplist_header_name, feature = None, **kwargs):
+def build_portable_header_lib(name, oplist_header_name, feature = None, selected_dtype_calls = None, **kwargs):
     """Build the portable headers into a header-only library.
     Ensures that includes work across portable and optimized libs.
+
+    selected_dtype_calls is codegen's selected_dtype_calls.h, which kernels
+    read through runtime/kernel/dtype_selection.h. Without it they keep every
+    dtype.
     """
+    exported_headers = {
+        "selected_op_variants.h": ":{}[selected_op_variants]".format(oplist_header_name),
+    }
+    exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"]
+    if selected_dtype_calls:
+        exported_headers["selected_dtype_calls.h"] = selected_dtype_calls
+        exported_preprocessor_flags.append("-DEXECUTORCH_SELECTIVE_BUILD_DTYPE_V2")
     runtime.cxx_library(
         name = name,
         srcs = [],
-        exported_headers = {
-            "selected_op_variants.h": ":{}[selected_op_variants]".format(oplist_header_name),
-        },
-        exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"],
+        exported_headers = exported_headers,
+        exported_preprocessor_flags = exported_preprocessor_flags,
         header_namespace = "",
         feature = feature,
         **kwargs
@@ -622,17 +633,28 @@ def build_portable_lib(
     """
 
     if not portable_header_lib:
+        selected_dtype_calls = None
         if not oplist_header_name:
             if not et_operator_lib_deps:
                 fail("Either et_operator_lib_deps or oplist_header_name must be provided.")
+            selected_operators = name + "_selected_operators"
+            selected_operators_genrule(name = selected_operators, deps = et_operator_lib_deps, platforms = platforms)
             oplist_header_name = name + "_header"
             dtype_header_genrule(
                 name = oplist_header_name,
-                deps = et_operator_lib_deps,
+                selected_operators_genrule_name = selected_operators,
                 visibility = visibility,
+                platforms = platforms,
             )
+            selected_dtype_calls_genrule(
+                name = name + "_selected_dtype_calls",
+                selected_operators_genrule_name = selected_operators,
+                functions_yaml_target = "//executorch/kernels/portable:functions.yaml",
+                platforms = platforms,
+            )
+            selected_dtype_calls = ":{}_selected_dtype_calls[selected_dtype_calls.h]".format(name)
         portable_header_lib = name + "_portable_header_lib"
-        build_portable_header_lib(portable_header_lib, oplist_header_name, feature)
+        build_portable_header_lib(portable_header_lib, oplist_header_name, feature, selected_dtype_calls = selected_dtype_calls)
 
     # Copy portable cpp files.
     portable_source_files = []
@@ -786,6 +808,32 @@ def selected_prim_operators_genrule(
         macros_only = False,
         cmd = cmd,
         outs = {"selected_prim_ops.h": ["selected_prim_ops.h"]},
+        default_outs = ["."],
+        platforms = platforms,
+    )
+
+def selected_dtype_calls_genrule(
+        name,
+        selected_operators_genrule_name,
+        functions_yaml_target,
+        platforms = get_default_executorch_platforms()):
+    """Generate selected_dtype_calls.h for the kernels in functions_yaml_target from
+    selected_operators.yaml, as executorch_generated_lib's codegen does."""
+    aten_src_path = runtime.external_dep_location("aten-src-path")
+    runtime.genrule(
+        name = name,
+        cmd = " ".join([
+            "$(exe //executorch/codegen:gen)",
+            "--source-path=$(location //executorch/codegen:templates)",
+            "--tags-path $(location {})/aten/src/ATen/native/tags.yaml".format(aten_src_path),
+            "--aten_yaml_path $(location {})/aten/src/ATen/native/native_functions.yaml".format(aten_src_path),
+            "--scalar_type_header $(location //executorch/runtime/core/portable_type:scalar_type.h)",
+            "--functions_yaml_path=$(location {})".format(functions_yaml_target),
+            "--op_selection_yaml_path=$(location :{}[selected_operators.yaml])".format(selected_operators_genrule_name),
+            "--generate headers",
+            "--install_dir=${OUT}",
+        ]),
+        outs = {"selected_dtype_calls.h": ["selected_dtype_calls.h"]},
         default_outs = ["."],
         platforms = platforms,
     )
@@ -1057,7 +1105,13 @@ def executorch_generated_lib(
     if dtype_selective_build:
         # Build portable headers lib. Used for portable and optimized kernel libraries.
         portable_header_lib = name + "_portable_header_lib"
-        build_portable_header_lib(portable_header_lib, oplist_header_name, feature, platforms = platforms)
+        build_portable_header_lib(
+            portable_header_lib,
+            oplist_header_name,
+            feature,
+            selected_dtype_calls = ":{}_combined[selected_dtype_calls.h]".format(name),
+            platforms = platforms,
+        )
 
         if "//executorch/kernels/portable:operators" in kernel_deps:
             # Remove portable from kernel_deps as we're building it from source.
