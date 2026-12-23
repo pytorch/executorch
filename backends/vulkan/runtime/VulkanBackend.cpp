@@ -365,6 +365,9 @@ class GraphBuilder {
           props.storage_type,
           props.memory_layout,
           tensor_fb->mem_obj_id());
+      if (tensor_fb->persistent()) {
+        compute_graph_->mark_persistent(ref);
+      }
     }
 
     ref_mapping_[fb_id] = ref;

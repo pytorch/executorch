@@ -24,6 +24,7 @@ from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     OperatorCall,
     String,
     VkGraph,
+    VkTensor,
     VkValue,
 )
 
@@ -141,6 +142,11 @@ class TestSerialization(unittest.TestCase):
                     alias_buffer_mutations=True,
                 )
                 aliasing_graph = aliasing_builder.build_graph()
+                restored = flatbuffer_to_vk_graph(convert_to_flatbuffer(aliasing_graph))
+                state_id = aliasing_builder.node_to_value_ids[state_value]
+                state_tensor = restored.values[state_id].value
+                assert isinstance(state_tensor, VkTensor)
+                self.assertEqual(state_tensor.persistent, prepack)
                 self.assertEqual(
                     aliasing_builder.node_to_value_ids[mutation],
                     aliasing_builder.node_to_value_ids[state_value],
