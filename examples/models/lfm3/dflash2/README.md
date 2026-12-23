@@ -107,10 +107,10 @@ token for token on every prompt tried.
 
 ## Reduced draft vocabulary
 
-The drafter scores each position against LFM3's full LM head, a large part of
-its cost. `--draft-vocab` gives it a head over a subset of
-tokens instead: it can only propose those, and verification is unchanged, so a
-target token outside the set just ends the accepted run early.
+The drafter scores each position against LFM3's full LM head, a large part of its
+cost. `--draft-vocab` gives it a head over a subset of tokens instead: it can only
+propose those, and verification is unchanged, so a target token outside the set
+just ends the accepted run early.
 
 `build_draft_vocab.py` keeps the most frequent tokens in some text and fills the
 rest with the lowest unseen ids (early BPE merges, mostly common ones). Text close
@@ -135,9 +135,9 @@ With 32,768 tokens counted from LFM3's greedy answers to 820 generated prompts
 | Summary | 2.98 | 1.39x | 2.64 | 1.41x |
 
 On an iPhone 17 Pro with the same list, the drafter drops from 9.4 ms to 5.5 ms per
-block and speculative decoding goes from 1.60x to 1.78x (100 to 112 tok/s). Text the list does not cover (other
-languages, other domains) accepts fewer tokens, so build it from text like the
-model's real workload.
+block and speculative decoding goes from 1.60x to 1.78x (100 to 112 tok/s). Text
+the list does not cover (other languages, other domains) accepts fewer tokens, so
+build it from text like the model's real workload.
 
 ## C++ runner
 

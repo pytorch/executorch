@@ -79,6 +79,7 @@ def define_common_targets(is_fbcode = False):
         name = "dflash2",
         srcs = [
             "dflash2/__init__.py",
+            "dflash2/build_draft_vocab.py",
             "dflash2/convert_draft.py",
             "dflash2/decode.py",
             "dflash2/proposer.py",
