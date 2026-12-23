@@ -793,8 +793,11 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE_GGML)
   string(
     APPEND _executorch_backend_dependencies
-    "find_dependency(ggml 1.0 CONFIG)\n" "if(NOT TARGET executorch_ggml)\n"
-    "  add_library(executorch_ggml ALIAS ggml::ggml)\n" "endif()\n"
+    "include(\"\${CMAKE_CURRENT_LIST_DIR}/native-ggml-dependencies.cmake\")\n"
+  )
+  install(
+    FILES backends/native/runtime/engine/ggml/native-ggml-dependencies.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
   )
 endif()
 if(EXECUTORCH_BUILD_NATIVE
@@ -810,6 +813,11 @@ if(EXECUTORCH_BUILD_COREAI)
   )
   install(FILES backends/apple/coreai/coreai-dependencies.cmake
           DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
+  )
+endif()
+if(EXECUTORCH_BUILD_VGF)
+  string(APPEND _executorch_backend_dependencies
+         "include(\"\${CMAKE_CURRENT_LIST_DIR}/vgf-dependencies.cmake\")\n"
   )
 endif()
 configure_file(
@@ -1025,6 +1033,11 @@ if(EXECUTORCH_BUILD_EXTENSION_LLM)
         ${CMAKE_POSITION_INDEPENDENT_CODE}
     )
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  endif()
+  if(EXECUTORCH_BUILD_TOKENIZERS_WASM)
+    # HF tokenizers (Llama 3, Qwen, Tekken...) use lookahead patterns that only
+    # the regex_lookahead engine supports.
+    set(SUPPORT_REGEX_LOOKAHEAD ON)
   endif()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extension/llm/tokenizers)
   if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER

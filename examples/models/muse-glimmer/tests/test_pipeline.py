@@ -151,9 +151,11 @@ class MockTokenizer:
         return {"<|patch|>": 200092}.get(token)
 
 
-def build_random_tiny_model() -> MuseGlimmerModel:
+def build_random_tiny_model(
+    config: MuseGlimmerConfig = TINY_CONFIG,
+) -> MuseGlimmerModel:
     torch.manual_seed(42)
-    model = MuseGlimmerModel(TINY_CONFIG)
+    model = MuseGlimmerModel(config)
     model.to(dtype=torch.bfloat16)
     for p in model.parameters():
         if p.device.type != "meta":

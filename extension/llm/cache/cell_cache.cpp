@@ -319,7 +319,6 @@ const CellStep& CellCache::step_for(int window) {
   step.length = static_cast<int>(cells_.size());
   step.read_len = used_end_;
   step.cells = cells_;
-  step.mask_bits = build_mask(window);
   if (dflash_block_size_) {
     const int queries = std::max(1, *dflash_block_size_);
     for (int begin = 0; begin < step.length;) {
@@ -333,6 +332,18 @@ const CellStep& CellCache::step_for(int window) {
       begin = end;
     }
   }
+  if (dflash_block_size_ && query_rows_only_) {
+    step.query_rows_only = true;
+    step.mask_bits.resize(step.query_rows.size() * used_end_);
+    for (size_t i = 0; i < step.query_rows.size(); ++i) {
+      build_mask_row(
+          window,
+          step.query_rows[i],
+          step.mask_bits.data() + i * static_cast<size_t>(used_end_));
+    }
+  } else {
+    step.mask_bits = build_mask(window);
+  }
   return steps_.emplace(window, std::move(step)).first->second;
 }
 
@@ -341,20 +352,23 @@ std::vector<uint8_t> CellCache::build_mask(int window) const {
   std::vector<uint8_t> bits(
       static_cast<size_t>(length) * static_cast<size_t>(used_end_), 0);
   for (int i = 0; i < length; ++i) {
-    const uint64_t tok_bit = bit(step_seq_ids_[i]);
-    const int32_t tok_pos = step_pos_[i];
-    const int32_t oldest = window > 0 ? tok_pos - window + 1 : 0;
-    uint8_t* row = bits.data() + static_cast<size_t>(i) * used_end_;
-    for (int j = 0; j < used_end_; ++j) {
-      row[j] = static_cast<uint8_t>(
-          pos_[j] >= 0 && // occupied: a freed cell holds nothing
-          (owners_[j] & tok_bit) && // one of this query's sequences
-          (dflash_block_size_ || pos_[j] <= tok_pos) && pos_[j] >= oldest &&
-          (!dflash_block_size_ || window <= 0 ||
-           static_cast<int64_t>(pos_[j]) - tok_pos < window));
-    }
+    build_mask_row(window, i, bits.data() + static_cast<size_t>(i) * used_end_);
   }
   return bits;
+}
+
+void CellCache::build_mask_row(int window, int i, uint8_t* row) const {
+  const uint64_t tok_bit = bit(step_seq_ids_[i]);
+  const int32_t tok_pos = step_pos_[i];
+  const int32_t oldest = window > 0 ? tok_pos - window + 1 : 0;
+  for (int j = 0; j < used_end_; ++j) {
+    row[j] = static_cast<uint8_t>(
+        pos_[j] >= 0 && // occupied: a freed cell holds nothing
+        (owners_[j] & tok_bit) && // one of this query's sequences
+        (dflash_block_size_ || pos_[j] <= tok_pos) && pos_[j] >= oldest &&
+        (!dflash_block_size_ || window <= 0 ||
+         static_cast<int64_t>(pos_[j]) - tok_pos < window));
+  }
 }
 
 } // namespace cache

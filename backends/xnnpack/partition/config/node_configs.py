@@ -48,14 +48,14 @@ class BatchNormConfig(XNNPartitionerConfig):
             why(node, f"BatchNorm cannot be decomposed or fused with {input_node}")
             return False
 
-        # Unless it fuses into a linear, a BatchNorm becomes a depthwise convolution
-        # or folds into a convolution, and the pinned XNNPACK defines neither in bf16.
+        # Only linear fusion is enabled for bf16 BatchNorm. Conv folding and
+        # standalone decomposition into a depthwise conv are tracked in #25857.
         if input_node.meta["val"].dtype == torch.bfloat16 and not (
             can_fuse and input_node.target == exir_ops.edge.aten.linear.default
         ):
             why(
                 node,
-                "XNNPACK supports a bf16 BatchNorm only when it fuses into a linear",
+                "The partitioner only delegates bf16 BatchNorm fused into linear",
             )
             return False
 
@@ -95,8 +95,10 @@ class MaxDimConfig(XNNPartitionerConfig):
         output_0 = node_val[0]
 
         input_node = node.all_input_nodes[0]
-        if len(input_node.meta.get("val").shape) != 4:
-            why(node, f"Unsupported input rank {input_node.meta.get('val').shape}")
+        if input_node.meta["val"].dim() == 0:
+            why(node, "A scalar input has no dim to reduce")
+            return False
+        if not self._check_tensor_ranks(node):
             return False
         # Don't check indicies dtype
         if output_0.dtype not in supported_dtypes:
@@ -198,6 +200,10 @@ class PreluConfig(XNNPartitionerConfig):
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
         if not self.check_common_constraints(node, ep):
+            return False
+
+        if node.all_input_nodes[0].meta["val"].dim() == 0:
+            why(node, reason="scalar inputs are not supported")
             return False
 
         weight = node.all_input_nodes[1]

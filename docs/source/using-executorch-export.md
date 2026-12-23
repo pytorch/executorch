@@ -167,6 +167,33 @@ executorch_program.write_tensor_data_to_file(output_directory)
 ```
 It will be saved to the file `model.ptd`, with the file name coming from `gen_tag_fn` in the transform pass.
 
+### Saving a deployment manifest
+
+Use `save_pte_with_manifest` to save a program, its external tensor files, and
+a separate `model.manifest.json` in the same directory. The manifest records
+method names, input and output metadata, delegate IDs, and the size and
+SHA-256 digest of each artifact. It omits tensor values. Delegate IDs describe
+the exported program and do not guarantee device compatibility.
+
+```python
+import json
+from executorch.extension.export_util import (
+    save_pte_with_manifest,
+    verify_deployment_manifest,
+)
+
+manifest_path = save_pte_with_manifest(executorch_program, "model.pte")
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+problems = verify_deployment_manifest(manifest, manifest_path.parent)
+if problems:
+    raise RuntimeError(f"Missing or changed files: {problems}")
+```
+
+For an export already on disk, `build_deployment_manifest(executorch_program,
+"model.pte")` returns the same metadata without rewriting the files. Both
+helpers use the program manager's list of external files, so other PTD files
+in the directory are ignored.
+
 ### Supporting Varying Input Sizes (Dynamic Shapes)
 
 The PyTorch export process uses the example inputs provided to trace through the model and reason about the size and type of tensors at each step. Unless told otherwise, export will assume a fixed input size equal to the example inputs and will use this information to optimize the model.

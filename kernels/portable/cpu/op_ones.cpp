@@ -21,7 +21,7 @@ Tensor& ones_out(KernelRuntimeContext& ctx, IntArrayRef size, Tensor& out) {
       ctx, resize_tensor(out, size) == Error::Ok, InvalidArgument, out);
 
   ScalarType out_type = out.scalar_type();
-  ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, __func__, CTYPE, [&] {
+  ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, "ones.out", CTYPE, [&] {
     auto out_data = out.mutable_data_ptr<CTYPE>();
     for (const auto i : c10::irange(out.numel())) {
       out_data[i] = static_cast<CTYPE>(1);

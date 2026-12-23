@@ -60,6 +60,9 @@ struct ET_EXPERIMENTAL GenerationOptions {
   // Suppress service default EOS stops, preserving explicit request stops.
   // EOS then appears in TextOutput and generated_token_ids like other tokens.
   bool ignore_eos = false;
+  // max_new_tokens is the server's default rather than the client's: it is
+  // clamped to the context left even when truncated completions are refused.
+  bool max_new_tokens_is_default = false;
 };
 
 enum class ET_EXPERIMENTAL FinishReason {
@@ -78,6 +81,8 @@ enum class ET_EXPERIMENTAL ErrorCode {
   Internal,
   SessionCapacityExceeded,
   ContextLengthExceeded,
+  // The device lacks the memory to run the request now; nothing ran.
+  DeviceMemoryExhausted,
 };
 
 struct ET_EXPERIMENTAL ContextOverflow {
@@ -90,6 +95,7 @@ struct ET_EXPERIMENTAL ServingError {
   ErrorCode code = ErrorCode::Internal;
   std::string message;
   std::optional<ContextOverflow> context_overflow;
+  std::string reason = {};
 };
 
 inline ServingError context_length_error(
@@ -102,8 +108,8 @@ inline ServingError context_length_error(
       ContextOverflow{prompt_tokens, context_length, completion_tokens}};
 }
 
-// Valid only during preparation on the runtime's control thread. The callback
-// must do bounded work and may poll cancelled while preparing a large prompt.
+// Valid only during preparation. Callbacks must do bounded work and may
+// poll cancelled while preparing a large prompt.
 struct ET_EXPERIMENTAL PromptPreparationContext {
   const tokenizers::Tokenizer& tokenizer;
   std::size_t max_prompt_positions;
@@ -117,8 +123,8 @@ using PromptPreparation ET_EXPERIMENTAL =
 
 using ModelPreparationResult ET_EXPERIMENTAL =
     std::variant<batching::PreparedInputPtr, ServingError>;
-// Runtime-owned; consumes source storage on control after deferred source
-// captures are destroyed.
+// Runtime-owned. Consumes source storage after deferred captures are
+// destroyed, on control unless selected by prepare_in_background.
 using ModelPreparer ET_EXPERIMENTAL = std::function<
     ModelPreparationResult(const PromptPreparationContext&, PromptInput)>;
 

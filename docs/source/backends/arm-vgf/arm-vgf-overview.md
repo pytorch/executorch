@@ -66,12 +66,13 @@ Args:
         be delegated as persistent VGF state. Defaults to ``False``.
 
 ```python
-def VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None):
+def VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None):
 ```
 Dump debugging information into the intermediates path.
 
 Args:
-- **debug_mode**: The debug mode to use for dumping debug information.
+- **debug_mode (DebugMode | list[DebugMode] | None)**: The debug mode
+        or modes to use for dumping debug information.
 
 ```python
 def VgfCompileSpec.dump_intermediate_artifacts_to(self, output_path: str | None):
@@ -154,6 +155,10 @@ described in the rest of this guide but with a concrete end-to-end sample.
 
 **→{doc}`/backends/arm-vgf/tutorials/vgf-getting-started` — Getting started tutorial.**
 
+**→{doc}`/backends/arm-vgf/tutorials/vgf-vulkan-shared-android` — Share a Vulkan device on Android.**
+
+**→{doc}`/backends/arm-vgf/tutorials/vgf-vulkan-operator-placement` — Choose and verify operator placement.**
+
 **→{doc}`/backends/arm-vgf/VGF_op_support` — VGF supported operators.**
 
 **→{doc}`/backends/arm-vgf/tutorials/vgf-dynamic-w8a8-quantization` — Dynamic W8A8 quantization tutorial.**
@@ -167,6 +172,8 @@ arm-vgf-partitioner
 arm-vgf-quantization
 arm-vgf-troubleshooting
 tutorials/vgf-getting-started
+tutorials/vgf-vulkan-shared-android
+tutorials/vgf-vulkan-operator-placement
 VGF_op_support
 tutorials/vgf-dynamic-w8a8-quantization
 ```

@@ -8,6 +8,7 @@
 __pycache__/
 
 # Build and tool-generated files
+out/
 arm_test/
 riscv_test/
 buck-out/
@@ -104,3 +105,4 @@ zephyr_dev_root.backup.*/
 .claude/*.local.*
 extension/pybindings/mlx.metallib
 .Package.swift/backend_mlx_resources/*.metallib
+pack-output/
