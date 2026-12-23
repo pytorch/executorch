@@ -43,13 +43,51 @@ join_by_comma() {
 }
 
 ops_list=(
+    aten::argmin.out
+    aten::split_with_sizes_copy.out
+    aten::relu.out
+    aten::abs.out
+    aten::mean.out
+    aten::avg_pool2d.out
+    aten::amin.out
+    aten::argmax.out
+    aten::index_put.out
+    aten::index.Tensor_out
     aten::add.out
     aten::sub.out
+    aten::ceil.out
+    aten::arange.start_out
     aten::clamp.out
     aten::mul.out
+    aten::elu.out
+    aten::expand_copy.out
+    aten::exp.out
+    aten::embedding.out
+    aten::floor.out
+    aten::sigmoid.out
+    aten::copy.out
+    aten::slice_scatter.out
+    aten::index_select.out
+    aten::leaky_relu.out
+    aten::minimum.out
+    aten::neg.out
+    aten::log1p.out
+    aten::scalar_tensor.out
+    aten::where.self_out
+    aten::pow.Tensor_Scalar_out
+    aten::gt.Scalar_out
+    aten::round.out
+    aten::le.Scalar_out
+    aten::trunc.out
+    aten::alias_copy.out
+    aten::upsample_bilinear2d.vec_out
+    aten::upsample_nearest2d.vec_out
+    aten::flip.out
     aten::convolution.out
     aten::max_pool2d_with_indices.out
     dim_order_ops::_clone_dim_order.out
+    dim_order_ops::_empty_dim_order.out
+    dim_order_ops::_to_dim_order_copy.out
     aten::view_copy.out
     aten::cat.out
     aten::full.out
@@ -61,6 +99,9 @@ ops_list=(
     aten::squeeze_copy.dims_out
     aten::select_copy.int_out
     aten::amax.out
+    aten::_native_batch_norm_legit_no_training.out
+    aten::bmm.out
+    aten::native_layer_norm.out
     cortex_m::quantize_per_tensor.out
     cortex_m::dequantize_per_tensor.out
     cortex_m::quantized_add.out
@@ -76,6 +117,8 @@ ops_list=(
     cortex_m::pad.out
     cortex_m::quantized_conv2d.out
     cortex_m::quantized_conv2d_nhwc.out
+    cortex_m::quantized_conv2d_packed.out
+    cortex_m::quantized_conv2d_packed_nhwc.out
     cortex_m::quantized_depthwise_conv2d.out
     cortex_m::quantized_depthwise_conv2d_nhwc.out
     cortex_m::quantized_transpose_conv2d.out

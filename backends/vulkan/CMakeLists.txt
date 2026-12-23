@@ -81,6 +81,10 @@ set(COMMON_INCLUDES
 # exceptions via /EHsc instead, so select the flag per compiler.
 set(VULKAN_CXX_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>")
 list(APPEND VULKAN_CXX_FLAGS "$<$<CXX_COMPILER_ID:MSVC>:/EHsc>")
+# A switch that misses an enumerator fails the build, as it does in internal
+# clang -Werror builds.
+list(APPEND VULKAN_CXX_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wswitch>")
+list(APPEND VULKAN_CXX_FLAGS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Werror=switch>")
 
 # vulkan API files
 
@@ -229,6 +233,12 @@ set_property(TARGET vulkan_backend PROPERTY CXX_STANDARD 17)
 
 # Test targets
 if(EXECUTORCH_BUILD_TESTS)
+  add_executable(vulkan_fp16_staging_test test/float_to_half_staging_test.cpp)
+  target_link_libraries(
+    vulkan_fp16_staging_test PRIVATE vulkan_graph_runtime GTest::gtest_main
+  )
+  target_compile_options(vulkan_fp16_staging_test PRIVATE ${VULKAN_CXX_FLAGS})
+  add_test(NAME vulkan_fp16_staging_test COMMAND vulkan_fp16_staging_test)
   add_subdirectory(test/shared_device)
 endif()
 

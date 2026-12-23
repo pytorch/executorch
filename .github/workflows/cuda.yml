@@ -1,14 +1,12 @@
 # Test ExecuTorch CUDA Build Compatibility
 # This workflow tests whether ExecuTorch can be successfully built with CUDA support
-# across different CUDA versions (13.0, 13.4) using the command:
+# across different CUDA versions (13.2, 13.4, 13.5) using the command:
 #   ./install_executorch.sh
 #
 # It also runs model accuracy (e2e EXPECTED_OUTPUT checks) and, for the perf
 # allowlisted (model, quant) pairs, a CUDA benchmark reusing the same exported
 # .pte/.ptd artifacts. Benchmark results are uploaded to S3 + the HUD dashboard.
 # The retired cuda-perf.yml was merged into this workflow.
-#
-# Intentionally skipped CUDA version 13.2 check due to ci image unsupported.
 #
 # Note: ExecuTorch automatically detects the system CUDA version using nvcc and
 # installs the appropriate PyTorch wheel. No manual CUDA/PyTorch installation needed.
@@ -25,6 +23,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/cuda.yml
+      - Makefile
       - backends/cuda/**
       - backends/aoti/**
       - extension/cuda/**
@@ -143,7 +142,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda-version: ["13.0", "13.4"]
+        cuda-version: ["13.2", "13.4", "13.5"]
 
     name: test-executorch-cuda-build-${{ matrix.cuda-version }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -155,10 +154,12 @@ jobs:
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
       gpu-arch-version: ${{ matrix.cuda-version }}
-      submodules: recursive
+      submodules: false
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
 
         # AOTI model libraries need a newer C++ runtime than the image's system
         # library; the 13.4 image also needs the thread-local cleanup fix.
@@ -215,10 +216,12 @@ jobs:
       id-token: write
       contents: read
     with:
-      timeout: 90
+      # Measured conv routing times every convolution of resnet18, mv2 and mv3 at
+      # export on a cold cache, which takes the job to about 100 minutes.
+      timeout: 120
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
@@ -237,7 +240,7 @@ jobs:
             -Bcmake-out .
         cmake --build cmake-out -j4
 
-        for model in linear add add_mul resnet18 conv1d sdpa mv2 mv3; do
+        for model in linear add add_mul resnet18 conv1d depthwise_conv sdpa mv2 mv3; do
           python -m examples.cuda.scripts.export --model_name="$model" --output_dir "./"
           ./cmake-out/executor_runner --model_path "./${model}.pte" --data_path "./aoti_cuda_blob.ptd"
         done
@@ -259,7 +262,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86iavx512-11-125-a100
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       upload-artifact: cuda-multi-arch-a100
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -293,7 +296,9 @@ jobs:
 
         # Export the explicit PTX fallback separately. A10G supports 99 KiB of
         # opt-in shared memory per block, so constrain the A100 export to it.
-        for model in linear sdpa; do
+        # depthwise_conv also carries its example input and eager output, for
+        # the clean-environment runs of the consuming jobs.
+        for model in linear sdpa depthwise_conv; do
           model_dir="${RUNNER_ARTIFACT_DIR}/fallback-sm80/${model}"
           mkdir -p "${model_dir}"
           ET_CUDA_TARGET_SMEM_BYTES=101376 \
@@ -302,8 +307,12 @@ jobs:
             --model_name="${model}" \
             --output_dir="${model_dir}" \
             --cuda_include_ptx=ON \
-            --seed=0
+            --seed=0 \
+            --save_example_io
         done
+        # The depthwise convolution must run as the backend's Triton kernel.
+        grep -aqE "_(flat|row8)_kernel" \
+          "${RUNNER_ARTIFACT_DIR}/fallback-sm80/depthwise_conv/depthwise_conv.pte"
 
   test-cuda-target-smem-cross-arch:
     name: merge-and-test-cuda-multi-arch-a10g
@@ -317,7 +326,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       download-artifact: cuda-multi-arch-a100
       upload-artifact: cuda-multi-arch-merged
@@ -381,12 +390,17 @@ jobs:
             -Bcmake-out .
         cmake --build cmake-out --target executor_runner -j4
 
-        for model in linear sdpa; do
+        for model in linear sdpa depthwise_conv; do
           model_dir="${RUNNER_ARTIFACT_DIR}/fallback-sm80/${model}"
           ./cmake-out/executor_runner \
             --model_path "${model_dir}/${model}.pte" \
             --data_path "${model_dir}/aoti_cuda_blob.ptd"
         done
+
+        # The A100 export runs here from its PTX, twice, with only the runner
+        # and its libraries in an empty environment.
+        bash .ci/scripts/test_cuda_clean_runtime.sh ./cmake-out/executor_runner \
+          "${RUNNER_ARTIFACT_DIR}/fallback-sm80/depthwise_conv" depthwise_conv
 
         # The local native PTE and merged PTE must run on sm86.
         ./cmake-out/executor_runner \
@@ -421,7 +435,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86iavx512-11-125-a100
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       download-artifact: cuda-multi-arch-merged
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -453,6 +467,11 @@ jobs:
         cmp "${sm80_ptd}" "${sm86_ptd}"
         cmp "${sm80_ptd}" "${fallback_ptd}"
         cmp "${sm80_ptd}" "${merged_ptd}"
+
+        # The A100 export runs natively on this fresh runner, twice, with only
+        # the runner and its libraries in an empty environment.
+        bash .ci/scripts/test_cuda_clean_runtime.sh ./cmake-out/executor_runner \
+          "${RUNNER_ARTIFACT_DIR}/fallback-sm80/depthwise_conv" depthwise_conv
 
         # The local native PTE and merged PTE must run on sm80.
         ./cmake-out/executor_runner \
@@ -509,10 +528,10 @@ jobs:
       id-token: write
       contents: read
     with:
-      timeout: 90
+      timeout: 120
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
@@ -533,9 +552,16 @@ jobs:
           backends/cuda/tests/test_fused_deltanet_decode.py
           backends/cuda/tests/test_chunk_gated_delta_rule.py
           backends/cuda/tests/test_topk.py
+          backends/cuda/tests/test_topk_order.py
           backends/cuda/tests/test_autotune_inputs.py
           backends/cuda/tests/test_autotune_launch_params.py
           backends/cuda/tests/test_triton_mutation_cache.py
+          backends/cuda/tests/test_conv_routing.py
+          backends/cuda/tests/test_conv_binding.py
+          backends/cuda/tests/test_conv_depthwise.py
+          backends/cuda/tests/test_conv_implicit_gemm.py
+          backends/cuda/tests/test_q4_zpf16_embedding.py
+          backends/cuda/tests/test_q4_gs32_zpf16_kv.py
         )
         # These run in unittest-cuda-quantized-gemm.
         QUANTIZED_GEMM_TESTS=(
@@ -546,6 +572,12 @@ jobs:
           backends/cuda/tests/test_int6_large_quantized_gemm.py
           backends/cuda/tests/test_int8_quantized_gemm.py
           backends/cuda/tests/test_cuda_graph_timing.py
+          backends/cuda/tests/test_int8_act_quant.py
+          backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+          backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+          backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+          backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
         # Install executorch in editable mode so custom op libs land in-tree
@@ -597,6 +629,62 @@ jobs:
             echo "::error::a device placement test skipped in the CUDA job, which means the CUDA backend or a visible GPU is missing"
             exit 1
           fi
+
+          # Helion kernels for backends/cuda/tests/test_lower_helion.py, at the
+          # Helion release lower_helion's _MIN_HELION_VERSION names: the oldest
+          # Helion the pass takes and the one it is tested at, with the
+          # ahead-of-time C export the pass lowers CuTe calls through (it imports
+          # on this job's Python 3.11). --no-deps keeps the pinned torch nightly;
+          # Helion's own requirements come after it. The probe covers the private
+          # modules the pass reads outside the test's skip guard and the C
+          # export, so a renamed module is a collection error, not a skip.
+          pip install --no-deps "helion==1.6.5"
+          # Helion's own requirements, from its installed metadata
+          python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
+          pip install -r /tmp/helion_requirements.txt
+          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel, helion.experimental.cute_export"
+
+          # With Helion installed on this job's runner, the only skips left in
+          # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
+          # skipped only under the internal Buck runner), and pytest exits 0
+          # on a skip. Run them here, before the long builds, and treat a
+          # skip as a failure like the device placement test above.
+          set +e
+          python -m pytest backends/cuda/tests/test_lower_helion.py -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/lower_helion_test.log
+          lower_helion_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${lower_helion_status}" -ne 0 ]; then
+            echo "::error::a Helion lowering test failed"
+            exit "${lower_helion_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/lower_helion_test.log; then
+            echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
+            exit 1
+          fi
+
+          # The NVFP4 plan renders SM120 source on CPU. Keep CuTe local to
+          # these tests so the A10G doesn't run native Blackwell kernel tests.
+          HELION_VERSION=$(python -c "import importlib.metadata as m; print(m.version('helion'))")
+          plan_env=$(mktemp -d)
+          python -m venv --system-site-packages "${plan_env}"
+          "${plan_env}/bin/python" -m pip install "helion[cute]==${HELION_VERSION}"
+          NVFP4_PLAN_TEST=backends/cuda/tests/helion_cute/test_nvfp4_kv_attention_source.py
+          set +e
+          "${plan_env}/bin/python" -m pytest \
+            examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py \
+            "${NVFP4_PLAN_TEST}" -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/helion_swap_plan_test.log
+          helion_swap_plan_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${helion_swap_plan_status}" -ne 0 ]; then
+            echo "::error::a Helion attention swap-plan test failed"
+            exit "${helion_swap_plan_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job. Check Helion, Triton and the CuTe DSL."
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
@@ -609,8 +697,10 @@ jobs:
           popd
         fi
 
-        # Install flash-linear-attention for chunk_gated_delta_rule triton kernel tests
-        pip install "flash-linear-attention==0.4.2"
+        # Install FLA's kernels for the chunk_gated_delta_rule triton kernel tests and the
+        # Qwen3.5 tests below, which import that kernel. Releases before 0.6.0 fail to
+        # import under the triton 3.9 that torch 2.15 requires.
+        pip install -r examples/models/qwen3_5_moe/requirements.txt
 
         # Build executor_runner (needed by CUDA backend e2e tests in both shards)
         cmake --build cmake-out --target executor_runner
@@ -618,8 +708,10 @@ jobs:
         if [ "${SHARD}" = "kernel" ]; then
           python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
         else
-          IGNORES=()
-          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py; do
+          # GGUF reference dequantization for the CUDA backend and model tests.
+          pip install gguf
+          IGNORES=("--ignore=${NVFP4_PLAN_TEST}")
+          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
           python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
@@ -629,7 +721,6 @@ jobs:
           python -m pytest examples/models/qwen3_5_moe/test_quantize_roundtrip.py examples/models/qwen3_5_moe/test_turboquant.py examples/models/qwen3_5_moe/test_sampler.py -v -o "addopts="
 
           # Run Gemma 4 31B tests (quant unit tests + pipeline integration tests)
-          pip install gguf
           python -m pytest examples/models/gemma4_31b/tests/ --ignore=examples/models/gemma4_31b/tests/test_mlx_pipeline.py -v -o "addopts="
         fi
 
@@ -649,6 +740,7 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_workload.py') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/muse_glimmer_batching_workload_test.cpp') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/models/muse-glimmer') ||
+      contains(needs.changed-files.outputs.changed-files, 'Makefile') ||
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda.yml') ||
       needs.run-decision.outputs.is-full-run == 'true'
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -656,16 +748,18 @@ jobs:
       id-token: write
       contents: read
     with:
-      timeout: 120
+      # test_cuda_pipeline.py's tiny-model exports take about 10 minutes on
+      # an H100.
+      timeout: 150
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
@@ -675,30 +769,80 @@ jobs:
         # CudaExecutor; MG preparation tests also run on Linux.
         make muse-glimmer-batching-cuda
         BATCHING_BIN_DIR="${PWD}/cmake-out/examples/models/muse-glimmer-batching"
-        cmake -S "${PWD}/examples/models/muse-glimmer" -B "${BATCHING_BIN_DIR}" \
-          -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON
+        cmake -S "${PWD}/examples/models/muse-glimmer" \
+          -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
+          -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
+          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
+          -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
-          --target muse_glimmer_batching_test muse_glimmer_cuda_dflash_test --parallel
+          --target muse_glimmer_batching_runner muse_glimmer_batching_worker \
+          muse_glimmer_batching_test muse_glimmer_cuda_dflash_test \
+          muse_glimmer_runtime_kv_probe --parallel
         ctest --test-dir "${BATCHING_BIN_DIR}" \
           -R '^muse_glimmer_batching$' --output-on-failure --no-tests=error
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_runner"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_worker"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_smoke"
 
-        # The batching export on a tiny model, and the CLI's backend dispatch.
-        pip install gguf
+        # Export serving-compatible synthetic artifacts for the native vision test.
+        export ET_MUSE_8DA4W_VISION_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_8da4w_vision"
+        # The batching export on a tiny model, the CLI's backend dispatch, the
+        # NVFP4 MLP, loader and activation-dtype marking, and the tiny-model
+        # CUDA pipeline (inference, chunked prefill, export).
+        pip install gguf safetensors
+        export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
+          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+            --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
+            --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
+        done
+
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
+          examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wVisionTest \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wValidationTest \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wExportTest::test_dflash_draft_export \
+          examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
-          examples/models/muse-glimmer/tests/test_checkpoint_context.py
+          examples/models/muse-glimmer/tests/test_checkpoint_context.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_mlp.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_loader.py \
+          examples/models/muse-glimmer/tests/test_dflash_modelopt_loader.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
+          examples/models/muse-glimmer/tests/test_cuda_sequence_export_inputs.py \
+          examples/models/muse-glimmer/tests/test_convert_hf_checkpoint.py \
+          examples/models/muse-glimmer/tests/test_cuda_pipeline.py
+
+        # The NVFP4 PTQ checks, and one real CUDA export of them: DFlash with
+        # vision over an NVFP4 target KV cache. The other CUDA exports would
+        # run past this job's timeout.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_quantize_ptq.py \
+          -k "not test_cuda_export or (ExportDFlashTorchaoNVFP4Test and test_cuda_export_with_vision_nvfp4)"
+
+        # The on-device sampler: eager, under torch.compile, and exported and
+        # compiled with AOTInductor under the CUDA backend's compile options.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_sampler.py
 
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
         python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
+        export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
+        export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
@@ -731,6 +875,17 @@ jobs:
               backends/cuda/tests/test_int6_large_quantized_gemm.py
               backends/cuda/tests/test_int8_quantized_gemm.py
               backends/cuda/tests/test_cuda_graph_timing.py
+          # Activation quantization and the q4_zpf16 W4A8 GEMMs, apart from
+          # KERNEL_TESTS: their AOTInductor round trips crash in a process that
+          # has run an ExecuTorch CUDA program, as some KERNEL_TESTS do.
+          - shard: q4-zpf16-a8
+            tests: >-
+              backends/cuda/tests/test_int8_act_quant.py
+              backends/cuda/tests/test_q4_zpf16_a8_gemv.py
+              backends/cuda/tests/test_q4_zpf16_a8_small_m_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_prefill_gemm.py
+              backends/cuda/tests/test_q4_zpf16_a8_gate_up.py
+              backends/cuda/tests/test_q4_zpf16_a8_linear.py
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
@@ -739,7 +894,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
@@ -770,7 +925,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
@@ -793,7 +948,12 @@ jobs:
         ctest --test-dir cmake-out -R test_cuda_backend_execute --output-on-failure -V
         ctest --test-dir cmake-out -R test_cuda_sort_rand --output-on-failure -V
         ctest --test-dir cmake-out -R test_cuda_current_stream --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_kv_cache --output-on-failure -V
+        ctest --test-dir cmake-out -R '^test_cuda_kv_cache$' --output-on-failure --no-tests=error -V > /tmp/test_cuda_kv_cache.log 2>&1 || { cat /tmp/test_cuda_kv_cache.log; exit 1; }
+        cat /tmp/test_cuda_kv_cache.log
+        if grep -q "SKIPPED" /tmp/test_cuda_kv_cache.log; then
+          echo "::error::test_cuda_kv_cache skipped"
+          exit 1
+        fi
         ctest --test-dir cmake-out -R test_step_plan --output-on-failure -V
         # CudaExecutor end to end on a toy decoder, against its eager greedy
         # output. The test skips without the model, so fail if it skipped.
@@ -825,7 +985,7 @@ jobs:
       timeout: 90
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
@@ -1022,12 +1182,16 @@ jobs:
       secrets-env: EXECUTORCH_HF_TOKEN
       runner: ${{ (matrix.model.name == 'Qwen3.5-35B-A3B-HQQ-INT4' || matrix.model.name == 'gemma-4-31B-it-GGUF') && 'mt-l-x86iavx512-11-125-a100' || 'mt-l-x86aavx2-11-41-a10g' }}
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
-      submodules: recursive
+      gpu-arch-version: "13.2"
+      submodules: false
       upload-artifact: cuda-bench-${{ matrix.model.repo }}_${{ matrix.model.name }}-${{ matrix.quant }}
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
+
+        export CONDA_REMOTE_MAX_RETRIES=5
 
         # OSDC mounts HF_HOME read-only at /mnt/hf_cache; redirect to a writable dir
         # (RUNNER_TEMP, or /tmp when RUNNER_TEMP isn't writable inside the container).
@@ -1279,7 +1443,7 @@ jobs:
       timeout: 240
       runner: mt-l-x86iavx512-11-125-a100
       gpu-arch-type: cuda
-      gpu-arch-version: "13.0"
+      gpu-arch-version: "13.2"
       submodules: recursive
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |

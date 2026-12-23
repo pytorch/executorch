@@ -13,6 +13,8 @@ from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 
 from executorch.backends.test.harness.stages import StageType
+from executorch.exir.dialects._ops import ops as exir_ops
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 input_t = Tuple[torch.Tensor]  # Input x
 
@@ -310,3 +312,123 @@ def test_cast_int64_buffers_narrows_float_comparison_tosa_FP_INT_int64(
         StageType.RUN_PASSES
     ).exported_program()
     assert exported_program.state_dict["limit"].dtype == torch.int32
+
+
+@pytest.mark.parametrize("quantized", (False, True))
+def test_zero_dim_int64_constant_narrows_for_integer_users(quantized):
+    with FakeTensorMode() as mode:
+        constant_val = mode.from_tensor(torch.empty((), dtype=torch.int64))
+        int32_val = mode.from_tensor(torch.empty((), dtype=torch.int32))
+        output_val = mode.from_tensor(torch.empty((4,), dtype=torch.int32))
+    graph = torch.fx.Graph()
+    constant = graph.placeholder("constant")
+    constant.meta["val"] = constant_val
+    x = graph.placeholder("x")
+    x.meta["val"] = output_val
+    cast = graph.call_function(
+        exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+        (constant,),
+        {"dtype": torch.int32},
+    )
+    cast.meta["val"] = int32_val
+    maximum = graph.call_function(exir_ops.edge.aten.maximum.default, (x, cast))
+    maximum.meta["val"] = output_val
+    maximum.meta["input_qparams"] = {0: object()} if quantized else {}
+
+    assert CastInt64BuffersToInt32Pass._narrows_zero_dim(constant, cast) != quantized
+
+
+@pytest.mark.parametrize(
+    ("dtype", "narrows"), ((torch.int8, False), (torch.int32, True))
+)
+def test_zero_dim_int64_constant_narrows_for_int32_comparisons(dtype, narrows):
+    with FakeTensorMode() as mode:
+        constant_val = mode.from_tensor(torch.empty((), dtype=torch.int64))
+        x_val = mode.from_tensor(torch.empty((4,), dtype=dtype))
+        output_val = mode.from_tensor(torch.empty((4,), dtype=torch.bool))
+    graph = torch.fx.Graph()
+    constant = graph.placeholder("constant")
+    constant.meta["val"] = constant_val
+    x = graph.placeholder("x")
+    x.meta["val"] = x_val
+    gt = graph.call_function(exir_ops.edge.aten.gt.Tensor, (x, constant))
+    gt.meta["val"] = output_val
+
+    assert CastInt64BuffersToInt32Pass._narrows_zero_dim(constant, gt) == narrows
+
+
+@pytest.mark.parametrize(
+    ("target", "narrows"),
+    (
+        (exir_ops.edge.aten.add.Tensor, True),
+        (exir_ops.edge.aten.bitwise_right_shift.Tensor, False),
+        (exir_ops.edge.aten.remainder.Tensor, False),
+    ),
+)
+def test_zero_dim_int64_constant_narrows_for_cast_operators(target, narrows):
+    with FakeTensorMode() as mode:
+        constant_val = mode.from_tensor(torch.empty((), dtype=torch.int64))
+        x_val = mode.from_tensor(torch.empty((4,), dtype=torch.int32))
+    graph = torch.fx.Graph()
+    constant = graph.placeholder("constant")
+    constant.meta["val"] = constant_val
+    x = graph.placeholder("x")
+    x.meta["val"] = x_val
+    user = graph.call_function(target, (x, constant))
+    user.meta["val"] = x_val
+
+    assert CastInt64BuffersToInt32Pass._narrows_zero_dim(constant, user) == narrows
+
+
+@pytest.mark.parametrize("lifted", [False, True], ids=["buffer", "lifted-constant"])
+def test_int64_restoration_cast_provenance(lifted):
+    from executorch.backends.arm.tosa.specification import (
+        TosaLoweringContext,
+        TosaSpecification,
+    )
+    from executorch.exir import to_edge
+
+    class MixedUse(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            indices = torch.tensor([1, 0])
+            if lifted:
+                self.indices = indices
+            else:
+                self.register_buffer("indices", indices)
+
+        def forward(self, x, y):
+            return x[self.indices], self.indices + y, self.indices
+
+    model = MixedUse()
+    inputs = (torch.randn(4, 3), torch.tensor([[2**35, 2], [3, 4]]))
+    expected = model(*inputs)
+    ep = to_edge(torch.export.export(model, inputs)).exported_program()
+    _, add, indices = ep.graph.output_node().args[0]
+    indices.meta["debug_handle"] = 17
+    indices.meta["stack_trace"] = "original indices"
+    add.meta["debug_handle"] = 91
+    add.meta["stack_trace"] = "original addition"
+
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP+INT+int64")
+    with TosaLoweringContext(spec):
+        result = CastInt64BuffersToInt32Pass(ep)(ep.graph_module)
+
+    assert result.modified
+    for graph in (ep.graph, result.graph_module.graph):
+        indexed, added, returned = graph.output_node().args[0]
+        restored = added.args[0]
+        source = restored.args[0]
+        assert source.meta["val"].dtype == torch.int32
+        assert source in indexed.all_input_nodes
+        assert returned.args[0] is source
+        for cast, origin in ((restored, add), (returned, indices)):
+            assert cast.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+            assert cast.meta["val"].shape == (2,)
+            assert cast.meta["val"].dtype == torch.int64
+            assert cast.meta.get("debug_handle") == origin.meta["debug_handle"]
+            assert origin.meta["stack_trace"] in cast.meta["stack_trace"]
+
+    storage = ep.constants if lifted else ep.state_dict
+    (narrowed,) = storage.values()
+    torch.testing.assert_close(result.graph_module(narrowed, *inputs), expected)

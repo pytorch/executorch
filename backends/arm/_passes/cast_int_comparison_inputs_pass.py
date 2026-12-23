@@ -8,8 +8,12 @@ from typing import Set, Type
 import torch
 
 from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
-from executorch.backends.arm.tosa.cast_support import supported_tosa_casts
+from executorch.backends.arm.tosa.cast_support import (
+    INT64_WIDENING_CASTS,
+    supported_tosa_casts,
+)
 from executorch.backends.arm.tosa.specification import (
+    context_supports_int64,
     get_context_spec,
     TosaSpecification,
 )
@@ -84,6 +88,8 @@ class CastIntComparisonInputsPass(ArmOpTargetedPass):
                 comparison_dtypes.add(torch.bfloat16)
 
         supported_casts = supported_tosa_casts(tosa_spec)
+        if context_supports_int64():
+            supported_casts |= set(INT64_WIDENING_CASTS)
         if (
             cast_dtype not in comparison_dtypes
             or (
@@ -99,6 +105,20 @@ class CastIntComparisonInputsPass(ArmOpTargetedPass):
                 f"cannot cast comparison input dtypes {arg_dtypes} to a supported dtype."
             )
         return cast_dtype
+
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        values = []
+        for arg in node.args:
+            value = self._tensor_value(arg)
+            if value is None or value.dtype == torch.bool:
+                return True
+            values.append(value)
+        try:
+            dtype = self._decide_cast_dtype(values, get_context_spec())
+        except ValueError:
+            # Control-flow subgraphs can have stale dtypes until retracing.
+            return True
+        return any(value.dtype != dtype for value in values)
 
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:

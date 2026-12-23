@@ -57,6 +57,7 @@ from .conv_bn import annotate_conv_bn_partitions
 from .qconfig import (
     get_16a16w_qnn_ptq_config,
     get_16a2w_qnn_ptq_config,
+    get_16a2w_qnn_qat_config,
     get_16a4w_qnn_ptq_config,
     get_16a4w_qnn_qat_config,
     get_16a8w_qnn_ptq_config,
@@ -83,6 +84,7 @@ __all__ = [
     "QnnQuantizer",
     "QuantDtype",
     "get_16a2w_qnn_ptq_config",
+    "get_16a2w_qnn_qat_config",
     "get_16a4w_qnn_ptq_config",
     "get_16a8w_qnn_ptq_config",
     "get_16a8w_qnn_qat_config",
@@ -193,6 +195,15 @@ QUANT_CONFIG_DICT = {
             get_qat_per_channel_quant_config,
             act_dtype=torch.uint16,
             weight_dtype=torch.int4,
+        ),
+        None,
+    ),
+    (QuantDtype.use_16a2w, True): (
+        get_16a2w_qnn_qat_config,
+        partial(
+            get_qat_per_channel_quant_config,
+            act_dtype=torch.uint16,
+            weight_dtype=torch.int2,
         ),
         None,
     ),
@@ -813,8 +824,13 @@ class QnnQuantizer(Quantizer):
             is_linear_per_channel (bool, optional): Enables per-channel quantization for linear (fully connected) operations.
             is_embedding_per_channel (bool, optional): Enables per-channel quantization for embedding operations.
             act_observer (Optional[UniformQuantizationObserverBase], optional): Custom observer for activation quantization. If not specified, the default observer is determined by `QUANT_CONFIG_DICT`.
-
         """
+        if quant_dtype == QuantDtype.use_16a16w and is_conv_per_channel:
+            logging.warning(
+                "use_16a16w with per-channel conv weights can be much less "
+                "accurate than per-tensor; consider is_conv_per_channel=False "
+                "(per_channel_conv=False in make_quantizer)."
+            )
         self.default_quant_config = ModuleQConfig(
             quant_dtype,
             is_qat=is_qat,

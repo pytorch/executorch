@@ -416,6 +416,7 @@ target_link_libraries(
   PUBLIC cuda_platform extension_tensor ${_cuda_runtime_libraries}
          extension_cuda ${CMAKE_DL_LIBS}
 )
+target_link_libraries(aoti_cuda_backend PRIVATE aoti_temp_library)
 if(EXECUTORCH_BUILD_EXTENSION_LLM)
   target_link_libraries(aoti_cuda_backend PUBLIC extension_llm_cache)
   target_compile_definitions(
@@ -505,6 +506,11 @@ if(BUILD_TESTING)
     runtime/test/test_cuda_backend_execute.cpp EXTRA_LIBS aoti_cuda_backend
   )
   target_compile_definitions(test_cuda_backend_execute PRIVATE CUDA_AVAILABLE=1)
+  if(EXECUTORCH_BUILD_EXTENSION_LLM)
+    target_compile_definitions(
+      test_cuda_backend_execute PRIVATE EXECUTORCH_BUILD_EXTENSION_LLM
+    )
+  endif()
   # sort.cu and rand.cu are compiled only under this condition (see
   # _aoti_cuda_shim_sources), so the test that calls them is too.
   if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)

@@ -6,23 +6,27 @@
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule
 
 
-class RewriteArgmaxPass(ArmPass):
-    """Lower ARGMAX and its INT32 narrowing users to one TOSA ARGMAX."""
+class RewriteArgmaxPass(ArmOpTargetedPass):
+    """Lower argmax/argmin and their INT32 narrowing users to TOSA."""
 
+    target_ops = (
+        exir_ops.edge.aten.argmax.default,
+        exir_ops.edge.aten.argmin.default,
+    )
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
         graph = graph_module.graph
         modified = False
         for node in list(graph.nodes):
-            if node.target != exir_ops.edge.aten.argmax.default:
+            if node.target not in self.target_ops:
                 continue
             casts = list(node.users)
             if not casts or not all(
@@ -44,6 +48,15 @@ class RewriteArgmaxPass(ArmPass):
             if dim < 0:
                 dim += len(input_node.meta["val"].shape)
             with graph.inserting_before(node):
+                if node.target == exir_ops.edge.aten.argmin.default:
+                    # Negation reverses floating-point ordering without
+                    # changing ties. Integer negation can overflow.
+                    input_node = create_node(
+                        graph,
+                        exir_ops.backend.tosa.NEGATE.default,
+                        (input_node, 0, 0),
+                        from_node=node,
+                    )
                 replacement = create_node(
                     graph,
                     exir_ops.backend.tosa.ARGMAX.default,

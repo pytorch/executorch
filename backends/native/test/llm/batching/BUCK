@@ -1,0 +1,73 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_toy_llm",
+    srcs = ["export_toy_llm.py"],
+    main_function = "executorch.backends.native.test.llm.batching.export_toy_llm.main",
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "//executorch/backends/native/examples/hf_llm:export_hf_llm_lib",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "toy_ptn",
+    out = "toy.ptn",
+    cmd = "$(exe :export_toy_llm) $OUT",
+)
+
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "toy_multimodal_ptn",
+    out = "toy_multimodal.ptn",
+    visibility = ["//executorch/examples/models/muse-glimmer/tests:native_vision_bridge_test"],
+    cmd = "$(exe :export_toy_llm) $OUT --multimodal",
+)
+
+[
+    fbcode_target(
+        _kind = runtime.genrule,
+        name = "toy_multimodal_ptn_{}".format(tokens),
+        out = "toy_multimodal_{}.ptn".format(tokens),
+        cmd = "$(exe :export_toy_llm) $OUT --multimodal --max_seq_length {}".format(tokens),
+    )
+    for tokens in (129, 130, 256)
+]
+
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "toy_multimodal_ptn_embedding_min_2",
+    out = "toy_multimodal_embedding_min_2.ptn",
+    cmd = "$(exe :export_toy_llm) $OUT --multimodal --token_embedding_min_rows 2",
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_batching_test",
+    srcs = ["test_native_executor.cpp"],
+    env = {
+        "ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS": ":".join([
+            "$(location :toy_multimodal_ptn_{})".format(tokens)
+            for tokens in (129, 130, 256)
+        ]),
+        "ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN": "$(location :toy_multimodal_ptn_embedding_min_2)",
+        "ET_NATIVE_BATCHING_MULTIMODAL_PTN": "$(location :toy_multimodal_ptn)",
+        "ET_NATIVE_BATCHING_PTN": "$(location :toy_ptn)",
+    },
+    deps = [
+        "//executorch/backends/native/llm/batching:native_executor",
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/native/test/runtime:test_program",
+        "//executorch/extension/llm/cache:kv_cache",
+        "//executorch/runtime/platform:platform",
+    ],
+    **CPU_COMPAT
+)

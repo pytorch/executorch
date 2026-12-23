@@ -46,6 +46,8 @@
 #include <executorch/runtime/backend/backend_options_map.h>
 #include <executorch/runtime/backend/options.h>
 
+#include <mlx/backend/metal/metal.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -209,6 +211,7 @@ void write_tensors_to_bin(
 void print_usage(const char* prog_name) {
   std::cerr
       << "Usage: " << prog_name << " [options]\n"
+      << "       " << prog_name << " --has-nax (print hardware capability)\n"
       << "Options:\n"
       << "  --pte <path>     Path to .pte model file (required)\n"
       << "  --input <path>   Path to input .bin file (required)\n"
@@ -265,6 +268,10 @@ bool parse_kv_cache_spec(
 }
 
 int main(int argc, char* argv[]) {
+  if (argc == 2 && std::string(argv[1]) == "--has-nax") {
+    std::cout << ::mlx::core::metal::is_nax_available() << '\n';
+    return 0;
+  }
   std::string pte_path;
   std::string input_path;
   std::string output_path;

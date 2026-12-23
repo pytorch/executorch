@@ -5,10 +5,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import difflib
+import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, cast
 
 from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
@@ -19,6 +23,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     CastInt64BuffersToInt32Pass,
     CastIntComparisonInputsPass,
     CastToInt32Pass,
+    CastZeroDimInt64OperandsPass,
     ComputeConstantOpsAOTPass,
     ConstantFoldingPass,
     ControlFlowConstInlinePass,
@@ -140,17 +145,19 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     InsertConstShapesPass,
     InsertControlFlowRescalesPass,
     InsertDataLayoutCastsPass,
-    InsertDynamicPaddingPass,
+    InsertExplicitPaddingPass,
     InsertInt32CastsAfterInt64PlaceholdersPass,
     InsertRescaleInt32Pass,
     InsertRescalePass,
     InsertSymSizeIntForInputDimsPass,
     InsertTableOpsPass,
     LowerDynamicW8A8LinearPass,
+    LowerInt16ReciprocalPass,
     LowerInt16RsqrtPass,
     MatchArgDtypePass,
     MatchArgRanksPass,
     MoveDataMovementOpsToSmallerDtypePass,
+    NarrowIntegerElementwisePass,
     NormalizeDelegateIOLayoutPass,
     NormalizeIndexPutBoolIndexTensorPass,
     NormalizeIndexPutNoneIndicesPass,
@@ -158,7 +165,9 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     NormalizeTransformInputPlaceholdersPass,
     NormalizeWhileInitialArgsPass,
     PrepareGatherIndicesPass,
+    PrepareIntegerClampPass,
     PromoteBoolOperandsPass,
+    PropagateMXFPCastsPass,
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
     QuantizeClampArgumentsPass,
@@ -180,6 +189,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     RewriteHighRankSingletonPermutePass,
     RewriteIndexPutPass,
     RewriteInplaceArithmeticPass,
+    RewriteInt64CastViaInt32Pass,
     RewriteLeLtToGeGtPass,
     RewriteMatmulPass,
     RewriteMaxPool2dPass,
@@ -190,10 +200,16 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     RewriteUpsamplePass,
     ScalarsToAttributePass,
     SizeAdjustInputPass,
+    SplitQuantizedComparisonsPass,
     SymbolicToTosaShapesPass,
     UnsqueezeBeforeRepeatPass,
     UnsqueezeScalarPlaceholdersPass,
 )
+from executorch.backends.arm._passes._debug_passes import (
+    DebugInterceptPass,
+    PassDebugEvents,
+)
+
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.common.pipeline_config import (  # type: ignore[attr-defined]
@@ -206,8 +222,10 @@ from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
 )
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.exir import ExportedProgram
-from executorch.exir._program_utils import _get_updated_graph_signature
 from executorch.exir.pass_base import (
     ExportedProgramPassBase,
     ExportedProgramPassResult,
@@ -234,52 +252,6 @@ class PassInsertions:
 _registered_pass_insertions: dict[type, PassInsertions] = {}
 
 
-def _graph_pass_name(graph_pass: Callable[[GraphModule], PassResult | None]) -> str:
-    if isinstance(graph_pass, ExportPass):
-        return ArmPass.get_name(graph_pass)
-    if hasattr(graph_pass, "__name__"):
-        return graph_pass.__name__
-    return type(graph_pass).__name__
-
-
-class _ExportedProgramGraphPassAdapter(ExportedProgramPassBase):
-    def __init__(self, graph_pass: Callable[[GraphModule], PassResult | None]) -> None:
-        self.graph_pass = graph_pass
-        self.__name__ = _graph_pass_name(graph_pass)
-
-    def call(self, exported_program: ExportedProgram) -> ExportedProgramPassResult:
-        graph_pass = cast(Any, self.graph_pass)
-        has_exported_program_attr = hasattr(graph_pass, "exported_program")
-        pass_exported_program = getattr(graph_pass, "exported_program", None)
-        if has_exported_program_attr:
-            # ExportedProgramPassManager works on a shallow copy; Arm graph
-            # passes that store an ExportedProgram must update that copy.
-            graph_pass.exported_program = exported_program
-
-        try:
-            result = self.graph_pass(exported_program.graph_module)
-        finally:
-            if has_exported_program_attr:
-                graph_pass.exported_program = pass_exported_program
-
-        if result is None:
-            raise TypeError(
-                f"The result of pass {_graph_pass_name(self.graph_pass)} should be type PassResult."
-            )
-
-        if result.modified:
-            result.graph_module.recompile()
-            exported_program._graph_module = result.graph_module
-            exported_program._graph_signature = _get_updated_graph_signature(
-                exported_program.graph_signature,
-                result.graph_module,
-            )
-            # Arm graph passes do not change symbolic shape constraints, and
-            # metadata-only fake modes may differ after propagation.
-
-        return ExportedProgramPassResult(exported_program, result.modified)
-
-
 def register_pass_insertions_before(
     target_pass_type: type, passes: list[ExportPass]
 ) -> None:
@@ -304,12 +276,16 @@ def clear_registered_pass_insertions() -> None:
 
 
 class ArmPassManager(ExportedProgramPassManager):
-    def __init__(self, compile_spec: ArmCompileSpec) -> None:
+    def __init__(
+        self,
+        compile_spec: ArmCompileSpec,
+    ) -> None:
         self.compile_spec = compile_spec
         self.tosa_spec = compile_spec.tosa_spec
         self._skip_pass_types: tuple[type, ...] = ()
         self._pass_insertions: dict[type, PassInsertions] = {}
         self._insertions_applied = False
+        self._debug_info: list[PassDebugEvents] = []
         super().__init__()
         self.configure_skip_passes()
 
@@ -322,7 +298,6 @@ class ArmPassManager(ExportedProgramPassManager):
         skip_set: set[type] = set()
 
         config = self.compile_spec._get_pass_pipeline_config()
-        logger.debug(f"Skip Config: {config}")
 
         match config.softmax:
             case SoftmaxDecompositionConfig.MASKED:
@@ -340,10 +315,23 @@ class ArmPassManager(ExportedProgramPassManager):
                 pass
 
         self._skip_pass_types = tuple(skip_set)
-        skip_names = [skipped_pass.__name__ for skipped_pass in self._skip_pass_types]
-        logger.debug(f"Passes in skip list: {skip_names}")
-
         return self._skip_pass_types
+
+    def _log_pipeline_config(self, pipeline: str) -> None:
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        config = self.compile_spec._get_pass_pipeline_config()
+        skip_names = sorted(
+            skipped_pass.__name__ for skipped_pass in self._skip_pass_types
+        )
+        logger.debug(
+            "Arm %s pipeline (%s) configuration:\n%s\n"
+            "Passes excluded by this configuration, if present in this pipeline: %s",
+            pipeline,
+            self.tosa_spec,
+            json.dumps(config.to_dict(), indent=2),
+            ", ".join(skip_names) or "none",
+        )
 
     def validate_constraints_mandatory(self):
         """Validate that required passes run before backend transforms.
@@ -481,8 +469,15 @@ class ArmPassManager(ExportedProgramPassManager):
         self, exported_program: ExportedProgram
     ) -> ExportedProgram:
         """Apply Arm passes before default ATen decompositions."""
+        self._log_pipeline_config("pre-decomposition")
         config = self.compile_spec._get_pass_pipeline_config()
-        passes: list[ExportPass] = []
+        # Resolve shape-only dependencies before delegate inputs are chosen.
+        # Late conversion can leave an unused input, breaking the agreement
+        # between ExecuTorch's argument list and the compiled NPU program.
+        passes: list[ExportPass] = [
+            PrepareIntegerClampPass(exported_program),
+            ConvertFullLikeToFullPass(tfa_pass=True),
+        ]
 
         if config.sdpa_safe_softmax_guard is SDPASafeSoftmaxGuardPolicy.AUTO:
             passes.append(DecomposeSDPAWithRegularSoftmaxPass())
@@ -514,15 +509,88 @@ class ArmPassManager(ExportedProgramPassManager):
             return GraphModulePassManager(self.passes)(module)
         return super().__call__(module, override_verifiers)
 
+    def _dump_pass_debug_info(self) -> None:
+        if not self.compile_spec.debug_modes & {
+            ArmCompileSpec.DebugMode.PASS_HTML,
+            ArmCompileSpec.DebugMode.PASS_TEXT,
+        }:
+            return
+
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        # It's not possible for path_for_intermediates to be None
+        output_path = (
+            Path(cast(str, self.compile_spec.path_for_intermediates))
+            / "pass_debug"
+            / timestamp
+        )
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        modes = self.compile_spec.debug_modes
+        file_maker = difflib.HtmlDiff(wrapcolumn=75)
+
+        if ArmCompileSpec.DebugMode.PASS_TEXT in modes:
+            (output_path / "initial_graph.txt").write_text(
+                self._debug_info[0].transformed_graph + "\n", encoding="utf-8"
+            )
+
+        for i in range(0, len(self._debug_info) - 1):
+            before = self._debug_info[i].transformed_graph
+            after = self._debug_info[i + 1].transformed_graph
+            pass_name = self._debug_info[i + 1].pass_name
+            if ArmCompileSpec.DebugMode.PASS_HTML in modes:
+                html = file_maker.make_file(
+                    before.splitlines(),
+                    after.splitlines(),
+                    "Before",
+                    pass_name,
+                    context=True,
+                    numlines=3,
+                )
+                (output_path / f"{i}_{pass_name}.html").write_text(
+                    html, encoding="utf-8"
+                )
+            if ArmCompileSpec.DebugMode.PASS_TEXT in modes:
+                diff = "".join(
+                    difflib.unified_diff(
+                        (before + "\n").splitlines(keepends=True),
+                        (after + "\n").splitlines(keepends=True),
+                        fromfile=f"{i}_before_{pass_name}",
+                        tofile=f"{i}_after_{pass_name}",
+                    )
+                )
+                (output_path / f"{i}_{pass_name}.txt").write_text(
+                    diff or f"# {pass_name}: no graph changes\n",
+                    encoding="utf-8",
+                )
+
     def _transform(
         self,
         exported_program: ExportedProgram,
         graph_module: GraphModule,
     ) -> GraphModule:
+        if self.compile_spec.debug_modes & {
+            ArmCompileSpec.DebugMode.PASS_HTML,
+            ArmCompileSpec.DebugMode.PASS_TEXT,
+        }:
+            new_passes: list[Callable[..., PassResult | None]] = [
+                DebugInterceptPass(self._debug_info, "Base")
+            ]
+            for p in self.passes:
+                if isinstance(p, DebugInterceptPass):
+                    raise ValueError(
+                        "Found DebugInterceptPass in pass list, has _transform been called twice?"
+                    )
+
+                new_passes.append(p)
+                new_passes.append(
+                    DebugInterceptPass(self._debug_info, type(p).__name__)
+                )
+            self.passes = new_passes
+
         if graph_module is exported_program.graph_module:
             passes: list[
                 ExportedProgramPassBase | Callable[[GraphModule], PassResult | None]
-            ] = [_ExportedProgramGraphPassAdapter(p) for p in self.passes]
+            ] = [ExportedProgramGraphPassAdapter(p) for p in self.passes]
             transformed_program = ExportedProgramPassManager(passes)(
                 exported_program
             ).exported_program
@@ -530,6 +598,7 @@ class ArmPassManager(ExportedProgramPassManager):
             exported_program._graph_signature = transformed_program.graph_signature
             exported_program._range_constraints = transformed_program.range_constraints
             return exported_program.graph_module
+
         return self._transform_graph_module(graph_module)
 
     def add_pass(self, pipeline_pass):
@@ -543,6 +612,13 @@ class ArmPassManager(ExportedProgramPassManager):
         # Allow subclasses to configure pass insertions before building pipeline
         self._configure_pass_insertions(exported_program)
 
+        split_comparison_passes = (
+            [SplitQuantizedComparisonsPass()]
+            if self.tosa_spec.support_integer()
+            and self.compile_spec._get_output_format() != "vgf"
+            else []
+        )
+
         # Node transformation passes (pre q/dq folding)
         self.add_passes(
             [
@@ -554,6 +630,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 PrepareGatherIndicesPass(self.tosa_spec),
                 CanonicalizeGatherPass(),
                 ConvertToClampPass(),
+                *split_comparison_passes,
                 DecomposeTOSAUnsupportedClampPass(),
                 DecomposeGroupNormPass(),
                 DecomposeLayerNormPass(),
@@ -645,6 +722,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 DecomposeIndexSelectToGatherPass(exported_program),
                 DecomposeStridedSliceCopyPass(),
                 DecomposeSliceScatterPass(),
+                NormalizeIndexPutNoneIndicesPass(),
                 AccumulateIndexPutPass(),
                 DecomposeIndexTensorToGatherPass(
                     exported_program,
@@ -661,6 +739,7 @@ class ArmPassManager(ExportedProgramPassManager):
             [
                 ReplaceScalarWithTensorByProfilePass(),
                 CastIntComparisonInputsPass(),
+                CastZeroDimInt64OperandsPass(),
                 RewriteLeLtToGeGtPass(),
                 DecomposeLeakyReLUPass(),  # Emits full_like so before ConvertFullLikeToFullPass
                 DecomposePReLUPass(),
@@ -675,12 +754,11 @@ class ArmPassManager(ExportedProgramPassManager):
             [
                 DecomposeNotEqualPass(),
                 DecomposeBoolEqualityPass(),
-                NormalizeIndexPutNoneIndicesPass(),
                 NormalizeIndexPutBoolIndexTensorPass(),
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
                 DecomposeRemainderPass(),
-                DecomposeDivTensorModePass(),
+                DecomposeDivTensorModePass(exported_program=exported_program),
                 ConvertMmToBmmPass(),
                 DecomposeGluPass(),
                 DecomposeDivPass(),
@@ -720,7 +798,10 @@ class ArmPassManager(ExportedProgramPassManager):
         if self.tosa_spec.support_extension("int16"):
             self.insert_passes_before(
                 InsertTableOpsPass,
-                [LowerInt16RsqrtPass(exported_program)],
+                [
+                    LowerInt16ReciprocalPass(exported_program),
+                    LowerInt16RsqrtPass(exported_program),
+                ],
             )
 
         # Aten -> TOSA transformation passes
@@ -761,14 +842,26 @@ class ArmPassManager(ExportedProgramPassManager):
             ]
         )
 
+        # U85 has native INT32 comparisons; only U55 needs legalization.
+        narrow_elementwise_passes = (
+            [NarrowIntegerElementwisePass(exported_program)]
+            if self.tosa_spec.is_U55_subset
+            else []
+        )
+
         # Postprocessing/cleanup passes
         self.add_passes(
             [
                 CastInt64BuffersToInt32Pass(exported_program),
+                RewriteInt64CastViaInt32Pass(),
                 FuseEqualPlaceholdersPass(exported_program),
                 NormalizeTransformInputPlaceholdersPass(exported_program),
                 ExirToTosaPass(exported_program),
-                InsertDynamicPaddingPass(),
+                InsertExplicitPaddingPass(
+                    large_stride_pool_padding=(
+                        self.compile_spec._get_pass_pipeline_config().large_stride_pool_padding
+                    )
+                ),
                 ResolveViewCopyInferredDimPass(),
                 SymbolicToTosaShapesPass(),
                 FuseConsecutiveConcatShapesPass(),
@@ -777,8 +870,12 @@ class ArmPassManager(ExportedProgramPassManager):
                 # fusing generated RESCALE users can corrupt distinct quantized paths.
                 FuseDuplicateUsersPass(),
                 InsertRescalePass(),
+                # Run after decompositions and rescale fusion so newly introduced
+                # INT32 elementwise operations receive the same legalization.
+                *narrow_elementwise_passes,
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
+                PropagateMXFPCastsPass(),
             ]
         )
 
@@ -786,12 +883,16 @@ class ArmPassManager(ExportedProgramPassManager):
         self._apply_pass_insertions()
 
         self.validate_constraints_mandatory()
-        return self._transform(exported_program, graph_module)
+        transformed_graph = self._transform(exported_program, graph_module)
+
+        self._dump_pass_debug_info()
+        return transformed_graph
 
     def transform_to_backend_pipeline(
         self, exported_program: ExportedProgram, graph_module: GraphModule
     ):
         """Apply passes before transforming program to backend."""
+        self._log_pipeline_config("backend")
         if not tosa_spec_in_set(
             self.tosa_spec,
             set(TosaSpecification.all_versions_and_profiles()),
@@ -804,6 +905,7 @@ class ArmPassManager(ExportedProgramPassManager):
             return self._tosa_pipeline(exported_program, graph_module)
 
     def transform_for_annotation_pipeline(self, graph_module: GraphModule):
+        self._log_pipeline_config("quantization (before annotation)")
         with self._tosa_context(graph_module):
             # Preprocessing passes
             self.add_pass(RemoveGraphAssertsPass(tfa_pass=True))
@@ -883,6 +985,7 @@ class ArmPassManager(ExportedProgramPassManager):
                         tfa_pass=True,
                     ),
                     ConvertMinMaxPass(tfa_pass=True),
+                    NormalizeIndexPutNoneIndicesPass(tfa_pass=True),
                     AccumulateIndexPutPass(tfa_pass=True),
                     DecomposeMatmulPass(tfa_pass=True),
                     DecomposeMvDotPass(tfa_pass=True),

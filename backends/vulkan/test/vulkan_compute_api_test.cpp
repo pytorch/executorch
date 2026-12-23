@@ -42,6 +42,8 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Int8x4Staging.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/QuantizeDequantize.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/QuantizedLinear.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/dq8ca_q4gsw/Dq8caQ4gswLinear.h>
 
 #include <executorch/backends/vulkan/runtime/utils/VecUtils.h>
 
@@ -106,6 +108,130 @@ std::vector<std::vector<int64_t>> standard_sizes_to_test = {
 //
 // Compute API Tests
 //
+
+class VulkanSDPAD8Test
+    : public ::testing::TestWithParam<std::tuple<int64_t, bool, bool, bool>> {};
+
+TEST_P(VulkanSDPAD8Test, matches_cpu_reference) {
+  const auto [length, dynamic_shapes, explicit_scale, masked] = GetParam();
+  GraphConfig config;
+  config.expect_dynamic_shapes = dynamic_shapes;
+  ComputeGraph graph(config);
+
+  constexpr int64_t heads = 6;
+  constexpr int64_t queries = 65;
+  constexpr int64_t width = 8;
+  const std::vector<int64_t> q_sizes = {2, 3, queries, width};
+  const std::vector<int64_t> kv_sizes = {2, 3, length, width};
+  const auto q = graph.add_input_tensor(
+      q_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto k = graph.add_input_tensor(
+      kv_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto v = graph.add_input_tensor(
+      kv_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  const auto out = graph.add_tensor(
+      q_sizes, vkapi::kHalf, utils::kTexture3D, utils::kWidthPacked);
+  IOValueRef mask{graph.add_none(), kDummyValueRef};
+  std::vector<executorch::aten::Half> mask_data;
+  if (masked) {
+    mask = graph.add_input_tensor(
+        {2, 3, queries, length},
+        vkapi::kHalf,
+        utils::kTexture3D,
+        utils::kWidthPacked);
+    mask_data.resize(heads * queries * length);
+    for (size_t i = 0; i < mask_data.size(); ++i) {
+      mask_data[i] = i % 3 == 0 ? -8.0f : 0.0f;
+    }
+    if (graph.dtype_of(q) != vkapi::kHalf) {
+      GTEST_SKIP() << "Masked FP16 fallback requires FP16 tensors";
+    }
+  }
+  const double scale = explicit_scale ? 0.125 : 1.0 / std::sqrt(double(width));
+  const size_t staging_nodes = graph.execute_nodes().size();
+  VK_GET_OP_FN("et_vk.sdpa.default")
+  (graph,
+   {q.value,
+    k.value,
+    v.value,
+    mask.value,
+    explicit_scale ? graph.add_scalar<double>(scale) : graph.add_none(),
+    out});
+  const size_t dispatches = graph.execute_nodes().size() - staging_nodes;
+  ASSERT_EQ(
+      dispatches,
+      !masked && !dynamic_shapes && length <= 256 &&
+              graph.dtype_of(out) == vkapi::kHalf
+          ? 1u
+          : 3u);
+  const auto staging_out = graph.set_output_tensor(out);
+  graph.prepare();
+  graph.prepack();
+
+  std::vector<executorch::aten::Half> q_data(heads * queries * width);
+  std::vector<executorch::aten::Half> k_data(heads * length * width);
+  std::vector<executorch::aten::Half> v_data(k_data.size());
+  for (size_t i = 0; i < q_data.size(); ++i) {
+    q_data[i] = float(int(i % 17) - 8) * 0.25f;
+  }
+  for (size_t i = 0; i < k_data.size(); ++i) {
+    k_data[i] = float(int((i * 3) % 19) - 9) * 0.125f;
+    v_data[i] = float(int((i * 7) % 23) - 11) * 0.125f;
+  }
+  graph.maybe_cast_and_copy_into_staging(
+      q.staging, q_data.data(), q_data.size(), vkapi::kHalf);
+  graph.maybe_cast_and_copy_into_staging(
+      k.staging, k_data.data(), k_data.size(), vkapi::kHalf);
+  graph.maybe_cast_and_copy_into_staging(
+      v.staging, v_data.data(), v_data.size(), vkapi::kHalf);
+  if (masked) {
+    graph.maybe_cast_and_copy_into_staging(
+        mask.staging, mask_data.data(), mask_data.size(), vkapi::kHalf);
+  }
+  graph.execute();
+  std::vector<executorch::aten::Half> actual(q_data.size());
+  graph.maybe_cast_and_copy_from_staging(
+      staging_out, actual.data(), actual.size(), vkapi::kHalf);
+
+  for (int64_t h = 0; h < heads; ++h) {
+    for (int64_t s = 0; s < queries; ++s) {
+      std::vector<double> weights(length);
+      for (int64_t l = 0; l < length; ++l) {
+        const auto q_row = q_data.begin() + (h * queries + s) * width;
+        const auto k_row = k_data.begin() + (h * length + l) * width;
+        const double bias =
+            masked ? double(mask_data[(h * queries + s) * length + l]) : 0.0;
+        const double score =
+            std::inner_product(q_row, q_row + width, k_row, 0.0);
+        weights[l] = std::exp(score * scale + bias);
+      }
+      const double denominator =
+          std::accumulate(weights.begin(), weights.end(), 0.0);
+      for (int64_t d = 0; d < width; ++d) {
+        double expected = 0.0;
+        for (int64_t l = 0; l < length; ++l) {
+          expected += weights[l] * double(v_data[(h * length + l) * width + d]);
+        }
+        expected /= denominator;
+        const double value = double(actual[(h * queries + s) * width + d]);
+        ASSERT_NEAR(value, expected, 2e-3 + 2e-3 * std::abs(expected))
+            << "head=" << h << " query=" << s << " component=" << d;
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FastPathAndFallback,
+    VulkanSDPAD8Test,
+    ::testing::Values(
+        std::make_tuple(int64_t(1), false, false, false),
+        std::make_tuple(int64_t(127), false, false, false),
+        std::make_tuple(int64_t(256), false, false, false),
+        std::make_tuple(int64_t(256), false, true, false),
+        std::make_tuple(int64_t(257), false, false, false),
+        std::make_tuple(int64_t(127), true, false, false),
+        std::make_tuple(int64_t(127), false, false, true)));
 
 class VulkanComputeAPITest : public ::testing::Test {
  public:
@@ -2911,7 +3037,7 @@ TEST(VulkanComputeGraphTest, execute_advances_value_update_generation) {
   EXPECT_FALSE(graph.was_value_updated(values));
 }
 
-TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
+void test_choose_qparams_dynamic_rows(const bool for_linear) {
   constexpr int64_t kMaxM = 8;
   constexpr int64_t kK = 128;
 
@@ -2929,8 +3055,23 @@ TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
   const ValueRef zero_points = graph.add_tensor(
       {kMaxM}, vkapi::kChar, utils::kTexture3D, utils::kWidthPacked);
 
-  VK_GET_OP_FN("etvk.choose_qparams_per_row.default")
-  (graph, {input.value, quant_min, quant_max, scales, zero_points});
+  if (for_linear) {
+    VK_GET_OP_FN("et_vk.choose_qparams_affine_for_linear.default")
+    (graph,
+     {input.value,
+      graph.add_none(),
+      graph.add_scalar_list<int64_t>({1, kK}),
+      graph.add_none(),
+      quant_min,
+      quant_max,
+      graph.add_none(),
+      graph.add_none(),
+      graph.add_none(),
+      graph.add_value_list({scales, zero_points})});
+  } else {
+    VK_GET_OP_FN("etvk.choose_qparams_per_row.default")
+    (graph, {input.value, quant_min, quant_max, scales, zero_points});
+  }
 
   const ValueRef scales_staging = graph.set_output_tensor(scales);
   const ValueRef zero_points_staging = graph.set_output_tensor(zero_points);
@@ -2953,6 +3094,22 @@ TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
         input.staging, input_data.data(), input_data.size(), vkapi::kFloat);
 
     graph.execute();
+
+    if (for_linear && M == 1) {
+      graph.context()->querypool().extract_results();
+      const auto shader_results =
+          graph.context()->querypool().get_shader_timestamp_data();
+      EXPECT_EQ(
+          std::count_if(
+              shader_results.begin(),
+              shader_results.end(),
+              [](const auto& result) {
+                return result.kernel_name.find("choose_qparams_per_row") !=
+                    std::string::npos;
+              }),
+          0);
+      continue;
+    }
 
     std::vector<float> scale_data(M);
     std::vector<int8_t> zero_point_data(M);
@@ -3065,6 +3222,14 @@ TEST(VulkanComputeGraphTest, quantize_and_pack_accepts_1d_input) {
       zero_points,
       packed_input,
       graph.add_scalar<int64_t>(kK)));
+}
+
+TEST(VulkanComputeGraphTest, choose_qparams_handles_dynamic_row_counts) {
+  test_choose_qparams_dynamic_rows(false);
+}
+
+TEST(VulkanComputeGraphTest, choose_qparams_for_linear_skips_only_single_row) {
+  test_choose_qparams_dynamic_rows(true);
 }
 
 void test_quantize_and_pack_handles_dynamic_row_counts(
@@ -3451,6 +3616,343 @@ TEST(VulkanComputeGraphTest, q4gsw_decode_with_padded_weights_half) {
       vkapi::kHalf, 4348, 4352, 2048, 256, /*expect_grouped=*/true);
   test_q4gsw_decode_with_padded_weights<executorch::aten::Half>(
       vkapi::kHalf, 33248, 33280, 1024, 512, /*expect_grouped=*/false);
+}
+
+template <typename T>
+void test_dq8ca_q4gsw_decode_dispatch(
+    const vkapi::ScalarType dtype,
+    const bool dynamic_quant = true,
+    const std::optional<bool> adreno_override = std::nullopt,
+    const bool skip_decode_qparams = false) {
+  constexpr int64_t max_m = 8;
+  constexpr int64_t K = 768;
+  for (const auto storage : {utils::kBuffer, utils::kTexture3D}) {
+    for (const int64_t N : {12, 128}) {
+      for (const int64_t group_size : {32, 128}) {
+        for (const bool has_bias : {false, true}) {
+          SCOPED_TRACE(
+              ::testing::Message()
+              << "storage=" << int(storage) << " N=" << N
+              << " group_size=" << group_size << " bias=" << has_bias
+              << " dynamic_quant=" << dynamic_quant);
+          GraphConfig config;
+          config.expect_dynamic_shapes = true;
+          config.enable_querypool = true;
+          config.adreno_q4gsw_gemv_override = adreno_override;
+          ComputeGraph graph(config);
+          const bool decode_only = dynamic_quant &&
+              adreno_override.has_value() && !graph.can_use_int8_dot_product();
+          const int64_t initial_m = decode_only ? 1 : max_m;
+          const int64_t groups = K / group_size;
+          const int64_t padded_N = utils::div_up(N, int64_t(8)) * 8;
+          const auto q = [](const int64_t n, const int64_t k) {
+            return int((n * 3 + k * 7) % 16) - 8;
+          };
+          std::vector<uint8_t> weights(N * K / 2);
+          std::vector<int32_t> sums(groups * padded_N, 0);
+          std::vector<T> scales(groups * N);
+          std::vector<T> bias(N);
+          for (int64_t n = 0; n < N; ++n) {
+            bias[n] = T(0.125f * float(n % 4));
+            for (int64_t k = 0; k < K; k += 2) {
+              weights[n * K / 2 + k / 2] =
+                  uint8_t(((q(n, k + 1) + 8) << 4) | (q(n, k) + 8));
+              sums[(k / group_size) * padded_N + n] += q(n, k) + q(n, k + 1);
+            }
+            for (int64_t g = 0; g < groups; ++g) {
+              scales[g * N + n] = T(0.125f * float(1 + (g + n) % 4));
+            }
+          }
+          const auto input = graph.add_input_tensor(
+              {initial_m, K}, dtype, storage, utils::kWidthPacked);
+          const auto output = graph.add_tensor(
+              {initial_m, N}, dtype, storage, utils::kWidthPacked);
+          const auto input_scale = graph.add_tensor(
+              {initial_m}, dtype, utils::kTexture3D, utils::kWidthPacked);
+          const auto input_zp = graph.add_tensor(
+              {initial_m},
+              vkapi::kChar,
+              utils::kTexture3D,
+              utils::kWidthPacked);
+          if (dynamic_quant) {
+            VK_GET_OP_FN(
+                skip_decode_qparams
+                    ? "et_vk.choose_qparams_affine_for_linear.default"
+                    : "torchao.choose_qparams_affine.default")
+            (graph,
+             {input.value,
+              graph.add_none(),
+              graph.add_scalar_list<int64_t>({1, K}),
+              graph.add_none(),
+              graph.add_scalar<int64_t>(-128),
+              graph.add_scalar<int64_t>(127),
+              graph.add_none(),
+              graph.add_none(),
+              graph.add_none(),
+              graph.add_value_list({input_scale, input_zp})});
+            VK_GET_OP_FN("et_vk.linear_dq8ca_q4gsw.default")
+            (graph,
+             {input.value,
+              input_scale,
+              input_zp,
+              graph.add_tensorref({N, K / 2}, vkapi::kByte, weights.data()),
+              graph.add_tensorref({groups, padded_N}, vkapi::kInt, sums.data()),
+              graph.add_tensorref({groups, N}, dtype, scales.data()),
+              graph.add_scalar<int64_t>(group_size),
+              has_bias ? graph.add_tensorref({N}, dtype, bias.data())
+                       : graph.add_none(),
+              output});
+          } else {
+            quantized_linear_impl(
+                graph,
+                QuantizationConfig(0, kNoQuantization, {}),
+                QuantizationConfig(4, kPerGroup, {group_size}),
+                input.value,
+                kDummyValueRef,
+                kDummyValueRef,
+                graph.add_tensorref({N, K / 2}, vkapi::kByte, weights.data()),
+                kDummyValueRef,
+                graph.add_tensorref({groups, N}, dtype, scales.data()),
+                kDummyValueRef,
+                graph.add_scalar<int64_t>(group_size),
+                has_bias ? graph.add_tensorref({N}, dtype, bias.data())
+                         : graph.add_none(),
+                output);
+          }
+          const auto staging = graph.set_output_tensor(output);
+          graph.prepare();
+          graph.prepack();
+          const std::vector<int64_t> row_counts = decode_only
+              ? std::vector<int64_t>{1, 1}
+              : std::vector<int64_t>{1, 8, 1, 4, 1};
+          for (const int64_t M : row_counts) {
+            SCOPED_TRACE(M);
+            graph.resize_input(0, {M, K});
+            graph.propagate_resize();
+            EXPECT_EQ(graph.sizes_of(output), std::vector<int64_t>({M, N}));
+            std::vector<T> x(M * K);
+            for (int64_t m = 0; m < M; ++m) {
+              for (int64_t k = 0; k < K; ++k) {
+                // Constant rows quantize to int8 exactly, so the float
+                // reference still holds for dynamic activation quantization.
+                x[m * K + k] =
+                    T(M == 1 || !dynamic_quant
+                          ? float((k * 13 + m * 7) % 31 - 15) / 16.0f
+                          : float(m + 1));
+              }
+            }
+            graph.maybe_cast_and_copy_into_staging(
+                input.staging, x.data(), x.size(), dtype);
+            graph.execute();
+            graph.context()->querypool().extract_results();
+            bool has_choose = false;
+            bool has_gemv = false;
+            for (const auto& result :
+                 graph.context()->querypool().get_shader_timestamp_data()) {
+              has_choose |= result.kernel_name.find("choose_qparams_per_row") !=
+                  std::string::npos;
+              if (result.kernel_name.find("q4gsw_coop_") == std::string::npos) {
+                continue;
+              }
+              has_gemv = true;
+              const bool adreno_variant =
+                  result.kernel_name.find("q4gsw_coop_adreno_") !=
+                  std::string::npos;
+              const auto* adapter = graph.context()->adapter_ptr();
+              const bool expected_adreno = adreno_override.value_or(false) &&
+                  adapter->max_compute_workgroup_size()[0] >= 128u &&
+                  adapter->max_compute_workgroup_invocations() >= 128u;
+              EXPECT_EQ(adreno_variant, expected_adreno);
+              EXPECT_EQ(result.metadata.lwg[0], adreno_variant ? 128u : 1u);
+              EXPECT_EQ(result.metadata.lwg[1], 1u);
+              EXPECT_EQ(result.metadata.lwg[2], adreno_variant ? 1u : 64u);
+              EXPECT_EQ(
+                  result.kernel_name.rfind("linear_dq8ca_", 0) == 0,
+                  dynamic_quant &&
+                      (graph.can_use_int8_dot_product() ||
+                       adreno_override.has_value()));
+            }
+            EXPECT_EQ(
+                has_choose, dynamic_quant && (!skip_decode_qparams || M != 1));
+            EXPECT_EQ(has_gemv, M == 1);
+            std::vector<T> actual(M * N);
+            graph.maybe_cast_and_copy_from_staging(
+                staging, actual.data(), actual.size(), dtype);
+            for (int64_t m = 0; m < M; ++m) {
+              for (int64_t n = 0; n < N; ++n) {
+                double expected = has_bias ? float(bias[n]) : 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                  expected += double(float(x[m * K + k])) * q(n, k) *
+                      float(scales[(k / group_size) * N + n]);
+                }
+                ASSERT_NEAR(
+                    float(actual[m * N + n]),
+                    expected,
+                    (dtype == vkapi::kHalf ? 2e-2 : 2e-5) *
+                        (1.0 + std::abs(expected)));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_adreno_q4gsw_gemv_width_gate(const vkapi::ScalarType dtype) {
+  for (const auto forced :
+       {std::optional<bool>{},
+        std::optional<bool>{false},
+        std::optional<bool>{true}}) {
+    for (const int64_t N : {1024, 2047, 2048, 7680}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "dtype=" << int(dtype) << " N=" << N);
+      GraphConfig config;
+      config.adreno_q4gsw_gemv_override = forced;
+      ComputeGraph graph(config);
+      const ValueRef input =
+          graph.add_tensor({2, 8}, dtype, utils::kBuffer, utils::kWidthPacked);
+      graph.virtual_resize(input, {1, 8});
+      const ValueRef out =
+          graph.add_tensor({1, N}, dtype, utils::kBuffer, utils::kWidthPacked);
+      const ValueRef weight = graph.add_tensor(
+          {1, 4}, vkapi::kInt, utils::kTexture2D, utils::kWidthPacked);
+      const ValueRef zp = graph.add_tensor(
+          {1}, vkapi::kChar, utils::kTexture3D, utils::kWidthPacked);
+      auto* adapter = graph.context()->adapter_ptr();
+      const bool limits_ok = adapter->max_compute_workgroup_size()[0] >= 128u &&
+          adapter->max_compute_workgroup_invocations() >= 128u;
+      struct RestoreDeviceName {
+        vkapi::Adapter* adapter;
+        std::string name;
+        ~RestoreDeviceName() {
+          adapter->override_device_name(name);
+        }
+      } restore{adapter, adapter->device_name()};
+      const std::vector<ValueRef> resize_args = {
+          graph.add_scalar<int64_t>(32), kDummyValueRef, graph.add_none()};
+      const std::vector<ArgGroup> weight_only_args = {
+          {out, vkapi::MemoryAccessType::WRITE},
+          {{input, weight}, vkapi::MemoryAccessType::READ}};
+      const std::vector<ArgGroup> dynamic_args = {
+          {out, vkapi::MemoryAccessType::WRITE},
+          {{input, input, input, input, zp, weight},
+           vkapi::MemoryAccessType::READ}};
+      constexpr std::pair<const char*, bool> devices[] = {
+          {"Adreno (TM) 830", true},
+          {"Adreno 840", true},
+          {"Adreno (TM) 750", false},
+          {"Adreno (TM) 650", false},
+          {"Adreno (TM) 8000", false},
+          {"Adreno", false},
+          {"NVIDIA 830", false},
+      };
+      for (const auto& [name, is_8xx] : devices) {
+        SCOPED_TRACE(name);
+        adapter->override_device_name(name);
+        const bool expected = limits_ok && forced.value_or(is_8xx && N >= 2048);
+        EXPECT_EQ(can_use_adreno_q4gsw_gemv(&graph, out), expected);
+        for (const auto& shader :
+             {pick_linear_qw_shader(&graph, weight_only_args, resize_args),
+              pick_linear_dqa_qw_shader(&graph, dynamic_args, resize_args)}) {
+          EXPECT_EQ(
+              shader.kernel_name.find("q4gsw_coop_adreno_") !=
+                  std::string::npos,
+              expected);
+        }
+      }
+      if (forced.has_value() && !graph.can_use_int8_dot_product()) {
+        graph.virtual_resize(input, {2, 8});
+        EXPECT_THROW(
+            pick_linear_dqa_qw_shader(&graph, dynamic_args, resize_args),
+            vkapi::Error);
+      }
+    }
+  }
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_gemv_width_gate_float) {
+  test_adreno_q4gsw_gemv_width_gate(vkapi::kFloat);
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_gemv_width_gate_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_adreno_q4gsw_gemv_width_gate(vkapi::kHalf);
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_decode_dispatch_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, false);
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_decode_dispatch_adreno_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, false, true);
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_decode_dispatch_legacy_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, false, false);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_adreno_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, true, true);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_legacy_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, true, false);
+}
+
+TEST(VulkanComputeGraphTest, q4gsw_decode_dispatch_adreno_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(
+      vkapi::kHalf, false, true);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_adreno_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(
+      vkapi::kHalf, true, true);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_skip_qparams_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(
+      vkapi::kFloat, true, std::nullopt, true);
+}
+
+TEST(
+    VulkanComputeGraphTest,
+    dq8ca_q4gsw_decode_dispatch_adreno_skip_qparams_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat, true, true, true);
+}
+
+TEST(
+    VulkanComputeGraphTest,
+    dq8ca_q4gsw_decode_dispatch_adreno_skip_qparams_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(
+      vkapi::kHalf, true, true, true);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_float) {
+  test_dq8ca_q4gsw_decode_dispatch<float>(vkapi::kFloat);
+}
+
+TEST(VulkanComputeGraphTest, dq8ca_q4gsw_decode_dispatch_half) {
+  if (!api::context()->adapter_ptr()->supports_16bit_storage_buffers() ||
+      !api::context()->adapter_ptr()->supports_float16_shader_types()) {
+    GTEST_SKIP();
+  }
+  test_dq8ca_q4gsw_decode_dispatch<executorch::aten::Half>(vkapi::kHalf);
 }
 
 #define CREATE_WEIGHT_TENSOR(name, sizes, dtype, val)              \

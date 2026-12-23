@@ -6,10 +6,10 @@
 
 # pyre-unsafe
 
+import importlib
 from enum import Enum
 from typing import List, Optional, Tuple
 
-import executorch.backends.xnnpack.custom_ops_lib  # noqa: F401  registers et_xnnpack ops
 import torch
 from executorch.backends.transforms.utils import set_param_tensor
 from executorch.backends.xnnpack._passes.xnnpack_pass import XNNPACKPass
@@ -31,6 +31,10 @@ from executorch.backends.xnnpack.utils.utils import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
 from torch.fx.experimental.symbolic_shapes import has_free_symbols
+
+# Registers the et_xnnpack ops. A bare `import` would stay deferred under lazy
+# imports, leaving the ops unregistered when they are looked up below.
+importlib.import_module("executorch.backends.xnnpack.custom_ops_lib")
 
 
 class InputDimOrder(Enum):
@@ -73,17 +77,18 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
         exir_ops.edge.aten.upsample_nearest2d.vec,
         exir_ops.edge.et_xnnpack.depth_to_space_2d.default,
         exir_ops.edge.aten.max_pool2d.default,
-        exir_ops.edge.aten.amax.default,
         exir_ops.edge.aten.max.dim,
         exir_ops.edge.aten.avg_pool2d.default,
-        exir_ops.edge.aten.prelu.default,
     }
 
     # Set of ops that require memory format to be NCHW
     memory_sensitive_ops_nchw = {
         exir_ops.edge.aten.squeeze_copy.dim,
+        exir_ops.edge.aten.squeeze_copy.dims,
         exir_ops.edge.aten.unsqueeze_copy.default,
         exir_ops.edge.aten.linear.default,
+        # XNNPACK softmax normalizes over the innermost dim, which is C in NHWC.
+        exir_ops.edge.aten._softmax.default,
     }
 
     # Broadcasting binary ops whose operands must share one memory format.
@@ -297,6 +302,11 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
                 node.target in self.broadcast_binary_ops
                 and self.is_single_element(input_node)
             )
+            # The PReLU visitor fits the weight to the layout of the activation.
+            and not (
+                node.target == exir_ops.edge.aten.prelu.default
+                and input_node == node.args[1]
+            )
         ]
 
     def requires_nhwc_input(self, node: torch.fx.Node) -> bool:
@@ -311,6 +321,9 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
         # as given, which index the NCHW layout.
         if node.target == exir_ops.edge.aten.mean.dim:
             return not is_global_avg_pool_mean(node)
+        # Without keepdim the output of amax has no channels last layout.
+        if node.target == exir_ops.edge.aten.amax.default:
+            return not (len(node.args) > 2 and node.args[2])
 
         return node.target in self.memory_sensitive_ops_nchw
 

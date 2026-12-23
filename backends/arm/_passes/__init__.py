@@ -6,6 +6,9 @@
 # LICENSE file in the root directory of this source tree.
 
 
+# Register the source operators before the MXFP passes resolve their targets.
+import executorch.backends.arm.ao_ext  # noqa: F401
+
 from . import arm_pass_utils  # noqa
 from .arm_pass import ArmOpTargetedPass, ArmPass  # noqa  # usort: skip
 from executorch.backends.transforms.fuse_identical_input_transforms_pass import (  # noqa
@@ -19,6 +22,7 @@ from .canonicalize_view_copy_permute_pass import CanonicalizeViewCopyPermutePass
 from .cast_int64_pass import CastInt64BuffersToInt32Pass  # noqa
 from .cast_int_comparison_inputs_pass import CastIntComparisonInputsPass  # noqa
 from .cast_to_int32_pass import CastToInt32Pass  # noqa
+from .cast_zero_dim_int64_operands_pass import CastZeroDimInt64OperandsPass  # noqa
 from .constant_folding_pass import ConstantFoldingPass  # noqa
 from .convert_bool_sum_pass import ConvertBoolSumPass  # noqa
 from .convert_elu_params import ConvertELUParamsPass  # noqa
@@ -162,7 +166,7 @@ from .fuse_quantized_activation_pass import FuseQuantizedActivationPass  # noqa
 from .fuse_view_copy_transform_pass import FuseViewCopyTransformPass  # noqa
 from .insert_const_shapes import InsertConstShapesPass  # noqa
 from .insert_data_layout_casts_pass import InsertDataLayoutCastsPass  # noqa
-from .insert_dynamic_padding import InsertDynamicPaddingPass  # noqa
+from .insert_explicit_padding import InsertExplicitPaddingPass  # noqa
 from .insert_int32_casts_after_int64_placeholders import (  # noqa
     InsertInt32CastsAfterInt64PlaceholdersPass,
 )
@@ -176,12 +180,17 @@ from .insert_sym_size_int_for_input_dims_pass import (  # noqa
 )
 from .insert_table_ops import InsertTableOpsPass  # noqa
 from .lower_dynamic_w8a8_linear_pass import LowerDynamicW8A8LinearPass  # noqa
+from .lower_int16_reciprocal_pass import LowerInt16ReciprocalPass  # noqa
 from .lower_int16_rsqrt_pass import LowerInt16RsqrtPass  # noqa
 from .match_arg_dtype_pass import MatchArgDtypePass  # noqa
 from .match_arg_ranks_pass import MatchArgRanksPass  # noqa
 from .mm_to_bmm_pass import ConvertMmToBmmPass  # noqa
 from .move_data_movement_ops_to_smaller_dtype_pass import (  # noqa
     MoveDataMovementOpsToSmallerDtypePass,
+)
+from .narrow_integer_elementwise_pass import (  # noqa
+    NarrowIntegerElementwisePass,
+    SplitQuantizedComparisonsPass,
 )
 from .normalize_delegate_io_layout_pass import NormalizeDelegateIOLayoutPass  # noqa
 from .normalize_index_put_bool_index_tensor_pass import (  # noqa
@@ -195,7 +204,9 @@ from .normalize_max_pool2d_input_rank_pass import (  # noqa
 )
 from .normalize_while_initial_args_pass import NormalizeWhileInitialArgsPass  # noqa
 from .prepare_gather_indices_pass import PrepareGatherIndicesPass  # noqa
+from .prepare_integer_clamp_pass import PrepareIntegerClampPass  # noqa
 from .promote_bool_operands_pass import PromoteBoolOperandsPass  # noqa
+from .propagate_mxfp_casts_pass import PropagateMXFPCastsPass  # noqa
 from .propagate_view_copy_permute_pass import (  # noqa
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
@@ -228,6 +239,7 @@ from .rewrite_high_rank_singleton_permute_pass import (  # noqa
 )
 from .rewrite_index_put_pass import RewriteIndexPutPass  # noqa
 from .rewrite_inplace_arithmetic_pass import RewriteInplaceArithmeticPass  # noqa
+from .rewrite_int64_cast_via_int32_pass import RewriteInt64CastViaInt32Pass  # noqa
 from .rewrite_le_lt_to_ge_gt_pass import RewriteLeLtToGeGtPass  # noqa
 from .rewrite_matmul import RewriteMatmulPass  # noqa
 from .rewrite_max_pool2d_pass import RewriteMaxPool2dPass  # noqa

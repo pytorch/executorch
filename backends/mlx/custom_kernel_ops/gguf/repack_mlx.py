@@ -51,6 +51,8 @@ class GgufMlxFormat:
     # all and the caller has to fall back to the fused kernels. Q4_K / Q5_K are
     # natively 32, so they always clear the minimum.
     may_fall_below_min_group: bool = False
+    # Preserve the affine matmul's compute type independently of parameter storage.
+    affine_compute_dtype: Optional[torch.dtype] = None
 
     @property
     def key_prefix(self) -> str:
@@ -58,9 +60,36 @@ class GgufMlxFormat:
         return self.ggml_type.replace("_", "")
 
 
+Q4_1 = GgufMlxFormat("q4_1", 4, affine_compute_dtype=torch.float16)
+Q8_0 = GgufMlxFormat("q8_0", 8, affine_compute_dtype=torch.float32)
 Q4_K = GgufMlxFormat("q4_k", 4)
 Q5_K = GgufMlxFormat("q5_k", 5)
 Q6_K = GgufMlxFormat("q6_k", 6, may_fall_below_min_group=True)
+
+
+def _affine32_qparams(raw: torch.Tensor, fmt: GgufMlxFormat):
+    if fmt == Q4_1:
+        blocks = raw.reshape(raw.shape[0], -1, 20)
+        # GGUF pairs lanes i and i+16; MLX packs adjacent lanes low nibble first.
+        even, odd = blocks[..., 4::2], blocks[..., 5::2]
+        packed = torch.cat(((even & 15) | (odd << 4), (even >> 4) | (odd & 0xF0)), -1)
+        # Keep the block minimum even when d == 0 (constant nonzero weights).
+        scales, biases = blocks[..., :4].contiguous().view(torch.float16).unbind(-1)
+    else:  # Q8_0
+        blocks = raw.reshape(raw.shape[0], -1, 34)
+        packed = blocks[..., 2:] ^ 0x80
+        # Shifting signed codes to unsigned contributes -128*d. Multiplying a
+        # binary16 scale by a power of two is exact unless the offset overflows.
+        scales = blocks[..., :2].contiguous().view(torch.float16).squeeze(-1)
+        biases = -128 * scales
+        if not torch.isfinite(biases).all():
+            scales = scales.float()
+            biases = -128 * scales
+    return (
+        packed.flatten(1).contiguous().view(torch.uint32),
+        scales.contiguous(),
+        biases.contiguous(),
+    )
 
 
 def repack_mlx(
@@ -94,37 +123,42 @@ def repack_mlx(
         return cached
 
     _, raw = P.get_placeholder_target_and_tensor(weight_node)
-    intx = ExportableGGUFTensor.from_raw(
-        raw, fmt.ggml_type
-    ).to_intx_unpacked_to_int8_tensor(
-        max_group_size=_MAX_GROUP_SIZE, scale_dtype=scale_dtype
-    )
-    del raw
-
-    group_size = int(intx.block_size[-1])
-    if group_size < _MLX_MIN_GROUP_SIZE:
-        if fmt.may_fall_below_min_group:
-            # Falling back to the fused kernels, which consume the raw blob.
-            return None
-        raise ValueError(
-            f"{fmt.ggml_type}: merged group size {group_size} is below MLX's "
-            f"minimum of {_MLX_MIN_GROUP_SIZE}"
+    if fmt in (Q4_1, Q8_0):
+        packed, scale, biases = _affine32_qparams(raw, fmt)
+        group_size = 32
+        zero_point = None
+        P.release_placeholder_tensor(weight_node)
+    else:
+        intx = ExportableGGUFTensor.from_raw(
+            raw, fmt.ggml_type
+        ).to_intx_unpacked_to_int8_tensor(
+            max_group_size=_MAX_GROUP_SIZE, scale_dtype=scale_dtype
         )
-
-    P.release_placeholder_tensor(weight_node)
-    qdata, scale, zero_point = intx.qdata, intx.scale, intx.zero_point
-    del intx  # drop the tensor-subclass wrapper; keep only the fields we need
-    packed, biases = to_mlx_qparams(qdata, scale, zero_point, fmt.bits)
-    del qdata  # the (N, K) int8 is no longer needed once packed
+        del raw
+        group_size = int(intx.block_size[-1])
+        if group_size < _MLX_MIN_GROUP_SIZE:
+            if fmt.may_fall_below_min_group:
+                # Falling back to the fused kernels, which consume the raw blob.
+                return None
+            raise ValueError(
+                f"{fmt.ggml_type}: merged group size {group_size} is below MLX's "
+                f"minimum of {_MLX_MIN_GROUP_SIZE}"
+            )
+        P.release_placeholder_tensor(weight_node)
+        qdata, scale, zero_point = intx.qdata, intx.scale, intx.zero_point
+        del intx
+        packed, biases = to_mlx_qparams(qdata, scale, zero_point, fmt.bits)
+        del qdata
 
     key = f"{weight_target}_{fmt.key_prefix}"
     packed_slot = P.make_or_get_constant(f"{key}_packed", packed)
     scales_slot = P.make_or_get_constant(f"{key}_scales", scale)
-    # A symmetric format (zero-point 0, e.g. Q6_K) needs no serialized biases:
-    # emit_quantized_biases computes them as -scale * 2^(bits-1) in the init
-    # chain instead, and falls back to a constant when the zero-point is not 0.
-    biases_slot = emit_quantized_biases(
-        P, key, scale, zero_point, fmt.bits, biases, scales_slot
+    biases_slot = (
+        P.make_or_get_constant(f"{key}_biases", biases)
+        if zero_point is None
+        else emit_quantized_biases(
+            P, key, scale, zero_point, fmt.bits, biases, scales_slot
+        )
     )
 
     result = (packed_slot, scales_slot, biases_slot, group_size)

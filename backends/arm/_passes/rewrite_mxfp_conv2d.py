@@ -5,63 +5,31 @@
 
 from __future__ import annotations
 
-import operator
 from typing import cast, Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    cast_mx_bias_to_fp32,
+    create_mx_weight_placeholder,
     create_node,
-    create_shape_node,
     get_first_fake_tensor,
-)
-from executorch.backends.arm.ao_ext.mxfp import (
-    mxfp_dtype_to_str,
-    mxfp_str_to_dtype,
-    MXFPDType,
+    get_mxfp_weight_type,
 )
 from executorch.backends.arm.constants import NHWC_INVERSE_ORDER, NHWC_ORDER
-from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
-from executorch.backends.transforms.utils import create_constant_placeholder
+from executorch.backends.arm.tosa.specification import get_context_spec
+from executorch.backends.transforms.utils import (
+    create_constant_placeholder,
+    delete_constant_placeholder,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.export.graph_signature import InputKind
 from torch.fx import GraphModule, Node
-from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
-
-
-def _get_weights_payload_dtype(
-    qdata_node: torch.fx.Node,
-    dtype: str = "",
-) -> MXFPDType:
-    if dtype:
-        return mxfp_str_to_dtype(dtype)
-    qdata = get_first_fake_tensor(qdata_node)
-    if qdata.dtype == torch.uint8:
-        return torch.float4_e2m1fn_x2
-    return qdata.dtype
-
-
-def _mark_mxfp_payload(node: torch.fx.Node, payload_dtype: MXFPDType) -> None:
-    if payload_dtype == torch.float4_e2m1fn_x2:
-        node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.FP4E2M1
-    elif payload_dtype == DTYPE_FP6_E2M3:
-        node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.FP6E2M3
-    elif payload_dtype == DTYPE_FP6_E3M2:
-        node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.FP6E3M2
-
-
-def _set_tensor_meta(node: Node, fake_tensor: torch.Tensor) -> None:
-    node.meta["val"] = fake_tensor
-
-
-def _set_shape_meta(node: Node, values: list[int]) -> None:
-    node.meta["val"] = values
-    node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.SHAPE
 
 
 class RewriteMXFPConv2dPass(ArmOpTargetedPass):
-    """Rewrite the MXFP Conv2d custom op to TOSA block-scaled ops."""
+    """Lower MXFP Conv2d through composite TOSA CAST and CONV2D."""
 
     target_ops = {
         torch.ops.tosa_mxfp.conv2d.default,
@@ -99,12 +67,8 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
             kwargs={},
             from_node=from_node,
         )
-        _set_tensor_meta(
-            permuted,
-            exir_ops.edge.aten.permute_copy.default(
-                get_first_fake_tensor(input_node),
-                dims,
-            ),
+        permuted.meta["val"] = exir_ops.edge.aten.permute_copy.default(
+            get_first_fake_tensor(input_node), dims
         )
         return permuted
 
@@ -137,24 +101,6 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
                 persistent_buffer=True,
             )
 
-    def _create_const_shape(
-        self,
-        graph_module: GraphModule,
-        node: Node,
-        name: str,
-        values: list[int],
-    ) -> Node:
-        const_shape = create_shape_node(
-            graph=graph_module.graph,
-            op_target=exir_ops.backend.tosa.CONST_SHAPE.default,
-            args=(values,),
-            kwargs={},
-            from_node=node,
-        )
-        const_shape.name = f"{node.name}_{name}"
-        _set_shape_meta(const_shape, values)
-        return const_shape
-
     def _get_conv2d_args(
         self,
         node: torch.fx.Node,
@@ -167,8 +113,6 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
         list[int] | tuple[int, int],
         list[int] | tuple[int, int],
         int,
-        int,
-        MXFPDType,
     ]:
         input_node = cast(Node, node.args[0])
         weight_qdata_node = cast(Node, node.args[1])
@@ -195,25 +139,6 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
         )
         if groups != 1:
             raise ValueError(f"Only groups=1 is supported, got {groups}")
-        block_size = cast(
-            int,
-            node.args[8] if len(node.args) > 8 else node.kwargs.get("block_size", 32),
-        )
-        payload_dtype_str = cast(
-            str,
-            (
-                node.args[9]
-                if len(node.args) > 9
-                else node.kwargs.get(
-                    "weight_payload_dtype",
-                    node.kwargs.get("weight_dtype", ""),
-                )
-            ),
-        )
-        payload_dtype = _get_weights_payload_dtype(
-            weight_qdata_node,
-            payload_dtype_str,
-        )
         return (
             input_node,
             weight_qdata_node,
@@ -223,35 +148,99 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
             padding,
             dilation,
             groups,
-            block_size,
-            payload_dtype,
         )
 
+    def _create_mx_conv(
+        self,
+        graph_module: GraphModule,
+        node: Node,
+        activation: Node,
+        payload: Node,
+        scales: Node,
+        bias: Node | None,
+        stride: list[int] | tuple[int, int],
+        padding: list[int] | tuple[int, int],
+        dilation: list[int] | tuple[int, int],
+    ) -> Node:
+        mx_type = get_mxfp_weight_type(node)
+        mx_type.validate_spec(get_context_spec())
+        graph = graph_module.graph
+        with graph.inserting_before(node):
+            activation = self._permute_with_meta(
+                graph_module, activation, list(NHWC_ORDER), node
+            )
+            shape = get_first_fake_tensor(activation).shape
+            weight_shape = get_first_fake_tensor(payload).shape
+            pads: list[int | torch.SymInt] = []
+            for i in range(2):
+                before = padding[i]
+                receptive_field = dilation[i] * (weight_shape[i + 1] - 1) + 1
+                remainder = (shape[i + 1] + 2 * before - receptive_field) % stride[i]
+                after = before - remainder
+                if after < 0:
+                    # Crop unused trailing pixels before casting to satisfy
+                    # TOSA's stride alignment without changing channel blocks.
+                    cropped = create_node(
+                        graph,
+                        exir_ops.edge.aten.slice_copy.Tensor,
+                        args=(activation, i + 1, 0, shape[i + 1] + after),
+                        kwargs={},
+                        from_node=node,
+                    )
+                    cropped.meta["val"] = exir_ops.edge.aten.slice_copy.Tensor(
+                        get_first_fake_tensor(activation),
+                        i + 1,
+                        0,
+                        shape[i + 1] + after,
+                    )
+                    activation = cropped
+                    after = 0
+                pads.extend((before, after))
+            cast = create_node(
+                graph,
+                exir_ops.backend.tosa.CAST.default,
+                args=(activation,),
+                kwargs={"mx_format": mx_type.type_id},
+                from_node=node,
+            )
+            cast.meta["val"] = exir_ops.backend.tosa.CAST.default(
+                get_first_fake_tensor(activation), mx_format=mx_type.type_id
+            )
+            weight = create_mx_weight_placeholder(
+                self.exported_program, payload, scales, mx_type
+            )
+            if bias is None:
+                bias = self._create_zero_bias(graph_module, node, payload)
+            else:
+                bias = cast_mx_bias_to_fp32(graph, bias, node)
+            conv = create_node(
+                graph,
+                exir_ops.backend.tosa.CONV2D.default,
+                args=(cast, weight, bias, pads, list(stride), list(dilation), 0.0, 0.0),
+                kwargs={"local_bound": False, "acc_type": "FP32"},
+                from_node=node,
+            )
+            conv.meta["val"] = exir_ops.backend.tosa.CONV2D.default(
+                cast.meta["val"],
+                weight.meta["val"],
+                get_first_fake_tensor(bias),
+                pads,
+                list(stride),
+                list(dilation),
+                0.0,
+                0.0,
+                local_bound=False,
+                acc_type="FP32",
+            )
+            return self._permute_with_meta(
+                graph_module, conv, list(NHWC_INVERSE_ORDER), node
+            )
+
     def call(self, graph_module: GraphModule):
-        """Rewrite MXFP Conv2d custom ops into TOSA MXFP ops.
-
-        The source custom op uses NCHW activations and standard Conv2d
-        arguments. This pass rewrites each matching node into:
-
-        1. ``permute_copy`` from NCHW to NHWC.
-        2. ``tosa.CAST_TO_BLOCK_SCALED`` to quantize the activation tensor.
-        3. ``operator.getitem`` nodes to extract quantized data and scales.
-        4. ``tosa.CONV2D_BLOCK_SCALED`` using NHWC activations and OHWI
-           weights.
-        5. ``permute_copy`` from NHWC back to NCHW.
-
-        If the source op has no bias, the pass inserts a persistent zero bias
-        buffer because the TOSA op always expects one. The pass also expands
-        2-D Conv2d padding into the 4-element TOSA padding format. The pass
-        Args:
-            graph_module (torch.fx.GraphModule): Graph module to rewrite.
-
-        Returns:
-            PassResult: The rewritten graph module and whether it changed.
-
-        """
+        """Replace MXFP Conv2d source nodes and remove unused weight storage."""
         modified = False
         graph = graph_module.graph
+        weight_components: set[Node] = set()
 
         for node in list(graph.nodes):
             if node.op != "call_function" or node.target not in self.target_ops:
@@ -268,139 +257,27 @@ class RewriteMXFPConv2dPass(ArmOpTargetedPass):
                 padding,
                 dilation,
                 _groups,
-                block_size,
-                payload_dtype,
             ) = self._get_conv2d_args(node)
-            payload_dtype_str = mxfp_dtype_to_str(payload_dtype)
-            _mark_mxfp_payload(weight_qdata_node, payload_dtype)
-
-            output_fake = get_first_fake_tensor(node)
-            stride_list = list(stride)
-            dilation_list = list(dilation)
-            pad_list = [padding[0], padding[0], padding[1], padding[1]]
-
-            with graph.inserting_before(node):
-                if bias_node is None:
-                    bias_node = self._create_zero_bias(
-                        graph_module,
-                        node,
-                        weight_qdata_node,
-                    )
-
-                input_nhwc = self._permute_with_meta(
-                    graph_module,
-                    input_node,
-                    list(NHWC_ORDER),
-                    node,
-                )
-
-                cast_node = create_node(
-                    graph=graph,
-                    op_target=exir_ops.backend.tosa.CAST_TO_BLOCK_SCALED.default,
-                    args=(input_nhwc, block_size),
-                    kwargs={"output_dtype": payload_dtype_str},
-                    from_node=node,
-                )
-                cast_node.meta["val"] = (
-                    exir_ops.backend.tosa.CAST_TO_BLOCK_SCALED.default(
-                        get_first_fake_tensor(input_nhwc),
-                        block_size,
-                        output_dtype=payload_dtype_str,
-                    )
-                )
-
-                input_qdata_node = create_node(
-                    graph=graph,
-                    op_target=operator.getitem,  # type: ignore[arg-type]
-                    args=(cast_node, 0),
-                    kwargs={},
-                    from_node=node,
-                )
-                _set_tensor_meta(input_qdata_node, cast_node.meta["val"][0])
-                _mark_mxfp_payload(input_qdata_node, payload_dtype)
-
-                input_scale_node = create_node(
-                    graph=graph,
-                    op_target=operator.getitem,  # type: ignore[arg-type]
-                    args=(cast_node, 1),
-                    kwargs={},
-                    from_node=node,
-                )
-                _set_tensor_meta(input_scale_node, cast_node.meta["val"][1])
-
-                stride_node = self._create_const_shape(
-                    graph_module,
-                    node,
-                    "stride",
-                    stride_list,
-                )
-                pad_node = self._create_const_shape(
-                    graph_module,
-                    node,
-                    "pad",
-                    pad_list,
-                )
-                dilation_node = self._create_const_shape(
-                    graph_module,
-                    node,
-                    "dilation",
-                    dilation_list,
-                )
-
-                conv_node = create_node(
-                    graph=graph,
-                    op_target=exir_ops.backend.tosa.CONV2D_BLOCK_SCALED.default,
-                    args=(
-                        input_qdata_node,
-                        input_scale_node,
-                        weight_qdata_node,
-                        weight_scale_node,
-                        bias_node,
-                        stride_node,
-                        pad_node,
-                        dilation_node,
-                        block_size,
-                    ),
-                    kwargs={"payload_dtype": payload_dtype_str},
-                    from_node=node,
-                )
-                _set_tensor_meta(
-                    conv_node,
-                    exir_ops.backend.tosa.CONV2D_BLOCK_SCALED.default(
-                        get_first_fake_tensor(input_qdata_node),
-                        get_first_fake_tensor(input_scale_node),
-                        get_first_fake_tensor(weight_qdata_node),
-                        get_first_fake_tensor(weight_scale_node),
-                        get_first_fake_tensor(bias_node),
-                        stride_list,
-                        pad_list,
-                        dilation_list,
-                        block_size,
-                        payload_dtype=payload_dtype_str,
-                    ),
-                )
-
-            with graph.inserting_after(conv_node):
-                output_node = self._permute_with_meta(
-                    graph_module,
-                    conv_node,
-                    list(NHWC_INVERSE_ORDER),
-                    node,
-                )
-
-            if tuple(get_first_fake_tensor(output_node).shape) != tuple(
-                output_fake.shape
-            ):
-                raise ValueError(
-                    f"Expected rewritten Conv2d output shape {tuple(output_fake.shape)}, "
-                    f"got {tuple(get_first_fake_tensor(output_node).shape)}"
-                )
-
-            node.replace_all_uses_with(output_node)
+            replacement = self._create_mx_conv(
+                graph_module,
+                node,
+                input_node,
+                weight_qdata_node,
+                weight_scale_node,
+                bias_node,
+                stride,
+                padding,
+                dilation,
+            )
+            weight_components.update((weight_qdata_node, weight_scale_node))
+            node.replace_all_uses_with(replacement)
             graph.erase_node(node)
 
         if modified:
             graph.eliminate_dead_code()
+            for component in weight_components:
+                if component.op == "placeholder" and not component.users:
+                    delete_constant_placeholder(self.exported_program, component)
             graph_module.recompile()
             graph_module = super().call(graph_module).graph_module
 

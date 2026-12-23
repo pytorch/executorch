@@ -80,6 +80,9 @@ def get_tensor_value(xvalue: XValue) -> XNNTensorValue:
         return q_tensor.tensor_value
 
 
+ConstantIds = Dict[Tuple[torch.fx.Node, XNNDatatype, bool, bool, int], int]
+
+
 class NodeVisitor:
     """
     Node visitor pattern for visiting nodes in an edge IR graph and
@@ -91,10 +94,12 @@ class NodeVisitor:
         exported_program: ExportedProgram,
         external_ids: Dict,
         named_data_store: NamedDataStore,
+        constant_ids: ConstantIds,
     ) -> None:
         self._external_ids = external_ids or {}
         self._exported_program = exported_program or None
         self._named_data_store = named_data_store
+        self._constant_ids = constant_ids
 
     @property
     def external_ids(self) -> Dict:
@@ -221,9 +226,8 @@ class NodeVisitor:
             Extract the tensor.dtype from the node meta data if possible
             """
             node_val = node.meta.get("val", None)
-            if node_val is not None:
-                if isinstance(node_val, torch.Tensor):
-                    return node_val.dtype
+            if node_val is not None and isinstance(node_val, torch.Tensor):
+                return node_val.dtype
 
         # only for static quant
         def get_per_channel_dtype(
@@ -239,6 +243,8 @@ class NodeVisitor:
                         quant_params.is_qc4w is True
                     ), "Only 4-bit per channel group quantization is supported"
                     return XNNDatatype.xnn_datatype_qbint4
+                elif quant_params.is_qc2w:
+                    return XNNDatatype.xnn_datatype_qcint2
                 else:
                     # 4/8-bit per channel quantized weights
                     return (
@@ -408,7 +414,7 @@ class NodeVisitor:
                         constant data. If used along with convert_to_nhwc, this
                         swap will happen before converting to nhwc.
             quant_params: Quantization meta data for this tensor, None if it is not quantized
-            force_fp32: forces tensor to be serialize as fp32, used for bias of dynamically quantized ops
+            force_fp32: serialize floating constants such as convolution filters or GEMM biases in fp32
             groups: number of groups for swap_in_out_for_weights
         """
 
@@ -416,17 +422,39 @@ class NodeVisitor:
             swap_in_out_for_weights or groups == 1
         ), "groups is option for swap_in_out_for_weights"
 
-        if tensor in vals_to_ids:
-            return
-
-        if quant_params is not None:
-            if quant_params.q_input in vals_to_ids:
-                vals_to_ids[tensor] = vals_to_ids[quant_params.q_input]
-                return
-        # Tag added by ChannelsLastTaggedReshapePass
+        # Tag added by ChannelsLastTaggedReshapePass.
         convert_to_nhwc |= tensor.meta.get(
             ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False
         )
+        # A regular constant can have several physical encodings in the same
+        # subgraph, such as an OHWI filter and an NCHW operand. Reuse the ID
+        # for the requested encoding before reading or serializing its data.
+        dtype = None
+        constant_key = None
+        if (
+            quant_params is None
+            and tensor.op in ("placeholder", "get_attr")
+            and is_param_node(self.exported_program, tensor)
+        ):
+            dtype = self.get_serialized_dtype(None, tensor, force_fp32)
+            constant_key = (
+                tensor,
+                dtype,
+                convert_to_nhwc,
+                swap_in_out_for_weights,
+                groups,
+            )
+            if constant_key in self._constant_ids:
+                vals_to_ids[tensor] = self._constant_ids[constant_key]
+                return
+        # A statically quantized bias is scaled by its consumer's input and
+        # weight scales, so even a shared bias needs a value per use.
+        elif quant_params is None or quant_params.dtype != torch.int32:
+            if tensor in vals_to_ids:
+                return
+            if quant_params is not None and quant_params.q_input in vals_to_ids:
+                vals_to_ids[tensor] = vals_to_ids[quant_params.q_input]
+                return
 
         # Get new xnn id for tensor value
         ext_id, id_out, flag = self.gen_ids_and_flags(tensor, xnn_graph, quant_params)
@@ -457,8 +485,8 @@ class NodeVisitor:
             check_or_raise(len(dims) == 4, "Converting to nhwc requires 4d tensor")
             dims = [dims[i] for i in PERM_NCHW_TO_NHWC]
 
-        dtype = self.get_serialized_dtype(quant_params, tensor, force_fp32=force_fp32)
-
+        if dtype is None:
+            dtype = self.get_serialized_dtype(quant_params, tensor, force_fp32)
         tvalue = XNNTensorValue(
             datatype=dtype,
             num_dims=len(dims),
@@ -504,6 +532,8 @@ class NodeVisitor:
 
         xnn_graph.xvalues.append(ser_val)
         vals_to_ids[tensor] = id_out
+        if constant_key is not None:
+            self._constant_ids[constant_key] = id_out
         if quant_params is not None:
             vals_to_ids[quant_params.q_input] = id_out
 
@@ -543,6 +573,24 @@ class NodeVisitor:
         inp = inp.contiguous().view(-1)
         return (inp[1::2] << 4 | inp[::2]).view(oc, int(ic / 2))
 
+    @staticmethod
+    def convert_to_qc2w(inp: torch.Tensor) -> torch.Tensor:
+        """
+        Pack a [-2, 1] tensor as XNNPACK qcint2: two's complement crumbs, four
+        per byte from the low bits up, contiguous across rows (rows are not
+        padded to a byte boundary).
+        """
+        import torch.nn.functional as F
+
+        min, max = inp.min().item(), inp.max().item()
+        assert (
+            max <= 1 and min >= -2
+        ), f"convert_to_qc2w: [min,max] out of [-2, 1] range, got [{min}, {max}]"
+
+        crumbs = (inp.contiguous().view(-1).to(torch.int16) & 0x3).to(torch.uint8)
+        crumbs = F.pad(crumbs, (0, -crumbs.numel() % 4)).view(-1, 4)
+        return crumbs[:, 0] | crumbs[:, 1] << 2 | crumbs[:, 2] << 4 | crumbs[:, 3] << 6
+
     def get_serialized_buffer_index(
         self,
         tensor: torch.fx.Node,
@@ -572,7 +620,7 @@ class NodeVisitor:
                         constant data. If used along with convert_to_nhwc, this
                         swap will happen before converting to nhwc.
             quant_params: Quantization meta data for this tensor, None if it is not quantize
-            force_fp32: bool to indicate whether tensor is fp32 static weights
+            force_fp32: serialize the floating constant in fp32
             groups: groups for swap_in_out_for_weights
 
         Returns:
@@ -622,6 +670,8 @@ class NodeVisitor:
 
         if quant_params is not None and quant_params.is_qc4w:
             const_val = self.convert_to_qc4w(const_val)
+        elif quant_params is not None and quant_params.is_qc2w:
+            const_val = self.convert_to_qc2w(const_val)
 
         # The bytes are read from the start of the storage, so a view of a
         # larger tensor needs its own copy.
@@ -767,14 +817,20 @@ def register_node_visitor(visitor):
 
 
 # @lru_cache - TODO enable caching - ATM dict being non hashable is causing issues with LRU cache
-def get_node_visitors(*args) -> Dict[str, NodeVisitor]:
+def get_node_visitors(
+    exported_program: ExportedProgram,
+    external_ids: Dict,
+    named_data_store: NamedDataStore,
+    *,
+    constant_ids: ConstantIds,
+) -> Dict[str, NodeVisitor]:
+    """Create the visitors for one graph, sharing its cache of constant encodings."""
     node_visitors = {}
-    """
-    Create a new class instance at runtime, and put them in a dict
-    """
     for target, visitor in _node_visitor_dict.items():
         assert callable(
             visitor
         ), f"Expecting a callable class, but got {visitor} of type {type(visitor)}"
-        node_visitors[target] = visitor(*args)
+        node_visitors[target] = visitor(
+            exported_program, external_ids, named_data_store, constant_ids
+        )
     return node_visitors

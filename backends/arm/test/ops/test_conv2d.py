@@ -4,9 +4,13 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import os
+from collections import Counter
 from typing import List, Tuple, Union
 
+import pytest
 import torch
+import torch.nn.functional as F
 from executorch.backends.arm.quantizer.arm_quantizer import (
     get_symmetric_a16w8_quantization_config,
     get_symmetric_a8w4_quantization_config,
@@ -21,6 +25,8 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     VgfPipeline,
     VgfPipelineFP8,
 )
+from executorch.backends.arm.tosa.mapping import map_dtype
+from tosa_tools import tosa_serializer as ts
 
 aten_op = "torch.ops.aten.conv2d.default"
 exir_op = "executorch_exir_dialects_edge__ops_aten_convolution_default"
@@ -596,20 +602,48 @@ def test_convolution_2d_vgf_quant_a8w4(test_data):
 @common.parametrize("test_data", test_data_FP | test_data_FP_bf16 | test_data_FP_fp16)
 def test_convolution_2d_tosa_FP(test_data):
     model = test_data()
+    match model.dtype:
+        case torch.bfloat16:
+            atol = 2e-2
+            rtol = 2e-2
+        case _:
+            atol = 3e-3
+            rtol = 3e-3
     pipeline = TosaPipelineFP[input_t](
         model,
         model.get_inputs(),
         aten_op,
         exir_op,
         tosa_extensions=["bf16"],
-        atol=3e-3,
-        rtol=3e-3,
+        atol=atol,
+        rtol=rtol,
     )
     pipeline.run()
 
 
+def _run_conv_precision(
+    pipeline, inputs, op=ts.Op.CONV2D, output=ts.DType.FP32, acc=ts.DType.FP32
+):
+    def check_precision():
+        module = pipeline.tester.get_artifact().exported_program().graph_module
+        graph = ts.TosaSerializer()
+        assert graph.deserializeFlatbuffer(module.lowered_module_0.processed_bytes)
+        block = graph.regions[0].basicBlocks[0]
+        convs = [conv for conv in block.operators if conv.op == op]
+        actual = Counter()
+        for conv in convs:
+            assert conv.attributes.acc_type == acc
+            names = conv.inputs[:3] + conv.outputs
+            actual[tuple(block.getTensorByName(name).dtype for name in names)] += 1
+        assert actual == Counter((dtype, dtype, output, output) for dtype in inputs)
+
+    pipeline.add_stage_after("to_edge_transform_and_lower", check_precision)
+    pipeline.run()
+
+
 @common.parametrize("test_data", test_data_FP_fp8_no_comparing)
-def test_convolution_2d_tosa_FP_fp8(test_data):
+@common.parametrize("version", {"v1_0": "1.0", "v1_1": "1.1"})
+def test_convolution_2d_tosa_FP_fp8(test_data, version):
     model, tosa_extension = test_data()
     pipeline = TosaPipelineFP[input_t](
         model,
@@ -618,8 +652,219 @@ def test_convolution_2d_tosa_FP_fp8(test_data):
         exir_op,
         compare_tosa_ref_model_outputs=False,
         tosa_extensions=[tosa_extension],
+        tosa_version=version,
     )
     pipeline.count_tosa_ops({"CONV2D": 1, "CAST": 1})
+    expected = ts.DType.FP16 if version == "1.0" else ts.DType.FP32
+    _run_conv_precision(
+        pipeline, [map_dtype(model.dtype)], output=expected, acc=expected
+    )
+
+
+@common.parametrize(
+    "dtype", {"fp8": torch.float8_e4m3fn, "fp16": torch.float16, "bf16": torch.bfloat16}
+)
+@common.parametrize(
+    "case",
+    {
+        "conv1d": (F.conv1d, 1, 2, 1, 1, ts.Op.CONV2D),
+        "conv2d": (F.conv2d, 2, 2, 1, 1, ts.Op.CONV2D),
+        "cropped": (F.conv2d, 2, 2, 1, 2, ts.Op.CONV2D),
+        "grouped": (F.conv2d, 2, 4, 2, 1, ts.Op.CONV2D),
+        "depthwise": (F.conv2d, 2, 2, 2, 1, ts.Op.DEPTHWISE_CONV2D),
+        "conv3d": (F.conv3d, 3, 2, 1, 1, ts.Op.CONV3D),
+        "transpose": (F.conv_transpose2d, 2, 2, 1, 1, ts.Op.TRANSPOSE_CONV2D),
+    },
+)
+def test_widened_conv_tosa_FP(dtype, case):
+    conv, dims, channels, groups, stride, op = case
+    transpose = op == ts.Op.TRANSPOSE_CONV2D
+
+    class Conv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # A dot product of one exposes bias rounding to FP16.
+            weight = torch.zeros(2, channels // groups, *([1] * dims))
+            weight[:, 0] = 1
+            if transpose:
+                weight = weight.transpose(0, 1).contiguous()
+            self.register_buffer("weight", weight.to(dtype))
+            self.register_buffer("bias", torch.full((2,), -1.0001))
+
+        def forward(self, x):
+            return conv(
+                x.float(), self.weight.float(), self.bias, stride=stride, groups=groups
+            )
+
+    # Distinct channels and pixels expose incorrect group or crop offsets.
+    x = torch.arange(1, channels * 2**dims + 1, dtype=torch.float32)
+    pipeline = TosaPipelineFP[input_t](
+        Conv(),
+        (x.reshape(1, channels, *([2] * dims)).to(dtype),),
+        (
+            "torch.ops.aten.conv_transpose2d.input"
+            if transpose
+            else f"torch.ops.aten.conv{dims}d.default"
+        ),
+        exir_op,
+        tosa_version="1.1",
+        tosa_extensions=["fp8e4m3", "bf16"],
+        atol=1e-7,
+        rtol=0,
+    )
+    keep_cast = op == ts.Op.DEPTHWISE_CONV2D and dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+    count = groups if op == ts.Op.CONV2D else 1
+    pipeline.count_tosa_ops({"CAST": int(keep_cast)})
+    _run_conv_precision(
+        pipeline, [ts.DType.FP32 if keep_cast else map_dtype(dtype)] * count, op
+    )
+
+
+@common.parametrize(
+    "case",
+    {
+        "fp8_weight_to_fp16": (
+            torch.float16,
+            torch.float8_e4m3fn,
+            False,
+            "1.1",
+            ts.DType.FP16,
+        ),
+        "native_fp16": (torch.float16, torch.float16, False, "1.1", ts.DType.FP16),
+        "mixed": (torch.float16, torch.bfloat16, True, "1.1", ts.DType.FP32),
+        "tosa_1_0": (torch.float16, torch.float16, True, "1.0", ts.DType.FP32),
+    },
+)
+def test_conv2d_preserve_precision_tosa_FP(case):
+    activation, weight, widen, version, expected = case
+
+    class Conv(torch.nn.Conv2d):
+        def forward(self, x):
+            if widen:
+                return F.conv2d(x.float(), self.weight.float())
+            return F.conv2d(x, self.weight.to(x.dtype))
+
+    pipeline = TosaPipelineFP[input_t](
+        Conv(2, 2, 1, bias=False).to(weight),
+        (torch.ones(1, 2, 2, 2, dtype=activation),),
+        aten_op,
+        exir_op,
+        tosa_version=version,
+        tosa_extensions=["bf16", "fp8e4m3"],
+    )
+    if not widen:
+        pipeline.count_tosa_ops({"CAST": 0})
+    _run_conv_precision(pipeline, [expected], output=expected)
+
+
+@common.parametrize(
+    "case",
+    {
+        "e4m3": (torch.float8_e4m3fn, "fp8e4m3", "1.1", 1.0),
+        "e5m2": (torch.float8_e5m2, "fp8e5m2", "1.1", 1.0),
+        "tosa_1_0": (torch.float8_e4m3fn, "fp8e4m3", "1.0", 1.0),
+        "infinite": (torch.float8_e5m2, "fp8e5m2", "1.1", float("inf")),
+    },
+)
+def test_widened_fp8_conv2d_accumulation_tosa_FP(case):
+    dtype, extension, version, first_weight = case
+
+    class Conv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            weight = torch.tensor([first_weight, 1 / 64]).reshape(1, 2, 1, 1)
+            self.register_buffer("weight", weight.to(dtype))
+
+        def forward(self, x):
+            return F.conv2d(x.float(), self.weight.float())
+
+    # FP16 rounds 1 + 2**-12 to one, even with no bias.
+    x = torch.tensor([1.0, 1 / 64]).reshape(1, 2, 1, 1).to(dtype)
+    pipeline = TosaPipelineFP[input_t](
+        Conv(),
+        (x,),
+        aten_op,
+        exir_op,
+        tosa_version=version,
+        tosa_extensions=[extension],
+        atol=0,
+        rtol=0,
+    )
+    fold = version == "1.1" and first_weight == 1.0
+    pipeline.count_tosa_ops({"CAST": int(not fold)})
+    _run_conv_precision(pipeline, [map_dtype(dtype) if fold else ts.DType.FP32])
+
+
+@common.parametrize("dtype", {"fp8": torch.float8_e4m3fn, "fp16": torch.float16})
+@common.parametrize("scale", {"exact": 2.0, "inexact": 1.0001})
+def test_widened_conv_preserves_output_scale_tosa_FP(dtype, scale):
+    class Conv(torch.nn.Conv2d):
+        def forward(self, x):
+            return F.conv2d(x.float(), self.weight.float()) * scale
+
+    model = Conv(2, 2, 1, bias=False)
+    torch.nn.init.ones_(model.weight)
+    pipeline = TosaPipelineFP[input_t](
+        model.to(dtype),
+        (torch.ones(1, 2, 2, 2, dtype=dtype),),
+        aten_op,
+        exir_op,
+        tosa_version="1.1",
+        tosa_extensions=["fp8e4m3"],
+        atol=0,
+        rtol=0,
+    )
+    pipeline.count_tosa_ops({"MUL": 1, "CAST": 0})
+    _run_conv_precision(pipeline, [map_dtype(dtype)])
+
+
+def test_widened_conv_shared_weight_tosa_FP():
+    class Conv(torch.nn.Conv2d):
+        def forward(self, x, y):
+            weight = self.weight.float()
+            return F.conv2d(x.float(), weight), F.conv2d(y, weight) + weight.sum()
+
+    x = torch.randn(1, 4, 8, 8)
+    pipeline = TosaPipelineFP[Tuple[torch.Tensor, torch.Tensor]](
+        Conv(4, 8, 3, bias=False).to(torch.float8_e4m3fn),
+        (x.to(torch.float8_e4m3fn), x),
+        aten_op,
+        exir_op,
+        tosa_version="1.1",
+        tosa_extensions=["fp8e4m3"],
+    )
+    pipeline.count_tosa_ops({"CAST": 0})
+    _run_conv_precision(pipeline, [ts.DType.FP8E4M3, ts.DType.FP32])
+
+
+@common.parametrize("weight_first", {"weight_first": True, "activation_first": False})
+@common.parametrize("dtype", {"fp8": torch.float8_e4m3fn, "fp16": torch.float16})
+def test_widened_constant_conv_tosa_FP(weight_first, dtype):
+    class Conv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("x", torch.ones(1, 2, 4, 4, dtype=dtype))
+            self.register_buffer("weight", torch.ones(2, 2, 1, 1, dtype=dtype))
+
+        def forward(self, residual):
+            if weight_first:
+                w, x = self.weight.float(), self.x.float()
+            else:
+                x, w = self.x.float(), self.weight.float()
+            return F.conv2d(x, w) + residual
+
+    pipeline = TosaPipelineFP[input_t](
+        Conv(),
+        (torch.randn(1, 2, 4, 4),),
+        aten_op,
+        exir_op,
+        tosa_version="1.1",
+        tosa_extensions=["fp8e4m3"],
+    )
+    pipeline.count_tosa_ops({"CONV2D": 0, "CAST": 0, "ADD": 1})
     pipeline.run()
 
 
@@ -884,5 +1129,40 @@ def test_convolution_2d_u85_INT_a16w8(test_data: input_t):
         a16w8_quantization=True,
         use_to_edge_transform_and_lower=True,
         per_channel_quantization=per_channel_quantization,
+    )
+    pipeline.run()
+
+
+@pytest.mark.xfail(
+    os.environ.get("TEST_RUNTIME_IS_NOT_OSS") == "1",
+    raises=FileNotFoundError,
+    reason="infer_shapes from tosa-tools is not available internally",
+)
+def test_convolution_2d_tosa_FP_shape():
+    from torch.export import Dim
+
+    model = Conv2d(
+        in_channels=3,
+        out_channels=5,
+        kernel_size=(3, 3),
+        stride=1,
+        padding=0,
+        width=14,
+        height=15,
+        batches=1,
+    )
+    pipeline = TosaPipelineFP[input_t](
+        model,
+        model.get_inputs(),
+        aten_op,
+        exir_op,
+        dynamic_shapes=(
+            {
+                2: Dim("height", min=4, max=16),
+                3: Dim("width", min=4, max=16),
+            },
+        ),
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
     )
     pipeline.run()

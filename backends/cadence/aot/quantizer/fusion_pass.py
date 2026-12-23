@@ -51,6 +51,19 @@ from torch.fx import GraphModule
 from torch.fx.passes.infra.pass_base import PassResult
 from torch.fx.passes.utils.fuser_utils import legalize_graph
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 # Use this to avoid pyre errors
 # pyre-ignore[33]: `_ModelInputsType` cannot alias to `Any`.
@@ -171,7 +184,7 @@ def get_args_and_kwargs_layer_norm(
             len(inputs_inputs) == 1
         ), f"Expected 1 input for layer norm weight, got {len(inputs_inputs)}"
         assert "val" in inputs_inputs[0].meta, "Missing val metadata on input node"
-        fake_mode = inputs_inputs[0].meta["val"].fake_mode
+        fake_mode = get_fake_mode(inputs_inputs[0].meta["val"])
         assert fake_mode is not None, "fake_mode is None on input node"
         with fake_mode:
             weight.meta["val"] = torch.full(other_inputs[0], 1, dtype=torch.float32)
@@ -192,7 +205,7 @@ def get_args_and_kwargs_layer_norm(
             len(inputs_inputs) == 1
         ), f"Expected 1 input for layer norm bias, got {len(inputs_inputs)}"
         assert "val" in inputs_inputs[0].meta, "Missing val metadata on input node"
-        fake_mode = inputs_inputs[0].meta["val"].fake_mode
+        fake_mode = get_fake_mode(inputs_inputs[0].meta["val"])
         assert fake_mode is not None, "fake_mode is None on input node"
         with fake_mode:
             bias.meta["val"] = torch.full(other_inputs[0], 0, dtype=torch.float32)
@@ -375,7 +388,7 @@ def get_args_and_kwargs_softmax(
         len(inputs_inputs) == 1
     ), f"Expected 1 input for softmax, got {len(inputs_inputs)}"
     assert "val" in inputs_inputs[0].meta, "Missing val metadata on input node"
-    fake_mode = inputs_inputs[0].meta["val"].fake_mode
+    fake_mode = get_fake_mode(inputs_inputs[0].meta["val"])
     assert fake_mode is not None, "fake_mode is None on input node"
     with fake_mode:
         mask_tensor.meta["val"] = torch.full(mask_shape, 0.0, dtype=torch.int32)
@@ -445,7 +458,7 @@ def get_args_and_kwargs_mixed_w8a32_conv(
     # Propagate val metadata for transposed_inputs
     if "val" in other_inputs[0].meta:
         original_val = other_inputs[0].meta["val"]
-        fake_mode = original_val.fake_mode
+        fake_mode = get_fake_mode(original_val)
         if fake_mode is not None:
             with fake_mode:
                 transposed_val = torch.ops.aten.permute.default(original_val, [0, 2, 1])
@@ -463,7 +476,7 @@ def get_args_and_kwargs_mixed_w8a32_conv(
     # Propagate val metadata for transposed_weights
     if "val" in weights_inputs[0].meta:
         original_val = weights_inputs[0].meta["val"]
-        fake_mode = original_val.fake_mode
+        fake_mode = get_fake_mode(original_val)
         if fake_mode is not None:
             with fake_mode:
                 transposed_val = torch.ops.aten.permute.default(original_val, [2, 0, 1])
@@ -712,9 +725,9 @@ class QuantFusion(ExportPass):
                         ), "Missing val metadata on weight node"
                         original_val = weights_inputs[0].meta["val"]
                         assert (
-                            original_val.fake_mode is not None
+                            get_fake_mode(original_val) is not None
                         ), "fake_mode is None on weight node"
-                        with original_val.fake_mode:
+                        with get_fake_mode(original_val):
                             transposed_weights.meta["val"] = (
                                 torch.ops.aten.transpose.int(original_val, 0, 1)
                             )
