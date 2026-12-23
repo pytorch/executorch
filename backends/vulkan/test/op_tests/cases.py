@@ -1816,7 +1816,20 @@ def get_cat_inputs():
     ]
     test_suite.data_gen = "make_seq_tensor"
     test_suite.dtypes = ["at::kFloat"]
-    return test_suite
+    highdim_test_suite = VkTestSuite(
+        [
+            ([(2, 3, 4, 2, 5), (1, 3, 4, 2, 5)] * 2, 0),
+            ([(2, 3, 4, 2, 5), (2, 3, 1, 2, 5)] * 2, 2),
+            ([(2, 3, 2, 4, 3, 5), (1, 3, 2, 4, 3, 5)] * 2, -6),
+            ([(2, 3, 2, 4, 3, 5), (2, 3, 2, 4, 2, 5)] * 2, -2),
+        ]
+    )
+    highdim_test_suite.layouts = test_suite.layouts
+    highdim_test_suite.storage_types = ["utils::kBuffer"]
+    highdim_test_suite.data_gen = test_suite.data_gen
+    highdim_test_suite.dtypes = test_suite.dtypes
+    highdim_test_suite.test_name_suffix = "highdim"
+    return [test_suite, highdim_test_suite]
 
 
 @register_test_suite("aten.split_with_sizes_copy.default")

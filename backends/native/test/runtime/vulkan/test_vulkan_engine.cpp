@@ -5161,6 +5161,65 @@ TEST(VulkanEngineTest, ConcatenatesRepeatedInputsInOutputLayout) {
       allocations(Weight::SharedStored, true));
 }
 
+TEST(VulkanEngineTest, ConcatenatesRankFiveStoredAndRuntimeInputs) {
+  const std::vector<int64_t> input_shape = {2, 3, 4, 2, 5};
+  for (const int64_t dim : {-1, 0, 2}) {
+    SCOPED_TRACE(dim);
+    const size_t axis = dim == -1 ? input_shape.size() - 1 : dim;
+    auto weight_shape = input_shape;
+    ++weight_shape[axis];
+    auto output_shape = input_shape;
+    output_shape[axis] = 2 * (input_shape[axis] + weight_shape[axis]);
+    const auto outer = std::accumulate(
+        input_shape.begin(),
+        input_shape.begin() + axis,
+        int64_t{1},
+        std::multiplies<>{});
+    const auto inner = std::accumulate(
+        input_shape.begin() + axis + 1,
+        input_shape.end(),
+        int64_t{1},
+        std::multiplies<>{});
+    const auto input_block = input_shape[axis] * inner;
+    const auto weight_block = weight_shape[axis] * inner;
+    std::vector<float> input(outer * input_block), weight(outer * weight_block);
+    std::iota(input.begin(), input.end(), 1.0f);
+    std::iota(weight.begin(), weight.end(), -static_cast<float>(weight.size()));
+
+    CallProgram p;
+    p.input("input", input_shape);
+    p.constant("weight", weight_shape);
+    p.call(
+        "cat",
+        "torch.ops.aten.cat.default",
+        output_shape,
+        {p.tensors_arg("tensors", {"weight", "input", "weight", "input"}),
+         p.int_arg("dim", dim)});
+    auto compiled = compile_program(
+        p.finish({"cat"}), stored_floats({{"weight", weight_shape, weight}}));
+    compiled.executable->set_input(
+        0, input.data(), input.size(), ScalarType::Float);
+    compiled.executable->execute();
+    std::vector<float> expected;
+    for (int64_t row = 0; row < outer; ++row) {
+      for (int repeat = 0; repeat < 2; ++repeat) {
+        expected.insert(
+            expected.end(),
+            weight.begin() + row * weight_block,
+            weight.begin() + (row + 1) * weight_block);
+        expected.insert(
+            expected.end(),
+            input.begin() + row * input_block,
+            input.begin() + (row + 1) * input_block);
+      }
+    }
+    std::vector<float> output(expected.size());
+    compiled.executable->get_output(
+        0, output.data(), output.size(), ScalarType::Float);
+    EXPECT_EQ(output, expected);
+  }
+}
+
 TEST(VulkanStoredConstantViewTest, ViewOfStoredConstantFeedsCompute) {
   const std::vector<float> weight = {1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f};
   const std::vector<float> x = {0.5f, 0.25f, -1.0f, 2.0f, 0.0f, 8.0f};
