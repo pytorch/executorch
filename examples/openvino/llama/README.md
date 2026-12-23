@@ -110,7 +110,7 @@ Update the model tokenizer file path to match the location where your model is d
 
 #### Linux/macOS:
 ```
-./cmake-out/examples/models/llama/llama_main --model_path=<executorch_root>/examples/openvino/llama/llama3_2.pte --tokenizer_path=<path/to/model/folder>/tokenizer.json --prompt="Your custom prompt"
+./cmake-out/examples/models/llama/llama_main --model_path=<executorch_root>/examples/openvino/llama/llama3_2_ov.pte --tokenizer_path=<path/to/model/folder>/tokenizer.json --prompt="Your custom prompt"
 ```
 
 #### Windows (PowerShell):

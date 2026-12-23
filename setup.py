@@ -2852,7 +2852,10 @@ class CustomBuild(build):
             # is predictable.
             if os.path.exists(cmake_cache_dir):
                 log.info(f"clearing {cmake_cache_dir}")
-                shutil.rmtree(cmake_cache_dir, onerror=_remove_readonly)
+                rmtree_kwargs = (
+                    {"onerror": _remove_readonly} if sys.platform == "win32" else {}
+                )
+                shutil.rmtree(cmake_cache_dir, **rmtree_kwargs)
 
             subprocess.run(
                 [

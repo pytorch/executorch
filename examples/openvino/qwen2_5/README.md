@@ -119,7 +119,7 @@ On Linux/macOS:
 
 ```bash
 ./cmake-out/examples/models/llama/llama_main \
-  --model_path=<executorch_root>/examples/openvino/qwen2_5/qwen2_5_1_5b_ov.pte \
+  --model_path=<executorch_root>/qwen2_5_1_5b_ov.pte \
   --tokenizer_path=<path/to/model/folder>/tokenizer.json \
   --prompt="Your custom prompt"
 ```
