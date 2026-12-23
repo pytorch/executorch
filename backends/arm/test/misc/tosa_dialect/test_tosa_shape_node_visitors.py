@@ -133,8 +133,8 @@ def _add_const_tensor(
     name: str,
     values: list[int],
 ) -> str:
-    tosa_graph.addConst([len(values)], ts.DType.INT32, values, name=name)
-    return name
+    # The constant pool may return an existing constant with the same values.
+    return tosa_graph.addConst([len(values)], ts.DType.INT32, values, name=name).name
 
 
 def _add_shape_op(
