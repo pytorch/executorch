@@ -195,8 +195,16 @@ size_t Graph::replace_input(NodeId node_id, ValueId from, ValueId to) {
   value(from);
   value(to);
   size_t count = 0;
-  for (NamedArgument& input : node(node_id).inputs) {
+  Node& consumer = node(node_id);
+  for (NamedArgument& input : consumer.inputs) {
     count += replace_argument(input.arg, from, to);
+  }
+  if (count > 0) {
+    for (ValueId output : consumer.output_value_ids()) {
+      if (output != to && value(output).alias_id == from) {
+        value(output).alias_id = to;
+      }
+    }
   }
   rebuild_def_use();
   return count;
