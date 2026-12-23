@@ -52,6 +52,48 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "export_transforms",
+    srcs = ["transforms.py"],
+    visibility = ["PUBLIC"],
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "flow_lm",
+    srcs = [
+        "flow_lm/adapter.py",
+        "flow_lm/config.py",
+        "flow_lm/flow_net.py",
+        "flow_lm/lowering.py",
+        "flow_lm/methods.py",
+        "flow_lm/mimi.py",
+        "flow_lm/mimi_step.py",
+        "flow_lm/model.py",
+        "flow_lm/options.py",
+        "flow_lm/package.py",
+        "flow_lm/rewrites.py",
+        "flow_lm/step.py",
+        "flow_lm/transformer.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        ":export_transforms",
+        "//caffe2:torch",
+        "//executorch/extension/llm/cache:positioned_static_layer",
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
+        "//executorch/extension/llm/export:load",
+        "//executorch/extension/llm/export:quant",
+        "//executorch/extension/llm/modules:rope",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
         "checkpoint.py",
