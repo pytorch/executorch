@@ -1158,6 +1158,9 @@ class VulkanEngineExecutable final : public EngineExecutable {
       if (!valid(out_id)) {
         return std::nullopt;
       }
+      if (g().value(out_id).alias_id == constant_id) {
+        return Representation{storage_at(out_id), layout_at(out_id)};
+      }
       if (binds_output_storage(key)) {
         for (const NamedArgument& input : consumer.inputs) {
           if (input.arg.kind() != ArgKind::TensorList) {
