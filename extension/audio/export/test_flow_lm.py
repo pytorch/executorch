@@ -6,7 +6,6 @@
 
 import tempfile
 import unittest
-from importlib.util import find_spec
 from pathlib import Path
 
 import torch
@@ -37,16 +36,13 @@ from executorch.extension.audio.export.quantization import (
     QuantScope,
 )
 from executorch.extension.audio.export.registry import specs
+from executorch.extension.audio.export.tests.flow_lm_fixtures import (
+    AVAILABLE_FAMILIES,
+    random_model,
+    tiny_config,
+)
 from executorch.extension.audio.export.tests.flow_lm_reference import FlowLMReference
 from torchao.quantization.granularity import PerGroup
-
-_HAS_PHONON = find_spec("transformers.models.gradium_phonon_tts") is not None
-if _HAS_PHONON:
-    from executorch.extension.audio.export.phonon import model as phonon
-    from executorch.extension.audio.export.tests.flow_lm_fixtures import (
-        random_model,
-        tiny_config,
-    )
 
 
 def _native_package(model, **options):
@@ -58,12 +54,22 @@ def _native_package(model, **options):
     return lower(quantize(bundle, QuantPlan(**options))).program
 
 
-@unittest.skipUnless(_HAS_PHONON, "requires Transformers with Gradium Phonon TTS")
+@unittest.skipUnless(AVAILABLE_FAMILIES, "requires Transformers with Pocket TTS")
 class FlowLMExportTest(unittest.TestCase):
+    def test_mimi_normalization_moves_with_codec(self):
+        for family in AVAILABLE_FAMILIES:
+            with self.subTest(family=family):
+                adapter = next(s for s in specs() if s.name == family).adapter()
+                model = random_model(tiny_config(family))
+                bundle = adapter.prepare(model, TargetProfile.for_backend("cuda"))
+                mimi = bundle.modules["mimi_decode"].to("meta")
+                self.assertEqual(mimi.step.emb_mean.device.type, "meta")
+                self.assertEqual(mimi.step.emb_std.device.type, "meta")
+
     def test_streaming_test_vectors(self):
         from executorch.extension.audio.export.verification import record_test_vectors
 
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             adapter = next(s for s in specs() if s.name == family).adapter()
             model = random_model(tiny_config(family))
             for backend in ("native", "portable"):
@@ -89,7 +95,7 @@ class FlowLMExportTest(unittest.TestCase):
                         torch.testing.assert_close(second.inputs[1:], first.outputs[1:])
 
     def test_bos_and_mimi_state_after_rewrites(self):
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             model = random_model(tiny_config(family))
             adapter = next(s for s in specs() if s.name == family).adapter()
             for backend in ("native", "cuda", "xnnpack"):
@@ -123,7 +129,7 @@ class FlowLMExportTest(unittest.TestCase):
                         )
 
     def test_attention_rewrite(self):
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             adapter = next(s for s in specs() if s.name == family).adapter()
             model = random_model(tiny_config(family))
             for backend in FLOW_BACKENDS:
@@ -138,7 +144,7 @@ class FlowLMExportTest(unittest.TestCase):
                         bundle.methods["text_embed"].portable, backend == "webgpu"
                     )
                     self.assertEqual(bundle.skip_dim_order, backend != "native")
-                    if backend != "native":
+                    if family == "phonon" and backend != "native":
                         self.assertEqual(
                             bundle.manifest_extra["webgpu_compat_ops"],
                             backend == "webgpu",
@@ -165,6 +171,9 @@ class FlowLMExportTest(unittest.TestCase):
             self.assertNotIn(torch.ops.aten.index_copy_.default, ops)
             self.assertEqual(fuse_sdpa_with_kv_cache((method.module,)), 0)
 
+    @unittest.skipUnless(
+        "phonon" in AVAILABLE_FAMILIES, "requires Transformers with Gradium Phonon TTS"
+    )
     def test_load_quantized_safetensors_and_reorder_rope(self):
         from executorch.extension.audio.export.flow_lm.transformer import (
             interleaved_to_half_split,
@@ -186,7 +195,7 @@ class FlowLMExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.safetensors"
             save_file(state, path, metadata=metadata)
-            loaded = phonon.Phonon(model.cfg).load_weights(path, ())
+            loaded = type(model)(model.cfg).load_weights(path, ())
         actual = loaded.flow_lm.transformer.layers[0].self_attn.in_proj.weight
         self.assertIs(type(actual), type(weight))
         torch.testing.assert_close(
@@ -202,7 +211,7 @@ class FlowLMExportTest(unittest.TestCase):
             torch.testing.assert_close(proj.weight.dequantize(), rows)
 
     def test_prefill_decode_and_reset_match_original_models(self):
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             with self.subTest(family=family):
                 adapter = next(s for s in specs() if s.name == family).adapter()
                 model = random_model(tiny_config(family))
@@ -248,7 +257,7 @@ class FlowLMExportTest(unittest.TestCase):
                         )
 
     def test_package_methods_state_and_constants(self):
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
                 model = random_model(tiny_config(family))
                 cfg = model.cfg
@@ -258,7 +267,8 @@ class FlowLMExportTest(unittest.TestCase):
                 ptg, weights = read_ptn(path)
                 methods = {m.name: m for m in deserialize_program(ptg).methods}
                 expected = {"text_embed", "flow_lm", "mimi_decode"}
-                expected.add("voice_embed")
+                if family == "phonon":
+                    expected.add("voice_embed")
                 self.assertEqual(set(methods), expected)
                 self.assertEqual(metadata["dtype"], "fp32")
                 self.assertEqual(metadata["model"], family)
@@ -267,7 +277,11 @@ class FlowLMExportTest(unittest.TestCase):
                 table = weights[methods["text_embed"].constants[0].data_key]
                 bos_id = metadata["audio_bos_id"]
                 lm = model.flow_lm
-                text_embed = lm.conditioners.transcript_in_segment.embed
+                text_embed = (
+                    lm.conditioner.embed
+                    if family == "pocket_tts"
+                    else lm.conditioners.transcript_in_segment.embed
+                )
                 self.assertEqual(bos_id, text_embed.num_embeddings)
                 torch.testing.assert_close(
                     table[:bos_id], text_embed.weight, atol=0, rtol=0
@@ -303,8 +317,8 @@ class FlowLMExportTest(unittest.TestCase):
 
     def test_int4_scope_and_group_size(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = str(Path(tmp) / "phonon.ptn")
-            model = random_model(tiny_config("phonon"))
+            path = str(Path(tmp) / "pocket_tts.ptn")
+            model = random_model(tiny_config("pocket_tts"))
             with self.assertRaisesRegex(ValueError, "scheme"):
                 _native_package(model, linear="invalid")
             _native_package(
@@ -339,7 +353,7 @@ class FlowLMExportTest(unittest.TestCase):
 
     def test_xnnpack_linear_scope(self):
         target = TargetProfile.for_backend("xnnpack")
-        for family in ("phonon",):
+        for family in AVAILABLE_FAMILIES:
             with self.subTest(family=family):
                 adapter = next(s for s in specs() if s.name == family).adapter()
                 model = random_model(tiny_config(family))

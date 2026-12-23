@@ -113,6 +113,24 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "pocket_tts",
+    srcs = [
+        "pocket_tts/adapter.py",
+        "pocket_tts/model.py",
+        "pocket_tts/spec.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        ":flow_lm",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
         "__main__.py",
@@ -126,6 +144,7 @@ fbcode_target(
         ":export_lowering",
         ":export_quantization",
         ":phonon",
+        ":pocket_tts",
         "//caffe2:torch",
         "//executorch/extension/export_util:quantization",
         "//executorch/exir/native:native",

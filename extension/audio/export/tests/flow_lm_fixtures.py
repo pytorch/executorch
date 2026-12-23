@@ -4,11 +4,25 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from __future__ import annotations
+
+from importlib.util import find_spec
+
 import torch
-from executorch.extension.audio.export.phonon import model as phonon
+
+AVAILABLE_FAMILIES = []
+if find_spec("transformers.models.pocket_tts") is not None:
+    from executorch.extension.audio.export.pocket_tts import model as pocket
+
+    # Transformers' Phonon generation mixin inherits from Pocket TTS.
+    if find_spec("transformers.models.gradium_phonon_tts") is not None:
+        from executorch.extension.audio.export.phonon import model as phonon
+
+        AVAILABLE_FAMILIES.append("phonon")
+    AVAILABLE_FAMILIES.append("pocket_tts")
 
 
-def tiny_config(family: str) -> phonon.PhononConfig:
+def tiny_config(family: str) -> phonon.PhononConfig | pocket.PocketConfig:
     shared = {
         "dim": 64,
         "num_heads": 2,
@@ -29,14 +43,21 @@ def tiny_config(family: str) -> phonon.PhononConfig:
         "max_context": 64,
         "max_prefill": 16,
     }
+    if family not in AVAILABLE_FAMILIES:
+        raise ValueError(f"Unavailable test model {family!r}")
     if family == "phonon":
         return phonon.PhononConfig(**shared, duration_dim=16)
-    raise ValueError(f"Unknown test model {family!r}")
+    return pocket.PocketConfig(**shared, flow_dim=32)
 
 
-def random_model(config: phonon.PhononConfig, *, seed: int = 7):
+def random_model(config: phonon.PhononConfig | pocket.PocketConfig, *, seed: int = 7):
     torch.manual_seed(seed)
-    model = phonon.Phonon(config)
+    if "phonon" in AVAILABLE_FAMILIES and isinstance(config, phonon.PhononConfig):
+        model = phonon.Phonon(config)
+    elif "pocket_tts" in AVAILABLE_FAMILIES and isinstance(config, pocket.PocketConfig):
+        model = pocket.PocketTTS(config)
+    else:
+        raise ValueError(f"Unsupported test config {type(config).__name__}")
     model.eval().requires_grad_(False)
     for parameter in model.parameters():
         parameter.copy_(torch.randn_like(parameter) * 0.2)
