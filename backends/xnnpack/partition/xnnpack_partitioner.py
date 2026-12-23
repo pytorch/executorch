@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
     XNNPartitionerConfig,
 )
 
+from executorch.backends.xnnpack.utils.utils import is_identity_to_copy
 from executorch.backends.xnnpack.xnnpack_preprocess import XnnpackBackend
 from executorch.exir.backend.backend_details import ExportedProgram
 from executorch.exir.backend.canonical_partitioners.config_partitioner import (
@@ -103,9 +105,15 @@ class XnnpackPartitioner(ConfigerationBasedPartitioner):
         of using the default generate_partitions method.
         """
         if self.per_op_mode:
-            return self.generate_per_op_partitions(ep)
+            partitions = self.generate_per_op_partitions(ep)
         else:
-            return super().generate_partitions(ep)
+            partitions = super().generate_partitions(ep)
+
+        return [
+            partition
+            for partition in partitions
+            if not all(is_identity_to_copy(node) for node in partition.nodes)
+        ]
 
     def generate_per_op_partitions(self, ep: ExportedProgram) -> List[Partition]:
         """

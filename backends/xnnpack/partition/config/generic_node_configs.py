@@ -813,25 +813,33 @@ class ToDimOrderCopyConfig(GenericNodePartitionerConfig):
 
 
 class ToCopyConfig(ToDimOrderCopyConfig):
-    """
-    Programs exported with skip_dim_order keep aten._to_copy for every copy.
-    Only dtype casts are partitioned, under the same dtype rules as
-    ToDimOrderCopyConfig: inside the delegate, ChannelsLastTaggedReshapePass,
-    RemoveRedundantCopyPass and ToCopyVisitor read any other _to_copy as an
-    NCHW <-> NHWC layout copy.
+    """PartitionConfig for aten._to_copy.
+
+    aten._to_copy appear in exports with skip_dim_order=True.
+    Use same rules as for ToDimOrderCopy, but additionally skip dim_order changing ops.
+
     """
 
     target_name = "_to_copy.default"
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
-        if not is_dtype_cast(node):
-            why(node, reason="only dtype casts are supported")
-            return False
-        return super().check_constraints(node, ep)
+        if is_dtype_cast(node):
+            return super().check_constraints(node, ep)
+
+        input_node = get_input_node(node, 0)
+        input_dim_order = list(input_node.meta["val"].dim_order())
+        node_dim_order = list(node.meta["val"].dim_order())
+        if input_dim_order == node_dim_order:
+            # This is a no-op that can be removed in XNNPACKRemoveCloneOpsTransform
+            return super().check_constraints(node, ep)
+
+        why(
+            node,
+            reason="Only dtype changing and dim order-preserving _to_copy nodes are supported.",
+        )
+        return False
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
-        # A cast never folds the q/dq around it (see get_node_and_deps), so
-        # static quantization adds nothing.
         return [ConfigPrecisionType.FP32]
 
 

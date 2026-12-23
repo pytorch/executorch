@@ -9,10 +9,10 @@
 
 from typing import List, Optional, Type
 
+import torch
+
 from executorch.backends.transforms.remove_clone_ops import RemoveCloneOpsTransform
-
 from executorch.backends.transforms.remove_getitem_op import RemoveGetItemPass
-
 from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass import (
     ChannelsLastTaggedReshapePass,
 )
@@ -56,16 +56,27 @@ from executorch.backends.xnnpack._passes.remove_redundant_copy_pass import (
 )
 from executorch.backends.xnnpack._passes.rewrite_fp16_silu import RewriteFp16SiluPass
 from executorch.backends.xnnpack._passes.xnnpack_pass import XNNPACKPass
-
-from executorch.exir.pass_base import ExportPass
-
+from executorch.backends.xnnpack.utils.utils import is_identity_to_copy
+from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes.const_prop_pass import ConstPropPass
 from executorch.exir.passes.memory_format_ops_pass import DimOrderOpsRevertPass
-
 from executorch.exir.program._program import _transform
 from torch._export.pass_base import PassType
-
 from torch.export import ExportedProgram
+
+
+class ConvertIdentityToCopyToClonePass(ExportPass):
+    def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        modified = False
+        for node in graph_module.graph.nodes:
+            if is_identity_to_copy(node):
+                node.target = exir_ops.edge.aten.clone.default
+                node.kwargs = {}
+                modified = True
+        if modified:
+            graph_module.recompile()
+        return PassResult(graph_module, modified)
 
 
 class XNNPACKRemoveCloneOpsTransform(RemoveCloneOpsTransform):
@@ -92,6 +103,7 @@ class XNNPACKPassManager:
                 FoldComputedParamsPass,
                 RewriteFp16SiluPass,
                 DecomposeMishPass,
+                ConvertIdentityToCopyToClonePass,
                 XNNPACKRemoveCloneOpsTransform,
                 # TODO - remove this pass once we have a better support for dim_order ops lowering
                 DimOrderOpsRevertPass,

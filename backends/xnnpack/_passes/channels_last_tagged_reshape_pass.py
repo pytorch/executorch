@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -704,6 +705,7 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
             elif (
                 node.target == exir_ops.edge.aten._to_copy.default
                 and not is_dtype_cast(node)
+                and node.args[0].meta["val"].dim_order() != node.meta["val"].dim_order()
             ):
                 self.tag_node(node)
             else:
