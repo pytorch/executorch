@@ -10,9 +10,13 @@ from typing import cast, Tuple
 import torch
 
 from executorch.backends.qualcomm.builders.node_visitor import dq_ops
-from executorch.backends.qualcomm.builders.utils import get_parameter
+from executorch.backends.qualcomm.builders.utils import (
+    get_parameter,
+    is_mutable_buffer_input,
+    is_parameter,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
 from torch._guards import detect_fake_mode
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
@@ -38,17 +42,15 @@ class ConvParamIdx(IntEnum):
     GROUPS = 8
 
 
-class CanonicalizeConv(ExportPass):
+class CanonicalizeConv(ExportedProgramPassBase):
     """
     1. QNN does not support dilation on TransposeConvND
        Dilate the kernel manually for math-equivalent operation
+       Drop the dilation on kernel axes of size 1, where it does nothing
     2. Conv1d is not supported by QNN.
        Change it to input -> unsqueeze -> conv2d -> squeeze -> output
+    A weight that has to change must be constant.
     """
-
-    def __init__(self, edge_program: torch.export.ExportedProgram):
-        super(CanonicalizeConv, self).__init__()
-        self.edge_program = edge_program
 
     def _dilate(self, tensor, dilation):
         # e.g.
@@ -125,7 +127,10 @@ class CanonicalizeConv(ExportPass):
         for user in node.users.copy():
             user.replace_input_with(node, squeeze_node)
 
-    def call(self, graph_module: torch.fx.GraphModule):
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        graph_module = exported_program.graph_module
         graph = graph_module.graph
         for node in graph.nodes:
             # After decomposition to Core ATen, all variants within the conv and conv_transpose family
@@ -134,6 +139,11 @@ class CanonicalizeConv(ExportPass):
                 stride = cast(Tuple[int], node.args[ConvParamIdx.STRIDE])
                 dilation = cast(Tuple[int], node.args[ConvParamIdx.DILATION])
                 is_conv_transpose = node.args[ConvParamIdx.TRANSPOSED]
+                if is_conv_transpose:
+                    # Dilation does nothing on a kernel axis of size 1.
+                    kernel = node.args[ConvParamIdx.WEIGHT].meta["val"].shape[2:]
+                    dilation = [d if k > 1 else 1 for d, k in zip(dilation, kernel)]
+                    node.update_arg(ConvParamIdx.DILATION, dilation)
                 is_1d_op = len(stride) == 1
                 has_conv_transpose_dilation = is_conv_transpose and any(
                     val != 1 for val in dilation
@@ -145,15 +155,23 @@ class CanonicalizeConv(ExportPass):
                 input_node = node.args[ConvParamIdx.INPUT]
                 filter_node = node.args[ConvParamIdx.WEIGHT]
                 filter_placeholder_node = (
-                    # FP graph; a get_attr weight comes from an earlier pass
-                    # that rewrote it (e.g. FuseBatchNormWithConv)
-                    filter_node
-                    if filter_node.op in ("placeholder", "get_attr")
-                    # QDQ graph
-                    else filter_node.args[0]
+                    filter_node.args[0] if filter_node.target in dq_ops else filter_node
                 )
+                if not is_parameter(
+                    filter_placeholder_node, exported_program
+                ) or is_mutable_buffer_input(filter_placeholder_node, exported_program):
+                    hint = (
+                        " If it is computed from constants, export again and run "
+                        "constant_prop_pass before quantization."
+                        if filter_placeholder_node.op == "call_function"
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"QNN needs a constant weight for {node.name}, but "
+                        f"'{filter_placeholder_node.name}' is not constant.{hint}"
+                    )
                 filter_tensor = (
-                    get_parameter(filter_placeholder_node, self.edge_program)
+                    get_parameter(filter_placeholder_node, exported_program)
                     .contiguous()
                     .detach()
                 )
@@ -198,4 +216,4 @@ class CanonicalizeConv(ExportPass):
                     self._replace_1d_conv(graph_module, node, input_node)
 
         dead_code_elimination_pass(graph_module)
-        return PassResult(graph_module, True)
+        return ExportedProgramPassResult(exported_program, True)

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import torch
 from executorch.backends.qualcomm._passes import (
     AnnotateQuantAttrs,
+    CanonicalizeConv,
     ConstantFolding,
     ConvertBmmToMatmul,
     ConvertFullLikeToFull,
@@ -34,6 +35,7 @@ from executorch.backends.qualcomm._passes import (
     TagPositionalSinCos,
     TagQuantIO,
 )
+from executorch.backends.qualcomm._passes.canonicalize_conv import ConvParamIdx
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
     get_qnn_pass_manager_cls,
 )
@@ -114,10 +116,11 @@ from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.lowered_backend_module import get_lowered_backend_modules
+from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from executorch.exir.program._program import _replace_aten_ops_with_transformed_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export.exported_program import OutputKind
-from torch.export.graph_signature import ExportGraphSignature
+from torch.export.graph_signature import ExportGraphSignature, InputKind
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
@@ -2249,6 +2252,97 @@ class TestPasses(unittest.TestCase):
         self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
         self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
         self.assertEqual(torch.uint16, dq_node.args[-1])
+
+    def test_canonicalize_conv_with_folded_weight(self):
+        for conv, x in (
+            (torch.nn.Conv1d(8, 8, 3), torch.randn(1, 8, 16)),
+            (torch.nn.ConvTranspose1d(8, 8, 3), torch.randn(1, 8, 16)),
+            (torch.nn.ConvTranspose2d(8, 8, 3, dilation=2), torch.randn(1, 8, 8, 8)),
+        ):
+            with self.subTest(conv=type(conv).__name__):
+                conv = torch.nn.utils.parametrizations.weight_norm(conv)
+                ep = constant_prop_pass(torch.export.export(conv, (x,), strict=True))
+                # to_edge_transform_and_lower_to_qnn builds the passes from the
+                # program before to_edge. to_edge renames the folded weight.
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                passes.append(LiftConstantTensors())
+                edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+                edge_ep = edge.exported_program()
+                (conv_node,) = edge_ep.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.convolution.default
+                )
+                self.assertEqual([1, 1], conv_node.args[ConvParamIdx.DILATION])
+                torch.testing.assert_close(edge_ep.module()(x), conv(x))
+                # The pass replaced the folded weight, so the .pte must not keep it.
+                placeholders = edge_ep.graph.find_nodes(op="placeholder")
+                self.assertEqual([], [p.name for p in placeholders if not p.users])
+
+                try:
+                    lowered_ep = to_edge_transform_and_lower_to_qnn(
+                        ep, None, self._htp_compiler_specs(True)
+                    ).exported_program()
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                self.assertEqual(
+                    ["executorch_call_delegate", "getitem"],
+                    [
+                        node.target.__name__
+                        for node in lowered_ep.graph.nodes
+                        if node.op == "call_function"
+                    ],
+                )
+                self.assertEqual(
+                    [InputKind.USER_INPUT],
+                    [spec.kind for spec in lowered_ep.graph_signature.input_specs],
+                )
+
+    def test_canonicalize_conv_needs_a_constant_weight(self):
+        class InputWeight(torch.nn.Module):
+            def forward(self, x, weight):
+                return torch.nn.functional.conv1d(x, weight)
+
+        class UpdatedWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.randn(8, 8, 3))
+
+            def forward(self, x):
+                y = torch.nn.functional.conv1d(x, self.weight)
+                self.weight.mul_(2)
+                return y
+
+        conv_with_computed_weight = torch.nn.utils.parametrizations.weight_norm(
+            torch.nn.ConvTranspose2d(8, 8, 3, dilation=2)
+        )
+        x = torch.randn(1, 8, 16)
+        for model, inputs, message in (
+            (
+                conv_with_computed_weight,
+                (torch.randn(1, 8, 8, 8),),
+                "'aten_mul_tensor' is not constant. .*run constant_prop_pass",
+            ),
+            (InputWeight(), (x, torch.randn(8, 8, 3)), "'weight' is not constant.$"),
+            (UpdatedWeight(), (x,), "'b_weight' is not constant.$"),
+        ):
+            with self.subTest(message=message):
+                edge = to_edge(torch.export.export(model, inputs))
+                with self.assertRaisesRegex(RuntimeError, message):
+                    CanonicalizeConv()(edge.exported_program())
+
+    def test_canonicalize_conv_with_kernel_size_1(self):
+        # The dilation does nothing here, so the weight does not need to be constant.
+        conv = torch.nn.utils.parametrizations.weight_norm(
+            torch.nn.ConvTranspose2d(8, 8, (1, 3), dilation=(2, 1))
+        )
+        x = torch.randn(1, 8, 8, 8)
+        edge = to_edge(torch.export.export(conv, (x,))).transform([CanonicalizeConv()])
+        edge_ep = edge.exported_program()
+        (conv_node,) = edge_ep.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.convolution.default
+        )
+        self.assertEqual([1, 1], conv_node.args[ConvParamIdx.DILATION])
+        torch.testing.assert_close(edge_ep.module()(x), conv(x))
 
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
