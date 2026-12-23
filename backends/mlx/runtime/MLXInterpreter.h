@@ -2335,6 +2335,360 @@ exec_argsort(const ArgsortNode& n, ExecutionState& st, StreamOrDevice s) {
   st.set_tensor(n.out, argsort(st.const_tensor_ref(n.x), n.axis, s));
 }
 
+struct FusedTopKCache {
+  uintptr_t x_id = 0;
+  int k = 0;
+  std::optional<array> vals;
+  std::optional<array> idxs;
+};
+
+// Fast 2-stage register-resident top-k along the last axis for large vocabularies
+// (e.g. DFlash-2 candidate selector: [M, 202048], k=16). Replaces MLX's full
+// O(V log V) multi-block sort for Partition+Slice and ArgPartition+Slice pairs
+// when the intermediate partition slot dies immediately at the slice.
+inline bool try_exec_fused_topk_slice(
+    const std::vector<Instruction>& chain,
+    const std::vector<uint32_t>* last_use,
+    uint32_t part_idx,
+    ExecutionState& st,
+    StreamOrDevice s,
+    FusedTopKCache& cache) {
+  const auto& part_instr = chain[part_idx];
+  const auto& slice_instr = chain[part_idx + 1];
+  if (slice_instr.op != OpCode::SLICE) {
+    return false;
+  }
+  const bool is_arg = (part_instr.op == OpCode::ARG_PARTITION);
+  if (!is_arg && part_instr.op != OpCode::PARTITION) {
+    return false;
+  }
+  Tid x_tid{};
+  Tid part_out{};
+  int64_t kth_raw = 0;
+  int32_t axis_raw = 0;
+  if (is_arg) {
+    const auto& n = std::get<ArgPartitionNode>(part_instr.node);
+    x_tid = n.x;
+    part_out = n.out;
+    kth_raw = resolve_int(n.kth, st);
+    axis_raw = n.axis;
+  } else {
+    const auto& n = std::get<PartitionNode>(part_instr.node);
+    x_tid = n.x;
+    part_out = n.out;
+    kth_raw = resolve_int(n.kth, st);
+    axis_raw = n.axis;
+  }
+  const auto& sl = std::get<SliceNode>(slice_instr.node);
+  if (sl.x.idx != part_out.idx || sl.step != 1) {
+    return false;
+  }
+  // Only fuse when `part_out` is a temp slot consumed solely by this slice.
+  if (part_out.idx < st.mutable_buffer_end) {
+    return false;
+  }
+  if (last_use != nullptr) {
+    if ((*last_use)[st.tensor_index(part_out)] != part_idx + 1) {
+      return false;
+    }
+  } else {
+    // Chains containing an earlier IF/SCAN opt out of temp_last_use; verify
+    // directly that no later instruction (and no later IF/SCAN) touches part_out.
+    for (size_t j = part_idx + 2; j < chain.size(); ++j) {
+      if (chain[j].op == OpCode::SCAN || chain[j].op == OpCode::IF) {
+        return false;
+      }
+      bool used = false;
+      for_each_tid(chain[j], [&](Tid id) {
+        if (id.idx == part_out.idx) {
+          used = true;
+        }
+      });
+      if (used) {
+        return false;
+      }
+    }
+  }
+  const array& x = st.const_tensor_ref(x_tid);
+  if (x.dtype() != ::mlx::core::float32 || x.ndim() < 1) {
+    return false;
+  }
+  const int rank = static_cast<int>(x.ndim());
+  const int axis = axis_raw < 0 ? axis_raw + rank : axis_raw;
+  int sl_axis = static_cast<int>(resolve_int(sl.axis, st));
+  if (sl_axis < 0) {
+    sl_axis += rank;
+  }
+  if (axis != rank - 1 || sl_axis != rank - 1) {
+    return false;
+  }
+  const int64_t V = x.shape(rank - 1);
+  const int64_t k = (kth_raw < 0) ? -kth_raw : (V - kth_raw);
+  if (V < 2048 || k < 1 || k > 64) {
+    return false;
+  }
+  int64_t sl_start = resolve_int(sl.start, st);
+  int64_t sl_stop = resolve_int(sl.stop, st);
+  if (sl_start < 0) {
+    sl_start += V;
+  }
+  if (sl_stop < 0) {
+    sl_stop += V;
+  }
+  if (sl_start != V - k || sl_stop != V) {
+    return false;
+  }
+  // Ensure stage 1 fits <=16 regs/thread (128 threads/tg) and stage 2 fits
+  // n_chunks * k <= 2048 (128 threads * 16 regs).
+  const int64_t min_chunks = (V + 128 * 16 - 1) / (128 * 16);
+  const int64_t max_chunks = (128 * 16) / k;
+  if (min_chunks > max_chunks) {
+    return false;
+  }
+  const int64_t n_chunks =
+      std::min<int64_t>(max_chunks, std::max<int64_t>(min_chunks, 128));
+
+  int64_t M = 1;
+  ::mlx::core::Shape out_shape;
+  out_shape.reserve(rank);
+  for (int d = 0; d < rank - 1; ++d) {
+    M *= x.shape(d);
+    out_shape.push_back(x.shape(d));
+  }
+  out_shape.push_back(static_cast<int>(k));
+  if (M <= 0) {
+    return false;
+  }
+
+  if (cache.x_id != x.id() || cache.k != static_cast<int>(k) ||
+      !cache.vals.has_value() || !cache.idxs.has_value()) {
+    static const char* kHeader = R"METAL(
+inline bool topk_better(float a, uint ai, float b, uint bi) {
+  bool na = isnan(a);
+  bool nb = isnan(b);
+  if (na != nb) return na;
+  if (na && nb) return ai < bi;
+  return (a > b) || (a == b && ai < bi);
+}
+)METAL";
+    static const char* kStage1 = R"METAL(
+uint tid = thread_position_in_threadgroup.x;
+uint chunk = threadgroup_position_in_grid.x;
+uint row = threadgroup_position_in_grid.y;
+uint n_chunks = threadgroups_per_grid.x;
+uint V = x_shape[x_ndim - 1];
+
+uint chunk_size = (V + n_chunks - 1) / n_chunks;
+uint base = chunk * chunk_size;
+uint end = min(base + chunk_size, V);
+uint row_off = row * V;
+
+float regs[16];
+uint ridx[16];
+uint n_local = 0;
+float cur_v = -INFINITY;
+uint cur_i = 0xFFFFFFFFu;
+uint cur_s = 16;
+for (uint pos = base + tid; pos < end && n_local < 16; pos += 128) {
+  float v = x[row_off + pos];
+  regs[n_local] = v;
+  ridx[n_local] = pos;
+  if (topk_better(v, pos, cur_v, cur_i)) {
+    cur_v = v;
+    cur_i = pos;
+    cur_s = n_local;
+  }
+  n_local++;
+}
+
+threadgroup float sg_val[4];
+threadgroup uint sg_idx[4];
+uint lane = thread_index_in_simdgroup;
+uint sg = simdgroup_index_in_threadgroup;
+uint out_off = (row * n_chunks + chunk) * K_VAL;
+
+for (uint step = 0; step < K_VAL; ++step) {
+  float best_v = cur_v;
+  uint best_i = cur_i;
+  for (ushort off = 16; off > 0; off >>= 1) {
+    float ov = simd_shuffle_down(best_v, off);
+    uint oi = simd_shuffle_down(best_i, off);
+    if (topk_better(ov, oi, best_v, best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if (lane == 0) {
+    sg_val[sg] = best_v;
+    sg_idx[sg] = best_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float wv = (lane < 4) ? sg_val[lane] : -INFINITY;
+    uint wi = (lane < 4) ? sg_idx[lane] : 0xFFFFFFFFu;
+    for (ushort off = 2; off > 0; off >>= 1) {
+      float ov = simd_shuffle_down(wv, off);
+      uint oi = simd_shuffle_down(wi, off);
+      if (topk_better(ov, oi, wv, wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) {
+      sg_val[0] = wv;
+      sg_idx[0] = wi;
+      out_vals[out_off + step] = wv;
+      out_idxs[out_off + step] = wi;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (cur_i == sg_idx[0] && cur_s < n_local) {
+    regs[cur_s] = -INFINITY;
+    ridx[cur_s] = 0xFFFFFFFFu;
+    cur_v = -INFINITY;
+    cur_i = 0xFFFFFFFFu;
+    cur_s = 16;
+    for (uint j = 0; j < n_local; ++j) {
+      if (topk_better(regs[j], ridx[j], cur_v, cur_i)) {
+        cur_v = regs[j];
+        cur_i = ridx[j];
+        cur_s = j;
+      }
+    }
+  }
+}
+)METAL";
+    static const char* kStage2 = R"METAL(
+uint tid = thread_position_in_threadgroup.x;
+uint row = threadgroup_position_in_grid.y;
+uint N = in_vals_shape[1];
+uint in_off = row * N;
+uint out_off = row * K_VAL;
+
+float regs[16];
+uint ridx[16];
+uint n_local = 0;
+float cur_v = -INFINITY;
+uint cur_i = 0xFFFFFFFFu;
+uint cur_s = 16;
+for (uint pos = tid; pos < N && n_local < 16; pos += 128) {
+  float v = in_vals[in_off + pos];
+  uint i = in_idxs[in_off + pos];
+  regs[n_local] = v;
+  ridx[n_local] = i;
+  if (topk_better(v, i, cur_v, cur_i)) {
+    cur_v = v;
+    cur_i = i;
+    cur_s = n_local;
+  }
+  n_local++;
+}
+
+threadgroup float sg_val[4];
+threadgroup uint sg_idx[4];
+uint lane = thread_index_in_simdgroup;
+uint sg = simdgroup_index_in_threadgroup;
+
+for (uint step = 0; step < K_VAL; ++step) {
+  float best_v = cur_v;
+  uint best_i = cur_i;
+  for (ushort off = 16; off > 0; off >>= 1) {
+    float ov = simd_shuffle_down(best_v, off);
+    uint oi = simd_shuffle_down(best_i, off);
+    if (topk_better(ov, oi, best_v, best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if (lane == 0) {
+    sg_val[sg] = best_v;
+    sg_idx[sg] = best_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float wv = (lane < 4) ? sg_val[lane] : -INFINITY;
+    uint wi = (lane < 4) ? sg_idx[lane] : 0xFFFFFFFFu;
+    for (ushort off = 2; off > 0; off >>= 1) {
+      float ov = simd_shuffle_down(wv, off);
+      uint oi = simd_shuffle_down(wi, off);
+      if (topk_better(ov, oi, wv, wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) {
+      sg_val[0] = wv;
+      sg_idx[0] = wi;
+      out_vals[out_off + step] = wv;
+      out_idxs[out_off + step] = wi;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (cur_i == sg_idx[0] && cur_s < n_local) {
+    regs[cur_s] = -INFINITY;
+    ridx[cur_s] = 0xFFFFFFFFu;
+    cur_v = -INFINITY;
+    cur_i = 0xFFFFFFFFu;
+    cur_s = 16;
+    for (uint j = 0; j < n_local; ++j) {
+      if (topk_better(regs[j], ridx[j], cur_v, cur_i)) {
+        cur_v = regs[j];
+        cur_i = ridx[j];
+        cur_s = j;
+      }
+    }
+  }
+}
+)METAL";
+    static const auto s1_fn = ::mlx::core::fast::metal_kernel(
+        "et_mlx_fast_topk_s1",
+        {"x"},
+        {"out_vals", "out_idxs"},
+        kStage1,
+        kHeader,
+        /*ensure_row_contiguous=*/true,
+        /*atomic_outputs=*/false);
+    static const auto s2_fn = ::mlx::core::fast::metal_kernel(
+        "et_mlx_fast_topk_s2",
+        {"in_vals", "in_idxs"},
+        {"out_vals", "out_idxs"},
+        kStage2,
+        kHeader,
+        /*ensure_row_contiguous=*/true,
+        /*atomic_outputs=*/false);
+
+    array x2d = reshape(x, {static_cast<int>(M), static_cast<int>(V)}, s);
+    auto st1 = s1_fn(
+        {x2d},
+        {{static_cast<int>(M), static_cast<int>(n_chunks * k)},
+         {static_cast<int>(M), static_cast<int>(n_chunks * k)}},
+        {::mlx::core::float32, ::mlx::core::uint32},
+        {static_cast<int>(n_chunks * 128), static_cast<int>(M), 1},
+        {128, 1, 1},
+        {{"K_VAL", static_cast<int>(k)}},
+        std::nullopt,
+        /*verbose=*/false,
+        s);
+    auto st2 = s2_fn(
+        {st1[0], st1[1]},
+        {{static_cast<int>(M), static_cast<int>(k)},
+         {static_cast<int>(M), static_cast<int>(k)}},
+        {::mlx::core::float32, ::mlx::core::uint32},
+        {128, static_cast<int>(M), 1},
+        {128, 1, 1},
+        {{"K_VAL", static_cast<int>(k)}},
+        std::nullopt,
+        /*verbose=*/false,
+        s);
+    cache.x_id = x.id();
+    cache.k = static_cast<int>(k);
+    cache.vals = reshape(st2[0], out_shape, s);
+    cache.idxs = reshape(st2[1], out_shape, s);
+  }
+  st.set_tensor(sl.out, is_arg ? *cache.idxs : *cache.vals);
+  return true;
+}
+
 inline void
 exec_partition(const PartitionNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
@@ -2437,8 +2791,34 @@ class Interpreter {
       last_use = &st.temp_last_use[chain_idx];
     }
 
-    size_t idx = 0;
-    for (const auto& instr : chain) {
+    ops::FusedTopKCache topk_cache;
+    for (size_t idx = 0; idx < chain.size();) {
+      const auto& instr = chain[idx];
+      if (!st.is_init_chain && idx + 1 < chain.size() &&
+          (instr.op == OpCode::PARTITION ||
+           instr.op == OpCode::ARG_PARTITION) &&
+          ops::try_exec_fused_topk_slice(
+              chain,
+              last_use,
+              static_cast<uint32_t>(idx),
+              st,
+              stream,
+              topk_cache)) {
+        if (threshold != 0) {
+          accumulate_instruction_bytes(chain[idx + 1], st, pending_bytes);
+        }
+        if (last_use != nullptr) {
+          release_temp_slots(instr, st, *last_use, static_cast<uint32_t>(idx));
+          release_temp_slots(
+              chain[idx + 1], st, *last_use, static_cast<uint32_t>(idx + 1));
+        }
+        idx += 2;
+        if (threshold != 0 && !accumulate_only && pending_bytes >= threshold) {
+          evaluate_state_tensors(st);
+          pending_bytes = 0;
+        }
+        continue;
+      }
       st.begin_op(idx, op_name(instr.op));
       if (instr.op == OpCode::SCAN) {
         exec_scan(
