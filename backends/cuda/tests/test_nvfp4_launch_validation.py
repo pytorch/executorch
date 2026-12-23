@@ -383,6 +383,43 @@ def test_rocm_never_takes_the_native_kernels(capability):
             nvfp4_gated_gemm.nvfp4_nvfp4_gate_up(x, q, s, torch.ones(1))
 
 
+@pytest.mark.parametrize("sm100", [False, True])
+@pytest.mark.parametrize("max_rows", [1, 16, 17, None])
+def test_w4a4_tiles_follow_the_row_bound(max_rows, sm100):
+    with mock.patch.object(kernels, "is_sm100", return_value=sm100), mock.patch.object(
+        kernels, "launch_nvfp4_kernel"
+    ) as launch:
+        kernels._launch_w4a4_kernel(
+            kernels._w4a4, max_rows, None, range(11), 7, ROW_PTS=False
+        )
+    kernel = launch.call_args.args[0]
+    if not sm100:
+        assert kernel is kernels._w4a4
+    elif max_rows in (1, 16):
+        assert kernel is kernels._w4a4_sm100_small
+    else:
+        assert kernel is kernels._w4a4_sm100
+        assert not any(c.kwargs["WEIGHT_MAJOR"] for c in kernel.configs)
+    # PyTorch assumes that a kernel writes all its inputs unless the launch
+    # and the config pass every argument, defaults included.
+    names = kernel.fn.arg_names
+    for config in kernel.configs:
+        passed = [*names[:11], *launch.call_args.kwargs, *config.kwargs]
+        assert sorted(passed) == sorted(names)
+
+
+@pytest.mark.parametrize("capability", ROCM_CAPABILITIES)
+def test_rocm_keeps_the_generic_tiles(capability):
+    with fake_gpu(capability, hip="6.2"), mock.patch.object(
+        kernels, "launch_nvfp4_kernel"
+    ) as launch:
+        kernels._launch_w4a4_kernel(kernels._w4a4, 16, None, range(11), 7)
+        assert launch.call_args.args[0] is kernels._w4a4
+        assert (
+            nvfp4_gated_gemm._gate_up_kernel(16, 1024, 1) is nvfp4_gated_gemm._gate_up
+        )
+
+
 def test_unsplit_launch_needs_no_partial_workspace():
     with mock.patch.object(
         kernels, "_split_workspace_limit", side_effect=AssertionError("queried")

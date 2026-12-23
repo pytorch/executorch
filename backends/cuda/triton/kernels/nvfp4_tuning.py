@@ -44,13 +44,16 @@ def is_sm100():
     )
 
 
-def sm100_scaled_gemm(kernel):
+def sm100_scaled_gemm(kernel, weight_major=None):
     """``kernel`` on SM100's tiles. tcgen05 takes a 128-row tile even for decode;
     the kernels mask the extra rows on load and store. A tuner of its own keeps
-    an untuned AOTI trace from picking a warp MMA tile or reusing its cache."""
+    an untuned AOTI trace from picking a warp MMA tile or reusing its cache.
+    ``weight_major``: the (BK, stages) of one more tile, for up to 16 rows, that
+    puts 128 weight rows on tcgen05's fixed dimension instead."""
+    flags = {"WEIGHT_MAJOR": False} if "WEIGHT_MAJOR" in kernel.arg_names else {}
     configs = [
         triton.Config(
-            {"BM": 128, "BN": bn, "BK": bk, "GROUP_M": gm},
+            {"BM": 128, "BN": bn, "BK": bk, "GROUP_M": gm, **flags},
             num_warps=warps,
             num_stages=stages,
         )
@@ -63,6 +66,15 @@ def sm100_scaled_gemm(kernel):
             (256, 128, 8, 4, 3),
         )
     ]
+    if weight_major is not None:
+        bk, stages = weight_major
+        configs.append(
+            triton.Config(
+                {"BM": 16, "BN": 128, "BK": bk, "GROUP_M": 1, "WEIGHT_MAJOR": True},
+                num_warps=4,
+                num_stages=stages,
+            )
+        )
     return triton.autotune(
         configs=configs,
         key=kernel.keys,
