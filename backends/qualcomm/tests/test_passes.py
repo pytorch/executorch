@@ -3089,6 +3089,33 @@ class TestPasses(unittest.TestCase):
                         exir_ops.edge.aten.cat.default in delegated_ops(edge),
                     )
 
+    def test_partitioner_falls_back_on_a_resize_to_a_dynamic_size(self):
+        class ResizeLike(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.nn.functional.interpolate(x, size=y.shape[2:])
+
+        x, y = torch.randn(1, 2, 4, 4), torch.randn(1, 2, 8, 2)
+        for soc_model in (QcomChipset.SM8650, QcomChipset.SM8350):
+            with self.subTest(soc_model=soc_model.name), stubbed_qnn_backend():
+                exported = torch.export.export(
+                    ResizeLike(),
+                    (x, torch.randn(1, 2, 2, 2)),
+                    dynamic_shapes=(None, {2: torch.export.Dim("height", max=8)}),
+                )
+                specs = generate_qnn_executorch_compiler_spec(
+                    soc_model=soc_model,
+                    backend_options=generate_htp_compiler_spec(use_fp16=True),
+                )
+                edge = to_edge_transform_and_lower(
+                    exported,
+                    partitioner=[QnnPartitioner(specs)],
+                    compile_config=qnn_edge_config(),
+                )
+                self.assertEqual(delegated_ops(edge), [])
+                # The height is still dynamic: the example has 2 rows, y has 8.
+                output = edge.exported_program().module()(x, y)
+                torch.testing.assert_close(output, ResizeLike()(x, y))
+
     def test_partitioner_falls_back_on_bfloat16(self):
         class Bf16Region(torch.nn.Module):
             def __init__(self):

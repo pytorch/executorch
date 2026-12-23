@@ -2878,6 +2878,10 @@ class Interpolate(torch.nn.Module):
                         )
         else:
             # test nearest mode independently due to pytorch constraint
+            # In float, SM8350 does not take a factor that is not whole, and GPU was not
+            # tested with one.
+            if quantizer:
+                scale_factors.append((3, 0.5))
             for scale_factor in scale_factors:
                 with subtests.test(msg=f"scale_factor:{scale_factor}, mode:{mode}"):
                     module = __class__(scale_factor, None, mode)
