@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -234,6 +235,22 @@ ET_NODISCARD Error XNNExecutor::forward(BackendExecutionContext& context) {
   }
 
   status = xnn_invoke_runtime(runtime_.get());
+
+#ifdef ET_EVENT_TRACER_ENABLED
+  if (error == Error::Ok) {
+    auto* tracer = context.event_tracer();
+    const bool capture = status == xnn_status_success && tracer != nullptr &&
+        tracer->event_tracer_profiling_level() >
+            runtime::EventTracerProfilingLevel::kProfileMethodOnly;
+    const auto metadata_error = profiler_.refresh_operator_metadata(capture);
+    if (metadata_error != Error::Ok) {
+      ET_LOG(
+          Error,
+          "Failed to collect XNNPACK operator metadata: %u.",
+          static_cast<unsigned int>(metadata_error));
+    }
+  }
+#endif
 
   error = profiler_.end();
   if (error != Error::Ok) {

@@ -1,7 +1,26 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/backends/xnnpack/third-party:third_party_libs.bzl", "third_party_dep")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets():
+    runtime.cxx_test(
+        name = "xnnpack_operator_metadata_test",
+        srcs = ["runtime/test_xnn_operator_metadata.cpp"],
+        external_deps = ["nlohmann_json"],
+        deps = [
+            third_party_dep("XNNPACK"),
+            third_party_dep("XNNPACK_internal_headers"),
+            "//executorch/backends/xnnpack:xnnpack_backend",
+            "//executorch/backends/xnnpack:xnnpack_profiler",
+            "//executorch/devtools/etdump:etdump_flatcc",
+            "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+        ],
+    )
+
     runtime.cxx_test(
         name = "dynamic_quant_utils_test",
         srcs = ["runtime/test_runtime_utils.cpp"],
