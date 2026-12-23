@@ -157,7 +157,7 @@ python -m executorch.examples.models.lfm3.dflash2.export_mlx \
 
 `run.py` and the C++ runner detect a tree program and need no extra flags. In
 `tree.py`, each row attends to and convolves only its own ancestors, and the next
-call first moves the accepted path's cache rows into place.
+call first moves the accepted path's KV rows into place.
 
 Whether it pays off depends on how much a 16-token target call costs over an
 8-token one. On an iPhone 17 Pro (A19 Pro), with MLX's matrix-unit (NAX) kernels,
@@ -166,12 +166,12 @@ do not, and the chain wins. Decoding speed in tok/s, both with the 32k vocabular
 
 | Prompt | iPhone 17 Pro: chain, block 8 | 15-node tree | M4 Pro: chain, block 8 | 15-node tree |
 |---|---|---|---|---|
-| Code | 140 | 240 | 335 | 295 |
-| Math | 213 | 243 | 460 | 345 |
-| Explanation | 83 | 98 | 187 | 152 |
-| Summary | 81 | 95 | 222 | 155 |
+| Code | 144 | 209 | 339 | 293 |
+| Math | 225 | 240 | 466 | 356 |
+| Explanation | 87 | 112 | 178 | 168 |
+| Summary | 82 | 91 | 222 | 191 |
 
-Plain decoding is slower in a tree program (54 against 63 tok/s on the iPhone), as
+Plain decoding is slower in a tree program (56 against 63 tok/s on the iPhone), as
 every call takes the tree inputs. The default stays the chain. An fp32 tree export
 matched plain decoding token for token on all four prompts.
 

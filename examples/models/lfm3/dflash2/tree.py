@@ -14,9 +14,10 @@ position ``start + depth``, and convolves its parent's and grandparent's
 inputs.
 
 Cache rows are written in node order, so after a cycle the accepted path's
-rows are scattered. The next call moves them into place before anything
-reads the cache: rows ``keep_start + keep[i]`` are copied to
-``keep_start + i``. Prefill and plain decoding pass a chain (``depth =
+rows are scattered: position ``keep_start + i`` is in row ``keep_start +
+keep[i]``. The next call moves the KV rows into place before attention reads
+them; convolutions only need the last few inputs, so they read those from
+where they are. Prefill and plain decoding pass a chain (``depth =
 arange``, a causal mask, identity ``keep``), so one method serves every call.
 """
 
@@ -142,26 +143,25 @@ class TreeShortConv(RewindableShortConv):
         tree = self.tree
         _, seqlen, _ = x.size()
         ring = self.ring_size
-        # Move the last cycle's accepted inputs into place.
-        src = (tree.keep_start + tree.keep) % ring
-        dst = (tree.keep_start + torch.arange(tree.keep.shape[0])) % ring
-        kept = torch.index_select(self.history, 1, src)
-        with torch.no_grad():
-            self.history.index_copy_(1, dst, kept)
-
         start = input_pos[:1]
         before = start + torch.arange(-(self.L_cache - 1), 0, device=x.device)
-        state = torch.index_select(self.history, 1, before % ring)
+        # Read the last cycle's accepted inputs from the rows they were written to.
+        offset = before - tree.keep_start
+        last = tree.keep.shape[0] - 1
+        moved = tree.keep_start + tree.keep.index_select(0, offset.clamp(0, last))
+        slots = torch.where((offset >= 0) & (offset <= last), moved, before)
+        state = torch.index_select(self.history, 1, slots % ring)
         state = state * (before >= 0).to(state.dtype)[None, :, None]
         B, C, xx = self.B_proj(x), self.C_proj(x), self.x_proj(x)
         Bx = B * xx
-        written = (start + torch.arange(seqlen, device=x.device)) % ring
-        with torch.no_grad():
-            self.history.index_copy_(1, written, Bx)
-
         # Node i convolves its L_cache - 1 nearest ancestors (oldest first) and
-        # itself; conv_prev indexes [state rows, Bx rows].
+        # itself; conv_prev indexes [state rows, Bx rows]. The state is written
+        # back in order, for a next call that starts less than a state later.
         ext = torch.cat([state, Bx], dim=1)
+        written = torch.arange(1 - self.L_cache, seqlen, device=x.device)
+        with torch.no_grad():
+            self.history.index_copy_(1, (start + written) % ring, ext)
+
         w = self.conv.weight[:, 0, :]  # [dim, L_cache]
         out = Bx * w[:, -1]
         for j in range(self.L_cache - 1):
@@ -180,8 +180,8 @@ class TreeTarget(nn.Module):
     - ``conv_prev`` ``[S, L_cache - 1]``: each row's nearest ancestors, oldest
       first, indexing ``[the L_cache - 1 inputs before input_pos, rows 0 .. S-1]``
       (row r is at L_cache - 1 + r).
-    - ``keep`` ``[K]`` and ``keep_start`` ``[1]``: cache rows to move into place
-      first (``keep_start + keep[i]`` to ``keep_start + i``).
+    - ``keep`` ``[K]`` and ``keep_start`` ``[1]``: where the last cycle's accepted
+      rows are (position ``keep_start + i`` in row ``keep_start + keep[i]``).
     Returns the greedy token after every row and the taps.
     """
 
