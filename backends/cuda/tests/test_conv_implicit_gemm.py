@@ -769,6 +769,7 @@ class ImplicitGemmScheduleTest(unittest.TestCase):
 
         # 2^31 + 2^17 input elements: offsets past the int32 range.
         shape = (1, 2, 32769, 32768)
+        torch.cuda.empty_cache()
         if torch.cuda.mem_get_info()[0] < 16 * 2**30:
             self.skipTest("needs 16 GiB of free device memory")
         w = torch.randn(4, 2, 3, 3, device="cuda", dtype=torch.float16)
