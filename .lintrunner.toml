@@ -10,6 +10,7 @@ exclude_patterns = [
     'exir/serde/**',
     'exir/_serialize/generated/executorch_flatbuffer/**',
     'devtools/bundled_program/serialize/generated/**',
+    'devtools/etdump/etdump_schema_flatcc_generated.py',
 ]
 command = [
     'python',
@@ -43,6 +44,7 @@ exclude_patterns = [
     'exir/serde/**',
     'exir/_serialize/generated/executorch_flatbuffer/**',
     'devtools/bundled_program/serialize/generated/**',
+    'devtools/etdump/etdump_schema_flatcc_generated.py',
 ]
 command = [
     'python',
@@ -433,6 +435,7 @@ exclude_patterns = [
     # File contains @generated
     'extension/llm/custom_ops/spinquant/fast_hadamard_transform_special.h',
     'extension/llm/custom_ops/spinquant/test/fast_hadamard_transform_special_unstrided_cpu.h',
+    'devtools/etdump/etdump_schema_flatcc_generated.py',
 ]
 command = [
     'python',
