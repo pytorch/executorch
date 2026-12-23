@@ -19,7 +19,7 @@ namespace ptn::vulkan {
 namespace {
 
 bool needs_prepack(const Node& node) {
-  constexpr std::array<std::string_view, 11> kOps{
+  constexpr std::array<std::string_view, 12> kOps{
       "torch.ops.aten._to_copy.default",
       "torch.ops.aten.add.Tensor",
       "torch.ops.aten.cat.default",
@@ -31,6 +31,7 @@ bool needs_prepack(const Node& node) {
       "torch.ops.aten.slice_copy.Tensor",
       "torch.ops.aten.where.self",
       "torch.ops.et_vk.sdpa.default",
+      "torch.ops.native.rope.default",
   };
   return node.is_call() && std::ranges::find(kOps, node.target) != kOps.end();
 }
