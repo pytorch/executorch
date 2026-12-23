@@ -404,6 +404,17 @@ def _has_native_fp4_conversion():
     )
 
 
+@triton.jit
+def _static_nvfp4_blocks(
+    x, gs, NATIVE_FP4: tl.constexpr, NATIVE_E4M3: tl.constexpr, TRAINING: tl.constexpr
+):
+    """``_fused_activation``'s packed codes [B, 8] and scale bytes [B] of K16
+    blocks ``x`` [B, 16] (BF16 values in FP32) for a global scale ``gs``."""
+    x = tl.where(x == x, x, 0.0)
+    sf, v = _block_scale_values(x, tl.max(tl.abs(x), 1), gs, NATIVE_E4M3, TRAINING)
+    return _e2m1_round(v, NATIVE_FP4), sf
+
+
 @triton.autotune(
     configs=[triton.Config({}, num_warps=w) for w in (4, 8, 16)],
     key=["M", "K", "HAS_STATIC", "QDQ", "NATIVE_FP4", "NATIVE_E4M3"],

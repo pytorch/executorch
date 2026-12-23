@@ -17,11 +17,14 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _check_split,
     _check_static_scale,
     _global_scale,
+    _has_native_e4m3,
     _has_native_fp4_conversion,
     _max_rows,
     _prune_w4a4,
     _quantize_activation,
+    _static_nvfp4_blocks,
     _w4a4,
+    nvfp4_training_scale_convention,
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
@@ -161,6 +164,29 @@ def _gate_up_kernel(max_rows, k, split_k):
 
 
 @triton.jit
+def _reduced_gate_up(
+    P,
+    G,
+    PTS,
+    M,
+    row,
+    column,
+    mask,
+    N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    ROW_PTS: tl.constexpr,
+):
+    split = tl.arange(0, SPLIT_K)
+    offset = split[:, None].to(tl.int64) * M * N + row[None, :] * N + column[None, :]
+    gate = tl.sum(tl.load(P + offset, mask[None, :], 0), 0)
+    up = tl.sum(tl.load(P + offset + N // 2, mask[None, :], 0), 0)
+    g = tl.load(G + row, mask, 0)
+    gate_pts = tl.load(PTS + column, mask, 0) if ROW_PTS else tl.load(PTS)
+    up_pts = tl.load(PTS + column + N // 2, mask, 0) if ROW_PTS else gate_pts
+    return _silu_mul(_global_scale(gate, g, gate_pts), _global_scale(up, g, up_pts))
+
+
+@triton.jit
 def _reduce_gate_up(
     P,
     G,
@@ -175,15 +201,42 @@ def _reduce_gate_up(
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     row, column = index // (N // 2), index % (N // 2)
     mask = index < tl.cast(M, tl.int64) * (N // 2)
-    split = tl.arange(0, SPLIT_K)
-    offset = split[:, None].to(tl.int64) * M * N + row[None, :] * N + column[None, :]
-    gate = tl.sum(tl.load(P + offset, mask[None, :], 0), 0)
-    up = tl.sum(tl.load(P + offset + N // 2, mask[None, :], 0), 0)
-    g = tl.load(G + row, mask, 0)
-    gate_pts = tl.load(PTS + column, mask, 0) if ROW_PTS else tl.load(PTS)
-    up_pts = tl.load(PTS + column + N // 2, mask, 0) if ROW_PTS else gate_pts
-    result = _silu_mul(_global_scale(gate, g, gate_pts), _global_scale(up, g, up_pts))
+    result = _reduced_gate_up(P, G, PTS, M, row, column, mask, N, SPLIT_K, ROW_PTS)
     tl.store(Y + index, result, mask)
+
+
+@triton.jit
+def _reduce_gate_up_nvfp4(
+    P,
+    G,
+    PTS,
+    STATIC,
+    Q,
+    S,
+    QG,
+    M,
+    N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROW_PTS: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
+    TRAINING: tl.constexpr,
+):
+    """``_reduce_gate_up`` in BF16, then ``_fused_activation`` of its output
+    with a static scale: every K16 block quantizes on its own."""
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    row, column = index // (N // 2), index % (N // 2)
+    mask = index < tl.cast(M, tl.int64) * (N // 2)
+    result = _reduced_gate_up(P, G, PTS, M, row, column, mask, N, SPLIT_K, ROW_PTS)
+    x = result.to(tl.bfloat16).to(tl.float32).reshape((BLOCK // 16, 16))
+    gs = tl.div_rn(1.0, tl.load(STATIC))
+    codes, scales = _static_nvfp4_blocks(x, gs, True, NATIVE_E4M3, TRAINING)
+    group = tl.program_id(0).to(tl.int64) * (BLOCK // 16) + tl.arange(0, BLOCK // 16)
+    valid = group < tl.cast(M, tl.int64) * (N // 32)
+    pair = group[:, None] * 8 + tl.arange(0, 8)[None, :]
+    tl.store(Q + pair, codes, valid[:, None])
+    tl.store(S + group, scales, valid)
+    tl.store(QG + row, tl.div_rn(1.0, gs), mask & (column == 0))
 
 
 def _launch_w4a4_gate_up_impl(
@@ -201,6 +254,16 @@ def _launch_w4a4_gate_up_impl(
         if split_k > 1
         else out
     )
+    _launch_gate_up(a, sa, g, qdata, scale, pts, partial, max_rows, split_k)
+    if split_k > 1 and not _QUEUING_ONLY.get():
+        wrap_triton(_reduce_gate_up)[(triton.cdiv(m * (n // 2), 256),)](
+            partial, g, pts, out, m, n, split_k, 256, ROW_PTS=pts.numel() != 1
+        )
+    return out
+
+
+def _launch_gate_up(a, sa, g, qdata, scale, pts, partial, max_rows, split_k):
+    m, n, k = a.shape[0], qdata.shape[0], qdata.shape[1] * 2
 
     def grid(meta):
         return (
@@ -220,11 +283,6 @@ def _launch_w4a4_gate_up_impl(
         ROW_PTS=pts.numel() != 1,
         **flags,
     )
-    if split_k > 1 and not _QUEUING_ONLY.get():
-        wrap_triton(_reduce_gate_up)[(triton.cdiv(m * (n // 2), 256),)](
-            partial, g, pts, out, m, n, split_k, 256, ROW_PTS=pts.numel() != 1
-        )
-    return out
 
 
 _launch_w4a4_gate_up = autotune_launch_param(
@@ -232,6 +290,49 @@ _launch_w4a4_gate_up = autotune_launch_param(
     SPLIT_K_CANDIDATES,
     candidate_prepass=_compile_every_candidate_at_once,
 )(_launch_w4a4_gate_up_impl)
+
+
+def _launch_gate_up_nvfp4_impl(
+    a, sa, g, qdata, scale, pts, static_scale, max_rows, *, split_k
+):
+    """The gate/up projection of NVFP4 activations ``(a, sa, g)``, its BF16
+    output quantized with ``static_scale`` for the next projection."""
+    m, n = a.shape[0], qdata.shape[0]
+    _check_split(qdata.shape[1] * 2, split_k, m=max_rows, n=n)
+    if split_k == 1:
+        out = torch.empty((m, n // 2), device=a.device, dtype=torch.bfloat16)
+        _launch_gate_up(a, sa, g, qdata, scale, pts, out, max_rows, split_k)
+        return _quantize_activation(out, static_scale)
+    partial = torch.empty((split_k, m, n), device=a.device, dtype=torch.float32)
+    _launch_gate_up(a, sa, g, qdata, scale, pts, partial, max_rows, split_k)
+    codes = torch.empty((m, n // 4), device=a.device, dtype=torch.uint8)
+    scales = torch.empty((m, n // 32), device=a.device, dtype=torch.uint8)
+    multiplier = torch.empty((m,), device=a.device, dtype=torch.float32)
+    if not _QUEUING_ONLY.get():
+        wrap_triton(_reduce_gate_up_nvfp4)[(triton.cdiv(m * (n // 2), 256),)](
+            partial,
+            g,
+            pts,
+            static_scale,
+            codes,
+            scales,
+            multiplier,
+            m,
+            n,
+            split_k,
+            256,
+            ROW_PTS=pts.numel() != 1,
+            NATIVE_E4M3=_has_native_e4m3(),
+            TRAINING=nvfp4_training_scale_convention(),
+        )
+    return codes, scales, multiplier
+
+
+launch_gate_up_nvfp4 = autotune_launch_param(
+    "split_k",
+    SPLIT_K_CANDIDATES,
+    candidate_prepass=_compile_every_candidate_at_once,
+)(_launch_gate_up_nvfp4_impl)
 
 
 @triton_op("triton::nvfp4_nvfp4_gate_up", mutates_args={})

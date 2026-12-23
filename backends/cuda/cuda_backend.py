@@ -38,6 +38,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
 )
 from executorch.backends.cuda.helion import helion_attention_swap, q4_zpf16_a8_swap
 from executorch.backends.cuda.passes import helion_cute
+from executorch.backends.cuda.passes.fuse_residual_norm import FuseResidualNormPass
 from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
     InlineCondScalarConstantsPass,
 )
@@ -1999,6 +2000,7 @@ class CudaBackend(AotiBackend, BackendDetails):
             ReplaceFusedSdpaWithSdpaPass(),
             ReplaceMaskedCopyWithWherePass(),
             LowerNVFP4KVWritePass(),
+            FuseResidualNormPass(),
         ]
         layout = next(
             (
