@@ -29,6 +29,9 @@ projections run two-launch centered INT8 16x16 NAX fragment pipelines
 ``metal_matmul="fragment"``). For larger batched verify (24, 32, and 48 rows,
 plus 21, 28, and 45 on ``lm_head``), projections run ``w4a8_quant_i8_g256``
 with the stepped centered-nibble INT8 NAX MPP GEMM ``w4a8_i8_centered``.
+``qkv`` and ``gate_up`` additionally capture fused ``w4a8_rmsnorm_quant_i8``
+prologues (``rmsnorm_launch``), and ``down`` captures fused
+``w4a8_swiglu_gu_quant_i8`` prologues (``swiglu_launch``).
 
 Generate the kernels the export embeds (needs the Helion of ``HELION`` and an
 MPS device), or export with ``--torchao-helion-kernels auto`` on an M5 Max::
@@ -73,12 +76,12 @@ def _matvec(kernel, config, m, n, k):
     return _pipeline(kernel, config, args)
 
 
-def _centered(m, n, k, block_sizes, num_warps):
+def _centered(m, n, k, block_sizes, num_warps, prologue=None):
     """Two-launch stepped centered-nibble INT8 NAX MPP pipeline: contiguous
     per-256-group quantization (``w4a8_quant_i8_g256``) followed by
     ``w4a8_i8_centered`` (``block_k`` fixed to ``GROUP = 256``)."""
     g = k // GROUP
-    return {
+    p = {
         "output": "launch1.out",
         "launches": [
             {
@@ -107,9 +110,25 @@ def _centered(m, n, k, block_sizes, num_warps):
             },
         ],
     }
+    if prologue == "rmsnorm":
+        p["rmsnorm_launch"] = {
+            "kernel": f"{KERNEL_MODULE}:w4a8_rmsnorm_quant_i8",
+            "config": {"block_sizes": [2], "num_warps": 8},
+            "args": {
+                "x3": ([m, g, GROUP], "bfloat16", "x"),
+                "w2": ([g, GROUP], "float32", "norm_w"),
+            },
+        }
+    elif prologue == "swiglu":
+        p["swiglu_launch"] = {
+            "kernel": f"{KERNEL_MODULE}:w4a8_swiglu_gu_quant_i8",
+            "config": {"block_sizes": [2], "num_warps": 8},
+            "args": {"gu4": ([m, 2, g, GROUP], "bfloat16", "x")},
+        }
+    return p
 
 
-def _centered_frag(m, n, k, block_sizes, num_warps, tile_xs=128):
+def _centered_frag(m, n, k, block_sizes, num_warps, tile_xs=128, prologue=None):
     """Two-launch centered-nibble INT8 16x16 NAX fragment pipeline (Helion
     PRs #5694 + #5695): contiguous per-tile_xs quantization
     (``w4a8_quant_i8_g256``) followed by ``w4a8_i8_centered`` with
@@ -117,7 +136,7 @@ def _centered_frag(m, n, k, block_sizes, num_warps, tile_xs=128):
     barriers, packed_char4 activation loads, and 4-bit array windows)."""
     g = k // GROUP
     ng = k // tile_xs
-    return {
+    p = {
         "output": "launch1.out",
         "launches": [
             {
@@ -143,6 +162,22 @@ def _centered_frag(m, n, k, block_sizes, num_warps, tile_xs=128):
             },
         ],
     }
+    if prologue == "rmsnorm":
+        p["rmsnorm_launch"] = {
+            "kernel": f"{KERNEL_MODULE}:w4a8_rmsnorm_quant_i8",
+            "config": {"block_sizes": [4], "num_warps": 8},
+            "args": {
+                "x3": ([m, ng, tile_xs], "bfloat16", "x"),
+                "w2": ([ng, tile_xs], "float32", "norm_w"),
+            },
+        }
+    elif prologue == "swiglu":
+        p["swiglu_launch"] = {
+            "kernel": f"{KERNEL_MODULE}:w4a8_swiglu_gu_quant_i8",
+            "config": {"block_sizes": [4], "num_warps": 8},
+            "args": {"gu4": ([m, 2, ng, tile_xs], "bfloat16", "x")},
+        }
+    return p
 
 
 def _pipeline(kernel, config, args):
@@ -164,15 +199,15 @@ KERNELS = {
         2: _matvec("w4a8_qmvc_v8_m2_r8", Q0, 2, 8704, 6656),
         3: _matvec("w4a8_qmvc_v8_m3_r8", Q0, 3, 8704, 6656),
         4: _matvec("w4a8_qmvc_v8_m4_r4", Q1, 4, 8704, 6656),
-        5: _centered_frag(5, 8704, 6656, [16, 16], 8),
-        6: _centered_frag(6, 8704, 6656, [16, 16], 8),
-        7: _centered_frag(7, 8704, 6656, [16, 16], 8),
-        8: _centered_frag(8, 8704, 6656, [16, 16], 8),
-        12: _centered_frag(12, 8704, 6656, [16, 16], 8),
-        16: _centered_frag(16, 8704, 6656, [16, 16], 8),
-        24: _centered(24, 8704, 6656, [32, 32], 2),
-        32: _centered(32, 8704, 6656, [32, 32], 2),
-        48: _centered(48, 8704, 6656, [64, 64], 4),
+        5: _centered_frag(5, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        6: _centered_frag(6, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        7: _centered_frag(7, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        8: _centered_frag(8, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        12: _centered_frag(12, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        16: _centered_frag(16, 8704, 6656, [16, 16], 8, prologue="rmsnorm"),
+        24: _centered(24, 8704, 6656, [32, 32], 2, prologue="rmsnorm"),
+        32: _centered(32, 8704, 6656, [32, 32], 2, prologue="rmsnorm"),
+        48: _centered(48, 8704, 6656, [64, 64], 4, prologue="rmsnorm"),
     },
     # o
     (6656, 4096): {
@@ -194,32 +229,32 @@ KERNELS = {
         2: _matvec("w4a8_qmvc_v8_m2_r8", Q0, 2, 39936, 6656),
         3: _matvec("w4a8_qmvc_v8_m3_r8", Q1, 3, 39936, 6656),
         4: _matvec("w4a8_qmvc_v8_m4_r4", Q1, 4, 39936, 6656),
-        5: _centered_frag(5, 39936, 6656, [16, 16], 8),
-        6: _centered_frag(6, 39936, 6656, [16, 16], 8),
-        7: _centered_frag(7, 39936, 6656, [16, 16], 8),
-        8: _centered_frag(8, 39936, 6656, [16, 16], 8),
-        12: _centered_frag(12, 39936, 6656, [16, 16], 8),
-        16: _centered_frag(16, 39936, 6656, [16, 16], 8),
-        24: _centered(24, 39936, 6656, [32, 32], 2),
-        32: _centered(32, 39936, 6656, [32, 32], 2),
-        48: _centered(48, 39936, 6656, [64, 64], 4),
+        5: _centered_frag(5, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        6: _centered_frag(6, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        7: _centered_frag(7, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        8: _centered_frag(8, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        12: _centered_frag(12, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        16: _centered_frag(16, 39936, 6656, [16, 16], 8, prologue="rmsnorm"),
+        24: _centered(24, 39936, 6656, [32, 32], 2, prologue="rmsnorm"),
+        32: _centered(32, 39936, 6656, [32, 32], 2, prologue="rmsnorm"),
+        48: _centered(48, 39936, 6656, [64, 64], 4, prologue="rmsnorm"),
     },
     # down
     (6656, 19968): {
         2: _matvec("w4a8_qmvc_v8_m2_r8", Q1, 2, 6656, 19968),
         3: _matvec("w4a8_qmvc_v8_m3_r8", Q0, 3, 6656, 19968),
         4: _matvec("w4a8_qmvc_v8_m4_r4", Q1, 4, 6656, 19968),
-        5: _centered_frag(5, 6656, 19968, [16, 16], 8),
-        6: _centered_frag(6, 6656, 19968, [16, 16], 8),
-        7: _centered_frag(7, 6656, 19968, [16, 16], 8),
-        8: _centered_frag(8, 6656, 19968, [16, 16], 8),
-        12: _centered_frag(12, 6656, 19968, [16, 16], 8),
-        16: _centered_frag(16, 6656, 19968, [16, 16], 8),
-        24: _centered(24, 6656, 19968, [32, 64], 4),
-        32: _centered(32, 6656, 19968, [32, 64], 4),
-        48: _centered(48, 6656, 19968, [32, 32], 2),
+        5: _centered_frag(5, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        6: _centered_frag(6, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        7: _centered_frag(7, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        8: _centered_frag(8, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        12: _centered_frag(12, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        16: _centered_frag(16, 6656, 19968, [16, 16], 8, prologue="swiglu"),
+        24: _centered(24, 6656, 19968, [32, 64], 4, prologue="swiglu"),
+        32: _centered(32, 6656, 19968, [32, 64], 4, prologue="swiglu"),
+        48: _centered(48, 6656, 19968, [32, 32], 2, prologue="swiglu"),
     },
-    # lm_head
+    # lm_head (includes DFlash-2 draft proposal counts M=7, 11, 15, 21, 28, 45)
     (202048, 6656): {
         1: _matvec("w4a8_qmvc_v8_m1_r4", Q1, 1, 202048, 6656),
         2: _matvec("w4a8_qmvc_v8_m2_r8", Q0, 2, 202048, 6656),

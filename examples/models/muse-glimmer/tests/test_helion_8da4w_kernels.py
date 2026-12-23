@@ -53,6 +53,95 @@ from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference impor
 )
 
 
+class _SyntheticNorm(torch.nn.Module):
+    def __init__(self, d, eps=1e-5, dtype=torch.float32):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            (torch.randn(d) * 0.1 + 1.0).to(dtype), requires_grad=False
+        )
+        self.eps = eps
+        self.out_dtype = torch.bfloat16
+
+    def forward(self, x):
+        return torch.nn.functional.rms_norm(
+            x.float(), (self.weight.shape[0],), self.weight.float(), self.eps
+        ).to(self.out_dtype)
+
+
+class _SyntheticWeight:
+    def __init__(self, n, k, gs):
+        g = torch.Generator().manual_seed(n + k)
+        self.codes = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=g)
+        self.scale = (torch.rand(n, k // gs, generator=g) * 0.01 + 0.001).half()
+        self.offset = (-torch.rand(n, k // gs, generator=g) * 8.0).half()
+
+
+def _make_synthetic_packed(n, k, gs, packed_cls, linear_fn):
+    return packed_cls(
+        _SyntheticWeight(n, k, gs),
+        linear_fn,
+        quantize_activations=False,
+        pack_codes=None,
+    )
+
+
+class _SyntheticAttn(torch.nn.Module):
+    def __init__(self, dim, gs, packed_cls, linear_fn, eps=1e-5):
+        super().__init__()
+        self.fuse_qkv = True
+        self.qkv_proj_norm = _SyntheticNorm(dim, eps=eps)
+        self.qkv_proj = _make_synthetic_packed(dim, dim, gs, packed_cls, linear_fn)
+
+    def forward(self, x):
+        return self.qkv_proj(self.qkv_proj_norm(x))
+
+
+class _SyntheticMLP(torch.nn.Module):
+    def __init__(self, dim, inter, gs, packed_cls, linear_fn, eps=1e-5):
+        super().__init__()
+        self.fuse_gate_up = True
+        self.swiglu_fp32 = True
+        self.inter = inter
+        self.norm = _SyntheticNorm(dim, eps=eps)
+        self.gate_up_proj = _make_synthetic_packed(
+            2 * inter, dim, gs, packed_cls, linear_fn
+        )
+        self.down_proj = _make_synthetic_packed(dim, inter, gs, packed_cls, linear_fn)
+
+    def forward(self, x):
+        gu = self.gate_up_proj(self.norm(x))
+        g, u = gu[..., : self.inter].float(), gu[..., self.inter :].float()
+        return self.down_proj((g * torch.sigmoid(g) * u).bfloat16())
+
+
+class _SyntheticLayer(torch.nn.Module):
+    def __init__(self, dim, inter, gs, packed_cls, linear_fn, eps=1e-5):
+        super().__init__()
+        self.self_attn = _SyntheticAttn(dim, gs, packed_cls, linear_fn, eps=eps)
+        self.mlp = _SyntheticMLP(dim, inter, gs, packed_cls, linear_fn, eps=eps)
+
+    def forward(self, x):
+        return self.mlp(self.self_attn(x))
+
+
+class _SyntheticPrologueModel(torch.nn.Module):
+    def __init__(self, dim, inter, vocab, gs, packed_cls, linear_fn):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [
+                _SyntheticLayer(dim, inter, gs, packed_cls, linear_fn, eps=1e-5),
+                _SyntheticLayer(dim, inter, gs, packed_cls, linear_fn, eps=1e-6),
+            ]
+        )
+        self.output_norm = _SyntheticNorm(dim, eps=1e-5)
+        self.lm_head = _make_synthetic_packed(vocab, dim, gs, packed_cls, linear_fn)
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return self.lm_head(self.output_norm(x))
+
+
 class M5Max8da4wTargetTest(unittest.TestCase):
     def test_targets_are_well_formed(self):
         for target, nax in ((m5_max_8da4w, True), (m4_max_8da4w, False)):
@@ -170,6 +259,70 @@ class M5Max8da4wTargetTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     common.load_torchao_helion_kernels(parser, dup, d)
             self.assertIn("duplicate NAX", err.call_args[0][0])
+
+    def test_transform_fuses_eligible_rmsnorm_and_swiglu_prologues(self):
+        """transform_torchao_model_for_mlx fuses eligible RMSNorm+linear and
+        SwiGLU+down_proj sites when loaded Helion kernels advertise them, leaves
+        ineligible norms/lm_head untouched, keeps norm weights in state_dict,
+        and preserves eager numerical parity."""
+        import torch.nn as nn
+
+        from executorch.backends.mlx.custom_kernel_ops import (
+            packed_int4_linear_helion as h,
+        )
+        from executorch.examples.models.muse_glimmer.export import common
+        from executorch.examples.models.muse_glimmer.source_transformations import (
+            torchao_8da4w,
+        )
+
+        self.addCleanup(h._KERNELS.clear)
+        dim, inter, vocab, gs = 256, 256, 64, 256
+        stub = {"name": "stub", "inputs_from": ["x"], "output_names": ["out"]}
+        h.use_kernels(
+            {
+                f"{dim},{dim},{gs}": {
+                    "nax": True,
+                    "exact": [
+                        {
+                            "rows": 8,
+                            "launches": [stub],
+                            "output": [0, "out"],
+                            "rmsnorm_launch": stub,
+                            "swiglu_launch": stub,
+                        }
+                    ],
+                }
+            }
+        )
+        model = _SyntheticPrologueModel(
+            dim,
+            inter,
+            vocab,
+            gs,
+            torchao_8da4w._PackedLinear,
+            h.packed_8da4w_linear_helion,
+        )
+        x = torch.randn(2, 4, dim, dtype=torch.bfloat16)
+        with torch.no_grad():
+            expected = model(x)
+
+        with mock.patch.object(torchao_8da4w, "replace_8da4w_weights"):
+            common.transform_torchao_model_for_mlx(model)
+
+        # Eligible layer 0: norms become Identity, projections fused, weights in state_dict.
+        self.assertIsInstance(model.layers[0].self_attn.qkv_proj_norm, nn.Identity)
+        self.assertIsInstance(model.layers[0].mlp.norm, nn.Identity)
+        self.assertIn("layers.0.self_attn.qkv_proj.weight", model.state_dict())
+        self.assertIn("layers.0.mlp.gate_up_proj.weight", model.state_dict())
+        # Ineligible layer 1 (eps=1e-6): norms stay unfused; SwiGLU still fuses.
+        self.assertNotIsInstance(model.layers[1].self_attn.qkv_proj_norm, nn.Identity)
+        self.assertNotIsInstance(model.layers[1].mlp.norm, nn.Identity)
+        # output_norm + lm_head stay unfused.
+        self.assertNotIsInstance(model.output_norm, nn.Identity)
+
+        with torch.no_grad():
+            actual = model(x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
     def test_pipelines_match_formula(self):

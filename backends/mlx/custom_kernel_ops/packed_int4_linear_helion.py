@@ -53,11 +53,16 @@ from executorch.backends.mlx.custom_kernel_ops import (
     packed_int4_linear_shaders as shaders,
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
+    AsTypeNode,
     ContiguousNode,
     HelionLinearKernelsEnabledNode,
     IfNode,
     IntOrVid,
     MetalKernelNode,
+    MultiplyNode,
+    RMSNormNode,
+    SigmoidNode,
+    SliceNode,
     TransposeNode,
 )
 from torch import Tensor
@@ -116,6 +121,17 @@ def kernels_loaded() -> bool:
     return bool(_KERNELS)
 
 
+def has_fused_prologue(kind: str) -> bool:
+    """Whether loaded Helion kernels carry fused ``rmsnorm_launch`` or ``swiglu_launch``."""
+    key = f"{kind}_launch"
+    return any(
+        key in spec
+        for by_nax in _KERNELS.values()
+        for entry in by_nax.values()
+        for spec in entry["exact"]
+    )
+
+
 @torch.library.custom_op("mlx::packed_8da4w_linear_helion", mutates_args=())
 def packed_8da4w_linear_helion(
     x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
@@ -127,6 +143,55 @@ def packed_8da4w_linear_helion(
 def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
     operator._validate(x, codes, scale, offset)
     return x.new_empty((*x.shape[:-1], codes.shape[0]))
+
+
+@torch.library.custom_op("mlx::rmsnorm_packed_8da4w_linear_helion", mutates_args=())
+def rmsnorm_packed_8da4w_linear_helion(
+    x: Tensor,
+    norm_w: Tensor,
+    eps: float,
+    codes: Tensor,
+    scale: Tensor,
+    offset: Tensor,
+) -> Tensor:
+    y = torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), norm_w.float(), eps).to(
+        x.dtype
+    )
+    return operator.packed_8da4w_linear(y, codes, scale, offset)
+
+
+@rmsnorm_packed_8da4w_linear_helion.register_fake
+def _fake_rmsnorm(
+    x: Tensor,
+    norm_w: Tensor,
+    eps: float,
+    codes: Tensor,
+    scale: Tensor,
+    offset: Tensor,
+) -> Tensor:
+    operator._validate(x, codes, scale, offset)
+    return x.new_empty((*x.shape[:-1], codes.shape[0]))
+
+
+@torch.library.custom_op("mlx::swiglu_packed_8da4w_linear_helion", mutates_args=())
+def swiglu_packed_8da4w_linear_helion(
+    gate_up: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
+) -> Tensor:
+    k = 2 * codes.shape[1]
+    g = gate_up[..., :k].float()
+    u = gate_up[..., k:].float()
+    y = (g * torch.sigmoid(g) * u).to(gate_up.dtype)
+    return operator.packed_8da4w_linear(y, codes, scale, offset)
+
+
+@swiglu_packed_8da4w_linear_helion.register_fake
+def _fake_swiglu(
+    gate_up: Tensor, codes: Tensor, scale: Tensor, offset: Tensor
+) -> Tensor:
+    k = 2 * codes.shape[1]
+    if gate_up.shape[-1] != 2 * k:
+        raise ValueError(f"swiglu gate_up last dim {gate_up.shape[-1]} != 2 * {k}")
+    return gate_up.new_empty((*gate_up.shape[:-1], codes.shape[0]))
 
 
 def _kernels_enabled(P: MLXProgramBuilder, *, init=False) -> IntOrVid:
@@ -168,6 +233,430 @@ def _group_major_without_nax(P: MLXProgramBuilder, slots, keys) -> list:
         )
     )
     return result
+
+
+def _emit_unfused_rmsnorm(
+    P: MLXProgramBuilder,
+    x_slot: Slot,
+    norm_w_slot: Slot,
+    eps: float,
+    out_dtype: torch.dtype,
+    norm_w_dtype: torch.dtype,
+) -> Slot:
+    fp32 = torch_dtype_to_scalar_type(torch.float32)
+    dst = torch_dtype_to_scalar_type(out_dtype)
+    _, xf = P.make_tmp_slot()
+    _, yf = P.make_tmp_slot()
+    _, y = P.make_tmp_slot()
+    w_slot = norm_w_slot
+    if norm_w_dtype != torch.float32:
+        _, wf = P.make_tmp_slot()
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(norm_w_slot), out=P.slot_to_tid(wf), scalar_type=fp32
+            )
+        )
+        w_slot = wf
+    P.emit(AsTypeNode(x=P.slot_to_tid(x_slot), out=P.slot_to_tid(xf), scalar_type=fp32))
+    P.emit(
+        RMSNormNode(
+            x=P.slot_to_tid(xf),
+            out=P.slot_to_tid(yf),
+            weight=P.slot_to_tid(w_slot),
+            eps=float(eps),
+        )
+    )
+    P.emit(AsTypeNode(x=P.slot_to_tid(yf), out=P.slot_to_tid(y), scalar_type=dst))
+    return y
+
+
+def _emit_unfused_swiglu(
+    P: MLXProgramBuilder, gate_up_slot: Slot, k: int, out_dtype: torch.dtype
+) -> Slot:
+    lit = IntOrVid.from_literal
+    fp32 = torch_dtype_to_scalar_type(torch.float32)
+    dst = torch_dtype_to_scalar_type(out_dtype)
+    _, g = P.make_tmp_slot()
+    _, u = P.make_tmp_slot()
+    _, gf = P.make_tmp_slot()
+    _, uf = P.make_tmp_slot()
+    _, sg = P.make_tmp_slot()
+    _, silu = P.make_tmp_slot()
+    _, prod = P.make_tmp_slot()
+    _, y = P.make_tmp_slot()
+    P.emit(
+        SliceNode(
+            x=P.slot_to_tid(gate_up_slot),
+            out=P.slot_to_tid(g),
+            axis=lit(-1),
+            start=lit(0),
+            stop=lit(k),
+            step=1,
+        )
+    )
+    P.emit(
+        SliceNode(
+            x=P.slot_to_tid(gate_up_slot),
+            out=P.slot_to_tid(u),
+            axis=lit(-1),
+            start=lit(k),
+            stop=lit(2 * k),
+            step=1,
+        )
+    )
+    P.emit(AsTypeNode(x=P.slot_to_tid(g), out=P.slot_to_tid(gf), scalar_type=fp32))
+    P.emit(AsTypeNode(x=P.slot_to_tid(u), out=P.slot_to_tid(uf), scalar_type=fp32))
+    P.emit(SigmoidNode(x=P.slot_to_tid(gf), out=P.slot_to_tid(sg)))
+    P.emit(
+        MultiplyNode(a=P.slot_to_tid(gf), b=P.slot_to_tid(sg), out=P.slot_to_tid(silu))
+    )
+    P.emit(
+        MultiplyNode(
+            a=P.slot_to_tid(silu), b=P.slot_to_tid(uf), out=P.slot_to_tid(prod)
+        )
+    )
+    P.emit(AsTypeNode(x=P.slot_to_tid(prod), out=P.slot_to_tid(y), scalar_type=dst))
+    return y
+
+
+@REGISTRY.register_support_check(
+    target=[
+        torch.ops.mlx.rmsnorm_packed_8da4w_linear_helion.default,
+        torch.ops.mlx.swiglu_packed_8da4w_linear_helion.default,
+    ]
+)
+def _supported_fused(P: MLXProgramBuilder, node: Node) -> bool:
+    return True
+
+
+def _emit_activation_codes_fp16(
+    P: MLXProgramBuilder, src_slot: Slot, m: IntOrVid, k: int
+) -> tuple[Slot, Slot]:
+    lit = IntOrVid.from_literal
+    _, q = P.make_tmp_slot()
+    _, s = P.make_tmp_slot()
+    operator._emit_kernel(
+        P,
+        "activation_codes_fp16",
+        shaders.ACTIVATION_CODES_FP16,
+        shaders.ACTIVATION_HEADER,
+        {"x": src_slot},
+        {
+            "q": (q, torch.float16, [m, lit(k)]),
+            "s": (s, torch.float32, [m, lit(1)]),
+        },
+        [lit(256), m],
+        256,
+        {"K": k, "DIVISOR": 1},
+    )
+    return q, s
+
+
+def _should_use_fused_prologue(
+    spec: dict,
+    prologue_kind: str,
+    x_dtype: torch.dtype,
+    norm_w_dtype: torch.dtype,
+    eps: float,
+) -> bool:
+    if spec.get(f"{prologue_kind}_launch") is None or x_dtype != torch.bfloat16:
+        return False
+    if prologue_kind != "rmsnorm":
+        return True
+    return (
+        norm_w_dtype == torch.float32
+        and abs(eps - float(spec.get("rmsnorm_eps", 1e-5))) < 1e-12
+    )
+
+
+def _emit_metal_launch_sequence(
+    P: MLXProgramBuilder,
+    launches: list[dict],
+    planes: dict[str, Slot],
+    out: Slot,
+    out_shape: list[IntOrVid],
+    out_dtype: torch.dtype,
+    output_spec: list,
+) -> None:
+    lit = IntOrVid.from_literal
+    written = []
+    last, result = output_spec
+    for i, launch in enumerate(launches):
+        outs = {}
+        for name, shape, dtype in zip(
+            launch["output_names"], launch["output_shapes"], launch["output_dtypes"]
+        ):
+            if (i, name) == (last, result):
+                outs[name] = (out, out_shape, out_dtype)
+            else:
+                _, slot = P.make_tmp_slot()
+                outs[name] = (slot, [lit(d) for d in shape], getattr(torch, dtype))
+        inputs = []
+        for src in launch["inputs_from"]:
+            if src in planes:
+                inputs.append(planes[src])
+            else:
+                at, _, name = src.partition(".")
+                inputs.append(written[int(at.removeprefix("launch"))][name][0])
+        P.emit(
+            MetalKernelNode(
+                name=launch["name"],
+                source=launch["source"],
+                header=launch["header"],
+                grid=[lit(g) for g in launch["grid"]],
+                threadgroup=[lit(t) for t in launch["threadgroup"]],
+                inputs=[P.slot_to_tid(s) for s in inputs],
+                outputs=[P.slot_to_tid(o[0]) for o in outs.values()],
+                input_names=launch["input_names"],
+                output_names=list(outs),
+                output_shapes_flat=[d for o in outs.values() for d in o[1]],
+                output_shape_lengths=[len(o[1]) for o in outs.values()],
+                output_dtypes=[torch_dtype_to_scalar_type(o[2]) for o in outs.values()],
+                template_arg_names=[],
+                template_arg_kinds=[],
+                template_arg_values=[],
+            )
+        )
+        written.append(outs)
+
+
+def _build_exact_row_chain(
+    P: MLXProgramBuilder,
+    entry: dict,
+    rows: IntOrVid,
+    operator_chain: int,
+    emit_spec,
+) -> int:
+    lit = IntOrVid.from_literal
+    exact = sorted(
+        entry["exact"],
+        key=lambda s: (_FIRST.get(s["rows"], len(_FIRST)), s["rows"]),
+    )
+    if not rows.is_vid:
+        (spec,) = [s for s in exact if s["rows"] == rows.literal]
+        with P.new_chain() as chain:
+            emit_spec(spec, rows)
+        return chain
+    fewest = min(s["rows"] for s in exact)
+
+    def from_exact(j: int) -> None:
+        r = exact[j]["rows"]
+        if r == fewest:
+            hit = emit_floordiv(P, lit(r), rows)
+        else:
+            hit = emit_product(
+                P, [emit_floordiv(P, rows, lit(r)), emit_floordiv(P, lit(r), rows)]
+            )
+        with P.new_chain() as kernel:
+            emit_spec(exact[j], lit(r))
+        if j + 1 == len(exact):
+            rest = operator_chain
+        else:
+            with P.new_chain() as rest:
+                from_exact(j + 1)
+        P.emit(IfNode(cond=hit, then_chain_idx=kernel, else_chain_idx=rest))
+
+    with P.new_chain() as chain:
+        reaches_table = rows if fewest == 1 else emit_floordiv(P, rows, lit(fewest))
+        with P.new_chain() as checks:
+            from_exact(0)
+        P.emit(
+            IfNode(
+                cond=reaches_table,
+                then_chain_idx=checks,
+                else_chain_idx=operator_chain,
+            )
+        )
+    return chain
+
+
+def _lower_fused_impl(
+    P: MLXProgramBuilder,
+    node: Node,
+    prologue_kind: str,
+    x_node: Node,
+    x_slot: Slot,
+    code_node: Node,
+    scale_node: Node,
+    offset_node: Node,
+    scale_slot: Slot,
+    offset_slot: Slot,
+    norm_w_node: Node | None = None,
+    norm_w_slot: Slot | None = None,
+    eps: float = 1e-6,
+) -> Slot:
+    x_meta = x_node.meta["val"]
+    norm_w_dtype = (
+        norm_w_node.meta["val"].dtype if norm_w_node is not None else torch.float32
+    )
+    codes_meta = code_node.meta["val"]
+    scale_meta = scale_node.meta["val"]
+    n, k, groups = codes_meta.shape[0], 2 * codes_meta.shape[1], scale_meta.shape[1]
+    leading_dims = x_meta.shape[:-1]
+    static_rows = (
+        math.prod(leading_dims)
+        if all(isinstance(d, int) for d in leading_dims)
+        else None
+    )
+    by_nax = {
+        nax: entry
+        for nax, entry in _KERNELS.get(f"{n},{k},{k // groups}", {}).items()
+        if any(
+            static_rows is None or spec["rows"] == static_rows
+            for spec in entry["exact"]
+        )
+    }
+    out = P.make_or_get_slot(node)
+
+    def emit_fallback_input() -> Slot:
+        if prologue_kind == "rmsnorm":
+            return _emit_unfused_rmsnorm(
+                P, x_slot, norm_w_slot, eps, x_meta.dtype, norm_w_dtype
+            )
+        return _emit_unfused_swiglu(P, x_slot, k, x_meta.dtype)
+
+    if not by_nax:
+        y_slot = emit_fallback_input()
+        return operator._lower_with_input(
+            P,
+            y_slot,
+            x_node,
+            code_node,
+            scale_node,
+            offset_node,
+            scale_slot,
+            offset_slot,
+            out,
+        )
+
+    lit = IntOrVid.from_literal
+    leading = emit_shape(P, x_node, x_slot, end_dim=-1)
+    rows = emit_product(P, leading)
+    out_shape = [*leading, lit(n)]
+    code_key, codes_t = P.get_placeholder_target_and_tensor(code_node)
+    scale_key = P.get_placeholder_target(scale_node)
+    offset_key = P.get_placeholder_target(offset_node)
+    words = operator._unsigned_codes(P, code_key, codes_t)
+    coeffs_by_nax = {}
+    if True in by_nax:
+        coeffs_by_nax[True] = operator._group_major_coefficients(
+            P, (scale_slot, offset_slot), (scale_key, offset_key)
+        )
+    if False in by_nax:
+        coeffs_by_nax[False] = _group_major_without_nax(
+            P, (scale_slot, offset_slot), (scale_key, offset_key)
+        )
+
+    launch_key = f"{prologue_kind}_launch"
+
+    def emit_spec(spec, m, scales, offsets):
+        use_fused = _should_use_fused_prologue(
+            spec, prologue_kind, x_meta.dtype, norm_w_dtype, eps
+        )
+        launches = (
+            [spec[launch_key], *spec["launches"][1:]] if use_fused else spec["launches"]
+        )
+        act_slot = x_slot if use_fused else emit_fallback_input()
+        planes = {"x": act_slot, "codes": words, "scale": scales, "offset": offsets}
+        if use_fused and norm_w_slot is not None:
+            planes["norm_w"] = norm_w_slot
+        reads = {src for launch in launches for src in launch["inputs_from"]}
+        if reads & {"xq", "s"}:
+            planes["xq"], planes["s"] = _emit_activation_codes_fp16(P, act_slot, m, k)
+        _emit_metal_launch_sequence(
+            P, launches, planes, out, out_shape, x_meta.dtype, spec["output"]
+        )
+
+    with P.new_chain() as operator_chain:
+        y_slot = emit_fallback_input()
+        operator._lower_with_input(
+            P,
+            y_slot,
+            x_node,
+            code_node,
+            scale_node,
+            offset_node,
+            scale_slot,
+            offset_slot,
+            out,
+        )
+
+    nax_chain = (
+        _build_exact_row_chain(
+            P,
+            by_nax[True],
+            rows,
+            operator_chain,
+            lambda spec, m: emit_spec(spec, m, *coeffs_by_nax[True]),
+        )
+        if True in by_nax
+        else operator_chain
+    )
+    no_nax_chain = (
+        _build_exact_row_chain(
+            P,
+            by_nax[False],
+            rows,
+            operator_chain,
+            lambda spec, m: emit_spec(spec, m, *coeffs_by_nax[False]),
+        )
+        if False in by_nax
+        else operator_chain
+    )
+    has_nax = operator._device_has_nax(P)
+    with P.new_chain() as by_device:
+        P.emit(
+            IfNode(
+                cond=has_nax,
+                then_chain_idx=nax_chain,
+                else_chain_idx=no_nax_chain,
+            )
+        )
+    P.emit(
+        IfNode(
+            cond=_kernels_enabled(P),
+            then_chain_idx=by_device,
+            else_chain_idx=operator_chain,
+        )
+    )
+    return out
+
+
+@REGISTRY.register(target=[torch.ops.mlx.rmsnorm_packed_8da4w_linear_helion.default])
+def _lower_rmsnorm(P: MLXProgramBuilder, node: Node) -> Slot:
+    slots = P.args(node)
+    return _lower_fused_impl(
+        P,
+        node,
+        "rmsnorm",
+        node.args[0],
+        slots[0],
+        node.args[3],
+        node.args[4],
+        node.args[5],
+        slots[4],
+        slots[5],
+        norm_w_node=node.args[1],
+        norm_w_slot=slots[1],
+        eps=float(node.args[2]),
+    )
+
+
+@REGISTRY.register(target=[torch.ops.mlx.swiglu_packed_8da4w_linear_helion.default])
+def _lower_swiglu(P: MLXProgramBuilder, node: Node) -> Slot:
+    slots = P.args(node)
+    return _lower_fused_impl(
+        P,
+        node,
+        "swiglu",
+        node.args[0],
+        slots[0],
+        node.args[1],
+        node.args[2],
+        node.args[3],
+        slots[2],
+        slots[3],
+    )
 
 
 @REGISTRY.register_support_check(

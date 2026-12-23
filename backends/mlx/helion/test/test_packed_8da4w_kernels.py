@@ -611,6 +611,95 @@ class Packed8da4wKernelsTest(unittest.TestCase):
             atol=0,
         )
 
+    def test_rmsnorm_quant_i8(self):
+        # Metal execution test for w4a8_rmsnorm_quant_i8 (runs on any Apple GPU,
+        # no NAX needed) at both fragment (grp=128) and MPP (grp=256) tilings.
+        import mlx.core as mx
+
+        for rows, grp, block_g in ((8, 128, 4), (16, 256, 2)):
+            ng = K // grp
+            pipe = {
+                "output": "launch0.xq3",
+                "launches": [
+                    {
+                        "kernel": f"{KERNELS}:w4a8_rmsnorm_quant_i8",
+                        "config": {"block_sizes": [block_g], "num_warps": 8},
+                        "args": {
+                            "x3": ([rows, ng, grp], "bfloat16", "x"),
+                            "w2": ([ng, grp], "float32", "norm_w"),
+                        },
+                    }
+                ],
+            }
+            spec = self.spec(f"rmsnorm_quant_i8_g{grp}", pipe)
+            gen = torch.Generator().manual_seed(100 + grp)
+            x = torch.randn(rows, K, generator=gen).bfloat16()
+            w = (torch.randn(K, generator=gen) * 0.5 + 1.0).float()
+            x[0] = 0.0
+            x[1] = 2.0**-24
+            written = run(
+                spec,
+                rows,
+                {
+                    "x": mx.array(x.float().numpy()).astype(mx.bfloat16),
+                    "norm_w": mx.array(w.numpy()),
+                },
+                f"rmsnorm_quant_i8_g{grp}",
+            )
+            xq3 = tensor(written[0]["xq3"]).reshape(rows, ng, grp)
+            s_out = tensor(written[0]["s_out"])
+            xsum = tensor(written[0]["xsum"]).reshape(rows, ng)
+            y_ref = torch.nn.functional.rms_norm(x.float(), (K,), w, 1e-5).bfloat16()
+            xq_ref, s_ref = reference_codes(y_ref)
+            self.assertTrue(torch.equal(xsum, xq3.sum(-1)))
+            self.assertTrue((xq3[0] == 0).all() and (xsum[0] == 0).all())
+            self.assertEqual(s_out[0].item(), 2.0**-24)
+            torch.testing.assert_close(s_out, s_ref.double(), rtol=2**-7, atol=0)
+            self.assertLessEqual(
+                (xq3.reshape(rows, K) - xq_ref.double()).abs().max().item(), 1.0
+            )
+
+    def test_swiglu_gu_quant_i8(self):
+        # Metal execution test for w4a8_swiglu_gu_quant_i8 (runs on any Apple
+        # GPU, no NAX needed) at both fragment (grp=128) and MPP (grp=256).
+        import mlx.core as mx
+
+        for rows, grp, block_g in ((8, 128, 4), (16, 256, 2)):
+            ng = K // grp
+            pipe = {
+                "output": "launch0.xq3",
+                "launches": [
+                    {
+                        "kernel": f"{KERNELS}:w4a8_swiglu_gu_quant_i8",
+                        "config": {"block_sizes": [block_g], "num_warps": 8},
+                        "args": {"gu4": ([rows, 2, ng, grp], "bfloat16", "x")},
+                    }
+                ],
+            }
+            spec = self.spec(f"swiglu_gu_quant_i8_g{grp}", pipe)
+            gen = torch.Generator().manual_seed(200 + grp)
+            gu = torch.randn(rows, 2 * K, generator=gen).bfloat16()
+            gu[0] = 0.0
+            gu[1] = 2.0**-12
+            written = run(
+                spec,
+                rows,
+                {"x": mx.array(gu.float().numpy()).astype(mx.bfloat16)},
+                f"swiglu_gu_quant_i8_g{grp}",
+            )
+            xq3 = tensor(written[0]["xq3"]).reshape(rows, ng, grp)
+            s_out = tensor(written[0]["s_out"])
+            xsum = tensor(written[0]["xsum"]).reshape(rows, ng)
+            g_f = gu[:, :K].float()
+            u_f = gu[:, K:].float()
+            y_ref = (g_f * torch.sigmoid(g_f) * u_f).bfloat16()
+            xq_ref, s_ref = reference_codes(y_ref)
+            self.assertTrue(torch.equal(xsum, xq3.sum(-1)))
+            self.assertTrue((xq3[0] == 0).all() and (xsum[0] == 0).all())
+            self.assertEqual(s_out[0].item(), 2.0**-24)
+            torch.testing.assert_close(s_out, s_ref.double(), rtol=0, atol=0)
+            self.assertTrue(torch.equal(xq3.reshape(rows, K), xq_ref.double()))
+
 
 if __name__ == "__main__":
     unittest.main()
