@@ -17,7 +17,8 @@ namespace ptn {
 TensorInfo::TensorInfo(
     ScalarType dtype,
     std::vector<int64_t> sizes,
-    std::vector<uint8_t> dim_order)
+    std::vector<uint8_t> dim_order,
+    std::vector<int64_t> lower_bounds)
     : dtype_(dtype), sizes_(std::move(sizes)) {
   if (sizes_.size() > std::numeric_limits<uint8_t>::max()) {
     throw std::runtime_error("tensor rank is not representable");
@@ -30,6 +31,19 @@ TensorInfo::TensorInfo(
   }
   if (dim_order.size() != sizes_.size()) {
     throw std::runtime_error("tensor dimension order has the wrong rank");
+  }
+  if (!lower_bounds.empty()) {
+    if (lower_bounds.size() != sizes_.size()) {
+      throw std::runtime_error("tensor lower bounds have the wrong rank");
+    }
+    for (size_t i = 0; i < sizes_.size(); ++i) {
+      if (lower_bounds[i] < 0 || lower_bounds[i] > sizes_[i]) {
+        throw std::runtime_error("tensor lower bound is outside [0, upper]");
+      }
+    }
+    if (lower_bounds != sizes_) {
+      lower_bounds_ = std::move(lower_bounds);
+    }
   }
 
   std::vector<bool> seen_dims(sizes_.size());
