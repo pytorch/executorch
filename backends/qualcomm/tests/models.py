@@ -2308,6 +2308,17 @@ class Pad(torch.nn.Module):
         )
 
 
+class ZeroPadLinear(torch.nn.Module):
+    def __init__(self, left=0):
+        super().__init__()
+        self.left = left
+        self.linear = torch.nn.Linear(32, 64)
+
+    def forward(self, x):
+        right = 32 - self.left - x.shape[-1]
+        return self.linear(torch.nn.functional.pad(x, (self.left, right)))
+
+
 class Permute(torch.nn.Module):
     def __init__(self, dims: List[int]):
         super().__init__()

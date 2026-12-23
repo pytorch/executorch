@@ -4402,6 +4402,89 @@ class FoldQDQ:
             assertions.assert_no_target(gm, dq_targets)
 
 
+class FoldZeroPadIntoLinear:
+    class _NonZeroPadLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(32, 64)
+
+        def forward(self, x):
+            return self.linear(torch.nn.functional.pad(x, (0, 24), value=1.0))
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        assertions: Assertions,
+        pass_pipeline: PassPipeline,
+        subtests,
+    ):
+        from executorch.backends.qualcomm.tests.models import ZeroPadLinear
+
+        module = ZeroPadLinear()
+        inputs = (torch.randn(1, 8),)
+
+        target_pass = _passes.FoldZeroPadIntoLinear
+        _ = compile_spec
+        _ = quantizer
+
+        with subtests.test(msg="annotation"):
+
+            gm = pass_pipeline.lower_annotation_gm(
+                module=module,
+                sample_input=inputs,
+                backend_type=backend_type,
+                target_pass=target_pass,
+            )
+
+            assertions.assert_no_target(
+                gm,
+                {
+                    torch.ops.aten.pad.default,
+                    torch.ops.aten.constant_pad_nd.default,
+                },
+            )
+
+            assertions.assert_target_count(
+                gm,
+                {torch.ops.aten.linear.default},
+                1,
+            )
+
+            (linear,) = [
+                node
+                for node in gm.graph.nodes
+                if node.target == torch.ops.aten.linear.default
+            ]
+            assert linear.args[1].meta["val"].shape == (64, 8)
+
+            with torch.no_grad():
+                torch.testing.assert_close(gm(*inputs), module(*inputs))
+
+        with subtests.test(msg="non-zero pad not folded"):
+            module = FoldZeroPadIntoLinear._NonZeroPadLinear()
+            gm = pass_pipeline.lower_annotation_gm(
+                module=module,
+                sample_input=inputs,
+                backend_type=backend_type,
+                target_pass=target_pass,
+            )
+
+            assertions.assert_target_count(gm, {torch.ops.aten.pad.default}, 1)
+
+            (linear,) = [
+                node
+                for node in gm.graph.nodes
+                if node.target == torch.ops.aten.linear.default
+            ]
+            assert linear.args[1].meta["val"].shape == (64, 32)
+
+            with torch.no_grad():
+                torch.testing.assert_close(gm(*inputs), module(*inputs))
+
+
 class FuseBatchNormWithConv:
     """The shared backends/transforms fold, run from the QNN edge pipeline.
 

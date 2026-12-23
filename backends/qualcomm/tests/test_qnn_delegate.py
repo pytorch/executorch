@@ -5938,6 +5938,25 @@ class TestQNNQuantizedOperator(TestQNN):
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_zero_pad_linear(self):
+        pad_targets = {
+            torch.ops.aten.pad.default,
+            torch.ops.aten.constant_pad_nd.default,
+        }
+        sample_input = (torch.randn(1, 8),)
+        for left in (0, 3):
+            with self.subTest(left=left):
+                module = self.get_qdq_module(
+                    ZeroPadLinear(left),  # noqa: F405
+                    sample_input,
+                    is_linear_per_channel=True,
+                    quant_dtype=QuantDtype.use_16a8w,
+                )
+                self.assertFalse(
+                    any(n.target in pad_targets for n in module.graph.nodes)
+                )
+                self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_permute(self):
         modules = [
             Permute([0, 2, 3, 1]),  # noqa: F405
