@@ -228,7 +228,7 @@ def _setup_random_seed():
 
 
 def _prepend_tool_dirs_to_path() -> None:
-    """Prepend the directories of the executables in ARM_TEST_TOOL_PATHS to PATH."""
+    """Prepend ARM_TEST_TOOL_PATHS executable directories to PATH."""
     tool_dirs = [
         os.path.dirname(os.path.abspath(tool))
         for tool in os.environ.get("ARM_TEST_TOOL_PATHS", "").split(os.pathsep)
