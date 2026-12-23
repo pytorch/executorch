@@ -20,6 +20,7 @@ from executorch.backends.arm.recipes.arm_recipe_types import ARM_BACKEND, ArmRec
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.util._factory import create_partitioner, create_quantizer
 from executorch.backends.arm.vgf import VgfCompileSpec
+from executorch.backends.transforms.expose_conv_bn_fusion import expose_conv_bn_fusion
 from executorch.backends.transforms.fuse_consecutive_linears import (
     fuse_consecutive_linears,
 )
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 _PTQ_REWRITES = {
+    "expose_conv_bn_fusion": expose_conv_bn_fusion,
     "fuse_consecutive_linears": fuse_consecutive_linears,
     "fuse_depthwise_conv_affine": fuse_depthwise_conv_affine,
 }
