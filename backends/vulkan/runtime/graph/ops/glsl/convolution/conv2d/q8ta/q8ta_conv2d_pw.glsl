@@ -340,7 +340,9 @@ void main() {
     }
   }
 
-  const int outp_w_stride = int(outp.strides[0][0]);
+  const int outp_lane_stride = get_outer_packed_dim_block_size(outp_layout) == 1
+      ? int(outp.strides[0][0])
+      : 1;
 
   // Store packed int8 output tile
   [[unroll]] for (int m4 = 0; m4 < TILE_M4; m4++) {
@@ -351,14 +353,25 @@ void main() {
           oc_block_idx + n4,
           n);
       if (oc_block_idx + n4 < OC4) {
-        // Store individual ints from the ivec4
-        const int subtile_w_limit = min(4, W - mul_4(ow_block_idx + m4));
-        [[unroll]] for (int subtile_w = 0; subtile_w < subtile_w_limit; ++subtile_w) {
-          if (get_outer_packed_dim_block_size(outp_layout) == 1) {
-            t_packed_int8_output[base_outp_buffer_idx + subtile_w * outp_w_stride] = int8_out_tile[m4][n4][subtile_w];
-          } else {
-            t_packed_int8_output[base_outp_buffer_idx + subtile_w] = int8_out_tile[m4][n4][subtile_w];
-          }
+        // Use constant lane indices: on some NVIDIA drivers, a dynamically
+        // indexed lane read in a loop with a runtime trip count returned 0 for
+        // lanes 1-3.
+        const ivec4 out_block = int8_out_tile[m4][n4];
+        const int subtile_w_limit = W - mul_4(ow_block_idx + m4);
+        if (subtile_w_limit > 0) {
+          t_packed_int8_output[base_outp_buffer_idx] = out_block.x;
+        }
+        if (subtile_w_limit > 1) {
+          t_packed_int8_output[base_outp_buffer_idx + outp_lane_stride] =
+              out_block.y;
+        }
+        if (subtile_w_limit > 2) {
+          t_packed_int8_output[base_outp_buffer_idx + 2 * outp_lane_stride] =
+              out_block.z;
+        }
+        if (subtile_w_limit > 3) {
+          t_packed_int8_output[base_outp_buffer_idx + 3 * outp_lane_stride] =
+              out_block.w;
         }
       }
     }
