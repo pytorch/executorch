@@ -8,10 +8,22 @@ import operator
 from typing import cast, List
 
 import torch
-
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
 
 
 def add_fake_tensor_to_node(padding_node, input_shape, padding_args, dtype, fake_mode):
@@ -110,7 +122,7 @@ class RecomposePadMaxPool2d(ExportPass):
                         input_node.meta["val"].shape,
                         padding,
                         input_node.meta["val"].dtype,
-                        input_node.meta["val"].fake_mode,
+                        get_fake_mode(input_node.meta["val"]),
                     )
                     if quant_attrs:
                         padding_node.meta["quant_attrs"] = node.meta["quant_attrs"]

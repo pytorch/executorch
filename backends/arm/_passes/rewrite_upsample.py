@@ -8,7 +8,7 @@ from typing import Set, Type
 import sympy  # type: ignore
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     create_shape_node,
@@ -25,7 +25,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class RewriteUpsamplePass(ArmPass):
+class RewriteUpsamplePass(ArmOpTargetedPass):
     """Rewrite upsample2d nodes to TOSA.RESIZE nodes with appropriate
     parameters.
 
@@ -37,7 +37,7 @@ class RewriteUpsamplePass(ArmPass):
 
     """
 
-    targeted_ops = (
+    target_ops = (
         exir_ops.edge.aten.upsample_nearest2d.vec,
         exir_ops.edge.aten.upsample_bilinear2d.vec,
     )
@@ -162,7 +162,7 @@ class RewriteUpsamplePass(ArmPass):
     def call(self, graph_module):
         modified = False
         for node in graph_module.graph.nodes:
-            if node.op != "call_function" or node.target not in self.targeted_ops:
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
             modified = True
 

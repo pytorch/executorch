@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from copy import deepcopy
+
 import pytest
 import torch
 from executorch.backends.arm.test.runner_utils import run_tosa_graph
@@ -16,6 +18,7 @@ from executorch.backends.arm.vgf.backend import VgfBackend
 from executorch.backends.arm.vgf.partitioner import VgfPartitioner
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
+from tosa_tools import tosa_serializer as ts
 
 
 class _Conv1d(torch.nn.Module):
@@ -86,9 +89,6 @@ def test_other_convolutions_unchanged(module_cls, args, kwargs, shape):
 
 
 def test_rewrite_is_scoped_to_vgf_preprocess(monkeypatch):
-    from tosa.Op import Op  # type: ignore[import-untyped]
-    from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
-
     monkeypatch.setattr(
         VgfBackend,
         "_compile_tosa_flatbuffer",
@@ -103,9 +103,10 @@ def test_rewrite_is_scoped_to_vgf_preprocess(monkeypatch):
     ]:
         program = _export(module, inputs).exported_program()
         result = backend.preprocess(program, spec._to_list())
-        block = TosaGraph.GetRootAs(result.processed_bytes, 0).Regions(0).Blocks(0)
-        operators = [block.Operators(i).Op() for i in range(block.OperatorsLength())]
-        assert (Op.DEPTHWISE_CONV2D in operators) == expected_depthwise
+        graph = ts.TosaSerializer()
+        assert graph.deserializeFlatbuffer(bytes(result.processed_bytes))
+        operators = [op.op for op in graph.regions[0].basicBlocks[0].operators]
+        assert (ts.Op.DEPTHWISE_CONV2D in operators) == expected_depthwise
 
 
 @pytest.mark.parametrize(
@@ -120,7 +121,7 @@ def test_fp16_accumulation(values, weights, bias):
         if bias:
             module.conv.bias.fill_(1)
     value = torch.tensor(values, dtype=torch.float16).repeat(1, 16, 1)
-    expected = module(value)
+    expected = deepcopy(module).float()(value.float()).to(value.dtype)
     program = _transform(module, (value,)).exported_program()
     torch.testing.assert_close(program.module()(value), expected, rtol=0, atol=0)
     spec = TosaCompileSpec("TOSA-1.0+FP")
@@ -158,8 +159,19 @@ def test_dynamic_vgf_partitioning(dynamic_dim, dtype, groups, kernel):
         return
     executorch_program = program.to_backend(partitioner).to_executorch()
     runtime = _load_for_executorch_from_buffer(executorch_program.buffer)
+    reference = deepcopy(module).float()
     for size in (5, 12):
         shape = list(inputs[0].shape)
         shape[dynamic_dim] = size
         value = torch.randn(shape, dtype=dtype)
-        torch.testing.assert_close(runtime.forward((value,))[0], module(value))
+        expected = reference(value.float()).to(dtype)
+        torch.testing.assert_close(runtime.forward((value,))[0], expected)
+
+
+def test_skip_conv2d_retracing():
+    """Skip depthwise Conv1d decomposition on a Conv2d graph."""
+    module = torch.nn.Conv2d(4, 4, 3, groups=4)
+    program = _export(module, (torch.randn(1, 4, 7, 7),)).exported_program()
+    result = DecomposeVgfDepthwiseConv1dPass()(program.graph_module)
+    assert result.graph_module is program.graph_module
+    assert not result.modified

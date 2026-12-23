@@ -8,8 +8,7 @@ import torch
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
-    get_param_tensor,
-    is_param_node,
+    get_constant_tensor,
 )
 from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.backends.transforms.fuse_duplicate_users_pass import (
@@ -289,10 +288,10 @@ class NarrowIntegerElementwisePass(ArmPass):
             ):
                 return None
             node = source
-        if not isinstance(node, Node) or not is_param_node(self.exported_program, node):
+        if not isinstance(node, Node):
             return None
-        value = get_param_tensor(self.exported_program, node)
-        if value is None or value.dtype not in integer_dtypes or value.numel() == 0:
+        value = get_constant_tensor(node, self.exported_program)
+        if value is None or value.dtype not in integer_dtypes:
             return None
         return value
 

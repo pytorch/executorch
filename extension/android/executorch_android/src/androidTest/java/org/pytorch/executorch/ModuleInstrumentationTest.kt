@@ -105,8 +105,6 @@ class ModuleInstrumentationTest {
   @Throws(IOException::class)
   fun testNonPteFilePreservesInvalidProgramError() {
     val nonPteFile = File(getTestFilePath(NON_PTE_FILE_NAME))
-    // Allow the native header read to succeed so program validation rejects the invalid identifier.
-    nonPteFile.appendBytes(ByteArray(64))
     val exception =
         Assert.assertThrows(ExecutorchRuntimeException::class.java) {
           Module.load(nonPteFile.absolutePath).destroy()

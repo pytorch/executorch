@@ -85,21 +85,30 @@ struct TerminalOutcome {
   FinishReason reason;
   std::vector<Token> tokens;
   std::string error_message;
+  bool resource_exhausted = false;
 
   static TerminalOutcome stopped(std::vector<Token> tokens = {}) {
-    return {FinishReason::StopToken, std::move(tokens), {}};
+    return {FinishReason::StopToken, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome limit_reached(std::vector<Token> tokens = {}) {
-    return {FinishReason::NewTokenLimit, std::move(tokens), {}};
+    return {FinishReason::NewTokenLimit, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome cancelled() {
-    return {FinishReason::Cancelled, {}, {}};
+    return {FinishReason::Cancelled, {}, {}, false};
   }
 
   static TerminalOutcome failed(std::string error_message) {
-    return {FinishReason::Failed, {}, std::move(error_message)};
+    return {FinishReason::Failed, {}, std::move(error_message), false};
+  }
+
+  static TerminalOutcome refused(std::string error_message) {
+    return {FinishReason::Failed, {}, std::move(error_message), true};
+  }
+
+  GenerationUpdate update() {
+    return {std::move(tokens), reason, error_message, resource_exhausted};
   }
 };
 
@@ -199,10 +208,7 @@ void finalize_terminal(
   if (!completion) {
     return;
   }
-  auto callback_result = invoke_callback(
-      on_update,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = invoke_callback(on_update, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }
@@ -458,10 +464,10 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
       AcceptsCommand>;
 
   void run_();
-  void process_pending_commands_();
-  void process_command_(OpenCommand command);
-  void process_command_(CloseCommand command);
-  void process_command_(CloneCommand command);
+  bool process_pending_commands_();
+  bool process_command_(OpenCommand command);
+  bool process_command_(CloseCommand command);
+  bool process_command_(CloneCommand command);
   void process_command_(StartCommand command);
   void process_command_(AcceptsCommand command);
   std::optional<RetiredSession> retire_session_(SessionId session);
@@ -647,6 +653,8 @@ GenerationHandle Session::generate_async(
     std::function<void()> on_settled,
     std::function<void(Position)> on_prefill) const {
   if (!state_) {
+    // The outcome is published inline here, so release the input first.
+    delta = {};
     auto handle_state = std::make_shared<GenerationHandleState>();
     handle_state->on_settled = std::move(on_settled);
     GenerationHandle handle(handle_state);
@@ -657,6 +665,7 @@ GenerationHandle Session::generate_async(
     return handle;
   }
   if (!state_->status->open.load(std::memory_order_acquire)) {
+    delta = {};
     auto handle_state = std::make_shared<GenerationHandleState>();
     handle_state->on_settled = std::move(on_settled);
     GenerationHandle handle(handle_state);
@@ -790,11 +799,36 @@ void RunnerImpl::run_() {
     lifecycle_.store(Lifecycle::Stopping, std::memory_order_release);
   }
 
+  bool idle_maintenance_enabled = true;
   while (is_running_()) {
-    process_pending_commands_();
+    if (process_pending_commands_()) {
+      idle_maintenance_enabled = true;
+    }
     reap_cancelled_();
     if (execute_one_batch_()) {
+      idle_maintenance_enabled = true;
       continue; // more work may be ready
+    }
+    bool idle_now = false;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      idle_now = is_running_() && inbox_.empty();
+    }
+    if (idle_maintenance_enabled && idle_now) {
+      auto result = IdleMaintenanceResult::Failed;
+#if ET_HAS_EXCEPTIONS
+      try {
+#endif
+        result = executor_.on_idle();
+#if ET_HAS_EXCEPTIONS
+      } catch (...) {
+      }
+#endif
+      if (result != IdleMaintenanceResult::Ok) {
+        ++metrics_.idle_maintenance_failures;
+        idle_maintenance_enabled =
+            result == IdleMaintenanceResult::FailedKeepPolling;
+      }
     }
     std::unique_lock<std::mutex> lock(control_mutex_);
     engine_cv_.wait_for(lock, std::chrono::milliseconds(20), [this] {
@@ -855,27 +889,39 @@ void RunnerImpl::reap_cancelled_() {
   }
 }
 
-void RunnerImpl::process_pending_commands_() {
+bool RunnerImpl::process_pending_commands_() {
   std::vector<Command> commands;
   {
     std::lock_guard<std::mutex> lock(control_mutex_);
     commands.swap(inbox_);
   }
+  bool closed_owner = false;
   for (auto& command : commands) {
-    std::visit(
+    closed_owner |= std::visit(
         Overloaded{
-            [this](OpenCommand& open) { process_command_(std::move(open)); },
-            [this](CloseCommand& close) { process_command_(std::move(close)); },
-            [this](CloneCommand& clone) { process_command_(std::move(clone)); },
-            [this](StartCommand& start) { process_command_(std::move(start)); },
+            [this](OpenCommand& open) {
+              return process_command_(std::move(open));
+            },
+            [this](CloseCommand& close) {
+              return process_command_(std::move(close));
+            },
+            [this](CloneCommand& clone) {
+              return process_command_(std::move(clone));
+            },
+            [this](StartCommand& start) {
+              process_command_(std::move(start));
+              return false;
+            },
             [this](AcceptsCommand& accepts) {
               process_command_(std::move(accepts));
+              return false;
             }},
         command);
   }
+  return closed_owner;
 }
 
-void RunnerImpl::process_command_(OpenCommand command) {
+bool RunnerImpl::process_command_(OpenCommand command) {
   const bool running = is_running_();
   auto sid = running ? executor_.open_session() : std::nullopt;
   if (running && !sid) {
@@ -909,12 +955,13 @@ void RunnerImpl::process_command_(OpenCommand command) {
     }
     command.ack->set_value(std::nullopt);
   }
+  return newly_issued && !published;
 }
 
-void RunnerImpl::process_command_(CloseCommand command) {
+bool RunnerImpl::process_command_(CloseCommand command) {
   auto retired = retire_session_(command.session);
   if (!retired) {
-    return;
+    return false;
   }
   if (retired->active_generation) {
     complete_generation_(
@@ -923,16 +970,17 @@ void RunnerImpl::process_command_(CloseCommand command) {
         /*on_engine_thread=*/true);
   }
   executor_.close_session(command.session);
+  return true;
 }
 
-void RunnerImpl::process_command_(CloneCommand command) {
+bool RunnerImpl::process_command_(CloneCommand command) {
   const auto source = sessions_.find(command.source);
   // A later CloseCommand may already have cleared the public open flag. FIFO
   // admission still gives this clone access until that command retires source.
   if (!is_running_() || source == sessions_.end() || source->second.poisoned ||
       command.upto < 0 || command.upto > source->second.position()) {
     command.ack->set_value(std::nullopt);
-    return;
+    return false;
   }
 
   std::optional<SessionId> sid;
@@ -977,6 +1025,7 @@ void RunnerImpl::process_command_(CloneCommand command) {
     }
     command.ack->set_value(std::nullopt);
   }
+  return owned && !published;
 }
 
 void RunnerImpl::process_command_(StartCommand command) {
@@ -1145,6 +1194,12 @@ bool RunnerImpl::execute_one_batch_() {
   BatchOutput out;
   const bool ok = executor_.execute(batch, out);
   const MetricsTime step_end = MetricsClock::now();
+  // A completion below can publish its outcome before this function returns,
+  // so drop the batch's backing now. A slow backing destructor then delays
+  // every output of this step, first tokens included.
+  for (Input& input : batch.inputs) {
+    std::visit([](auto& owner) { owner.reset(); }, input.payload);
+  }
 
   const std::int64_t latency = us_between(exec_start, step_end);
   ++metrics_.steps;
@@ -1213,6 +1268,19 @@ bool RunnerImpl::execute_one_batch_() {
 
   if (!is_running_()) {
     return true; // discard an in-flight result after the stop boundary
+  }
+  if (!ok && out.refused) {
+    // Nothing ran, so the sessions keep their committed state.
+    std::unordered_set<SessionId> refused_sessions;
+    for (const Input& in : batch.inputs) {
+      if (refused_sessions.insert(in.sid).second) {
+        complete_active_generation_(
+            in.sid,
+            TerminalOutcome::refused(
+                "not enough device memory to run this step"));
+      }
+    }
+    return true;
   }
   const bool answered = batch_answered(ok, batch, out);
   // Succeeding without answering every input is a broken executor rather than
@@ -1707,9 +1775,12 @@ void RunnerImpl::submit_(SessionId session, std::vector<Task> tasks) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     running = lifecycle_.load(std::memory_order_relaxed) == Lifecycle::Running;
     if (running && !tasks.empty()) {
-      accepted = scheduler_->submit(std::move(tasks));
+      // A rejecting scheduler destroys its argument under this lock, so pass a
+      // copy and release ours after unlocking.
+      accepted = scheduler_->submit(tasks);
     }
   }
+  tasks.clear();
   if (!accepted) {
     auto outcome = running
         ? TerminalOutcome::failed("scheduler rejected generation tasks")
@@ -1931,10 +2002,7 @@ FinishReason RunnerImpl::deliver_claimed_terminal_(
     const Generation& generation,
     TerminalCompletion completion,
     TerminalOutcome outcome) {
-  auto callback_result = dispatch_update_(
-      generation,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = dispatch_update_(generation, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }
@@ -1947,6 +2015,9 @@ void RunnerImpl::complete_generation_(
     Generation generation,
     TerminalOutcome outcome,
     bool on_engine_thread) {
+  // Staged input must not outlive publication of the outcome. Backing
+  // destruction may reenter the runner, so this precedes the lock.
+  generation.prefill_segments.clear();
   generation.m.t_end = MetricsClock::now();
   std::optional<TerminalCompletion> completion;
   {
@@ -2014,6 +2085,8 @@ void RunnerImpl::complete_request_(
     GenerationRequest request,
     TerminalOutcome outcome,
     bool on_engine_thread) {
+  // A start that ends before submission still owns the delta.
+  std::visit([](auto& owner) { owner.reset(); }, request.delta);
   complete_generation_(
       std::move(request.generation), std::move(outcome), on_engine_thread);
 }
@@ -2056,6 +2129,9 @@ void RunnerImpl::fail_active_generation_after_callback_(
   if (!active) {
     return;
   }
+  // Output arrives only after the last segment is submitted, so nothing is
+  // staged that would outlive publication.
+  assert(active->prefill_segments.empty());
   active->m.t_end = MetricsClock::now();
   auto completion = TerminalCompletion::try_claim(active->state);
   if (!completion) {

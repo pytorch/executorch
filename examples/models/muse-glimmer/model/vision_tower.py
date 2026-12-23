@@ -107,7 +107,7 @@ class MuseGlimmerVisionBlock(nn.Module):
 
 
 class MuseGlimmerVisionEncoder(nn.Module):
-    """End-to-end image branch: host-precomputed patch inputs -> text-space embeds.
+    """Encode an image or one temporal group into text-space embeddings.
 
     Submodule names match the mmproj GGUF mapping. The positional-embedding
     table is loaded separately for host preprocessing.
@@ -145,15 +145,15 @@ class MuseGlimmerVisionEncoder(nn.Module):
     def forward(
         self,
         patches: torch.Tensor,  # [1, P, patch_dim] f32
-        pos_emb: torch.Tensor,  # [1, P, latent] bf16
+        pos_emb: torch.Tensor,  # [1, P, latent], position table dtype
         cos_2d: torch.Tensor,  # [P, head_dim//2] f32
         sin_2d: torch.Tensor,  # [P, head_dim//2] f32
         sparse_perm: torch.Tensor,  # [P] i64
         inv_perm: torch.Tensor,  # [P] i64
         global_mask: torch.Tensor,  # [1, 1, P, P] bool
         sparse_mask: torch.Tensor,  # [1, 1, P, P] bool
-        pixel_perm: torch.Tensor,  # [P] i64
-    ) -> torch.Tensor:  # [1, P//f^2, hidden_size] activation dtype
+        pixel_perm: torch.Tensor,  # legacy [P] or shared [N, 4, K] i64
+    ) -> torch.Tensor:  # [1, N, hidden_size] activation dtype
         w_dtype = self.conv1_linear.weight.dtype
 
         # Patch embed + host-interpolated positional embedding + pre-norm.
@@ -170,24 +170,52 @@ class MuseGlimmerVisionEncoder(nn.Module):
         cos_b = cos_p.unsqueeze(0).unsqueeze(2)
         sin_b = sin_p.unsqueeze(0).unsqueeze(2)
 
+        # In Glimmer 1.5 the final MLP down projection can exceed FP16's
+        # finite range. Preserve the original half result for in-range rows.
+        wide_tail = None
         for i, block in enumerate(self.blocks):
             mask = global_mask if self._is_global[i] else sparse_mask
-            x = block(x, cos_b, sin_b, mask)
+            down = block.mlp.c_proj
+            if (
+                i == self.config.n_layers - 1
+                and w_dtype == torch.float16
+                and down.weight.dtype == torch.float32
+            ):
+                x = x + block.attn(block.ln_1(x), cos_b, sin_b, mask)
+                hidden = F.gelu(block.mlp.c_fc(block.ln_2(x)))
+                residual = F.linear(hidden.float(), down.weight, down.bias.float())
+                wide_tail = x.float() + residual
+                x = x + residual.to(w_dtype)
+            else:
+                x = block(x, cos_b, sin_b, mask)
 
         # Undo the sparse permutation, then final norm.
-        x = x.index_select(1, inv_perm)
-        x = self.ln_post(x)
+        x = self.ln_post(x.index_select(1, inv_perm))
+        if wide_tail is not None:
+            safe = F.layer_norm(
+                wide_tail.index_select(1, inv_perm),
+                self.ln_post.normalized_shape,
+                self.ln_post.weight.float(),
+                self.ln_post.bias.float(),
+                self.ln_post.eps,
+            ).to(w_dtype)
+            x = torch.where(torch.isfinite(x).all(dim=-1, keepdim=True), x, safe)
 
-        # Pixel-shuffle 2x downsample: gather then (n_out, f*f, d)->(n_out, d*f*f).
         f = self.downsample_factor
         d = self.config.latent_dim
-        x_flat = x[0].index_select(0, pixel_perm)  # [P, d]
+        if pixel_perm.ndim == 3:
+            # One patch per image position, four patches per video position.
+            tokens, positions, samples = pixel_perm.shape
+            x_flat = x[0].index_select(0, pixel_perm.flatten())
+            x_flat = x_flat.view(tokens, positions, samples, d).mean(dim=2)
+        else:
+            x_flat = x[0].index_select(0, pixel_perm)
         x_ds = (
             x_flat.view(-1, f * f, d)
             .permute(0, 2, 1)
             .contiguous()
             .view(1, -1, d * f * f)
-        )  # [1, P//f^2, d*f^2]
+        )
 
         # Adapter -> projection into text space -> perception norm.
         x_ds = F.gelu(self.adapter_fc(x_ds))

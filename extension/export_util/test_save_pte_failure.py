@@ -1,39 +1,47 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# This source code is licensed under the BSD-style license in LICENSE.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
 
-from executorch.extension.export_util.utils import save_pte_program
+import torch
+from executorch.exir import ExecutorchBackendConfig, to_edge
+from executorch.extension.export_util import save_pte_program
 
 
 class TestSavePteFailure(unittest.TestCase):
-    def test_missing_parent_raises(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaises(FileNotFoundError):
-                save_pte_program(Mock(), "model", str(Path(directory) / "missing"))
+    def setUp(self):
+        model = torch.nn.Linear(2, 3).eval()
+        exported = torch.export.export(model, (torch.ones(1, 2),))
+        self.program = to_edge(exported).to_executorch(
+            ExecutorchBackendConfig(external_constants=lambda _: "weights.ptd")
+        )
 
-    def test_writer_failure_raises(self):
-        program = Mock()
-        program.write_to_file.side_effect = OSError("write failed")
+    def test_missing_pte_parent_stops_before_writing_tensor_data(self):
         with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(OSError, "write failed"):
-                save_pte_program(program, "model", directory)
-        program.write_tensor_data_to_file.assert_not_called()
+            root = Path(directory)
+            pte = root / "missing" / "model.pte"
+            with self.assertRaises(FileNotFoundError) as error:
+                save_pte_program(self.program, str(pte), directory)
 
-    def test_external_data_failure_raises(self):
-        program = Mock()
-        program.write_tensor_data_to_file.side_effect = OSError("external data failed")
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(OSError, "external data failed"):
-                save_pte_program(program, "model", directory)
+            self.assertEqual(error.exception.filename, str(pte))
+            self.assertFalse((root / "weights.ptd").exists())
 
-    def test_success_returns_path(self):
-        program = Mock()
+    def test_external_file_open_failure_and_retry(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = save_pte_program(program, "model", directory)
-            self.assertEqual(Path(path), Path(directory) / "model.pte")
-            self.assertTrue(Path(path).exists())
-            program.write_tensor_data_to_file.assert_called_once_with(outdir=directory)
+            root = Path(directory)
+            weights = root / "weights.ptd"
+            weights.mkdir()
+            with self.assertRaises(OSError) as error:
+                save_pte_program(self.program, "model", directory)
+
+            self.assertEqual(error.exception.filename, str(weights))
+            weights.rmdir()
+            path = save_pte_program(self.program, "model", directory)
+            self.assertEqual(Path(path), root / "model.pte")
+            self.assertEqual(Path(path).read_bytes(), self.program.buffer)
+            self.assertGreater(weights.stat().st_size, 0)

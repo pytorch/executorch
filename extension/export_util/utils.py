@@ -12,7 +12,12 @@ from typing import Any, Dict, Optional, Tuple, Union
 import executorch.exir as exir
 
 import torch
-from executorch.exir import EdgeProgramManager, ExecutorchProgramManager, to_edge
+from executorch.exir import (
+    EdgeProgramManager,
+    ExecutorchProgram,
+    ExecutorchProgramManager,
+    to_edge,
+)
 from executorch.exir.tracer import Value
 from torch.export import export, ExportedProgram
 
@@ -134,22 +139,29 @@ def export_to_exec_prog(
 
 
 def save_pte_program(
-    prog: ExecutorchProgramManager, model_name: str, output_dir: str = ""
+    prog: Union[ExecutorchProgramManager, ExecutorchProgram],
+    model_name: str,
+    output_dir: str = "",
 ) -> str:
+    """Return the PTE path once the program and external tensor files are saved.
+
+    A model_name ending in .pte is used as the PTE path directly. Otherwise,
+    the program is saved as <output_dir>/<model_name>.pte. External tensor
+    files are always written to output_dir.
+
+    Errors propagate to the caller. A failed write can leave partial files.
+    """
     if model_name.endswith(".pte"):
         filename = model_name
     else:
         filename = os.path.join(output_dir, f"{model_name}.pte")
 
-    try:
-        # Write program to file.
+    if isinstance(prog, ExecutorchProgramManager):
+        prog.save(filename)
+    else:  # The deprecated ExecutorchProgram has no save.
         with open(filename, "wb") as file:
             prog.write_to_file(file)
-            logging.info(f"Saved exported program to {filename}")
-        # Write data to file/s.
-        prog.write_tensor_data_to_file(outdir=output_dir)
-    except Exception as e:
-        logging.error(f"Error while saving to {filename}: {e}")
-        raise
+        logging.info(f"Saved exported program to {filename}")
+    prog.write_tensor_data_to_file(outdir=output_dir)
 
     return filename

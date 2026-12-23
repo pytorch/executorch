@@ -208,7 +208,8 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    * has not allocated there or the pool could not be created.
    *
    * Exposed so a caller can observe this pool alone, which is not visible
-   * through the device default pool.
+   * through the device default pool. The KV pool uses it to return unused
+   * memory to the driver before retrying a failed K/V allocation.
    *
    * Not declared on ROCm: the pool code is compiled out there, so there is
    * nothing to observe and the pool type needs no HIP alias.

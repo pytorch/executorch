@@ -28,8 +28,6 @@ Install ESP-IDF and esp-emulator for ESP32 development.
 By default, install ESP-IDF's standard development tools for --targets
 (default: esp32s3).
 --minimal installs only the targets' compilers, SDK Python packages, and emulator.
-With esp32 in --targets and without --skip-emulator, also install ESP-IDF's
-QEMU, which runs ESP32 firmware and needs the system's libSDL2 and libslirp.
 --idf-version selects the ESP-IDF release tag or branch (default: v6.1); each
 release or branch needs its own ESPRESSIF_TOOLS_DIR. A branch such as master is
 cloned once and not updated by later runs.
@@ -44,8 +42,8 @@ EOF
 done
 
 tools_dir="${ESPRESSIF_TOOLS_DIR:-${HOME}/.cache/executorch-espressif}"
-emulator_version=1.1.0
-emulator_installer_sha256=3222d96d6e57ad15a11a85e9882662f2cfe6d9e816450888bd8303af6c215290
+emulator_version=1.6.0
+emulator_installer_sha256=b85094fce4972af296c1e84b0eaa3c17a951397f7b7d16b7001906ce21849b0e
 mkdir -p "${tools_dir}"
 tools_dir=$(cd "${tools_dir}" && pwd)
 
@@ -89,9 +87,6 @@ PY
             $(printf '%s\n' "${compilers[@]}" | sort -u)
     else
         python "${IDF_PATH}/tools/idf_tools.py" install --targets "${targets}"
-    fi
-    if "${install_emulator}" && [[ ",${targets}," == *,esp32,* ]]; then
-        python "${IDF_PATH}/tools/idf_tools.py" install --targets "${targets}" qemu-xtensa
     fi
     python "${IDF_PATH}/tools/idf_tools.py" install-python-env
 fi
