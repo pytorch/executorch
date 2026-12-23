@@ -18,7 +18,10 @@
 namespace ptn::vulkan {
 namespace {
 
-bool needs_prepack(const Node& node) {
+bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
+  if (!node.is_call()) {
+    return false;
+  }
   constexpr std::array<std::string_view, 12> kOps{
       "torch.ops.aten._to_copy.default",
       "torch.ops.aten.add.Tensor",
@@ -33,7 +36,11 @@ bool needs_prepack(const Node& node) {
       "torch.ops.et_vk.sdpa.default",
       "torch.ops.native.rope.default",
   };
-  return node.is_call() && std::ranges::find(kOps, node.target) != kOps.end();
+  // ET-VK builds tensor views over device tensors.
+  return std::ranges::find(kOps, node.target) != kOps.end() ||
+      std::ranges::any_of(node.output_value_ids(), [&](ValueId output) {
+           return graph.value(output).alias_id == constant_id;
+         });
 }
 
 Node make_prepack_node(ValueId input, ValueId output, const std::string& name) {
@@ -62,7 +69,7 @@ size_t insert_prepack_nodes(Method& method) {
     }
     std::vector<NodeId> consumers;
     for (const NodeId consumer_id : source.consumer_ids) {
-      if (needs_prepack(graph.node(consumer_id))) {
+      if (needs_prepack(graph, graph.node(consumer_id), binding.value_id)) {
         consumers.push_back(consumer_id);
       }
     }
