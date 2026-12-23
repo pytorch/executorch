@@ -10,8 +10,11 @@ from bisect import bisect_left
 
 IDENT = r"[a-zA-Z0-9_-]+"
 RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
+# Match str.isspace() in both re and the incremental regex matcher. The
+# Unicode White_Space property omits Python's four ASCII information separators.
+WHITESPACE = r"[\s\x1c-\x1f]"
 HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?\s?to=({RECIPIENT})"
+    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
     rf"(?: constrain={IDENT})?<\|message\|>"
 )
 ASSISTANT_HEADER = "<|start|>assistant"

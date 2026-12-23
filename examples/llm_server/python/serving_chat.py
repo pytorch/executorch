@@ -63,13 +63,13 @@ _SESSION_ID_MAX_LEN = 128
 
 
 def _earliest_stop_match(
-    text: str, stops: list[str]
+    text: str, stops: list[str], start: int = 0, end: Optional[int] = None
 ) -> tuple[Optional[int], Optional[str]]:
     """Return the earliest match, breaking position ties by stop-list order."""
     best = None
     matched = None
     for stop in stops:
-        position = text.find(stop)
+        position = text.find(stop, start, end)
         if position != -1 and (best is None or position < best):
             best = position
             matched = stop
@@ -258,6 +258,7 @@ class ToolContext:
     schemas: dict = field(default_factory=dict)
     incomplete: bool = False
     skip_replay: bool = False
+    content_stopped: bool = False
     replay_guidance: Optional[str] = None
 
 
@@ -319,7 +320,9 @@ def _tool_content_prefix(
         return text, ""
     cut = _earliest_stop(text, specials)
     if cut is not None:
-        return text[:cut].rstrip(), None
+        # A longer special may have started before the first complete match.
+        prefix = text[:cut]
+        return prefix[: _safe_emit_end(prefix, specials)].rstrip(), None
     end = _safe_emit_end(text, specials)
     if end < len(text):
         # A confirmed special can leave this whitespace at the end of the answer.
@@ -511,8 +514,9 @@ class ServingChat:
     def _content_stops_only(self, req: ChatCompletionRequest) -> bool:
         # A request stop ends the visible answer: with reasoning split out, a
         # match inside the reasoning neither halts the worker nor cuts the turn.
-        # The server cancels at a visible match, so a few tokens past it may
-        # be generated and counted. `ignore_eos` keeps raw matching.
+        # Cancel at a confirmed visible match. If later framing reveals an
+        # earlier match, the worker may run to its limit before the final cut.
+        # `ignore_eos` keeps raw matching.
         return (
             self._reasoning_extractor is not None
             and not req.ignore_eos
@@ -524,29 +528,34 @@ class ServingChat:
         text: str,
         req: ChatCompletionRequest,
         preamble: Optional[str],
-        start: int = 0,
     ) -> tuple[Optional[int], Optional[str]]:
-        """Earliest request stop at or after `start` in raw output that lies in
-        the visible content once reasoning is split out."""
+        """Earliest raw request stop that lies in the extracted visible content."""
+        stops = self._request_stops(req)
+        if _earliest_stop(text, stops) is None:
+            return None, None
         prefix = self._preamble_for_parser(preamble)
+        framed = prefix + text
+        spans = self._visible_spans(framed)
+        if spans is not None:
+            # Search the ordered source spans, not every match against every span.
+            for start, end in spans:
+                at, stop = _earliest_stop_match(
+                    framed, stops, max(len(prefix), start), end
+                )
+                if at is not None:
+                    return at - len(prefix), stop
+            return None, None
+
         matches = sorted(
             (position, order, stop)
-            for order, stop in enumerate(self._request_stops(req))
-            for position in _occurrences(text, stop, start)
+            for order, stop in enumerate(stops)
+            for position in _occurrences(text, stop, 0)
         )
-        if not matches:
-            return None, None
-        spans = self._visible_spans(prefix + text)
         for position, _, stop in matches:
-            if spans is None:
-                _, content = self._split_reasoning(
-                    prefix + text[:position] + _VISIBLE_PROBE
-                )
-                visible = _VISIBLE_PROBE in (content or "")
-            else:
-                begin = len(prefix) + position
-                visible = any(a <= begin and begin + len(stop) <= b for a, b in spans)
-            if visible:
+            _, content = self._split_reasoning(
+                prefix + text[:position] + _VISIBLE_PROBE
+            )
+            if _VISIBLE_PROBE in (content or ""):
                 return position, stop
         return None, None
 
@@ -559,12 +568,21 @@ class ServingChat:
             return None
         stops = self._request_stops(req)
         overlap = max(len(stop) for stop in stops) - 1
+        scanned = 0
 
         def watch(text: str, new_from: int) -> bool:
-            start = max(0, new_from - overlap)
-            if _earliest_stop(text[start:], stops) is None:
+            nonlocal scanned
+            # A previously hidden match may now be visible, even without a new
+            # match. Recheck on growth, or sooner on another candidate, without
+            # spending more than twice the generated length on full-prefix scans.
+            if scanned > len(text):
                 return False
-            return self._content_stop_match(text, req, preamble, start)[0] is not None
+            if not scanned or len(text) < 2 * scanned:
+                start = max(0, new_from - overlap)
+                if _earliest_stop_match(text, stops, start)[0] is None:
+                    return False
+            scanned += len(text)
+            return self._content_stop_match(text, req, preamble)[0] is not None
 
         return watch
 
@@ -698,6 +716,11 @@ class ServingChat:
             if self._content_stops_only(req)
             else None
         )
+        if content_match is not None and content_match[0] is not None:
+            # The final parse can confirm a stop the live watch never saw. The
+            # worker may have finished normally, with replay IDs past the cut.
+            context.content_stopped = True
+            finish_reason = "stop"
         request_cut = (
             content_match[0]
             if content_match is not None
@@ -1030,6 +1053,7 @@ class ServingChat:
             req.ignore_eos
             or tool_context.incomplete
             or tool_context.skip_replay
+            or tool_context.content_stopped
             or preamble is None
         ):
             return None
@@ -1591,6 +1615,7 @@ class ServingChat:
             ),
             preamble=preamble,
         )
+        stopped = stopped or tool_context.content_stopped
         # Compare future echoes against the finalized client-visible response.
         self._transcript.record_assistant_turn(
             session_id=req.session_id,
@@ -1800,13 +1825,13 @@ class ServingChat:
             stop_hit[0] = stop_hit[0] or stopped
             return
 
-        # Ignored EOS markers end the parsed turn, not generation. Keep watching
-        # the worker's stops even after we stop feeding the parser.
-        ignored_stops = self._visible_stops(req) if req.ignore_eos else []
-        parser_stops = stops + ignored_stops
+        # These matches end incremental parsing, not necessarily generation. A
+        # request stop outside today's visible spans may be inside tomorrow's.
+        # Never feed past its start, even in the chunk that completed it.
+        parser_boundaries = self._visible_stops(req) if req.ignore_eos else []
         if content_stop is not None:
-            # Until a split stop resolves, even its channel can be ambiguous.
-            parser_stops += self._request_stops(req)
+            parser_boundaries += self._request_stops(req)
+        parser_stops = stops + parser_boundaries
         seen = pending = ""
         async for token in generation:
             parts.append(token)
@@ -1826,7 +1851,7 @@ class ServingChat:
                 return
 
             if parser is not None:
-                cut = _earliest_stop(pending, ignored_stops)
+                cut = _earliest_stop(pending, parser_boundaries)
                 # A longer marker can still begin before the one just found.
                 end = _safe_emit_end(pending[:cut], parser_stops)
                 if end:
@@ -2032,6 +2057,7 @@ class ServingChat:
             yield f"data: {json.dumps(err)}\n\n"
             yield "data: [DONE]\n\n"
             return
+        stop_hit[0] = stop_hit[0] or tool_context.content_stopped
         self._transcript.record_assistant_turn(
             session_id=req.session_id,
             request_messages=req.messages,

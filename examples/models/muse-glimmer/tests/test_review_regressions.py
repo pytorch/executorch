@@ -433,3 +433,131 @@ def test_visible_stop_prefix_cannot_expose_later_reasoning():
     assert _streamed_text(events) == "answer"
     assert not _streamed_text(events, "reasoning_content")
     assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize("split", [1, 10000], ids=["one-char", "whole"])
+@pytest.mark.parametrize("tab", [False, True], ids=["eom", "trailing-tab"])
+def test_tool_stop_becomes_visible_after_the_candidate(stream, split, tab):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    stop = "\t" if tab else eom
+    raw = (
+        f" to=user{message}~~~\nabc{eom}"
+        + ("\t" if tab else "")
+        + f"\n~~~\n{eom} to=self{message}post-stop"
+    )
+    client, serving = client_for(raw, split)
+    serving._runtime._outputs[0].update(finish_reason="length", gen_ids=[7])
+    response = client.post(
+        "/v1/chat/completions",
+        json=dict(request({}, stream), stop=stop, session_id="retroactive"),
+    )
+    assert response.status_code == 200
+    result, finish = response_message(response, stream)
+    assert result["content"] == "~~~\nabc"
+    assert not result.get("reasoning_content") and not result.get("tool_calls")
+    assert finish == "stop"
+    if stream:
+        records = response.text.split("\n\n")
+        assert records[-2:] == ["data: [DONE]", ""]
+        assert sum('"finish_reason"' in record for record in records) == 1
+    assert serving._transcript._turns["retroactive"][0]["ids"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize("boundary", ["immediate", "on-growth", "at-eof"])
+def test_tool_visible_stop_cancellation_and_drain(stream, boundary):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    user, private = " to=user" + message, " to=self" + message
+    if boundary == "immediate":
+        answer, stop = "ready", "HALT"
+        parts = [user + answer + "HA", "LT", "queued"]
+        expected_cancel = [2]
+    else:
+        answer, stop = "~~~\na longer fenced line", "\t"
+        parts = [user + answer + eom + stop, f"\n~~~\n{eom}{private}late"]
+        expected_cancel = []
+        if boundary == "on-growth":
+            parts.extend(["more reasoning " * 10, "queued"])
+            expected_cancel = [3]
+
+    client, serving = client_for("")
+    step = 0
+    cancelled = []
+
+    async def generate(session_id, prompt, options, stats, **kwargs):
+        nonlocal step
+        assert stop not in options.stop
+        for part in parts:
+            step += 1
+            yield part
+        step += 1  # Drained, including chunks already queued at cancellation.
+        stats.finish_reason = "length"
+
+    serving._runtime.generate_stream = generate
+    serving._runtime.stop = lambda: cancelled.append(step)
+    result, finish = response_message(
+        client.post("/v1/chat/completions", json=dict(request({}, stream), stop=stop)),
+        stream,
+    )
+    assert cancelled == expected_cancel
+    assert step == len(parts) + 1
+    assert result["content"] == answer and not result.get("reasoning_content")
+    assert finish == "stop"
+
+
+def test_tool_hidden_stop_preserves_disproved_prefix_and_final_reasoning():
+    import asyncio
+
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+    from executorch.examples.models.muse_glimmer.tests.test_client_contracts import (
+        _streamed_text,
+        _timed_tool_stream,
+    )
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    parts = [
+        " to=self" + message + "Why?",
+        " HA",
+        "x.",
+        " HALT",
+        " is hidden.",
+        eom + " to=user" + message + "Answer.",
+    ]
+    _, serving = client_for("")
+    serving._runtime.stop = lambda: pytest.fail("a reasoning match is not a stop")
+    events = asyncio.run(_timed_tool_stream(serving, parts, stop="HALT", max_tokens=1))
+    assert _streamed_text(events, "reasoning_content", through=2).rstrip() == "Why?"
+    assert _streamed_text(events, "reasoning_content", through=3) == "Why? HAx."
+    assert not _streamed_text(events, through=len(parts))
+    assert _streamed_text(events, "reasoning_content") == "Why? HAx. HALT is hidden."
+    assert _streamed_text(events) == "Answer."
+
+
+def test_tool_stop_watch_bounds_visibility_rescans(monkeypatch):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    raw = f" to=self{message}" + "a!" * 64 + f"{eom} to=user{message}ok"
+    client, serving = client_for(raw, split=1)
+    serving._runtime._outputs[0]["finish_reason"] = "length"
+    spans = serving._visible_spans
+    scanned = []
+
+    def counted(text):
+        scanned.append(len(text))
+        return spans(text)
+
+    monkeypatch.setattr(serving, "_visible_spans", counted)
+    response = client.post(
+        "/v1/chat/completions", json=dict(request({}, True), stop="!")
+    )
+    result, finish = response_message(response, True)
+    assert result["content"] == "ok" and result["reasoning_content"] == "a!" * 64
+    assert finish == "length"
+    # Count inspected characters, not elapsed time. Includes final extraction.
+    assert sum(scanned) <= 4 * len(raw)

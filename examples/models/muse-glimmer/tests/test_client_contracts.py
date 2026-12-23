@@ -558,6 +558,21 @@ def test_tool_stream_resolves_split_specials_before_eof(parts, expected):
     assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
+@pytest.mark.parametrize(
+    "parts",
+    [["look <image> here"], ["look <", "image", "> here"]],
+    ids=["whole", "split"],
+)
+def test_tool_stream_uses_earliest_overlapping_special(parts):
+    client, serving = client_for("".join(parts))
+    serving._content_specials = ["<image>", "image"]
+    assert _tool_reply(client, stream=False) == ("look", "", [], "stop")
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    assert "look".startswith(_streamed_text(events, through=len(parts) - 1))
+    assert _streamed_text(events) == "look"
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
 @pytest.mark.parametrize("split", [1, 7, 10000])
 @pytest.mark.parametrize(
     "prefix,ending",
@@ -877,6 +892,61 @@ def test_spaced_tool_header_does_not_emit_assistant_before_validation():
     # The final chunk is the first one that contains any user-directed text.
     assert _streamed_text(events, through=len(_SPACED_TOOL_PARTS) - 1) == ""
     assert _streamed_text(events) == "answer"
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["whole", "split"])
+@pytest.mark.parametrize(
+    "prefix,suffix,answer,stable_prefix",
+    [
+        ("to=", "<|eom|>user<|message|>answer", "answer", ""),
+        ("Hello<|", "end|>", "Hello", "Hello"),
+    ],
+    ids=["recipient", "end-control"],
+)
+def test_tool_removal_can_complete_framing(
+    prefix, suffix, answer, stable_prefix, split
+):
+    _, header, invocation, _ = _SPACED_TOOL_PARTS
+    parts = [prefix, header, invocation, suffix]
+    raw = "".join(parts)
+    client, serving = client_for(raw)
+    expected = (answer, "", [("edit", {})], "tool_calls")
+    assert _tool_reply(client, stream=False) == expected
+
+    if not split:
+        parts = [raw]
+    events = asyncio.run(_timed_tool_stream(serving, parts, require_q=False))
+    assert _streamed_text(events, through=len(parts)) == stable_prefix
+    assert _streamed_text(events) == answer
+    assert not _streamed_text(events, "reasoning_content")
+    [(step, call)] = [
+        (step, call["function"])
+        for step, event in events
+        for choice in event["choices"]
+        for call in choice["delta"].get("tool_calls", [])
+    ]
+    assert step == len(parts) + 1
+    assert (call["name"], json.loads(call["arguments"])) == ("edit", {})
+    assert events[-1][1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_tool_stream_resumes_after_quoted_assistant_marker():
+    from executorch.examples.models.muse_glimmer.serving.framing import ASSISTANT_HEADER
+
+    parts = [
+        ' to=user<|message|>The marker "',
+        ASSISTANT_HEADER,
+        '" names a role.',
+        " Next.",
+    ]
+    client, serving = client_for("".join(parts))
+    # Whole-turn cleaning removes the standalone start control, not the role name.
+    prefix = 'The marker "assistant" names a role.'
+    assert _tool_reply(client, stream=False) == (prefix + " Next.", "", [], "stop")
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    assert _streamed_text(events, through=3) == prefix
+    assert _streamed_text(events) == prefix + " Next."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
 def test_same_line_fence_control_and_header_keep_paragraph():
