@@ -121,7 +121,7 @@ echo "loadfile flash_release/executorch_cifarnet.elf" | \
 Before flashing, ensure that:
 
 - The board is powered on.
-- The JLink debugger probe is flashed on device, if not see [documentation](https://mcuxpresso.nxp.com/mcuxsdk/latest/html/boards/RT/mimxrt700evk/gettingStartedXplorer/topics/program_lpc-link2_with_segger_j-link.html) how to flash it.
+- The JLink debugger probe is flashed on device, if not see [documentation](https://docs.mcuxpresso.nxp.com/mcuxsdk/latest/boards/RT/mimxrt700evk/gettingStartedXplorer/topics/program_lpc-link2_with_segger_j-link.html) how to flash it.
 - The J-Link debugger is connected to the target.
 - The SWD interface is available and correctly wired.
 - No other debugging application is currently using the J-Link connection.

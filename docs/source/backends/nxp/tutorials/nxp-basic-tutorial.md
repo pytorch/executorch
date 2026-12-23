@@ -1,6 +1,6 @@
 # Getting started with eIQ Neutron NPU ExecuTorch backend
 
-## Prerequisities
+## Prerequisites
 
 ### Hardware
 For this tutorial, you will need a Linux machine with x86_64 processor architecture. 
@@ -26,7 +26,7 @@ This will install:
 
 ## Preparing a Model for NXP eIQ Neutron Backend
 
-This guide demonstrating the use of ExecuTorch AoT flow to convert a PyTorch model to ExecuTorch
+This guide demonstrates the use of ExecuTorch AoT flow to convert a PyTorch model to ExecuTorch
 format and delegate the model computation to eIQ Neutron NPU using the eIQ Neutron Backend.
 
 ### Step 1: Environment Setup
@@ -94,7 +94,7 @@ What corresponds to nxp_executor_runner CLI options, `--firmware`, `--nsys`, `--
 | CLI Option      | Environmental variable | Description | 
 |-----------------|------------------------|-------------|
 | `--firmware`    | NSYS_FIRMWARE_PATH     | Path to the NSYS firmware. The NSYS firmware for each supported platform is provided by the eIQ Neutron SDK package. |
-| `--nsys_config` | NSYS_CONFIG_PATH       | Path to the NSYS configuration. For i.MXRT700 SoC available in `examples/nxp/exector_runner/neutron-imxrt700.ini`. For other platform not required. 
+| `--nsys_config` | NSYS_CONFIG_PATH       | Path to the NSYS configuration. For i.MXRT700 SoC available in `examples/nxp/executor_runner/neutron-imxrt700.ini`. For other platform not required. |
 | `--nsys` | N/A | Path to the eIQ NSYS simulator executable (`which nsys`) | 
 
 For further details about `eiq_nsys` refer for the provided user guide in the python package. 
@@ -133,7 +133,7 @@ make nxp_executor_runner_imxrt700
     --output ./cifar10_test_output
 ```
 
-## Takeways 
+## Takeaways 
 For the convenience, you can run the provided utility script doing all the above-mentioned steps for detailed inspection: 
 ```bash
 cd <executorch-root>
