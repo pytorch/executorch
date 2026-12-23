@@ -112,10 +112,10 @@ cost. `--draft-vocab` gives it a head over a subset of tokens instead: it can on
 propose those, and verification is unchanged, so a target token outside the set
 just ends the accepted run early.
 
-`build_draft_vocab.py` keeps the most frequent tokens in some text and fills the
-rest with the lowest unseen ids (early BPE merges, mostly common ones). Text close
-to what the model will write works best, such as its own answers to
-representative prompts:
+`build_draft_vocab.py` keeps the tokenizer's added tokens and the most frequent
+tokens in some text. Text close to what the model will write works best. Use
+plenty: if it has fewer distinct tokens than the list, the lowest unseen ids fill
+the rest, and they are a poor guess.
 
 ```bash
 python -m executorch.examples.models.lfm3.dflash2.build_draft_vocab \
@@ -124,20 +124,24 @@ python -m executorch.examples.models.lfm3.dflash2.export_mlx \
   --draft-vocab draft_vocab.json --output lfm3_dflash2_mlx_v32k.pte
 ```
 
-With 32,768 tokens counted from LFM3's greedy answers to 820 generated prompts
-(code, math, explanations; none of the four above), on the same M4 Pro at block 8:
+The numbers below use 32,768 tokens counted from 32M tokens of chat, math and code
+answers (the test split of `HuggingFaceTB/smoltalk`) and LFM3's own answers to 820
+generated prompts (none of the four above), counted ten times. On the same M4 Pro
+at block 8:
 
 | Prompt | Full vocabulary: tokens/cycle | Speedup | 32k vocabulary: tokens/cycle | Speedup |
 |---|---|---|---|---|
-| Code | 4.13 | 1.91x | 4.06 | 2.21x |
-| Math | 5.69 | 2.66x | 5.57 | 2.88x |
-| Explanation | 2.25 | 1.05x | 2.23 | 1.17x |
-| Summary | 2.98 | 1.39x | 2.64 | 1.41x |
+| Code | 4.13 | 1.93x | 4.13 | 2.20x |
+| Math | 5.69 | 2.69x | 5.69 | 2.97x |
+| Explanation | 2.25 | 1.07x | 2.23 | 1.18x |
+| Summary | 2.98 | 1.37x | 2.72 | 1.42x |
 
 On an iPhone 17 Pro with the same list, the drafter drops from 9.4 ms to 5.5 ms per
-block and speculative decoding goes from 1.60x to 1.78x (100 to 112 tok/s). Text
-the list does not cover (other languages, other domains) accepts fewer tokens, so
-build it from text like the model's real workload.
+block and speculative decoding goes from 1.55x to 1.80x (96 to 113 tok/s).
+
+The text matters more than the size. A 32k list from only 237k tokens missed 3.8%
+of the tokens in answers to 50 other prompts, this one 1.0%. Text the list does not
+cover (other languages, other domains) accepts fewer tokens.
 
 ## Tree verification
 
