@@ -344,10 +344,14 @@ def compile_offline(fn, arch, signature, constants, **options):
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA Triton required")
 @pytest.mark.parametrize("arch", [100, 103])
 def test_sm100_block_scaled_mma(arch):
-    from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import _gate_up_sm100
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import _w4a4_sm100
+    from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
+        _gate_up_sm100_small,
+    )
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _w4a4_sm100_small,
+    )
 
-    for kernel in (_w4a4_sm100, _gate_up_sm100, MX._mxfp8_gemm_sm100):
+    for kernel in (_w4a4_sm100_small, _gate_up_sm100_small, MX._mxfp8_gemm_sm100):
         mx = kernel is MX._mxfp8_gemm_sm100
         signature = {
             **dict.fromkeys(("A", "AS", "B", "BS"), "*u8"),
