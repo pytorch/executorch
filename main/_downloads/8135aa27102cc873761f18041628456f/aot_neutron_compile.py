@@ -14,6 +14,10 @@ from collections import defaultdict
 import executorch.extension.pybindings.portable_lib
 import executorch.kernels.quantized  # noqa F401
 import torch
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 from executorch.backends.nxp.backend.neutron_target_spec import NeutronTargetSpec
 from executorch.backends.nxp.edge_passes.neutron_edge_pass_manager import (
     NeutronEdgePassManager,
@@ -191,7 +195,7 @@ def _get_arg_parser():
     parser.add_argument(
         "--target",
         required=False,
-        default="imxrt700",
+        default=DEFAULT_TARGET,
         help="Platform for running the delegated model",
     )
     parser.add_argument(
@@ -213,7 +217,7 @@ def _get_arg_parser():
         "--use_profiling",
         action="store_true",
         required=False,
-        default=False,
+        default=DEFAULT_COMPILE_SPEC.use_profiling,
         help="Enable profiling for eIQ Neutron NPU delegated model",
     )
     parser.add_argument(
@@ -268,7 +272,7 @@ def _get_arg_parser():
     parser.add_argument(
         "--dump_kernel_selection_code",
         required=False,
-        default=False,
+        default=DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
         action="store_true",
         help="During compilation to Neutron microcode by Neutron Compiler, a kernel selection file will be dumped in "
         "the working directory. This file can be used for reduction of Neutron Firmware size in the built app."
@@ -298,14 +302,14 @@ def _get_arg_parser():
     parser.add_argument(
         "--fetch_constants_to_sram",
         required=False,
-        default=False,
+        default=DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
         action="store_true",
         help="This feature allows running models which do not fit into SRAM by offloading them to an external memory.",
     )
     parser.add_argument(
         "--use_sequencer",
         required=False,
-        default=False,
+        default=DEFAULT_COMPILE_SPEC.use_sequencer,
         action="store_true",
         help="Compile the eIQ Neutron NPU delegated model in sequencer mode (Neutron-C only). It can reduce the "
         "runtime dispatch overhead and so improve inference speed, at the cost of a larger model. "
