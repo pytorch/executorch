@@ -19,9 +19,10 @@ namespace ptn::vulkan {
 namespace {
 
 bool needs_prepack(const Node& node) {
-  constexpr std::array<std::string_view, 10> kOps{
+  constexpr std::array<std::string_view, 11> kOps{
       "torch.ops.aten._to_copy.default",
       "torch.ops.aten.add.Tensor",
+      "torch.ops.aten.cat.default",
       "torch.ops.aten.clamp.default",
       "torch.ops.aten.clone.default",
       "torch.ops.aten.index.Tensor",
