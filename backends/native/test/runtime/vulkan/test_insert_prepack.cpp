@@ -73,6 +73,24 @@ Method make_method() {
 }
 
 // cppcheck-suppress-begin syntaxError
+TEST(InsertPrepackTest, PrepacksRepeatedConstantInCatList) {
+  Method method = make_method();
+  Node& cat = method.graph.node(2);
+  cat.target = "torch.ops.aten.cat.default";
+  cat.inputs = {
+      {.name = "tensors", .arg = TensorListArg{.ids = {1, 0, 1}}},
+      {.name = "dim", .arg = IntArg{.value = 0}}};
+  method.graph.node(3).target = "torch.ops.aten.linear.default";
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(
+      method.graph.node(2).inputs.front().arg.as_tensor_list().ids,
+      (std::vector<ValueId>{4, 0, 4}));
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 1}));
+}
+
 TEST(InsertPrepackTest, SharesOnePrepackAcrossConsumers) {
   Method method = make_method();
 
