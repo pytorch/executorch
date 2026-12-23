@@ -2343,6 +2343,83 @@ class TestPasses(unittest.TestCase):
                 f"Output {i} mismatch: got {out}, expected {ref}",
             )
 
+    def test_mha_to_sha_single_kv_head(self):
+        from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
+        from executorch.examples.models.llama.model_args import ModelArgs
+        from executorch.examples.qualcomm.oss_scripts.llama.masking_utils import (
+            CausalAttentionMask,
+        )
+        from executorch.examples.qualcomm.oss_scripts.llama.model.static_llama import (
+            LlamaAttention,
+        )
+
+        class _GatheredRopeAttention(torch.nn.Module):
+            def __init__(self, attn, ctx, head_dim):
+                super().__init__()
+                self.attn = attn
+                angles = torch.outer(
+                    torch.arange(ctx).float(), torch.rand(head_dim // 2)
+                )
+                self.register_buffer("cos", angles.cos())
+                self.register_buffer("sin", angles.sin())
+
+            def forward(self, h, pos, mask, k_cache, v_cache):
+                return self.attn(
+                    h, self.cos[pos], self.sin[pos], mask, k_cache, v_cache
+                )
+
+        ctx = 256
+        for rope_before_head_transpose in (False, True):
+            for n_heads, n_kv_heads, head_dim in [(4, 1, 64), (8, 1, 16)]:
+                for ar_len in (1, 128):
+                    with self.subTest(
+                        rope_before_head_transpose=rope_before_head_transpose,
+                        n_heads=n_heads,
+                        n_kv_heads=n_kv_heads,
+                        head_dim=head_dim,
+                        ar_len=ar_len,
+                    ):
+                        torch.manual_seed(0)
+                        args = ModelArgs(
+                            dim=n_heads * head_dim,
+                            n_heads=n_heads,
+                            n_kv_heads=n_kv_heads,
+                            head_dim=head_dim,
+                            max_seq_len=ctx,
+                            max_context_len=ctx,
+                            use_kv_cache=True,
+                            rope_before_head_transpose=rope_before_head_transpose,
+                        )
+                        attn = convert_linear_to_conv2d(LlamaAttention(1, args, True))
+                        mod = _GatheredRopeAttention(attn, ctx, head_dim).eval()
+                        sample_input = (
+                            torch.randn(1, ar_len, args.dim),
+                            torch.arange(ar_len) + 7,
+                            CausalAttentionMask(1, ar_len, ctx).mask,
+                            torch.randn(1, n_kv_heads, head_dim, ctx - ar_len),
+                            torch.randn(1, n_kv_heads, ctx - ar_len, head_dim),
+                        )
+                        with torch.no_grad():
+                            ref_y, ref_k, ref_v = mod(*sample_input)
+
+                        edge_program = to_edge(torch.export.export(mod, sample_input))
+                        new_ep = edge_program.exported_program()
+                        gm = RemoveRedundancy(quantization_capture=False)(
+                            new_ep.graph_module
+                        ).graph_module
+                        gm = ConvertBmmToMatmul()(gm).graph_module
+                        gm = ConvertMhaToSha(new_ep)(gm).graph_module
+
+                        with torch.no_grad():
+                            out_y, out_k, out_v = new_ep.module()(*sample_input)
+                        torch.testing.assert_close(out_y, ref_y, rtol=1e-5, atol=1e-5)
+                        torch.testing.assert_close(
+                            out_k[0], ref_k[0], rtol=1e-5, atol=1e-5
+                        )
+                        torch.testing.assert_close(
+                            out_v[0], ref_v[0], rtol=1e-5, atol=1e-5
+                        )
+
     def test_decompose_im2col_matches_unfold(self):
         """DecomposeColIm's im2col decomposition must produce the exact same
         values as torch.nn.functional.unfold, across all three decomposition

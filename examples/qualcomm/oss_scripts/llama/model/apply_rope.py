@@ -23,7 +23,7 @@ def register_rotary_emb(name: str):
 
 @register_rotary_emb("partial")
 def apply_partial_rotary_emb_single(x, freqs_cos, freqs_sin):
-    if x.dim() == 4:
+    if x.dim() == 4 and freqs_cos.dim() == 2:
         freqs_cos = freqs_cos[None, None, :, :]
         freqs_sin = freqs_sin[None, None, :, :]
     rotary_dim = freqs_cos.shape[-1] * 2
@@ -41,8 +41,8 @@ def apply_rotary_emb_single(x, freqs_cos, freqs_sin):
     # The main difference is stride in StrideSlice op. For interleaved way, stride is two which is not friendly for HTP backend.
     # Ref: https://github.com/huggingface/transformers/issues/25199
     x_r, x_i = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
-    # broadcast for batch_prefill mode input x
-    if x.dim() == 4:
+    # broadcast for batch_prefill mode input x; (seq_len, 1, dim) freqs already broadcast over heads
+    if x.dim() == 4 and freqs_cos.dim() == 2:
         freqs_cos = freqs_cos[None, None, :, :]
         freqs_sin = freqs_sin[None, None, :, :]
     x_out_r = x_r * freqs_cos - x_i * freqs_sin
