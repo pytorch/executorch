@@ -34,7 +34,7 @@ import operator
 import typing
 import warnings
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, cast, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, cast, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import executorch.exir.memory as memory
 import executorch.extension.pytree as ex_pytree
@@ -164,6 +164,9 @@ class _EmitterState:
     delegate_cache: Dict["LoweredBackendModule", int] = field(  # noqa: F821
         default_factory=dict
     )
+    # Ids of the cond outputs. A MoveCall rebinds them at runtime, so their planned
+    # memory is never written.
+    moved_value_ids: Set[int] = field(default_factory=set)
 
     def spec2id(self, spec: TensorSpec) -> int:
         """Map a TensorSpec to value index in the values array."""
@@ -816,6 +819,8 @@ class _Emitter(torch.fx.Interpreter):
         )
         self.chain.instructions.append(jf_instruction_to_skip_false)
         self._merge_chain(false_branch_emitter.chain)
+        for output in pytree.tree_flatten(subemitter_binding_output_values)[0]:
+            self.emitter_state.moved_value_ids.add(output.id)
         return subemitter_binding_output_values
 
     def _emit_map(
@@ -1312,14 +1317,19 @@ class _Emitter(torch.fx.Interpreter):
     def _emit_view(self, args: Tuple[_Argument, ...]) -> _EmitterValue:
         assert len(args) == 2
 
-        # Elide the view if it is static and memory planned
+        # Elide the view if it is static and memory planned, unless its base is a
+        # cond output.
         spec = self.node.meta["spec"]
         is_static = spec.is_static_shape_tensor
         is_memory_planned = (spec.mem_id is not None) and (spec.mem_offset is not None)
         is_memory_planned = is_memory_planned or (
             spec.const and spec.storage is not None
         )
-        if is_static and is_memory_planned:
+        base_is_moved = (
+            isinstance(args[0], _AbstractValue)
+            and args[0].id in self.emitter_state.moved_value_ids
+        )
+        if is_static and is_memory_planned and not base_is_moved:
             return self._emit_spec(spec)
 
         self_arg = self._emit_argument(args[0], torch.TensorType)  # pyre-ignore[6]
