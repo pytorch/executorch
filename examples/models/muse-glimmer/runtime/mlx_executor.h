@@ -8,6 +8,7 @@
 #pragma once
 
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/module/module.h>
 
@@ -103,6 +104,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool target_taps_ = false;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, SessionState> sessions_;
+  muse_glimmer::SamplingWorkspace sampling_workspace_;
 };
 
 } // namespace executorch::extension::llm

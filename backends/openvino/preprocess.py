@@ -6,7 +6,7 @@
 
 # mypy: disable-error-code=import-not-found
 
-from typing import final, List, Optional
+from typing import cast, final, List, Optional
 
 import torch
 from executorch.backends.openvino._passes import (
@@ -47,6 +47,13 @@ _HEADER_LENGTH = 16
 _HEADER = (_HEADER_MAGIC + _HEADER_LENGTH.to_bytes(4, "little")).ljust(
     _HEADER_LENGTH, b"\0"
 )
+
+# OpenVINO converts these to nothing, so their output is their input.
+_COPY_OPS = {
+    "aten.alias_copy.default",
+    "aten.clone.default",
+    "dim_order_ops._clone_dim_order.default",
+}
 
 
 def _match_partition_inputs(
@@ -98,6 +105,45 @@ def _copy_returned_inputs(model, device: str) -> None:
         source = result.input_value(0)
         if source.get_node().get_type_name() == "Parameter":
             result.input(0).replace_source_output(opset16.identity(source).output(0))
+
+
+def _copy_source(node: torch.fx.Node) -> Optional[torch.fx.Node]:
+    """The node's input, if OpenVINO returns that input as the node's output."""
+    if isinstance(node.target, str) or node.target.__name__ not in _COPY_OPS:
+        return None
+    source = node.args[0]
+    return source if isinstance(source, torch.fx.Node) else None
+
+
+def _convert(module: torch.fx.GraphModule, input_shapes: list, input_types: list):
+    """Convert the module. A copy converts to nothing, so outputs that copy one
+    value are one tensor, which OpenVINO before 2026.5 cannot convert as two
+    outputs. So the converter gets each tensor once, and the repeats are added
+    back after, as 2026.5 does."""
+    output = module.graph.output_node()
+    outputs = cast(tuple, output.args[0])
+    positions: dict[torch.fx.Node, int] = {}
+    first = []
+    for i, node in enumerate(outputs):
+        while (source := _copy_source(node)) is not None:
+            node = source
+        first.append(positions.setdefault(node, i))
+    output.args = (tuple(n for i, n in enumerate(outputs) if first[i] == i),)
+    # The converter chooses some lowerings (e.g. boolean-mask indexing) from
+    # the input types, so they must be known before conversion starts.
+    decoder = TorchFXPythonDecoder(
+        module, input_shapes=input_shapes, input_types=input_types
+    )
+    frontend = FrontEndManager().load_by_framework("pytorch")
+    model = frontend.convert(frontend.load(decoder))
+    results = list(model.get_results())
+    for i, earlier in enumerate(first):
+        if earlier != i:
+            results.insert(i, opset13.result(results[earlier].input_value(0)))
+    for result in model.get_results():
+        model.remove_result(result)
+    model.add_results(results)
+    return model
 
 
 def _non_default_dim_order(val) -> Optional[tuple]:
@@ -213,13 +259,7 @@ class OpenvinoBackend(BackendDetails):
             val = node.meta.get("val")
             if isinstance(val, torch.Tensor) and not node.meta.get("tensor_meta"):
                 node.meta["tensor_meta"] = _extract_tensor_metadata(val)
-        # The converter chooses some lowerings (e.g. boolean-mask indexing) from
-        # the input types, so they must be known before conversion starts.
-        decoder = TorchFXPythonDecoder(
-            module, input_shapes=input_shapes, input_types=input_types
-        )
-        frontend = FrontEndManager().load_by_framework("pytorch")
-        model = frontend.convert(frontend.load(decoder))
+        model = _convert(module, input_shapes, input_types)
         _match_partition_inputs(model, module, input_shapes, input_types)
         _copy_returned_inputs(model, device)
         ppp = PrePostProcessor(model)
@@ -240,7 +280,7 @@ class OpenvinoBackend(BackendDetails):
         # imports the model, so this must follow the same rule as the runtime.
         precision = _inference_precision(device, requested_precision)
         config = {"INFERENCE_PRECISION_HINT": precision} if precision else {}
-        compiled = compile_model(ppp.build(), device, config)
-        model_bytes = compiled.export_model()
-
+        # Chained so the compiled model, about as big as the blob, is freed
+        # before the copy below.
+        model_bytes = compile_model(ppp.build(), device, config).export_model()
         return PreprocessResult(processed_bytes=_HEADER + model_bytes.getvalue())

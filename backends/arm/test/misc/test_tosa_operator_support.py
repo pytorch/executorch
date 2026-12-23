@@ -24,6 +24,7 @@ from executorch.backends.arm.operator_support.tosa_supported_operators import (
     _can_handle_int64_operands,
     CheckFPComparisonInputs,
     CheckKnownUnsupportedTOSASemantics,
+    MXFPSourceSupport,
 )
 from executorch.backends.arm.operator_support.where_support import WhereSupported
 from executorch.backends.arm.tosa import TosaSpecification
@@ -777,3 +778,51 @@ def test_integer_clamp_narrow_bounds_do_not_wrap_input_limits(bound_dtype):
     PrepareIntegerClampPass(ep)(ep.graph_module)
     assert torch.equal(ep.module()(*inputs), expected)
     assert any(n.target == torch.ops.aten.clamp.Tensor for n in ep.graph.nodes)
+
+
+@pytest.mark.parametrize(
+    "extensions,linear_supported,conv_supported",
+    [
+        ("", False, False),
+        ("+mx_common+mx_fp4e2m1fn+matmul_t", True, True),
+        ("+mx_common+mx_fp4e2m1fn", False, True),
+        ("+mx_common+matmul_t", False, False),
+    ],
+)
+@pytest.mark.parametrize("convolution", [False, True])
+def test_mxfp_source_support_requires_composite_extensions(
+    extensions, linear_supported, conv_supported, convolution
+):
+    class Weights(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            prefix = (8, 1, 1) if convolution else (1, 8)
+            self.register_buffer("payload", torch.zeros(*prefix, 16, dtype=torch.uint8))
+            self.register_buffer(
+                "scales", torch.ones(*prefix, 1).to(torch.float8_e8m0fnu)
+            )
+
+        def forward(self, x):
+            return x, self.payload, self.scales
+
+    shape = (1, 32, 2, 2) if convolution else (2, 32)
+    ep = torch.export.export(Weights(), (torch.empty(shape),), strict=False)
+    graph = ep.graph_module.graph
+    payload, scales, activation = graph.find_nodes(op="placeholder")
+    target = (
+        exir_ops.edge.tosa_mxfp.conv2d.default
+        if convolution
+        else exir_ops.edge.tosa_mxfp.linear.default
+    )
+    args = (activation, payload, scales, None)
+    if convolution:
+        args += ([1, 1], [0, 0], [1, 1], 1)
+    with graph.inserting_before(graph.output_node()):
+        node = graph.call_function(target, (*args, 32, "f4e2m1"))
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP" + extensions)
+    check = MXFPSourceSupport(spec, ep, WhyNoPartitionReporter())
+    supported = conv_supported if convolution else linear_supported
+    assert check.is_node_supported({}, node) == supported
+    if supported:
+        node.args = (*args, 64, "f4e2m1")
+        assert not check.is_node_supported({}, node)

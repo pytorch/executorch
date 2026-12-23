@@ -34,10 +34,10 @@ extern "C" {
  * Implements the AOTI shim for aten::rand.default on CUDA. Uses cuRAND
  * Philox counter-based RNG with GPU-resident state, then maps the random
  * uint32 to [0, 1) using PyTorch's bit-mask + divisor formulation rather
- * than curand_uniform (which returns (0, 1]). The counter is atomically
- * advanced by each kernel invocation on-device, making it fully compatible
- * with CUDA graph capture and replay — each replay produces different
- * values because the counter increments on the GPU.
+ * than curand_uniform (which returns (0, 1]). Each device has its own state.
+ * The first call on a device makes it, so that call must come before a CUDA
+ * graph capture there. Each launch then advances the counter on the GPU, so
+ * every replay of a captured graph produces different values.
  *
  * Supports float32 and bfloat16 output dtypes.
  */
@@ -58,9 +58,9 @@ AOTI_SHIM_EXPORT AOTITorchError aoti_torch_cuda_rand(
  * aten/src/ATen/native/cuda/DistributionTemplates.h).
  *
  * Implements the AOTI shim for aten::randint.low_out on CUDA. Used by
- * Inductor's Philox RNG to generate random seeds. Each thread atomically
- * advances a GPU-resident counter for unique offsets, making this fully
- * compatible with CUDA graph capture and replay.
+ * Inductor's Philox RNG to generate random seeds. Shares the state of
+ * aoti_torch_cuda_rand, so the first call of either one on a device must come
+ * before a CUDA graph capture there.
  */
 AOTI_SHIM_EXPORT AOTITorchError aoti_torch_cuda_randint_low_out(
     SlimTensor* out,

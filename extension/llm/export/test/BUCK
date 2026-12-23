@@ -13,6 +13,8 @@ fbcode_target(_kind = runtime.python_test,
     name = "test_builder",
     srcs = ["test_builder.py"],
     deps = [
+        "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/examples/models/llama:transformer_modules",
         "//executorch/extension/llm/export:export_lib",
         "//caffe2:torch",
     ],
@@ -45,5 +47,28 @@ fbcode_target(_kind = runtime.python_test,
     deps = [
         "//caffe2:torch",
         "//executorch/extension/llm/export:model_metadata",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_test,
+    name = "test_nvfp4",
+    srcs = ["test_nvfp4.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/export:nvfp4",
+        "//executorch/extension/llm/export:quant",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_quantize",
+    srcs = ["test_quantize.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/export_util:nvfp4",
+        "//executorch/extension/export_util:quantization",
+        "//executorch/extension/llm/export:export_lib",
+        "//executorch/extension/llm/export:nvfp4",
     ],
 )

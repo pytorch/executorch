@@ -6,8 +6,6 @@ This backend runs int8-quantized PyTorch models on Espressif microcontrollers.
 It runs on the **ESP32-S3**, **ESP32-P4** and **ESP32-S31**, and on the
 original ESP32. It delegates quantized subgraphs to
 [ESP-NN](https://github.com/espressif/esp-nn), Espressif's kernel library.
-ESP-NN has SIMD kernels for the ESP32-S3, PIE SIMD kernels shared by the
-ESP32-P4 and ESP32-S31, and portable C kernels for the other chips.
 
 A lowered model is a normal `.pte` program. `EspNNBackend` runs the int8
 partitions with ESP-NN, and ExecuTorch's portable and quantized kernels run
@@ -29,7 +27,7 @@ Fused Quant frontend convention. The two flows have distinct quantizers:
 | `EspNNQuantizer` | Existing delegate: PT2E Q/DQ graphs partitioned by `EspNNPartitioner` into `EspNNBackend` delegates |
 | `get_esp_fused_quant_quantizer` | Operator library: shared Fused Quant annotation and fusion, followed by `EspPassManager` lowering to direct ESP-NN operators or portable fallback |
 
-Both flows use ESP-NN 1.5.0 kernels. See the operator-library
+See the operator-library
 [lowering code](passes/lower_to_esp.py) and [operator tests](test/ops/)
 for supported configurations. Shared quantization rules also cover
 operators that retain portable execution. The delegate's supported
@@ -49,29 +47,21 @@ recipe = get_esp_fused_quant_recipe(
 ```
 
 The defaults are `EspTarget.ESP32S3` and `EspKernelMode.OPTIMIZED`.
-Accelerated Conv2d export requires the optional [scratch-size bindings](#scratch-size-queries).
-If the selected binding or query is unavailable, convolution retains portable
-execution; strict export rejects that fallback. Other operator exports do not
-require the bindings.
+Operator-library export requires the selected [scratch-size bindings](#scratch-size-queries).
+Missing bindings and unexpected query failures stop export. Unsupported sizing
+bounds retain portable execution, subject to `allow_cpu_fallback`.
 
 Scratch storage uses the planned arena. Applications must serialize
 operator-library inference, delegate inference, and other ESP-NN calls.
 
 ## Scratch-size queries
 
-Optional Python bindings expose ESP-NN 1.5.0's convolution, depthwise, softmax,
-mean, hard-swish, batched fully connected, and logistic scratch-size queries:
+The `ScratchQuery` API exposes ESP-NN's scratch-size queries. Its native bindings
+are included by default in Linux and macOS Python builds. Windows is not supported.
 
-```bash
-CMAKE_ARGS="-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=ON" pip install -e . --no-build-isolation
-```
-
-The host libraries retain only sizing code. CMake fetches the pinned ESP-NN
-sources; `ESP_NN_LOCAL_PATH` can reuse an existing 1.5.0 checkout or ESP-IDF
-managed component. The host build uses GNU-style compiler section flags and
-linker garbage collection (`--gc-sections`, or `-dead_strip` on Apple platforms);
-MSVC-style toolchains fail at configuration. Downloaded sources are checked
-against the pinned SHA-256, and a local source tree must declare version 1.5.0.
+CMake shares the delegate's ESP-NN source pin; `ESPNN_LOCAL_PATH` selects a
+checkout or ESP-IDF managed component. The bindings retain only sizing code
+and currently require a GNU-style toolchain.
 
 Select the device's `EspTarget` and `EspKernelMode` to match its ESP-NN build:
 
@@ -80,36 +70,14 @@ from executorch.backends.espressif import EspKernelMode, EspTarget
 from executorch.backends.espressif.scratch import get_scratch_queries
 
 queries = get_scratch_queries(EspTarget.ESP32P4, EspKernelMode.OPTIMIZED)
-if queries is not None:
-    scratch_bytes = queries.conv2d_scratch_size(
-        input_dims=(8, 8, 16),
-        filter_dims=(3, 3, 16),
-        output_dims=(8, 8, 32),
-        stride=(1, 1),
-        padding=(1, 1),
-    )
+scratch_bytes = queries.conv2d_scratch_size(
+    input_dims=(8, 8, 16),
+    filter_dims=(3, 3, 16),
+    output_dims=(8, 8, 32),
+    stride=(1, 1),
+    padding=(1, 1),
+)
 ```
-
-Convolution queries use `(width, height, channels)` for dimensions,
-`(width, height)` for stride and padding, and unit dilation. Dimensions,
-strides, and depthwise channel multipliers must be in `[1, 65535]`; padding must be in
-`[0, 65535]`. Conservative bounds on padded tensors, aligned filters, staging,
-and coordinates reject shapes that could overflow the vendor's int32 arithmetic
-before calling the sizing query. These bounds also apply to the fully connected
-query's `row_len` and `out_ch`. Softmax and mean dimensions, and fully connected
-`batches`, must be positive int32 values; softmax width must also fit an int32
-byte count for four bytes per element. Invalid bounds raise `ValueError`.
-Sizes are in bytes, including zero for kernels that need no scratch. The vendor
-fully connected query also returns zero for batches above 65535.
-`get_scratch_queries` returns `None` only when the selected module is absent;
-errors loading an installed binding propagate to the caller.
-
-Optimized mode selects S3 queries for ESP32-S3, shared PIE queries for
-ESP32-P4/ESP32-S31, and generic queries for other `EspTarget` values. ANSI mode
-selects ANSI queries for every chip. Query results are checked on the host for
-all configurations; device execution tests currently cover ESP32-S3.
-CI sets `EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1` when running `test_scratch.py`, so
-all four profiles and all seven query families must be available and pass.
 
 ## Contents
 
@@ -512,10 +480,9 @@ rebuilding the runtime is only needed to reduce its registry capacity.
 The operator-library runner does not link the separate
 `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
-ESP-NN defaults to `CONFIG_NN_OPTIMIZED=y` and selects its implementation from
-ESP-IDF's `IDF_TARGET`. For `esp32s3`, this enables the S3 assembly kernels;
-for `esp32p4` and `esp32s31`, the PIE kernels.
-`CONFIG_NN_ANSI_C=y` selects reference C kernels for verification and debugging.
+ESP-NN selects its implementation using ESP-IDF's `IDF_TARGET` and its
+kernel configuration. `CONFIG_NN_OPTIMIZED=y` (the default) selects optimized
+kernels; `CONFIG_NN_ANSI_C=y` selects reference C kernels.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` and the tolerances
 `-DET_ATOL=... -DET_RTOL=...`. The runner then checks the outputs against the
@@ -530,18 +497,16 @@ Other options, in menuconfig under *ExecuTorch ESP-NN backend*:
 | `ESPNN_DELEGATE_SCRATCH_IN_ARENA` | n | Plans each operator's ESP-NN scratch in the activation arena instead of a separate buffer sized for the largest operator. Saves internal RAM when the arena fits there; for a large model it moves the scratch to PSRAM with the arena |
 | `ESPNN_DELEGATE_PROFILE` | n | Times every operator and prints a per-operator time table after a delegate's first run. The timer reads cost about 1 µs per operator on the ESP32-S3, so leave it off in production |
 
-### The original ESP32
-
-The delegate also runs on the ESP32. ESP-NN has no SIMD kernels for it and
-uses portable C, about 13 million int8 multiply-accumulates per second at
-240 MHz, roughly an order of magnitude slower than the S3. Most ESP32 modules
-have no PSRAM, so activations must fit in about 280 KB of internal RAM.
-
 ## Testing
 
+With the scratch bindings built, run the host tests:
+
 ```bash
-pytest backends/espressif/test
+pytest backends/espressif/test -k 'not implementation'
 ```
+
+Implementation tests also require ESP-IDF, `esp-emu`, and `ESPRESSIF_BUILD_DIR`
+pointing to the ESP build directory, as configured by `.ci/scripts/test_espressif.sh`.
 
 The tests export small models for every operator group, lower them, run the
 XTS3 graphs through the reference interpreter and compare the result against

@@ -1,11 +1,17 @@
 load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
-load(":compute_api_tests.bzl", "define_compute_api_test_targets")
+load(":compute_api_tests.bzl", "define_compute_api_test_targets", "vulkan_lavapipe_test")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets(is_fbcode = False):
     """Combined fbcode + xplat targets for backends/vulkan/test."""
     if is_fbcode:
+        vulkan_lavapipe_test(
+            name = "vulkan_fp16_staging_test",
+            srcs = ["float_to_half_staging_test.cpp"],
+            env = {"ETVK_REQUIRE_FP16_BUFFERS": "1"},
+        )
+
         python_unittest(
             name = "test_vulkan_delegate",
             srcs = [
@@ -24,6 +30,7 @@ def define_common_targets(is_fbcode = False):
                 "//executorch/backends/vulkan/partitioner:vulkan_partitioner",
                 "//executorch/backends/vulkan/quantizer:vulkan_quantizer",
                 "//executorch/exir:lib",
+                "//executorch/exir/passes:init_mutable_pass",
                 "//executorch/extension/pybindings:portable_lib",  # @manual
                 "//executorch/extension/pytree:pylib",
                 "//executorch/kernels/portable:custom_ops_generated_lib",
@@ -94,6 +101,11 @@ def define_common_targets(is_fbcode = False):
             deps = [
                 "//caffe2:torch",
                 "//executorch/backends/vulkan/patterns:vulkan_patterns",
+                "//executorch/backends/vulkan:vulkan_preprocess",
+                "//executorch/backends/vulkan:op_registry",
+                "//executorch/backends/vulkan:utils_lib",
+                "//executorch/backends/vulkan/partitioner:vulkan_partitioner",
+                "//executorch/exir:lib",
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
                 "//executorch/extension/pybindings:portable_lib",  # @manual
                 "//executorch/kernels/portable:custom_ops_generated_lib",

@@ -90,7 +90,7 @@ Tensor& quantized_linear_impl(
   const auto in_feat = input.sizes().back();
   const auto out_feat = out.sizes().back();
   auto batches = 1;
-  for (size_t i = 0; i < input.dim() - 1; i++) {
+  for (ssize_t i = 0; i < input.dim() - 1; i++) {
     batches *= input.size(i);
   }
   ET_LOG(

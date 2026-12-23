@@ -17,6 +17,7 @@ from typing import final
 
 import numpy as np
 import torch
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_COMPILE_SPEC
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
 )
@@ -65,11 +66,15 @@ class NeutronCompileSpecBuilder:
         self.output_format = None
         self.intermediates_dir = None
         self.operators_not_to_delegate: list[str] = []
-        self.use_neutron_for_format_conversion = True
-        self.fetch_constants_to_sram = False
-        self.dump_kernel_selection_code = False
-        self.use_profiling = False
-        self.use_sequencer = False
+        self.use_neutron_for_format_conversion = (
+            DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion
+        )
+        self.fetch_constants_to_sram = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram
+        self.dump_kernel_selection_code = (
+            DEFAULT_COMPILE_SPEC.dump_kernel_selection_code
+        )
+        self.use_profiling = DEFAULT_COMPILE_SPEC.use_profiling
+        self.use_sequencer = DEFAULT_COMPILE_SPEC.use_sequencer
 
     def _replace_colons(self, operator: str) -> str:
         """
@@ -83,11 +88,11 @@ class NeutronCompileSpecBuilder:
         intermediates_dir: str | None = None,
         extra_flags: str | None = None,
         operators_not_to_delegate: list[str] | None = None,
-        use_neutron_for_format_conversion: bool = True,
-        fetch_constants_to_sram: bool = False,
-        dump_kernel_selection_code: bool = False,
-        use_profiling: bool = False,
-        use_sequencer: bool = False,
+        use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
+        fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+        dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+        use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+        use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     ) -> "NeutronCompileSpecBuilder":
         """Generate compile spec for Neutron NPU
 
@@ -100,6 +105,7 @@ class NeutronCompileSpecBuilder:
                                                 delegated to Neutron.
         :param fetch_constants_to_sram: If True, the Neutron Compiler will insert microinstructions to prefetch weights
                                      from FLASH to SRAM. This should be used when the whole model does not fit into SRAM.
+                                     Applies to Neutron-C targets only, it is ignored for Neutron-S targets.
         :param dump_kernel_selection_code: Whether Neutron Compiler dumps kernel selection code.
         :param use_profiling: If true Neutron Compiler will enable profiling for neutron delegated model
         :param use_sequencer: If True, the Neutron Compiler will generate the model in sequencer mode.
@@ -176,11 +182,11 @@ def generate_neutron_compile_spec(
     extra_flags: str | None = None,
     intermediates_dir: str | None = None,
     operators_not_to_delegate: list[str] | None = None,
-    use_neutron_for_format_conversion: bool = True,
-    fetch_constants_to_sram: bool = False,
-    dump_kernel_selection_code: bool = False,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
+    use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
+    fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+    dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
 ) -> list[CompileSpec]:
     return (
         NeutronCompileSpecBuilder()
@@ -197,6 +203,43 @@ def generate_neutron_compile_spec(
         )
         .build()
     )
+
+
+def get_compile_spec_value(
+    compile_specs: list[CompileSpec], key: str, default: str | None = None
+) -> str | None:
+    """Get the value of a compile spec with the given key.
+
+    :param compile_specs: Compile specs to search through.
+    :param key: Key of the compile spec to look for.
+    :param default: Value to use when the compile spec is not present or holds the encoded `None`.
+    :return: The decoded value, or `default`.
+    """
+    for spec in compile_specs:
+        if spec.key == key:
+            value = spec.value.decode()
+            return default if value == "None" else value
+
+    return default
+
+
+def get_compile_spec_bool_value(
+    compile_specs: list[CompileSpec], key: str, default: bool
+) -> bool:
+    """Get the value of a boolean compile spec with the given key.
+
+    :param compile_specs: Compile specs to search through.
+    :param key: Key of the compile spec to look for.
+    :param default: Value to use when the compile spec is not present or does not hold a boolean.
+    :return: The boolean value of the compile spec.
+    """
+    match get_compile_spec_value(compile_specs, key):
+        case "True":
+            return True
+        case "False":
+            return False
+        case _:
+            return default
 
 
 @contextmanager
@@ -233,43 +276,46 @@ class NeutronBackend(BackendDetails):
     ) -> PreprocessResult:
         logger.debug(f"NeutronBackend preprocessing graph:\n{edge_program.graph}")
 
-        output_format = ""
-        compile_flags = []
         binary = bytes()
-        target = ""
-        intermediates_dir = "None"
-        use_neutron_for_format_conversion = None
-        fetch_constants_to_sram = False
-        dump_kernel_selection_code = None
-        use_profiling = False
-        use_sequencer = False
-        for spec in compile_spec:
-            if spec.key == "output_format":
-                output_format = spec.value.decode()
-            if spec.key == "target":
-                target = spec.value.decode()
-            if spec.key == "intermediates_dir":
-                intermediates_dir = spec.value.decode()
-            if spec.key == "compile_flags":
-                compile_flags.append(spec.value.decode())
-            if spec.key == "use_neutron_for_format_conversion":
-                use_neutron_for_format_conversion = spec.value.decode() == "True"
-            if spec.key == "fetch_constants_to_sram":
-                fetch_constants_to_sram = spec.value.decode() == "True"
-            if spec.key == "dump_kernel_selection_code":
-                dump_kernel_selection_code = spec.value.decode() == "True"
-            if spec.key == "use_profiling":
-                use_profiling = spec.value.decode() == "True"
-            if spec.key == "use_sequencer":
-                use_sequencer = spec.value.decode() == "True"
+        output_format = get_compile_spec_value(compile_spec, "output_format", "")
+        target = get_compile_spec_value(compile_spec, "target", "")
+        intermediates_dir = get_compile_spec_value(compile_spec, "intermediates_dir")
+
+        use_neutron_for_format_conversion = get_compile_spec_bool_value(
+            compile_spec,
+            "use_neutron_for_format_conversion",
+            DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
+        )
+        dump_kernel_selection_code = get_compile_spec_bool_value(
+            compile_spec,
+            "dump_kernel_selection_code",
+            DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
+        )
+        fetch_constants_to_sram = get_compile_spec_bool_value(
+            compile_spec,
+            "fetch_constants_to_sram",
+            DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+        )
+        use_profiling = get_compile_spec_bool_value(
+            compile_spec, "use_profiling", DEFAULT_COMPILE_SPEC.use_profiling
+        )
+        use_sequencer = get_compile_spec_bool_value(
+            compile_spec, "use_sequencer", DEFAULT_COMPILE_SPEC.use_sequencer
+        )
 
         # Check that the output format is set in the compile spec
         if not output_format:
             raise RuntimeError("output format is required")
 
-        # Check if provided intermediates_dir is a correct path (None is decoded to str)
-        if intermediates_dir != "None" and not os.path.isdir(intermediates_dir):
-            raise ValueError("intermediates_dir is not a directory path.")
+        if intermediates_dir is not None:
+            # The directory should already exist, because `NeutronPartitioner.partition()` runs first and creates it.
+            # Defensive measure: Created here as well.
+            try:
+                os.makedirs(intermediates_dir, exist_ok=True)
+            except OSError as e:
+                raise type(e)(
+                    f"{e} `intermediates_dir` is not a directory path."
+                ) from e
 
         for node in edge_program.graph.nodes:
             if node.op == "call_function":
@@ -288,8 +334,6 @@ class NeutronBackend(BackendDetails):
             # Convert the edge program to TFLite.
             conversion_config = ConversionConfig(
                 {"use_neutron_for_format_conversion": use_neutron_for_format_conversion}
-                if use_neutron_for_format_conversion is not None
-                else {}
             )
             (
                 tflite_model,
@@ -320,7 +364,7 @@ class NeutronBackend(BackendDetails):
             neutron_to_edge_map = map.get_neutron_to_edge_map()
 
             # Dump the tflite file if intermediates_dir is set
-            if intermediates_dir != "None":
+            if intermediates_dir is not None:
                 logger.debug(
                     f"Serializing converted graph with tag {delegation_tag} to {intermediates_dir}"
                 )

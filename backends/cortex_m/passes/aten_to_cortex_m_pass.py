@@ -22,8 +22,9 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
 from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 
 from executorch.backends.cortex_m.utils import (
-    build_activation_lut,
+    has_qparams,
     is_foldable_alpha,
+    minimum_maximum_meta_kernel,
     quantize_multiplier_aot,
     quantize_val,
     SHIFT_INT8,
@@ -34,6 +35,7 @@ from executorch.backends.transforms.aten_to_dialect_pass import (
     DialectNodeSpec,
 )
 from executorch.backends.transforms.utils import (
+    compute_meta_val,
     create_constant_placeholder,
     get_param_tensor,
     is_param_node,
@@ -241,6 +243,8 @@ def _compute_softmax_params(input_scale: float) -> tuple[int, int, int]:
 
 def _get_input_tensor_data(node: Node, arg_index: int = 0):
     arg = node.args[arg_index]
+    if isinstance(arg, torch.Tensor):
+        return arg
     if isinstance(arg, Node) and "val" in arg.meta:
         return get_first_fake_tensor(arg)
     if "val" in node.meta:
@@ -279,64 +283,6 @@ def _get_batch_size_from_conv(conv_node: torch.fx.Node):
     return None
 
 
-def _has_qparams(node: Node) -> bool:
-    return (
-        node.meta.get("input_qparams", {}) != {}
-        and node.meta.get("output_qparams", {}) != {}
-    )
-
-
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.sigmoid.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.tanh.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.silu.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.gelu.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.log.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.log2.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.log10.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.log1p.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.sqrt.default)
-@AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.rsqrt.default)
-def _get_activation_replacement(
-    node: Node, dialect_pass: AtenToDialectPass
-) -> DialectNodeSpec | None:
-    """Lower a standalone quantized unary activation to a single
-    cortex_m.quantized_activation call backed by an AoT-built 256-entry
-    int8 LUT. The kernel is shape-agnostic; the LUT encodes both the
-    activation function and the input/output qparams.
-    """
-    if not _has_qparams(node):
-        return None
-
-    exported_program = dialect_pass.exported_program
-    input_qparams = node.meta["input_qparams"][0]
-    output_qparams = node.meta["output_qparams"][0]
-    lut_tensor = build_activation_lut(
-        node.target,
-        float(input_qparams.scale),
-        int(input_qparams.zp),
-        float(output_qparams.scale),
-        int(output_qparams.zp),
-    )
-
-    # Constant placeholders must appear before user-input placeholders;
-    # anchor on the first existing placeholder so the new LUT lands in the
-    # constant-placeholder block at the top of the graph.
-    first_placeholder = next(n for n in node.graph.nodes if n.op == "placeholder")
-    with node.graph.inserting_before(first_placeholder):
-        lut_node = create_constant_placeholder(
-            exported_program,
-            node.graph,
-            node.name + "_lut",
-            InputKind.PARAMETER,
-            lut_tensor,
-        )
-
-    new_args = (node.args[0], lut_node)
-    return DialectNodeSpec(
-        exir_ops.edge.cortex_m.quantized_activation.default, new_args
-    )
-
-
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.linear.default)
 def _get_linear_replacement(
     node: Node, dialect_pass: AtenToDialectPass
@@ -358,7 +304,7 @@ def _get_linear_replacement(
 
     where kernel_sum is precomputed aot.
     """
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     assert isinstance(dialect_pass, AtenToCortexMPass)
@@ -511,7 +457,7 @@ def _prepare_convolution_weights(
 def _get_convolution_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.convolution.default
@@ -738,7 +684,7 @@ def _get_transpose_conv2d_replacement(
     """
     Transform aten.convolution with transposed=True to cortex_m.quantized_transpose_conv2d.
     """
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.convolution.default
@@ -867,7 +813,7 @@ def _get_transpose_conv2d_replacement(
 def _get_bmm_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     exported_program = dialect_pass.exported_program
@@ -909,6 +855,7 @@ def _get_bmm_replacement(
                 target=exir_ops.edge.cortex_m.transpose.default,
                 args=(rhs_node, [0, 2, 1]),
             )
+        rhs_transposed.meta["val"] = compute_meta_val(rhs_transposed)
 
     scratch = _create_uninitialized_alloc_node(node, exported_program)
 
@@ -932,7 +879,7 @@ def _get_bmm_replacement(
 def _get_avg_pool2d_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.avg_pool2d.default
@@ -995,6 +942,7 @@ def _get_avg_pool2d_replacement(
                 target=exir_ops.edge.cortex_m.pad.default,
                 args=(input_node, pre_pad, post_pad, int(input_zp)),
             )
+        input_node.meta["val"] = compute_meta_val(input_node)
         avg_padding = [0, 0]
 
     scratch = _create_uninitialized_alloc_node(node, exported_program)
@@ -1054,7 +1002,7 @@ def _get_add_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     # CortexMAddMulCheck declines an alpha the kernel cannot express, so reaching
@@ -1143,7 +1091,7 @@ def _get_mul_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     scale1 = node.meta["input_qparams"][0].scale
@@ -1173,7 +1121,7 @@ def _get_div_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     scale1 = node.meta["input_qparams"][0].scale
@@ -1203,7 +1151,7 @@ def _get_softmax_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     half_to_float = node.args[2] if len(node.args) > 2 else False
@@ -1328,7 +1276,10 @@ def _get_minimum_replacement(
 ) -> DialectNodeSpec | None:
     del dialect_pass
     input_tensor = _get_input_tensor_data(node)
-    if input_tensor.dtype not in (torch.int8, torch.int32):
+    other_tensor = _get_input_tensor_data(node, 1)
+    if input_tensor.dtype != torch.int8 or other_tensor.dtype != torch.int8:
+        return None
+    if minimum_maximum_meta_kernel(input_tensor, other_tensor) is None:
         return None
     return DialectNodeSpec(exir_ops.edge.cortex_m.minimum.default, node.args)
 
@@ -1339,7 +1290,10 @@ def _get_maximum_replacement(
 ) -> DialectNodeSpec | None:
     del dialect_pass
     input_tensor = _get_input_tensor_data(node)
-    if input_tensor.dtype != torch.int8:
+    other_tensor = _get_input_tensor_data(node, 1)
+    if input_tensor.dtype != torch.int8 or other_tensor.dtype != torch.int8:
+        return None
+    if minimum_maximum_meta_kernel(input_tensor, other_tensor) is None:
         return None
     return DialectNodeSpec(exir_ops.edge.cortex_m.maximum.default, node.args)
 

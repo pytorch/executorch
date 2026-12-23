@@ -171,6 +171,17 @@ def define_common_targets():
             "//executorch/runtime/platform:platform",
         ],
     )
+    for source in [
+        "vgf_neural_statistics_test.cpp",
+        "vgf_shape_utils_test.cpp",
+        "vgf_vulkan_features_test.cpp",
+        "vgf_zero_copy_test.cpp",
+    ]:
+        runtime.export_file(
+            name = source,
+            src = "tests/vgf/" + source,
+            visibility = ["//executorch/backends/arm/test:"],
+        )
     runtime.cxx_library(
         name = "vgf_backend",
         srcs = [
@@ -187,6 +198,7 @@ def define_common_targets():
             "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:volk_arm_src",
             "VGFSharedDevice.cpp",
         ],
+        headers = ["VGFGpuIOContract.h"],
         exported_headers = [
             "VGFBoundaryIO.h",
             "VGFCommandStream.h",
@@ -228,6 +240,7 @@ def define_common_targets():
         ],
         deps = [
             "//executorch/runtime/backend:interface",
+            "//executorch/runtime/executor:program_no_prim_ops",
             "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
             "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:vulkan-headers",
         ],

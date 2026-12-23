@@ -19,10 +19,11 @@ import os
 import re
 
 import pytest
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 
 NEUTRON_TARGET_OPTION = "--neutron-target"
 NEUTRON_TARGET_ENV_VAR = "NEUTRON_TARGET"
-DEFAULT_NEUTRON_TARGET = "imxrt700"
+DEFAULT_NEUTRON_TARGET = DEFAULT_TARGET
 
 # Maps every supported target to the marker of its architecture. Several targets may share one
 # marker. Adding a target means adding one entry here. Adding a new architecture also requires its
@@ -70,15 +71,19 @@ def _usage() -> str:
 
 
 def add_neutron_target_option(parser):
-    parser.addoption(
-        NEUTRON_TARGET_OPTION,
-        action="store",
-        # An empty env variable counts as unset.
-        default=os.environ.get(NEUTRON_TARGET_ENV_VAR) or DEFAULT_NEUTRON_TARGET,
-        choices=list(TARGET_TO_MARKER),
-        help=f"Neutron target to run the tests for. Defaults to the `{NEUTRON_TARGET_ENV_VAR}` "
-        f"env variable, or `{DEFAULT_NEUTRON_TARGET}` if it is not set.",
-    )
+    try:
+        parser.addoption(
+            NEUTRON_TARGET_OPTION,
+            action="store",
+            # An empty env variable counts as unset.
+            default=os.environ.get(NEUTRON_TARGET_ENV_VAR) or DEFAULT_NEUTRON_TARGET,
+            choices=list(TARGET_TO_MARKER),
+            help=f"Neutron target to run the tests for. Defaults to the `{NEUTRON_TARGET_ENV_VAR}` "
+            f"env variable, or `{DEFAULT_NEUTRON_TARGET}` if it is not set.",
+        )
+    except ValueError:
+        # Already added by a conftest in a parent directory, which uses this same function.
+        pass
 
 
 def configure_neutron_target(config):
@@ -154,3 +159,9 @@ def select_tests_for_neutron_target(config, items):
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
+
+
+# Buck loads this module as a pytest plugin without the NXP runner setup in conftest.py.
+pytest_addoption = add_neutron_target_option
+pytest_configure = configure_neutron_target
+pytest_collection_modifyitems = select_tests_for_neutron_target

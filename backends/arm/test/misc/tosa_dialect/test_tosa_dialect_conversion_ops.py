@@ -127,7 +127,7 @@ def test_mx_cast_rejects_unsupported_input_dtype(dtype):
     [
         "TOSA-1.0+FP",
         "TOSA-1.1+INT",
-        "TOSA-1.1+FP+mxfp",
+        "TOSA-1.1+FP",
         "TOSA-1.1+FP+mx_common+mx_fp8e5m2",
     ],
 )

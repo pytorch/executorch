@@ -589,7 +589,7 @@ if [ "$MODEL_NAME" = "voxtral_realtime" ]; then
       ${VR_DTYPE_ARGS}
 
   # Export preprocessor
-  python -m executorch.extension.audio.mel_spectrogram ${PREPROCESSOR_ARGS}
+  python -m executorch.extension.audio.frontend.whisper_log_mel ${PREPROCESSOR_ARGS}
 
   test -f "${OUTPUT_DIR}/model.pte"
   test -f "${OUTPUT_DIR}/preprocessor.pte"
@@ -828,7 +828,7 @@ optimum-cli export executorch \
     --output_dir ./
 
 if [ -n "$PREPROCESSOR_OUTPUT" ]; then
-  python -m executorch.extension.audio.mel_spectrogram \
+  python -m executorch.extension.audio.frontend.whisper_log_mel \
       --feature_size $PREPROCESSOR_FEATURE_SIZE \
       --stack_output \
       --max_audio_len 300 \
