@@ -15,22 +15,36 @@
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/function_ref.h>
 #include <executorch/runtime/platform/assert.h>
+#include <executorch/runtime/platform/compiler.h>
 
 namespace executorch {
 namespace extension {
 namespace internal {
-template <typename Func>
-inline bool parallel_for_no_threadpool(
+// Logs why a parallel_for range is invalid and returns false. Not a template,
+// so that its log names one function rather than every instantiation of
+// parallel_for_no_threadpool.
+ET_NOINLINE inline bool parallel_for_invalid_range(
     const int64_t begin,
     const int64_t end,
-    const int64_t grain_size,
-    const Func& f) {
+    const int64_t grain_size) {
   ET_CHECK_OR_RETURN_FALSE(
       begin >= 0 && end >= 0 && end >= begin,
       "begin = %" PRId64 ", end = %" PRId64,
       begin,
       end);
   ET_CHECK_OR_RETURN_FALSE(grain_size > 0, "grain_size = %" PRId64, grain_size);
+  return false;
+}
+
+template <typename Func>
+inline bool parallel_for_no_threadpool(
+    const int64_t begin,
+    const int64_t end,
+    const int64_t grain_size,
+    const Func& f) {
+  if (!(begin >= 0 && end >= 0 && end >= begin && grain_size > 0)) {
+    return parallel_for_invalid_range(begin, end, grain_size);
+  }
   // An empty range runs no work items, so the callback is not invoked. Checked
   // here rather than only in the release branch below: the debug branch skips
   // it as a side effect of iterating an empty range, and relying on that made
