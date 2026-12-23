@@ -63,6 +63,7 @@ struct Graph {
   ValueId append_value(Value value);
   NodeId insert_node_before(NodeId before, Node node);
   NodeId insert_node_after(NodeId after, Node node);
+  // Also retargets this consumer's output aliases of `from` to `to`.
   size_t replace_input(NodeId node_id, ValueId from, ValueId to);
   size_t
   replace_all_uses(ValueId from, ValueId to, NodeId excluded_node = kInvalid);
