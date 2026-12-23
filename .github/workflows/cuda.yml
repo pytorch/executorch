@@ -792,8 +792,16 @@ jobs:
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
-        export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
+        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        # FFmpeg gets a prefix of its own: the image's conda does not finish
+        # solving it into the base environment within this job's timeout.
+        # Its libraries find their own dependencies at run time, but the linker
+        # looks those up among the image's older ones, hence the flag below.
+        CONDA_TOOLS="${RUNNER_TEMP:-/tmp}/conda_tools"
+        conda create -y -p "${CONDA_TOOLS}/micromamba" --override-channels -c conda-forge micromamba
+        "${CONDA_TOOLS}/micromamba/bin/micromamba" create -y -p "${CONDA_TOOLS}/ffmpeg" \
+          --override-channels -c conda-forge 'ffmpeg=8.0.*'
+        export LD_LIBRARY_PATH="/opt/conda/lib:${CONDA_TOOLS}/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_workload.py' -v
@@ -805,8 +813,9 @@ jobs:
         cmake -S "${PWD}/examples/models/muse-glimmer" \
           -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
           -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
-          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
-          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR="${CONDA_TOOLS}/ffmpeg/include" \
+          -DCMAKE_LIBRARY_PATH="${CONDA_TOOLS}/ffmpeg/lib" \
+          -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
           -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
@@ -826,13 +835,29 @@ jobs:
         # CUDA pipeline (inference, chunked prefill, export).
         pip install gguf safetensors
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        # The exports here and below mostly compile on one CPU core each, so they
+        # run side by side. Each needs an Inductor cache of its own (see
+        # conftest.py); the Triton cache is safe to share.
+        export TRITON_CACHE_DIR="${RUNNER_TEMP:-/tmp}/triton_cache"
+        pids=()
+        background() {
+          TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)" "$@" &
+          pids+=($!)
+        }
+        wait_all() {
+          local pid status=0
+          for pid in "${pids[@]}"; do wait "${pid}" || status=1; done
+          pids=()
+          return "${status}"
+        }
         for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
-          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+          background python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
             --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
             --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
         done
+        wait_all
 
-        python -m pytest -v -o "addopts=" \
+        python -m pytest -n 4 --dist worksteal -v -o "addopts=" --durations=20 \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
@@ -865,17 +890,18 @@ jobs:
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
         export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
         export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
         export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        wait_all
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
