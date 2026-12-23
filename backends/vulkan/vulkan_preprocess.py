@@ -32,7 +32,10 @@ from executorch.backends.vulkan._passes.remove_asserts import RemoveAssertsTrans
 from executorch.backends.vulkan._passes.replace_instance_norm import (
     ReplaceInstanceNormPass,
 )
-from executorch.backends.vulkan.op_registry import check_llm_sdpa_inputs
+from executorch.backends.vulkan.op_registry import (
+    _check_batch_norm_is_4d,
+    check_llm_sdpa_inputs,
+)
 from executorch.backends.vulkan.serialization.vulkan_graph_builder import VkGraphBuilder
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkMemoryLayout,
@@ -49,6 +52,7 @@ from executorch.exir.backend.backend_details import (
     PreprocessResult,
 )
 from executorch.exir.backend.utils import DelegateMappingBuilder
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.memory_planning import greedy, MemoryPlanningAlgorithmSuite
 from executorch.exir.pass_base import ExportPass, PassBase
 from executorch.exir.passes import MemoryPlanningPass, SpecPropPass
@@ -238,6 +242,22 @@ class VulkanBackend(BackendDetails):
                 RemoveRedundantOpsTransform(),
             ],
         )
+
+        # The partitioner only delegates a non-4d batch norm that FuseBatchNormPass
+        # folds away, and the batch norm kernel takes only a 4d input. A leftover
+        # one would abort when the model loads, so fail the export instead.
+        unfolded_batch_norms = [
+            node
+            for node in program.graph_module.graph.nodes
+            if node.target
+            == exir_ops.edge.aten._native_batch_norm_legit_no_training.default
+            and not _check_batch_norm_is_4d(node)
+        ]
+        if unfolded_batch_norms:
+            raise RuntimeError(
+                "Vulkan cannot run batch norms on a non-4d input that "
+                f"FuseBatchNormPass does not fold: {unfolded_batch_norms}"
+            )
 
         # Next annotate tensor nodes with TensorSpec structs which is needed for dynamic
         # shapes and memory planning. Until this point, the graph must be ATen compliant
