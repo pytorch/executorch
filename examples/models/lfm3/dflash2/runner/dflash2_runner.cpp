@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include <executorch/extension/tensor/tensor.h>
+#include <executorch/runtime/backend/backend_options_map.h>
 
 namespace example::lfm3_dflash2 {
 
@@ -43,6 +44,15 @@ T unwrap(executorch::runtime::Result<T>&& result, const char* what) {
 
 Runner::Runner(const std::string& model_path)
     : module_(std::make_unique<Module>(model_path, Module::LoadMode::Mmap)) {
+  // MLX keeps freed buffers for reuse, and every new prompt length adds sizes
+  // to that cache, so without this memory grows with each prompt.
+  executorch::runtime::BackendOptions<1> mlx_options;
+  executorch::runtime::LoadBackendOptionsMap options;
+  if (mlx_options.set_option("clear_cache_interval", 32) != Error::Ok ||
+      options.set_options("MLXBackend", mlx_options.view()) != Error::Ok ||
+      module_->load(options) != Error::Ok) {
+    throw std::runtime_error("cannot load " + model_path);
+  }
   // Each method gets its own planned memory, so the draft method cannot
   // overwrite the target's caches.
   if (module_->load_method("target") != Error::Ok ||
