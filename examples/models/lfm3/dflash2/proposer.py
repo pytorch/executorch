@@ -83,9 +83,11 @@ class DraftProposer(nn.Module):
 
     def lattice(
         self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Candidates ``[block_size - 1, k]`` and selector scores
-        ``[block_size - 1, k, k]`` (previous candidate, candidate)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Candidates ``[block_size - 1, k]``, selector scores
+        ``[block_size - 1, k, k]`` (previous candidate, candidate) and the
+        log-probability ``[block_size - 1]`` that the head gives to the k
+        candidates together."""
         block = torch.cat([anchor, self.masks])[None]
         hidden = self.draft_forward(self.embeddings(block), new_taps, input_pos)[:, 1:]
         logits = self.lm_head(hidden).float()
@@ -95,12 +97,13 @@ class DraftProposer(nn.Module):
                 self.draft_vocab, 0, candidates.reshape(-1)
             ).view(candidates.shape)
         scores = self.draft.candidate_selector(candidates, unary, hidden, block[:, 0])
-        return candidates[0], scores[0]
+        coverage = torch.logsumexp(unary, dim=-1) - torch.logsumexp(logits, dim=-1)
+        return candidates[0], scores[0], coverage[0]
 
     def forward(
         self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
     ) -> torch.Tensor:
-        candidates, scores = self.lattice(anchor, new_taps, input_pos)
+        candidates, scores, _ = self.lattice(anchor, new_taps, input_pos)
         previous = torch.zeros(1, dtype=torch.long, device=anchor.device)
         chosen = []
         for step in range(scores.shape[0]):
@@ -145,8 +148,11 @@ class DraftLattice(DraftProposer):
     def forward(
         self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        candidates, scores = self.lattice(anchor, new_taps, input_pos)
-        return candidates, torch.log_softmax(scores.float(), dim=-1)
+        candidates, scores, coverage = self.lattice(anchor, new_taps, input_pos)
+        # The softmax alone is over the k candidates, so it overrates positions
+        # where the right token may not be among them.
+        log_probs = torch.log_softmax(scores.float(), dim=-1)
+        return candidates, log_probs + coverage[:, None, None]
 
 
 def reduced_lm_head(weight: torch.Tensor, draft_vocab: torch.Tensor) -> nn.Linear:
