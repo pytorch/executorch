@@ -50,7 +50,7 @@ Tensor& mul_out(
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "mul.out";
-  int kTensorDimensionLimit = 5;
+  constexpr int kTensorDimensionLimit = 5;
 
   int inp1_shape[kTensorDimensionLimit];
   int inp2_shape[kTensorDimensionLimit];
@@ -63,32 +63,43 @@ Tensor& mul_out(
 
   bool optimized = true;
 
-  /* Added change to work with input dimensions more than 5 */
-  for (int i = 0; i < max_dim; i++) {
-    out_shape[i] = 1;
-    inp1_shape[i] = 1;
-    inp2_shape[i] = 1;
-  }
+  if (max_dim <= kTensorDimensionLimit) {
+    for (int i = 0; i < max_dim; i++) {
+      out_shape[i] = 1;
+      inp1_shape[i] = 1;
+      inp2_shape[i] = 1;
+    }
 
-  int offset_out = max_dim - out.dim();
-  int offset_inp1 = max_dim - a.dim();
-  int offset_inp2 = max_dim - b.dim();
+    int offset_out = max_dim - out.dim();
+    int offset_inp1 = max_dim - a.dim();
+    int offset_inp2 = max_dim - b.dim();
 
-  for (int i = 0; i < out.dim(); i++) {
-    out_shape[i + offset_out] = out.size(i);
-  }
-  for (int i = 0; i < a.dim(); i++) {
-    inp1_shape[i + offset_inp1] = a.size(i);
-  }
-  for (int i = 0; i < b.dim(); i++) {
-    inp2_shape[i + offset_inp2] = b.size(i);
-  }
+    for (int i = 0; i < out.dim(); i++) {
+      out_shape[i + offset_out] = out.size(i);
+    }
+    for (int i = 0; i < a.dim(); i++) {
+      inp1_shape[i + offset_inp1] = a.size(i);
+    }
+    for (int i = 0; i < b.dim(); i++) {
+      inp2_shape[i + offset_inp2] = b.size(i);
+    }
 
-  /*find broadcast*/
-  for (int i = 0; i < out.dim(); i++) {
-    if (((inp1_shape[i]) != (out_shape[i])) ||
-        ((inp2_shape[i]) != (out_shape[i]))) {
-      broadcast = true;
+    /*find broadcast*/
+    for (int i = 0; i < max_dim; i++) {
+      if (((inp1_shape[i]) != (out_shape[i])) ||
+          ((inp2_shape[i]) != (out_shape[i]))) {
+        broadcast = true;
+      }
+    }
+  } else {
+    broadcast = (a.dim() != b.dim());
+    if (!broadcast) {
+      for (int i = 0; i < a.dim(); i++) {
+        if (a.size(i) != b.size(i)) {
+          broadcast = true;
+          break;
+        }
+      }
     }
   }
 
