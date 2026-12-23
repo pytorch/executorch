@@ -162,6 +162,19 @@ TEST(InsertPrepackTest, PrepacksConstantWhereAndSdpaInputs) {
   }
 }
 
+TEST(InsertPrepackTest, SharesStoredRopeFrequencies) {
+  Method method = make_method();
+  for (NodeId id : {2, 3}) {
+    Node& rope = method.graph.node(id);
+    rope.target = "torch.ops.native.rope.default";
+    rope.inputs.back().name = "inv_freq";
+  }
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  for (NodeId id : {2, 3}) {
+    EXPECT_EQ(method.graph.node(id).inputs.back().arg.as_tensor().id, 4);
+  }
+}
+
 TEST(InsertPrepackTest, LeavesSelfPrepackingOpUntouched) {
   Method method = make_method();
   method.graph.node(2).target = "torch.ops.aten.linear.default";
