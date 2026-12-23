@@ -67,6 +67,34 @@ class TestSumDim(unittest.TestCase):
                     .run_method_and_compare_outputs(inputs=inputs)
                 )
 
+    def test_fp16_sum_rounds_before_scaling(self):
+        """Check overflow and tie-to-even rounding with a shared FP16 scale."""
+
+        class ScaledSum(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(1, 1, bias=False, dtype=torch.float16)
+                torch.nn.init.constant_(self.linear.weight, 0.75)
+
+            def forward(self, x, y):
+                return x.sum(dim=1, keepdim=True) * self.linear.weight, self.linear(y)
+
+        inputs = (
+            torch.tensor([[40000, 40000], [2048, 1]], dtype=torch.float16),
+            torch.ones(1, 1, dtype=torch.float16),
+        )
+        (
+            Tester(ScaledSum().eval(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_xnnpack_node_count(
+                {"XNNStaticSum": 1, "XNNMultiply": 1, "XNNFullyConnected": 1}
+            )
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+
     def test_sum_after_convolution(self):
         module = torch.nn.Sequential(torch.nn.Conv2d(3, 5, 1), SumDim((2, 3), True))
         (
