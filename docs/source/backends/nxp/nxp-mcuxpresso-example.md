@@ -139,3 +139,83 @@ A successful run produces output similar to the following:
 ![example](terminal.png "Example")
 
 This example serves as a basic validation that the ExecuTorch runtime, model integration, SDK configuration, and hardware platform are all functioning correctly. It can also be used as a starting point for evaluating custom neural network models and experimenting with on-device machine learning workloads on the RT700 platform.
+
+## Variant: Running the Example on the HiFi4 DSP
+
+The example in `examples/nxp/mcuxpresso/imxrt700/executorch_cifarnet_hifi4/` runs the same CifarNet model on the HiFi4 DSP of the RT700 instead of the Cortex-M33 core. The build is plain CMake (no `west build`) and has two stages:
+
+1. The DSP application (`hifi4/`) is compiled with the Xtensa toolchain. The linked ELF is split with `xt-objcopy` into three images: `dsp_literal_release.bin`, `dsp_text_release.bin` and `dsp_data_release.bin`.
+2. The Cortex-M33 (core0) application (`cm33_core0/`) is compiled with the Arm GNU toolchain. It embeds the three `.bin` files, copies them to the DSP memory at startup and starts the DSP. The resulting ELF is the one that is flashed.
+
+The driver, board and startup sources are taken from the MCUXpresso SDK by path, the model is generated locally (it is not copied into the SDK) and ExecuTorch with the Neutron backend is compiled from this repository, exactly like in the Cortex-M33 example above. The Neutron driver and firmware libraries are taken from the `eiq-neutron-sdk` Python package.
+
+All scripts are located in:
+
+```text
+examples/nxp/mcuxpresso/imxrt700/executorch_cifarnet_hifi4/
+```
+
+### Prerequisites
+
+Steps 1 and 2 above (Arm GNU toolchain, MCUXpresso SDK) apply unchanged. In addition, the Cadence Xtensa tools for the HiFi4 core are required. They cannot be downloaded automatically, so install them and set:
+
+```bash
+export XCC_DIR=/path/to/RJ-2025.5-linux/XtensaTools
+export XTENSA_CORE=rt700_hifi4_RJ25_5_newlib
+export LM_LICENSE_FILE=<license server or file>
+```
+
+`XTENSA_SYSTEM` is optional. If it is unset, the toolchain falls back to `$XCC_DIR/config`. If it is set to a directory that does not contain `${XTENSA_CORE}-params`, `build_example.sh` ignores it with a message.
+
+The Neutron libraries for the DSP are selected from the Xtensa release in `XCC_DIR` (for example `RJ-2025.5` selects `rt700/hifi4/RJ-2025.5` inside the `eiq-neutron-sdk` package). The example runs Neutron in IRQ mode: `build_example.sh` applies `hifi4_neutron_irq.diff` to the SDK's HiFi4 `hardware_init.c` if it lacks the interrupt setup (XOS start, INPUTMUX routing of the Neutron interrupt to `DSP_INT0_SEL17_IRQn`, `Neutron_IRQHandler` registration). Set `NEUTRON_LIB_DIR` to use a different directory containing `libNeutronDriver.a` and `libNeutronFirmware.a`; for polling mode use the `<release>_polling` directory.
+
+### Fully automated build
+
+```bash
+export XCC_DIR=...
+export XTENSA_CORE=...
+./test_build_from_scratch.sh
+```
+
+The script downloads the Arm GNU toolchain, prepares the model, downloads the MCUXpresso SDK with `west` (only if `SdkRootDirPath` is not set; `west` is used only to fetch the SDK) and runs the build. Run it from an empty working directory, because it creates `arm-toolchain/`, `mcuxpresso-sdk/`, `model_pte.h` and `cmake-out/` there.
+
+### Manual build
+
+```bash
+export ARMGCC_DIR=/path/to/arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi
+export SdkRootDirPath=/path/to/mcuxpresso-sdk/mcuxsdk
+export XCC_DIR=...
+export XTENSA_CORE=...
+
+./prepare_model.sh     # creates model_pte.h in the current directory
+./build_example.sh     # builds the DSP image, then the Cortex-M33 image
+```
+
+`prepare_model.sh` compiles the CifarNet model with the NXP AoT pipeline in the Neutron sequencer mode (`--use_sequencer`, see [Neutron sequencer mode](nxp-sequencer.md)). In this mode the Neutron Compiler generates bytecode for the Neutron sequencer instead of microcode that is processed by the driver at runtime, which reduces the runtime dispatch overhead on the RT700 at the cost of a slightly larger model. To use the standard mode, remove the `--use_sequencer` flag from the script. The script also copies the trained weights `cifar_net.pth` into the installed `executorch` Python package. A regular (non-editable) installation does not include this file, and without it the model would silently be exported with untrained weights and the example would print `No label detected`. When the weights are found, the export log contains `Using pre-trained weights from ...`.
+
+The build produces:
+
+```text
+cmake-out/hifi4/release/executorch_cifarnet_hifi4_dsp.elf
+cmake-out/hifi4/binary/dsp_{literal,text,data}_release.bin
+cmake-out/cm33_core0/flash_release/executorch_cifarnet_hifi4.elf
+```
+
+### Flash and run
+
+Flash the Cortex-M33 ELF as described in step 5 above:
+
+```bash
+echo "loadfile cmake-out/cm33_core0/flash_release/executorch_cifarnet_hifi4.elf" | \
+/opt/SEGGER/JLink_V796k/JLinkExe -IF SWD -speed auto -Device MIMXRT798S_M33_0
+```
+
+The Cortex-M33 core starts the DSP, and the DSP runs the inference. The output looks like:
+
+```text
+Starting HiFi4 example from Cortex-M33 core
+DSP Init Susccessfully
+Starting on DSP
+...
+     Detected: cat (xx%)
+```
