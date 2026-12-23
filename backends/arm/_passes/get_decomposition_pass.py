@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 #
+from functools import partial
 from typing import Set, Type
 
 import torch
@@ -83,7 +84,7 @@ class GetDecompositionPass(ArmPass):
 
             # refer to pytorch/test/test_decomp.py
             decomposed_module = make_fx(
-                node.target,
+                partial(node.target, **node.kwargs),
                 decomposition_table=decomposition,  # type: ignore[arg-type]
                 tracing_mode="fake",
                 _allow_non_fake_inputs=False,

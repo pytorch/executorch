@@ -9,6 +9,19 @@ from typing import Callable, Dict
 
 import torch
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 def none_quant_tensor_quant_meta():
     return {
@@ -89,7 +102,7 @@ def create_const_node(
     tensor = torch.tensor(value, dtype=dtype)
     graph_module.register_buffer(attr_name, tensor)
 
-    fake_mode = source_node.meta["val"].fake_mode
+    fake_mode = get_fake_mode(source_node.meta["val"])
     with graph.inserting_before(next(iter(graph.nodes))):
         const_node = graph.get_attr(attr_name)
         const_node.meta["val"] = fake_mode.from_tensor(tensor)

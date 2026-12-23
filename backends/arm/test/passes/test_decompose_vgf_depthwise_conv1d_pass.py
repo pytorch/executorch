@@ -166,3 +166,12 @@ def test_dynamic_vgf_partitioning(dynamic_dim, dtype, groups, kernel):
         value = torch.randn(shape, dtype=dtype)
         expected = reference(value.float()).to(dtype)
         torch.testing.assert_close(runtime.forward((value,))[0], expected)
+
+
+def test_skip_conv2d_retracing():
+    """Skip depthwise Conv1d decomposition on a Conv2d graph."""
+    module = torch.nn.Conv2d(4, 4, 3, groups=4)
+    program = _export(module, (torch.randn(1, 4, 7, 7),)).exported_program()
+    result = DecomposeVgfDepthwiseConv1dPass()(program.graph_module)
+    assert result.graph_module is program.graph_module
+    assert not result.modified

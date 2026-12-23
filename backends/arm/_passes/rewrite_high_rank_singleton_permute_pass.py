@@ -48,6 +48,10 @@ class RewriteHighRankSingletonPermutePass(ArmOpTargetedPass):
     ) -> tuple[int, ...]:
         return tuple(dim % rank for dim in permutation)
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        value = self._tensor_value(node.args[0])
+        return value is None or value.ndim > 4
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)

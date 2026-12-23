@@ -312,7 +312,8 @@ bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
 `m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
 pins the decode from 2K live keys and the DFlash verify for the M4 Max
 (`m4_max_offgraph_q4_kernels.cpp`), and `m4_max_offgraph_bf16.py` its BF16
-cache's decode from 2K live keys and multi-row sliding-window verify
+cache's decode from 2K live keys, multi-row sliding-window verify, and
+multi-row full-attention verify (9–64 rows per sequence)
 (`m4_max_offgraph_bf16_kernels.cpp`), which the runtime binds on Apple M4 Max,
 M4 Pro, and M4; the M4 sources are generated on an M4 Max. A chain runs only on its exact dtype
 and storage; build the sources in:

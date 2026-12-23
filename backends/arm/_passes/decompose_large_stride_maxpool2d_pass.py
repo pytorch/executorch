@@ -132,6 +132,15 @@ class DecomposeLargeStrideMaxPool2dForU55Pass(ArmOpTargetedPass):
     _passes_required_after: Set[Type[ExportPass]] = {SizeAdjustInputPass}
     target_ops = (exir_ops.edge.aten.max_pool2d.default,)
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        if not get_context_spec().is_U55_subset:
+            return False
+        args = node.args
+        stride = args[2] if len(args) >= 3 and args[2] else args[1]
+        return not isinstance(stride, (list, tuple)) or any(
+            type(d) is not int or d > _U55_MAX_POOL_STRIDE for d in stride
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops or not get_context_spec().is_U55_subset:
             return super().call_operator(op, args, kwargs, meta)

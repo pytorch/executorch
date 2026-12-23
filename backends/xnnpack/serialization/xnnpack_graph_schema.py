@@ -224,6 +224,11 @@ class XNNStaticMean(XNNStaticReduce):
 
 
 @dataclass
+class XNNStaticMax(XNNStaticReduce):
+    pass
+
+
+@dataclass
 class XNNStaticSlice:
     num_dims: int
     offsets: List[int]
@@ -450,6 +455,7 @@ XNodeUnion = Union[
     XNNApproxGelu,
     XNNDepthToSpace2d,
     XNNStaticMean,
+    XNNStaticMax,
 ]
 
 
@@ -482,6 +488,7 @@ class XNNDatatype(IntEnum):
     xnn_datatype_int32 = 12
     xnn_datatype_pfp32 = 13
     xnn_datatype_bf16 = 14
+    xnn_datatype_qcint2 = 15
 
 
 @dataclass

@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
+
 import pytest
 import torch
 from executorch.backends.arm.ethosu import EthosUCompileSpec
@@ -563,6 +565,11 @@ class DynamicMean(torch.nn.Module):
         return x.mean((2, 3), keepdim=True)
 
 
+@pytest.mark.xfail(
+    os.environ.get("TEST_RUNTIME_IS_NOT_OSS") == "1",
+    raises=FileNotFoundError,
+    reason="infer_shapes from tosa-tools is not available internally",
+)
 def test_mean_dim_tosa_FP_dyn_shape():
     from torch.export import Dim
 

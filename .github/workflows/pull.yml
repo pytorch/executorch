@@ -533,6 +533,7 @@ jobs:
     strategy:
       fail-fast: false
     with:
+      job-kind: test
       runner: mt-l-x86iavx512-8-64
       docker-image: ${{ needs.docker-image.outputs.docker-registry }}/ci-image:executorch-ubuntu-22.04-clang12-${{ needs.docker-image.outputs.ci-docker-hash }}
       submodules: 'recursive'
