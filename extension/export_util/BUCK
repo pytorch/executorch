@@ -32,7 +32,7 @@ fbcode_target(
 fbcode_target(
     _kind = runtime.python_library,
     name = "quantization",
-    srcs = ["quantization.py"],
+    srcs = ["quantization.py", "weight_producers.py"],
     visibility = ["PUBLIC"],
     deps = [
         ":nvfp4",
@@ -78,5 +78,21 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         "//executorch/backends/mlx:partitioner",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "recipes",
+    srcs = ["recipes.py"],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":cuda_partitioner",
+        ":mlx_partitioner",
+        ":partitioner",
+        "//caffe2:torch",
+        "//executorch/backends/webgpu/partitioner:webgpu_partitioner",
+        "//executorch/backends/xnnpack/recipes:xnnpack_recipes",
+        "//executorch/export:lib",
     ],
 )
