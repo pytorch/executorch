@@ -102,13 +102,27 @@ endif()
 
 if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   add_executable(
-    native_vulkan_engine_test runtime/vulkan/test_vulkan_engine.cpp
+    native_vulkan_engine_test
+    runtime/vulkan/test_vulkan_attention.cpp
+    runtime/vulkan/test_vulkan_engine.cpp
+    runtime/vulkan/test_vulkan_prepack.cpp
+    runtime/vulkan/test_vulkan_rope.cpp
+    runtime/vulkan/test_vulkan_state.cpp
+    runtime/vulkan/test_vulkan_views.cpp
+    runtime/vulkan/test_vulkan_weights.cpp
   )
   target_link_libraries(
     native_vulkan_engine_test PRIVATE native_vulkan_engine native_graph_schema
                                       vulkan_graph_runtime GTest::gtest_main
   )
-  add_test(NAME native_vulkan_engine_test COMMAND native_vulkan_engine_test)
+  add_test(NAME native_vulkan_engine_test
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=-VulkanStateWritebackTest.*
+  )
+  add_test(NAME native_vulkan_engine_test_writeback
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanStateWritebackTest.*
+  )
   target_compile_options(
     native_vulkan_engine_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>

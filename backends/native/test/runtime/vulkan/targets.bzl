@@ -38,6 +38,15 @@ def define_common_targets():
     if is_xplat():
         return
 
+    runtime.python_test(
+        name = "test_prepack_registry",
+        srcs = ["test_prepack_registry.py"],
+        env = {
+            "ETVK_INSERT_PREPACK_SOURCE": "$(location //executorch/backends/native/runtime/vulkan:insert_prepack_source)",
+        },
+        deps = ["//executorch/backends/vulkan:op_registry"],
+    )
+
     runtime.genrule(
         name = "vulkan_test_driver",
         out = "vulkan_test_driver",
@@ -82,7 +91,16 @@ def define_common_targets():
 
     runtime.cxx_test(
         name = "vulkan_engine_test",
-        srcs = ["test_vulkan_engine.cpp"],
+        srcs = [
+            "test_vulkan_attention.cpp",
+            "test_vulkan_engine.cpp",
+            "test_vulkan_prepack.cpp",
+            "test_vulkan_rope.cpp",
+            "test_vulkan_state.cpp",
+            "test_vulkan_views.cpp",
+            "test_vulkan_weights.cpp",
+        ],
+        headers = ["VulkanTestProgram.h"],
         env = {
             "ASAN_OPTIONS": "detect_leaks=0",
             "LD_LIBRARY_PATH": "$(location :vulkan_test_driver)",
