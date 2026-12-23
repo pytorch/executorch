@@ -819,8 +819,8 @@ CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
 projections are fused (one global scale per row where the shards differ).
 
 Each NVFP4 weight computes with one exact activation dtype on every GPU. The
-FFN projections quantize their activations to NVFP4: natively on SM120;
-elsewhere as a fake-quantized reference computes them (quantize-dequantize
+FFN projections quantize their activations to NVFP4: natively on SM100, SM103
+and SM120+; elsewhere as a fake-quantized reference computes them (quantize-dequantize
 onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
 the BF16-activation kernels). The LM head
 always computes with BF16 activations (weight-only on the exact NVFP4 weights),
@@ -840,8 +840,8 @@ or on none. A fused attention group whose shards carry different
 activation scales stays unfused in every layer; gate and up must fuse (the
 single-rounding SiLU-gating needs one weight), so differing gate/up scales
 fail the CUDA export.
-`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM120, RTX 50-series)
-on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
+`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM100, SM103 or
+SM120+) on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
 fails before tracing instead of building the exact but 3-4x slower emulation;
 use `bf16` there. The op itself keeps the emulation, which the tests check on
 other GPUs.
@@ -857,14 +857,14 @@ through `forward_others` runs all its rows, decode rows included, on MXFP8,
 and the KV a prefill writes for the prompt carries the MXFP8 activation and
 weight-conversion error that later decode steps attend to. The FFN keeps NVFP4
 activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
-needs an SM120 export GPU and fails before tracing on any other.
+needs an export GPU with native MXFP8 and fails before tracing on any other.
 
 Linears with NVFP4 or BF16 activations (`mxfp8_prefill` on its `bf16` path
 included) and 2..64 rows (static, or dynamic bounded by 64) take the small-M
 bucket kernels, except:
 - `mxfp8` weights, and `mxfp8_prefill` on its `mxfp8` path, which run the
   MXFP8 kernel at every M;
-- on SM120, linears with NVFP4 activations above 16 rows, which keep the
+- with native FP4, linears with NVFP4 activations above 16 rows, which keep the
   native NVFP4 GEMM, and gate/up projections with NVFP4 activations and BF16
   inputs above 4 rows, which keep the fused native gate/up kernel;
 - linears above 4 rows under `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which keep

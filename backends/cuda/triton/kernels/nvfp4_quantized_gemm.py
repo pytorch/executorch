@@ -20,8 +20,10 @@ from executorch.backends.cuda.autotune.launch_params import (
     InvalidLaunchParam,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
+    sm100_scaled_gemm,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
@@ -356,10 +358,10 @@ def _block_factor(s, pts, DIV_PTS: tl.constexpr):
 def _decode_pair(q, s, pts, NATIVE: tl.constexpr, DIV_PTS: tl.constexpr = False):
     """Byte of two E2M1 codes, its E4M3 scale byte and the global scale ->
     FP32 (low, high) x (scale x pts), or with ``DIV_PTS`` x (scale / gs) for
-    ``pts`` = gs (``_block_factor``): native conversion on SM120, FP16 bit
-    placement elsewhere. The two scales combine in FP32 before the E2M1
-    value, as ``CudaNVFP4Tensor.dequantize()`` and the vLLM/SGLang decoders
-    do; at ``pts = 1`` the products are exact."""
+    ``pts`` = gs (``_block_factor``): native conversion on SM100, SM103 and
+    SM120+, FP16 bit placement elsewhere. The two scales combine in FP32
+    before the E2M1 value, as ``CudaNVFP4Tensor.dequantize()`` and the
+    vLLM/SGLang decoders do; at ``pts = 1`` the products are exact."""
     if NATIVE:
         packed = tl.inline_asm_elementwise(
             "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
@@ -398,7 +400,7 @@ def _has_native_fp4_conversion():
     return (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 12
+        and (is_sm100() or torch.cuda.get_device_capability()[0] >= 12)
     )
 
 
@@ -763,6 +765,9 @@ def _w4a4(
     tl.store(C + offsets, value, (m[:, None] < M) & (n[None, :] < N))
 
 
+_w4a4_sm100 = sm100_scaled_gemm(_w4a4)
+
+
 @triton.jit
 def _global_scale(acc, g, pts):
     """acc * (g * pts): the activation and weight global scales combined in
@@ -833,7 +838,7 @@ def _launch_w4a4_impl(
         return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
 
     launch_nvfp4_kernel(
-        _w4a4,
+        _w4a4_sm100 if is_sm100() else _w4a4,
         grid,
         (a, sa, g, qdata, scale, pts, partial, m, n, k, split_k),
         7,
@@ -874,11 +879,11 @@ def nvfp4_nvfp4_gemm(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """NVFP4 activations x NVFP4 weights; the output is ``output_dtype`` or
-    ``x.dtype``. Native FP4 tensor cores on SM120+ (``e2m1 * e4m3`` products
-    exact, ``per_tensor_scale`` in the FP32 epilogue); elsewhere the same
-    quantizer's dequantized activations with the row global scale folded in,
-    ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits as a
-    fake-quantized reference computes them (``nvfp4_act_qdq(...,
+    ``x.dtype``. Native FP4 tensor cores on SM100, SM103 and SM120+
+    (``e2m1 * e4m3`` products exact, ``per_tensor_scale`` in the FP32 epilogue);
+    elsewhere the same quantizer's dequantized activations with the row global
+    scale folded in, ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits
+    as a fake-quantized reference computes them (``nvfp4_act_qdq(...,
     fold_global_scale=True)``), run the BF16-activation tile with
     ``dequantize()``'s weights (``global_scale``: decoded as ``e2m1 * (s /
     gs)``) and no further row scaling. ``global_scale`` is validated on both

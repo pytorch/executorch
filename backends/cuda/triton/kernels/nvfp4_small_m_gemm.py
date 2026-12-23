@@ -15,7 +15,8 @@ computes with the same activations:
 - ``triton::nvfp4_bf16_small_m_m{M}`` (BF16/FP16 activations).
 - ``triton::nvfp4_nvfp4_small_m_m{M}`` (NVFP4 activations, quantized per row
   with K16 E4M3 scales and a row global scale, or the weight's static scale):
-  with native FP4 the FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile;
+  with native FP4 the FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile,
+  a 128-row one on SM100 and SM103;
   elsewhere the activations are quantize-dequantized once with the row global
   scale folded in, ``e2m1 * fl(block scale / gs)`` rounded to the activation
   dtype as a fake-quantized reference computes them, and run the
@@ -74,9 +75,11 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _reduce_partials,
     _SMALL_M_CONFIGS,
     _w4a4,
+    _w4a4_sm100,
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
 )
@@ -505,14 +508,14 @@ def launch_w4a16(
 
 def launch_w4a4(bucket, x, qdata, scale, pts, act_scale, split, output_dtype=None):
     if not _has_native_fp4_conversion():
-        raise InvalidLaunchParam("NVFP4 W4A4 needs native FP4 (SM120+)")
+        raise InvalidLaunchParam("NVFP4 W4A4 needs native FP4 (SM100, SM103 or SM120+)")
     m, k = x.shape
     n = qdata.shape[0]
     _check_split(k, split, m=bucket, n=n)
     a, sa, g = _quantize_activation(x, act_scale)
     out, partial = _workspace(x, m, n, split, output_dtype or x.dtype)
     launch_nvfp4_kernel(
-        _W4A4_SMALL,
+        _w4a4_sm100 if is_sm100() else _W4A4_SMALL,
         lambda meta: (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split),
         (a, sa, g, qdata, scale, pts, partial, m, n, k, split),
         7,
