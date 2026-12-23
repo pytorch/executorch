@@ -24,13 +24,13 @@ There are three steps required to obtain profiling results for an NXP‑delegate
 ## Delegate a model with the profiling support
 
 Profiling data is generated only for a **profilable** model. 
-To delegate a model with profiling enabled, the `--use-profiling` flag must be set.
+To delegate a model with profiling enabled, the `--use_profiling` flag must be set.
 
 See the `aot_neutron_compile.py` example and its
 [README](https://github.com/pytorch/executorch/blob/main/examples/nxp/README.md)
 for additional details.
 
-The following command creates a profilable `cifar10_nxp_delegate.pte` model and the corresponding `ETRecord` for the 
+The following command creates a profilable `cifar10_nxp_delegate_profile.pte` model and the corresponding `ETRecord` for the 
 **i.MX RT700** board:
 
 ```bash
@@ -38,6 +38,9 @@ python -m examples.nxp.aot_neutron_compile --quantize \
     --delegate -m cifar10 \
     --use_profiling
 ```
+
+The `ETRecord` is stored as `etrecord/cifar10_etrecord.bin`. Use the `--etrecord_dir` option to store it in a different
+directory.
 
 For installation details, see {doc}`nxp-overview`.
 

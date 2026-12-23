@@ -28,7 +28,7 @@ python -m examples.nxp.aot_neutron_compile --quantize --delegate -m "cifar10"
 test -f cifar10_nxp_delegate.pte
 
 echo "** Generate test dataset"
-python -m examples.nxp.experimental.cifar_net.cifar_net --store-test-data
+python -c "from executorch.examples.nxp.models.cifar_net.cifar_net import CifarNet; CifarNet().store_test_data()"
 
 echo "** Run nxp_executor_runner"
 ${SCRIPT_DIR}/executor_runner/build/nxp_executor_runner_imxrt700 \
