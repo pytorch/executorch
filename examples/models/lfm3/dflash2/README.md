@@ -134,8 +134,9 @@ With 32,768 tokens counted from LFM3's greedy answers to 820 generated prompts
 | Explanation | 2.25 | 1.05x | 2.23 | 1.17x |
 | Summary | 2.98 | 1.39x | 2.64 | 1.41x |
 
-On an iPhone 17 Pro the drafter drops from 9.4 ms to 5.6 ms per block and
-speculative decoding goes from 1.59x to 1.74x. Text the list does not cover (other
+On an iPhone 17 Pro, with an earlier 32k list counted from answers to 64 prompts,
+the drafter drops from 9.4 ms to 5.6 ms per block and speculative decoding goes
+from 1.59x to 1.74x. Text the list does not cover (other
 languages, other domains) accepts fewer tokens, so build it from text like the
 model's real workload.
 
