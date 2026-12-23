@@ -172,6 +172,20 @@ ET_INTERNAL_DISPATCH_SWITCH_INLINE bool dispatch_switch(
 constexpr DtypeMask kDispatchableDtypes =
     kRealHBBF16DtypeGroup.kMask | kComplexHDtypeGroup.kMask;
 
+/// Calls fn(DtypeTag<t>{}) if t is in Kept, and returns whether it did. Unlike
+/// dispatch_dtype it fails no context, for callers that report a missing dtype
+/// themselves.
+template <DtypeMask Kept, typename Fn>
+ET_INLINE bool dispatch_dtype_if_kept(
+    ::executorch::aten::ScalarType t,
+    const Fn& fn) {
+  return internal::dispatch_kept<Kept, void>(
+      t,
+      fn,
+      std::make_index_sequence<static_cast<size_t>(
+          ::executorch::aten::ScalarType::NumOptions)>{});
+}
+
 /**
  * Calls fn(DtypeTag<t, Source>{}), instantiating fn only for the dtypes in
  * Group & Selected. With nothing pruned it is a switch over Group, which Clang

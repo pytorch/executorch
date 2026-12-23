@@ -7,12 +7,25 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 #include <random>
 #include <tuple>
 
 namespace torch::executor::native {
+namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
+using utils::SupportedTensorDtypes;
+
+// native_dropout_out computes in input's dtype.
+constexpr ScalarType native_dropout_compute_dtype(ScalarType input) {
+  return input;
+}
+
+} // namespace
+
 std::tuple<Tensor&, Tensor&> native_dropout_out(
     KernelRuntimeContext& ctx,
     const Tensor& input,
@@ -20,6 +33,15 @@ std::tuple<Tensor&, Tensor&> native_dropout_out(
     std::optional<bool> train,
     Tensor& out,
     Tensor& mask) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&native_dropout_out>();
+  const auto input_dtypes = kSelectedDtypes.arg_dtypes<1>(input);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto mask_dtypes = kSelectedDtypes.arg_dtypes<5>(mask);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&native_dropout_compute_dtype>(
+          input_dtypes);
+
   std::tuple<Tensor&, Tensor&> ret(out, mask);
   ET_KERNEL_CHECK(
       ctx, tensors_have_same_dtype(input, out), InvalidArgument, ret);
@@ -57,13 +79,15 @@ std::tuple<Tensor&, Tensor&> native_dropout_out(
     }
     // As in ATen, use a zero scale when prob == 1 to avoid dividing by zero.
     const double scale = prob < 1 ? 1.0 / (1.0 - prob) : 0.0;
-    ET_SWITCH_FLOATHBF16_TYPES(
-        input.scalar_type(), ctx, op_name, CTYPE_COMPUTE, [&]() {
+    dispatch(
+        kFloatHBF16DtypeGroup,
+        compute_dtypes,
+        ctx,
+        op_name,
+        [&](auto compute_dtype) {
+          using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
           const auto scale_val = static_cast<CTYPE_COMPUTE>(scale);
-          utils::apply_bitensor_elementwise_fn<
-              CTYPE_COMPUTE,
-              op_name,
-              utils::SupportedTensorDtypes::SAME_AS_COMMON>(
+          utils::apply_selected_elementwise_fn(
               [scale_val](
                   const CTYPE_COMPUTE val, const CTYPE_COMPUTE mask_val) {
                 if (!mask_val) {
@@ -72,12 +96,15 @@ std::tuple<Tensor&, Tensor&> native_dropout_out(
                 return val * scale_val;
               },
               ctx,
-              input,
-              utils::SupportedTensorDtypes::FLOATHBF16,
-              mask,
+              op_name,
+              compute_dtype,
+              utils::tensor_from_dtypes<SupportedTensorDtypes::SAME_AS_COMMON>(
+                  out_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::FLOATHBF16>(
+                  input_dtypes),
               // TODO: should really be just BOOL
-              utils::SupportedTensorDtypes::BOOL_OR_BYTE,
-              out);
+              utils::tensor_from_dtypes<SupportedTensorDtypes::BOOL_OR_BYTE>(
+                  mask_dtypes));
         });
   } else if (input.numel() > 0) {
     std::memcpy(out.mutable_data_ptr(), input.const_data_ptr(), input.nbytes());

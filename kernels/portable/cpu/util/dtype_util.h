@@ -466,41 +466,35 @@ constexpr ::executorch::runtime::DtypeMask supported_dtypes(
   return 0;
 }
 
-/// get_load_to_compute_fn for the dtypes of supported that the build keeps.
+/// get_load_to_compute_fn for the dtypes of supported that the build keeps,
+/// or null for any other dtype.
 template <
     typename CTYPE_COMPUTE,
     SupportedTensorDtypes supported,
     ::executorch::runtime::DtypeMask selected>
-load_to_compute_fn<CTYPE_COMPUTE> get_selected_load_fn(
-    KernelRuntimeContext& ctx,
-    const Tensor& t,
-    const char* name) {
+load_to_compute_fn<CTYPE_COMPUTE> get_selected_load_fn(ScalarType t) {
   load_to_compute_fn<CTYPE_COMPUTE> fn = nullptr;
-  ::executorch::runtime::
-      dispatch_dtype<supported_dtypes<CTYPE_COMPUTE>(supported), selected>(
-          t.scalar_type(), ctx, name, [&](auto dtype) {
-            fn =
-                load_and_convert<CTYPE_COMPUTE, typename decltype(dtype)::type>;
-          });
+  ::executorch::runtime::dispatch_dtype_if_kept<
+      supported_dtypes<CTYPE_COMPUTE>(supported) & selected>(
+      t, [&](auto dtype) {
+        fn = load_and_convert<CTYPE_COMPUTE, typename decltype(dtype)::type>;
+      });
   return fn;
 }
 
 /// get_store_compute_to_tensor_fn for the dtypes of supported that the build
-/// keeps.
+/// keeps, or null for any other dtype.
 template <
     typename CTYPE_COMPUTE,
     SupportedTensorDtypes supported,
     ::executorch::runtime::DtypeMask selected>
-store_compute_to_tensor_fn<CTYPE_COMPUTE> get_selected_store_fn(
-    KernelRuntimeContext& ctx,
-    const Tensor& t,
-    const char* name) {
+store_compute_to_tensor_fn<CTYPE_COMPUTE> get_selected_store_fn(ScalarType t) {
   store_compute_to_tensor_fn<CTYPE_COMPUTE> fn = nullptr;
-  ::executorch::runtime::dispatch_dtype<
-      supported_dtypes<CTYPE_COMPUTE>(supported),
-      selected>(t.scalar_type(), ctx, name, [&](auto dtype) {
-    fn = convert_and_store<typename decltype(dtype)::type, CTYPE_COMPUTE>;
-  });
+  ::executorch::runtime::dispatch_dtype_if_kept<
+      supported_dtypes<CTYPE_COMPUTE>(supported) & selected>(
+      t, [&](auto dtype) {
+        fn = convert_and_store<typename decltype(dtype)::type, CTYPE_COMPUTE>;
+      });
   return fn;
 }
 
