@@ -186,6 +186,54 @@ def test_intentional_framing_differences(trace, streamed, buffered):
     _check_chunks(trace, streamed)
 
 
+def test_non_terminating_control_keeps_post_terminator_reasoning_whitespace():
+    trace = " to=self<|message|>Plan A<|eom|>   <|end|>   "
+    expected = ("Plan A" + " " * 6, "")
+    assert _extract_muse_glimmer_reasoning(trace) == expected
+    _check_chunks(trace, expected)
+
+
+@pytest.mark.parametrize("field", ["to=", "to=tools.lookup constrain="])
+def test_unfinished_identifier_has_linear_prefix_checks(monkeypatch, field):
+    from executorch.examples.models.muse_glimmer.serving import stream_parser
+
+    checked = 0
+    header_prefix = stream_parser._header_prefix
+
+    def count_prefix(text, pos):
+        nonlocal checked
+        checked += len(text) - pos
+        return header_prefix(text, pos)
+
+    monkeypatch.setattr(stream_parser, "_header_prefix", count_prefix)
+    parser = MuseGlimmerStreamParser()
+    assert list(parser.feed(" to=user<|message|>x " + field)) == [
+        DeltaMessage(content="x")
+    ]
+    name = "Assistant_Name-42" * 32
+    for char in name:
+        assert list(parser.feed(char)) == []
+    # Count characters presented to the prefix recognizer, not wall time.
+    assert checked <= 32 * len(name)
+    assert "".join(d.content or "" for d in parser.finish()) == " " + field + name
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "to=3d-Tool.v2_4 constrain=9-json<|message|>answer",
+        "<|start|>assistant\nto=tools.lookup<|message|>answer",
+        "to=tools.",
+        "to=tools..lookup<|message|>literal",
+        "to=tools.é<|message|>literal",
+        "to=tools.lookup constrain=js.on<|message|>literal",
+    ],
+)
+def test_recipient_continuations_at_every_split(suffix):
+    trace = " to=self<|message|>Plan A<|eom|>" + suffix
+    _check_chunks(trace, _extract_muse_glimmer_reasoning(trace))
+
+
 def test_immediate_emission_and_truncated_framing():
     parser = MuseGlimmerStreamParser()
     assert list(parser.feed(" to=se")) == []
