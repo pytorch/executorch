@@ -839,3 +839,334 @@ class DFlash2MLXTest(TestCase):
                     torch.arange(2),
                     torch.arange(1, 2),
                 )
+
+
+class MLXDFlashFusionTest(TestCase):
+    def setUp(self):
+        from executorch.examples.models.muse_glimmer.tests.test_mlx_pipeline import (
+            _require_mlx,
+        )
+
+        _require_mlx(self)
+
+    @staticmethod
+    def _small_config(dim=32, ffn_dim=48, n_heads=2, n_kv_heads=1, head_dim=16):
+        return DFlashConfig(
+            dim=dim,
+            n_layers=2,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            ffn_dim=ffn_dim,
+            vocab_size=96,
+            block_size=4,
+            target_layers=[0],
+            max_seq_len=64,
+            conv_kernel_size=2,
+            conv_group_size=8,
+            selector_rank=6,
+            selector_top_k=3,
+        )
+
+    @staticmethod
+    def _attend_side_effect(counts, block_size):
+        from executorch.extension.llm.cache.reference_cache import AttendSpec, MaskKind
+
+        def update(layer, k, v, positions):
+            specs, offset = [], 0
+            for count in counts:
+                end = offset + count + block_size
+                specs.append(
+                    AttendSpec(
+                        k[:, :, offset:end],
+                        v[:, :, offset:end],
+                        MaskKind.NONE,
+                        block_size,
+                    )
+                )
+                offset = end
+            return specs
+
+        return update
+
+    def test_kv_and_mlp_fusion_matches_unfused_reference(self):
+        from executorch.examples.models.muse_glimmer.source_transformations import mlx
+        from executorch.extension.llm.cache.update_and_attend import REGISTRY
+
+        torch.manual_seed(17)
+        cfg = self._small_config()
+        unfused = DFlashDraftModel(cfg, max_context_length=64).eval()
+        fused = copy.deepcopy(unfused)
+        mlx.dflash_mlx_source_transformations(fused, use_offgraph_kv_cache=True)
+
+        for layer in fused.layers:
+            self.assertIsInstance(layer.self_attn.kv_proj, torch.nn.Linear)
+            self.assertIsNone(layer.self_attn.k_proj)
+            self.assertIsNone(layer.self_attn.v_proj)
+            self.assertIsInstance(layer.mlp, mlx.MLXDFlashMLP)
+            self.assertIsInstance(layer.mlp.gate_up_proj, torch.nn.Linear)
+
+        # Direct MLP parity against untransformed DFlashMLP.
+        x_mlp = torch.randn(1, 7, cfg.dim)
+        with torch.no_grad():
+            for ref_layer, fused_layer in zip(unfused.layers, fused.layers):
+                torch.testing.assert_close(
+                    fused_layer.mlp(x_mlp), ref_layer.mlp(x_mlp), atol=1e-5, rtol=1e-5
+                )
+
+        # Direct per-layer off-graph attention parity against untransformed
+        # DFlashAttention across context==0, single-session, and multi-session.
+        with patch.object(REGISTRY, "current") as cache, torch.no_grad():
+            for counts in ((0,), (3,), (0, 2, 1)):
+                with self.subTest(counts=counts):
+                    total_ctx = sum(counts)
+                    width = len(counts) * cfg.block_size
+                    x = torch.randn(1, width, cfg.dim)
+                    target_hidden = torch.randn(1, total_ctx, cfg.dim)
+                    ctx_pos = (
+                        torch.cat([torch.arange(c) for c in counts])
+                        if total_ctx
+                        else torch.zeros(0, dtype=torch.long)
+                    )
+                    blk_pos = torch.cat(
+                        [torch.arange(c, c + cfg.block_size) for c in counts]
+                    )
+                    positions = torch.cat((ctx_pos, blk_pos))
+                    order, offset = [], 0
+                    for owner, c in enumerate(counts):
+                        order.extend(range(offset, offset + c))
+                        order.extend(
+                            range(
+                                total_ctx + owner * cfg.block_size,
+                                total_ctx + (owner + 1) * cfg.block_size,
+                            )
+                        )
+                        offset += c
+                    kv_order = torch.tensor(order, dtype=torch.long)
+
+                    # Compare fused attention output to an unfused off-graph
+                    # reference by running each owner independently through the
+                    # original untransformed DFlashAttention.
+                    for ref_layer, fused_layer in zip(unfused.layers, fused.layers):
+                        cache.return_value.update_and_fetch.side_effect = (
+                            self._attend_side_effect(counts, cfg.block_size)
+                        )
+                        actual = fused_layer.self_attn(
+                            x, target_hidden, positions, kv_order
+                        )
+                        expected_parts, offset = [], 0
+                        for owner, c in enumerate(counts):
+                            ref_attn = copy.deepcopy(ref_layer.self_attn)
+                            x_i = x[
+                                :,
+                                owner * cfg.block_size : (owner + 1) * cfg.block_size,
+                            ]
+                            ctx_i = target_hidden[:, offset : offset + c]
+                            pos_i = torch.arange(c + cfg.block_size, dtype=torch.long)
+                            phase = (
+                                pos_i.float()[:, None]
+                                * fused_layer.self_attn.inv_freq[None, :]
+                            )
+                            cos = phase.cos()[None, None]
+                            sin = phase.sin()[None, None]
+                            expected_parts.append(ref_attn(x_i, ctx_i, cos, sin, 0, c))
+                            offset += c
+                        torch.testing.assert_close(
+                            actual,
+                            torch.cat(expected_parts, dim=1),
+                            atol=1e-5,
+                            rtol=1e-5,
+                        )
+
+    def test_quantized_gguf_fusion_parity_and_export(self):
+        from executorch.examples.models.muse_glimmer.export.common import (
+            BoundMethodForward,
+        )
+        from executorch.examples.models.muse_glimmer.source_transformations import mlx
+        from executorch.extension.llm.export.gguf import (
+            _Q4_K_BLOCK_BYTES,
+            ExportableGGUFTensor,
+        )
+
+        torch.manual_seed(29)
+        cfg = self._small_config(
+            dim=256, ffn_dim=256, n_heads=4, n_kv_heads=2, head_dim=64
+        )
+        draft = DFlashDraftModel(cfg, max_context_length=64).eval()
+
+        def make_q4_k(rows):
+            raw = torch.randint(0, 256, (rows, _Q4_K_BLOCK_BYTES), dtype=torch.uint8)
+            # Clear scale/min fp16 headers to small finite values to avoid NaN/Inf.
+            raw[:, 0:4] = torch.tensor([0x00, 0x38, 0x00, 0x38], dtype=torch.uint8)
+            return ExportableGGUFTensor(raw, "q4_k", torch.bfloat16)
+
+        for layer in draft.layers:
+            layer.self_attn.k_proj.weight = torch.nn.Parameter(
+                make_q4_k(cfg.n_kv_heads * cfg.head_dim), requires_grad=False
+            )
+            layer.self_attn.v_proj.weight = torch.nn.Parameter(
+                make_q4_k(cfg.n_kv_heads * cfg.head_dim), requires_grad=False
+            )
+            layer.mlp.gate_proj.weight = torch.nn.Parameter(
+                make_q4_k(cfg.ffn_dim), requires_grad=False
+            )
+            layer.mlp.up_proj.weight = torch.nn.Parameter(
+                make_q4_k(cfg.ffn_dim), requires_grad=False
+            )
+
+        unfused = copy.deepcopy(draft)
+        mlx.dflash_mlx_source_transformations(draft, use_offgraph_kv_cache=True)
+
+        x = torch.randn(1, 6, cfg.dim, dtype=torch.bfloat16)
+        with torch.no_grad():
+            for ref_layer, fused_layer in zip(unfused.layers, draft.layers):
+                kv_w = fused_layer.self_attn.kv_proj.weight.data
+                gu_w = fused_layer.mlp.gate_up_proj.weight.data
+                self.assertIsInstance(kv_w, ExportableGGUFTensor)
+                self.assertIsInstance(gu_w, ExportableGGUFTensor)
+                self.assertTrue(
+                    torch.equal(
+                        kv_w.dequantize(),
+                        torch.cat(
+                            [
+                                ref_layer.self_attn.k_proj.weight.data.dequantize(),
+                                ref_layer.self_attn.v_proj.weight.data.dequantize(),
+                            ],
+                            dim=0,
+                        ),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        gu_w.dequantize(),
+                        torch.cat(
+                            [
+                                ref_layer.mlp.gate_proj.weight.data.dequantize(),
+                                ref_layer.mlp.up_proj.weight.data.dequantize(),
+                            ],
+                            dim=0,
+                        ),
+                    )
+                )
+                torch.testing.assert_close(
+                    fused_layer.mlp.gate_up_proj(x),
+                    torch.cat(
+                        [ref_layer.mlp.gate_proj(x), ref_layer.mlp.up_proj(x)], dim=-1
+                    ),
+                    atol=1e-2,
+                    rtol=1e-2,
+                )
+
+        # Verify torch.export succeeds cleanly with the fused GGUF draft model.
+        class _Target256(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = torch.nn.Embedding(cfg.vocab_size, cfg.dim)
+                self.lm_head = torch.nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+                self.activation_dtype = torch.bfloat16
+
+        draft.to(torch.bfloat16)
+        target = _Target256().eval().to(torch.bfloat16)
+        wrapper = MuseGlimmerWithDFlash(target, draft, None, cfg)
+        with BoundMethodForward(wrapper, wrapper.draft_forward), torch.no_grad():
+            ep = torch.export.export(
+                wrapper,
+                (
+                    torch.randint(0, cfg.vocab_size, (1, cfg.block_size)),
+                    torch.randn(1, 2, cfg.dim, dtype=torch.bfloat16),
+                    torch.arange(2 + cfg.block_size),
+                    torch.arange(2 + cfg.block_size),
+                    torch.arange(1, cfg.block_size),
+                ),
+                strict=True,
+            )
+        self.assertGreater(len(list(ep.graph.nodes)), 0)
+
+    def test_fusion_fallbacks_preserve_behavior(self):
+        from executorch.examples.models.muse_glimmer.model.dflash_model import DFlashMLP
+        from executorch.examples.models.muse_glimmer.model.model import (
+            MuseGlimmerConfig,
+            MuseGlimmerMLP,
+        )
+        from executorch.examples.models.muse_glimmer.source_transformations import mlx
+        from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+        torch.manual_seed(41)
+
+        # 1. Biased linears stay unfused and match reference outputs.
+        cfg = self._small_config()
+        biased = DFlashDraftModel(cfg, max_context_length=64).eval()
+        layer0 = biased.layers[0]
+        layer0.self_attn.k_proj = torch.nn.Linear(
+            cfg.dim, cfg.n_kv_heads * cfg.head_dim, bias=True
+        )
+        layer0.mlp.gate_proj = torch.nn.Linear(cfg.dim, cfg.ffn_dim, bias=True)
+        ref_mlp = copy.deepcopy(layer0.mlp)
+        mlx.dflash_mlx_source_transformations(biased, use_offgraph_kv_cache=True)
+        self.assertIsNone(biased.layers[0].self_attn.kv_proj)
+        self.assertIsNotNone(biased.layers[0].self_attn.k_proj)
+        self.assertIs(type(biased.layers[0].mlp), DFlashMLP)
+        x = torch.randn(1, 4, cfg.dim)
+        with torch.no_grad():
+            torch.testing.assert_close(biased.layers[0].mlp(x), ref_mlp(x))
+
+        # 2. Mismatched quant types (TypeError) and differing quant attributes
+        #    (ValueError from NVFP4 scalar per_tensor_scale) fall back cleanly.
+        cfg_q = self._small_config(
+            dim=128, ffn_dim=128, n_heads=2, n_kv_heads=1, head_dim=64
+        )
+        mismatch = DFlashDraftModel(cfg_q, max_context_length=64).eval()
+
+        def make_nvfp4(rows, pts):
+            q = torch.randint(0, 256, (rows, 64), dtype=torch.uint8)
+            s = torch.randint(0x20, 0x40, (rows, 8), dtype=torch.uint8)
+            return ExportableNVFP4Tensor(
+                q.view(torch.uint32), s, torch.tensor(pts), 16, torch.bfloat16
+            )
+
+        # Layer 0: NVFP4 with differing per_tensor_scale -> ValueError fallback.
+        mismatch.layers[0].self_attn.k_proj.weight = torch.nn.Parameter(
+            make_nvfp4(64, 0.5), requires_grad=False
+        )
+        mismatch.layers[0].self_attn.v_proj.weight = torch.nn.Parameter(
+            make_nvfp4(64, 0.25), requires_grad=False
+        )
+        mismatch.layers[0].mlp.gate_proj.weight = torch.nn.Parameter(
+            make_nvfp4(128, 0.5), requires_grad=False
+        )
+        mismatch.layers[0].mlp.up_proj.weight = torch.nn.Parameter(
+            make_nvfp4(128, 0.25), requires_grad=False
+        )
+        # Layer 1: mixed plain + NVFP4 -> TypeError fallback.
+        mismatch.layers[1].self_attn.k_proj.weight = torch.nn.Parameter(
+            make_nvfp4(64, 0.5), requires_grad=False
+        )
+        mismatch.layers[1].mlp.gate_proj.weight = torch.nn.Parameter(
+            make_nvfp4(128, 0.5), requires_grad=False
+        )
+        mlx.dflash_mlx_source_transformations(mismatch, use_offgraph_kv_cache=True)
+        for layer in mismatch.layers:
+            self.assertIsNone(layer.self_attn.kv_proj)
+            self.assertIs(type(layer.mlp), DFlashMLP)
+
+        # 3. Non-DFlashMLP modules (e.g. MuseGlimmerMLP with pre-norm) must NOT
+        #    be replaced or have their forward monkey-patched.
+        with_norm = DFlashDraftModel(cfg, max_context_length=64).eval()
+        mg_cfg = MuseGlimmerConfig(
+            dim=cfg.dim,
+            n_layers=1,
+            n_heads=cfg.n_heads,
+            n_kv_heads=cfg.n_kv_heads,
+            head_dim=cfg.head_dim,
+            ffn_dim_multiplier=1.5,
+            vocab_size=cfg.vocab_size,
+            fuse_gate_up=False,
+        )
+        mg_mlp = MuseGlimmerMLP(mg_cfg).eval()
+        ref_mg_mlp = copy.deepcopy(mg_mlp)
+        with_norm.layers[0].mlp = mg_mlp
+        mlx.dflash_mlx_source_transformations(with_norm, use_offgraph_kv_cache=True)
+        self.assertIs(with_norm.layers[0].mlp, mg_mlp)
+        self.assertIsInstance(with_norm.layers[0].mlp, MuseGlimmerMLP)
+        with torch.no_grad():
+            torch.testing.assert_close(with_norm.layers[0].mlp(x), ref_mg_mlp(x))
