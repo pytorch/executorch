@@ -31,6 +31,7 @@ def pytest_configure(config):
         pytest._test_options["dump_artifacts"] = config.option.dump_artifacts  # type: ignore[attr-defined]
 
     logging.basicConfig(stream=sys.stdout)
+    _prepend_tool_dirs_to_path()
     seed, seed_label = _setup_random_seed()
     config._test_seed = seed
     config._test_seed_label = seed_label
@@ -224,6 +225,21 @@ def _setup_random_seed():
         raise TypeError("TEST_SEED env variable must be integers or the string RANDOM")
 
     return seed, seed_label
+
+
+def _prepend_tool_dirs_to_path() -> None:
+    """Prepend ARM_TEST_TOOL_PATHS executable directories to PATH."""
+    tool_dirs = [
+        os.path.dirname(os.path.abspath(tool))
+        for tool in os.environ.get("ARM_TEST_TOOL_PATHS", "").split(os.pathsep)
+        if tool
+    ]
+    if not tool_dirs:
+        return
+    search_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join(
+        dict.fromkeys(tool_dirs + ([search_path] if search_path else []))
+    )
 
 
 def _set_random_seed(seed):
