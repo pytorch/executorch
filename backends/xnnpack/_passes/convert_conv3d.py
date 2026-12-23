@@ -12,8 +12,9 @@ from executorch.backends.transforms.utils import (
 from executorch.backends.xnnpack._passes.fuse_activation_pass import FuseActivationPass
 from executorch.backends.xnnpack._passes.xnnpack_pass import XNNPACKPass
 from executorch.backends.xnnpack.utils.utils import (
-    conv3d_to_linear_rejection_reason,
+    conv3d_rejection_reason,
     get_param_tensor,
+    is_full_volume_conv3d,
     is_param_node,
 )
 from executorch.exir.dialects._ops import ops
@@ -22,15 +23,23 @@ from torch.export.graph_signature import InputKind
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
 
-class ConvertConv3dToLinearPass(XNNPACKPass):
-    """Lower the full-volume Conv3d projections accepted by ConvolutionConfig."""
+class ConvertConv3dPass(XNNPACKPass):
+    """Lower the Conv3d accepted by ConvolutionConfig to a Conv2d or a linear.
 
-    def _flat_weight(self, weight: torch.fx.Node) -> torch.fx.Node:
+    The kernel covers the whole input depth, so the single output frame is a
+    Conv2d over the merged channels and frames. A full-volume Conv3d is a linear
+    projection of each volume.
+    """
+
+    def _flat_weight(self, weight: torch.fx.Node, full_volume: bool) -> torch.fx.Node:
         # O,C,D,H,W are in FC row order. A contiguous filter shares its storage
         # with this delegate-private constant.
         data = get_param_tensor(self.exported_program, weight)
         assert data is not None
-        name = f"{weight.name}_flat"
+        data = data.detach().flatten(1, -1 if full_volume else 2)
+        # create_constant_placeholder reuses a placeholder of the same name, so
+        # the suffix must determine the data.
+        name = f"{weight.name}_flat{data.dim()}d"
         while (
             name in self.exported_program.constants
             or name in self.exported_program.state_dict
@@ -42,13 +51,43 @@ class ConvertConv3dToLinearPass(XNNPACKPass):
                 weight.graph,
                 name,
                 InputKind.CONSTANT_TENSOR,
-                data.detach().flatten(1),
+                data,
             )
         if "custom" in weight.meta:
             flat.meta["custom"] = weight.meta["custom"].copy()
         return flat
 
-    def _replace_conv(self, conv: torch.fx.Node, flat_weight: torch.fx.Node) -> None:
+    def _to_conv2d(self, conv: torch.fx.Node, flat_weight: torch.fx.Node) -> None:
+        graph = conv.graph
+        view = ops.edge.aten.view_copy.default
+        x, _, bias, stride, padding, dilation, _, _, groups = conv.args
+        val = x.meta["val"].flatten(1, 2)
+        with graph.inserting_before(conv):
+            merged = graph.call_function(view, (x, [-1, *val.shape[1:]]))
+            merged.meta = {**x.meta, "val": val}
+        # Channel c, frame d becomes channel c*D+d, so groups stay contiguous.
+        spatial = [a[-2:] for a in (stride, padding, dilation)]
+        conv.args = (merged, flat_weight, bias, *spatial, False, [0, 0], groups)
+        conv.meta["val"] = conv.meta["val"].squeeze(2)
+
+        # Restore the rank after single-use clamps, so FuseActivationPass can fold
+        # them into the Conv2d. Views next to these reshapes stay. Without them the
+        # readers get the channels-last result of the Conv2d, and lowering fails for
+        # a dynamically quantized linear.
+        tail = conv
+        while len(tail.users) == 1:
+            (user,) = tail.users
+            if user.target not in FuseActivationPass.FUSEABLE_ACTIVATIONS:
+                break
+            user.meta["val"] = user.meta["val"].squeeze(2)
+            tail = user
+        val = tail.meta["val"].unsqueeze(2)
+        with graph.inserting_after(tail):
+            result = graph.call_function(view, (tail, [-1, *val.shape[1:]]))
+            result.meta = {**tail.meta, "val": val}
+        tail.replace_all_uses_with(result, lambda user: user is not result)
+
+    def _to_linear(self, conv: torch.fx.Node, flat_weight: torch.fx.Node) -> None:
         graph = conv.graph
         view = ops.edge.aten.view_copy.default
         channels, features = flat_weight.meta["val"].shape
@@ -107,7 +146,7 @@ class ConvertConv3dToLinearPass(XNNPACKPass):
             weight, bias = conv.args[1:3]
             if weight.meta["val"].dim() != 5:
                 continue
-            reason = conv3d_to_linear_rejection_reason(conv, self.exported_program)
+            reason = conv3d_rejection_reason(conv, self.exported_program)
             if reason is None and not all(
                 is_param_node(self.exported_program, p)
                 for p in (weight, bias)
@@ -118,17 +157,19 @@ class ConvertConv3dToLinearPass(XNNPACKPass):
                 )
             if reason is not None:
                 raise ValueError(
-                    f"Partitioned Conv3d {conv.name} cannot lower to linear: {reason}"
+                    f"Partitioned Conv3d {conv.name} cannot lower to Conv2d or linear: {reason}"
                 )
 
-            if weight not in flat_weights:
-                flat_weights[weight] = self._flat_weight(weight)
-            self._replace_conv(conv, flat_weights[weight])
+            full = is_full_volume_conv3d(conv)
+            if (weight, full) not in flat_weights:
+                flat_weights[weight, full] = self._flat_weight(weight, full)
+            replace = self._to_linear if full else self._to_conv2d
+            replace(conv, flat_weights[weight, full])
 
         if not flat_weights:
             return PassResult(graph_module, False)
         graph.eliminate_dead_code()
-        for weight in flat_weights:
+        for weight in {w for w, _ in flat_weights}:
             if not weight.users:
                 delete_constant_placeholder(self.exported_program, weight)
         graph_module.recompile()
