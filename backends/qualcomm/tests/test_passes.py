@@ -20,6 +20,7 @@ from executorch.backends.qualcomm._passes import (
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FoldQDQ,
+    FuseConsecutiveTranspose,
     I64toI32,
     InsertIOQDQ,
     InsertReshapeForReduceOps,
@@ -74,6 +75,7 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
 from executorch.backends.qualcomm.tests.models import (
     BroadcastAndMutate,
     CastToFloat,
+    Conv2dPermutedOutput,
     ConvBackward,
     FullLikeShapeOnly,
     HardSigmoid,
@@ -91,6 +93,7 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_DTYPE,
     QCOM_ENCODING,
     QCOM_FALLBACK_NODE,
+    QCOM_INSERTED_PERMUTE,
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY,
     QCOM_QUANT_ATTRS,
@@ -4427,6 +4430,79 @@ class TestPasses(unittest.TestCase):
         reused = log.count("Use cached backend bundle")
         self.assertEqual(2, created, f"expected 2 backend creations, got {created}")
         self.assertGreaterEqual(reused, 1, "third manager must reuse the live bundle")
+
+    def test_fuse_consecutive_transpose_in_place(self):
+        class Module(torch.nn.Module):
+            def __init__(self, function):
+                super().__init__()
+                self.function = function
+
+            def forward(self, x):
+                return self.function(x)
+
+        def chain_after_output(x):
+            return x * 2, x.permute(1, 0, 2).permute(1, 2, 0)
+
+        def fan_out_of_chain(x):
+            y = x.permute(1, 0, 2).permute(1, 2, 0)
+            return y.permute(1, 2, 0), y.permute(2, 0, 1)
+
+        def fan_out_to_other_op(x):
+            y = x.permute(1, 0, 2)
+            return y * 2, y.permute(2, 0, 1)
+
+        def fan_out_of_output(x):
+            y = x.permute(1, 0, 2)
+            z = y.permute(2, 0, 1), y.permute(1, 2, 0)
+            return y, *z, z[1].permute(0, 2, 1)
+
+        x = torch.randn(2, 3, 4)
+        permute = exir_ops.edge.aten.permute_copy.default
+        for function, chained in (
+            (chain_after_output, 0),
+            (fan_out_of_chain, 0),
+            (fan_out_to_other_op, 1),
+            (fan_out_of_output, 3),
+        ):
+            with self.subTest(function.__name__):
+                ep = to_edge(
+                    torch.export.export(Module(function), (x,))
+                ).exported_program()
+                FuseConsecutiveTranspose()(ep.graph_module)
+
+                for output, ref in zip(ep.module()(x), function(x)):
+                    self.assertTrue(torch.equal(output, ref))
+                ops = [n for n in ep.graph.nodes if n.op == "call_function"]
+                # Nodes that share one meta dict overwrite each other's QNN
+                # tensor name entry.
+                self.assertEqual(len({id(n.meta) for n in ops}), len(ops))
+                # QNN returns the outputs in the order of the ops that write them.
+                outputs = ep.graph.output_node().args[0]
+                self.assertEqual([n for n in ops if n in outputs], list(outputs))
+                # A permute reads a permute only if that one has another reader too.
+                self.assertEqual(
+                    sum(n.target == n.args[0].target == permute for n in ops), chained
+                )
+
+    def test_fuse_consecutive_transpose_after_layout_transform(self):
+        ep = to_edge(
+            torch.export.export(Conv2dPermutedOutput(), (torch.randn(1, 3, 8, 8),))
+        ).exported_program()
+        ep = LayoutTransform(insert_permute=True)(ep).exported_program
+        FuseConsecutiveTranspose()(ep.graph_module)
+
+        outputs = ep.graph.output_node().args[0]
+        self.assertEqual([n for n in ep.graph.nodes if n in outputs], list(outputs))
+        # A chain of 2 permutes, and an identity permute in front of a slice.
+        for permute, axis_order in (
+            (outputs[1], [0, 1, 3, 2]),
+            (outputs[2].args[0], [0, 1, 2, 3]),
+        ):
+            self.assertEqual(
+                permute.args[0].target, exir_ops.edge.aten.convolution.default
+            )
+            self.assertEqual(permute.args[1], axis_order)
+            self.assertIn(QCOM_INSERTED_PERMUTE, permute.meta)
 
     def test_is_graph_output_tolerates_users_without_a_name(self):
         """call_module targets are plain strings; reading __name__ raised."""

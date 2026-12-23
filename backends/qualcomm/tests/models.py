@@ -857,6 +857,20 @@ class Conv2dReLU(torch.nn.Module):
         return self.relu(self.conv(x))
 
 
+class Conv2dPermutedOutput(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3)
+
+    def forward(self, x):
+        y = self.conv(x)
+        return (
+            torch.relu(y),
+            y.permute(0, 3, 2, 1).permute(0, 2, 3, 1),
+            y.permute(0, 2, 3, 1)[..., 1:],
+        )
+
+
 class Conv2dSequential(torch.nn.Module):
     def __init__(self, bias=True, channel_last=False):
         super().__init__()
