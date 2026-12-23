@@ -12,6 +12,7 @@
 
 #include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -19,6 +20,8 @@ namespace torch {
 namespace executor {
 namespace native {
 namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
 
 template <typename CTYPE>
 constexpr CTYPE upper_bound() {
@@ -39,6 +42,10 @@ std::tuple<Tensor&, Tensor&> min_out(
     bool keepdim,
     Tensor& min,
     Tensor& min_indices) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&min_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -79,8 +86,9 @@ std::tuple<Tensor&, Tensor&> min_out(
 
   dim = dim < 0 ? dim + in.dim() : dim;
 
-  ET_SWITCH_REALHBBF16_TYPES(
-      in.scalar_type(), ctx, "min.dim_min", CTYPE, [&]() {
+  dispatch(
+      kRealHBBF16DtypeGroup, in_dtypes, ctx, "min.dim_min", [&](auto in_dtype) {
+        using CTYPE = typename decltype(in_dtype)::type;
         CTYPE* min_data = min.mutable_data_ptr<CTYPE>();
         int64_t* min_indices_data = min_indices.mutable_data_ptr<int64_t>();
 
@@ -111,6 +119,11 @@ std::tuple<Tensor&, Tensor&> min_out(
 
 Tensor&
 min_unary_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&min_unary_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<2>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -126,8 +139,10 @@ min_unary_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
 
   static constexpr auto name = "min.unary_out";
 
-  ET_SWITCH_REALHBBF16_TYPES(in_type, ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, name, CTYPE_OUT, [&] {
+  dispatch(kRealHBBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(kRealHBBF16DtypeGroup, out_dtypes, ctx, name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       const auto data_in = in.const_data_ptr<CTYPE_IN>();
       auto data_out = out.mutable_data_ptr<CTYPE_OUT>();
       data_out[0] = upper_bound<CTYPE_OUT>();

@@ -53,6 +53,13 @@ constexpr DtypeGroup<
     ~dtype_bit(::executorch::aten::ScalarType::Bool)>
     kRealHBF16DtypeGroup{};
 constexpr DtypeGroup<
+    dtype_bit(::executorch::aten::ScalarType::UInt16) |
+    dtype_bit(::executorch::aten::ScalarType::UInt32) |
+    dtype_bit(::executorch::aten::ScalarType::UInt64)>
+    kUIntDtypeGroup{};
+constexpr DtypeGroup<kRealHBBF16DtypeGroup.kMask | kUIntDtypeGroup.kMask>
+    kRealHBBF16AndUIntDtypeGroup{};
+constexpr DtypeGroup<
     dtype_bit(::executorch::aten::ScalarType::ComplexFloat) |
     dtype_bit(::executorch::aten::ScalarType::ComplexDouble)>
     kComplexDtypeGroup{};

@@ -8,6 +8,7 @@
 
 #include <executorch/kernels/portable/cpu/util/dtype_util.h>
 #include <executorch/kernels/portable/cpu/util/kernel_ops_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 #include <algorithm>
@@ -24,6 +25,9 @@ using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
 
 namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+
 /**
  * Writes the cumulative sums of a Half or BFloat16 tensor along a dim that has
  * more than one trailing position. It keeps the float sums of a block of up to
@@ -157,6 +161,11 @@ Tensor& cumsum_out(
     int64_t dim,
     optional<ScalarType> enforced_dtype,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&cumsum_out>();
+  const auto self_dtypes = kSelectedDtypes.arg_dtypes<1>(self);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -178,12 +187,26 @@ Tensor& cumsum_out(
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "cumsum.out");
 
-  ET_SWITCH_REALHBBF16_TYPES(out.scalar_type(), ctx, op_name, CTYPE_OUT, [&]() {
-    const auto load_self =
-        utils::internal::get_load_to_compute_fn<CTYPE_OUT, op_name>(
-            ctx, self, utils::SupportedTensorDtypes::REALHBBF16);
-    cumsum_tensors<CTYPE_OUT>(self, load_self, dim, out);
-  });
+  dispatch(
+      kRealHBBF16DtypeGroup, out_dtypes, ctx, op_name, [&](auto out_dtype) {
+        using CTYPE_OUT = typename decltype(out_dtype)::type;
+        utils::internal::load_to_compute_fn<CTYPE_OUT> load_self = nullptr;
+        dispatch(
+            kRealHBBF16DtypeGroup,
+            self_dtypes,
+            ctx,
+            op_name,
+            [&](auto in_dtype) {
+              using CTYPE_IN = typename decltype(in_dtype)::type;
+              load_self =
+                  utils::internal::load_and_convert<CTYPE_OUT, CTYPE_IN>;
+            });
+        // dispatch failed ctx if it had no case for self's dtype.
+        if (load_self == nullptr) {
+          return;
+        }
+        cumsum_tensors<CTYPE_OUT>(self, load_self, dim, out);
+      });
 
   return out;
 }

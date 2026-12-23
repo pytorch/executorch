@@ -12,11 +12,17 @@
 #include <executorch/kernels/portable/cpu/util/activation_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
+
+} // namespace
 
 using Tensor = executorch::aten::Tensor;
 
@@ -26,6 +32,10 @@ Tensor& log_softmax_out(
     int64_t dim,
     bool half_to_float,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&log_softmax_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -46,8 +56,13 @@ Tensor& log_softmax_out(
   // For half-precision inputs, the exp-sum is accumulated in float to avoid
   // saturation (BFloat16 saturates near 256, Half near 2048). Matches ATen's
   // acc_type behavior. See also op_grid_sampler_2d.cpp.
-  ET_SWITCH_FLOATHBF16_TYPES(
-      in.scalar_type(), ctx, "_log_softmax.out", CTYPE, [&]() {
+  dispatch(
+      kFloatHBF16DtypeGroup,
+      in_dtypes,
+      ctx,
+      "_log_softmax.out",
+      [&](auto in_dtype) {
+        using CTYPE = typename decltype(in_dtype)::type;
         using ACC = std::conditional_t<
             std::is_same_v<CTYPE, executorch::aten::Half> ||
                 std::is_same_v<CTYPE, executorch::aten::BFloat16>,
