@@ -16,29 +16,54 @@
 #include <executorch/backends/native/runtime/graph/utils/GraphUtils.h>
 
 namespace ptn::vulkan {
+
+bool uses_unary_kernel(std::string_view key) {
+  constexpr std::array<std::string_view, 25> kOps{
+      "aten.abs.default",         "aten.bitwise_not.default",
+      "aten.clamp.default",       "aten.cos.default",
+      "aten.elu.default",         "aten.exp.default",
+      "aten.gelu.default",        "aten.hardshrink.default",
+      "aten.hardsigmoid.default", "aten.hardswish.default",
+      "aten.hardtanh.default",    "aten.leaky_relu.default",
+      "aten.log10.default",       "aten.logical_not.default",
+      "aten.neg.default",         "aten.relu.default",
+      "aten.relu6.default",       "aten.round.default",
+      "aten.rsqrt.default",       "aten.sigmoid.default",
+      "aten.silu.default",        "aten.sin.default",
+      "aten.sqrt.default",        "aten.tan.default",
+      "aten.tanh.default"};
+  return std::ranges::find(kOps, key) != kOps.end();
+}
+
 namespace {
 
 bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
   if (!node.is_call()) {
     return false;
   }
-  constexpr std::array<std::string_view, 13> kOps{
-      "torch.ops.aten._to_copy.default",
-      "torch.ops.aten.add.Tensor",
-      "torch.ops.aten.cat.default",
-      "torch.ops.aten.clamp.default",
-      "torch.ops.aten.clone.default",
-      "torch.ops.aten.index.Tensor",
-      "torch.ops.aten.mul.Tensor",
-      "torch.ops.aten.repeat.default",
-      "torch.ops.aten.slice_copy.Tensor",
-      "torch.ops.aten.view_copy.default",
-      "torch.ops.aten.where.self",
-      "torch.ops.et_vk.sdpa.default",
-      "torch.ops.native.rope.default",
+  constexpr std::string_view kPrefix = "torch.ops.";
+  std::string_view key = node.target;
+  if (key.starts_with(kPrefix)) {
+    key.remove_prefix(kPrefix.size());
+  }
+  if (key == "native.rope.default") {
+    return true;
+  }
+  constexpr std::array<std::string_view, 11> kOps{
+      "aten._to_copy.default",
+      "aten.add.Tensor",
+      "aten.cat.default",
+      "aten.clone.default",
+      "aten.index.Tensor",
+      "aten.mul.Tensor",
+      "aten.repeat.default",
+      "aten.slice_copy.Tensor",
+      "aten.view_copy.default",
+      "aten.where.self",
+      "et_vk.sdpa.default",
   };
   // ET-VK builds tensor views over device tensors.
-  return std::ranges::find(kOps, node.target) != kOps.end() ||
+  return std::ranges::find(kOps, key) != kOps.end() || uses_unary_kernel(key) ||
       std::ranges::any_of(node.output_value_ids(), [&](ValueId output) {
            return graph.value(output).alias_id == constant_id;
          });
