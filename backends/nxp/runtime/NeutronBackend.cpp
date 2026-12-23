@@ -7,6 +7,12 @@
  * Implementation of the backend for the NXP Neutron NPU.
  */
 
+#ifdef ET_EVENT_TRACER_ENABLED
+#include <algorithm>
+#include <iterator>
+#include <string_view>
+#endif
+
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/evalue.h>
@@ -17,13 +23,6 @@
 #include "NeutronErrors.h"
 
 using namespace std;
-
-// Weak default for NPU clock frequency (MHz) used to convert nanosecond
-// timestamps to NPU hardware cycles in the profiling dump event.
-// Override with a strong definition in the application to match the actual
-// board configuration.
-// Default value for the i.MXRT700 SoC is 324 MHz.
-__attribute__((weak)) uint32_t neutron_npu_freq_mhz = 324U;
 
 namespace torch {
 namespace executor {
@@ -85,6 +84,9 @@ typedef struct {
 #endif
   uint32_t profileSize = 0;
   uint32_t debugSize = 0;
+#ifdef ET_EVENT_TRACER_ENABLED
+  uint32_t npuFreqMhz;
+#endif
   NeutronModelConfig mcfg;
   NeutronDataConfig dcfg;
   NeutronModelHandle nmh = NULL;
@@ -117,6 +119,37 @@ void copy(void* dst, void* src, uint32_t size, uint32_t channel) {
 }
 void wait(uint32_t channel) {}
 static NeutronConfig neutronMemCopyConfig = {copy, wait};
+#endif
+
+#ifdef ET_EVENT_TRACER_ENABLED
+// Returns the NPU clock frequency (MHz) of the target stored in the compile
+// specs. It converts nanosecond timestamps to NPU cycles in the profiling dump.
+// Returns 0 if the target is missing or not supported.
+static uint32_t getNpuFreqMhz(const ArrayRef<CompileSpec>& compile_specs) {
+// The "target" entry is at this index in the compile specs, see
+// NeutronCompileSpecBuilder.build().
+#define TARGET_COMPILE_SPEC_IDX 2U
+  static const struct {
+    string_view name;
+    uint32_t freqMhz;
+  } targetFreqs[] = {
+      {"imxrt700", 324U},
+      {"imx95", 1000U},
+      {"imx943", 1000U},
+  };
+
+  if (compile_specs.size() <= TARGET_COMPILE_SPEC_IDX) {
+    return 0;
+  }
+  const auto& value = compile_specs[TARGET_COMPILE_SPEC_IDX].value;
+  const string_view target(
+      static_cast<const char*>(value.buffer), value.nbytes);
+  const auto* entry = std::find_if(
+      std::begin(targetFreqs), std::end(targetFreqs), [&target](const auto& e) {
+        return e.name == target;
+      });
+  return entry != std::end(targetFreqs) ? entry->freqMhz : 0;
+}
 #endif
 
 // Applied on outputs.
@@ -301,6 +334,13 @@ class NeutronBackend final : public PyTorchBackendInterface {
     // allocateInstance returns raw, uninitialized memory (no constructor runs),
     // so set the driver-config timeout explicitly.
     cfg->mcfg.timeoutSeconds = 60;
+#ifdef ET_EVENT_TRACER_ENABLED
+    cfg->npuFreqMhz = getNpuFreqMhz(compile_specs);
+    if (cfg->npuFreqMhz == 0) {
+      ET_LOG(Error, "Unsupported target in the compile specs.");
+      return Error::InvalidProgram;
+    }
+#endif
 
     // The following data is read from the "processed" data blob.
     //    cfg->numInputs
@@ -672,12 +712,15 @@ class NeutronBackend final : public PyTorchBackendInterface {
         // Neutron Software 3.2.1. The code below is not backward compatible
         // with earlier Neutron Software versions.
         NeutronSdkVersion neutron_sdk_version = neutronGetSdkVersion();
-        uint16_t neutron_sdk_version_uint16 =
-            static_cast<const uint16_t>(neutron_sdk_version.major << 8) |
-            static_cast<const uint16_t>(neutron_sdk_version.minor << 4) |
-            static_cast<const uint16_t>(neutron_sdk_version.patch);
+        // Metadata of the profiling dump event: SDK version and NPU frequency
+        // in MHz, 2 bytes each, little-endian.
+        uint16_t neutron_dump_metadata[2] = {
+            static_cast<uint16_t>(
+                (neutron_sdk_version.major << 8) |
+                (neutron_sdk_version.minor << 4) | neutron_sdk_version.patch),
+            static_cast<uint16_t>(cfg->npuFreqMhz)};
         et_timestamp_t neutron_dump_cycles =
-            (stop_ticks - start_ticks) * neutron_npu_freq_mhz / 1000U +
+            (stop_ticks - start_ticks) * cfg->npuFreqMhz / 1000U +
             neutron_events[events_num - 1].stopEvent.time -
             neutron_events[0].startEvent.time;
         event_tracer_log_profiling_delegate(
@@ -686,8 +729,8 @@ class NeutronBackend final : public PyTorchBackendInterface {
             index,
             neutron_events[events_num - 1].stopEvent.time,
             neutron_events[events_num - 1].stopEvent.time + neutron_dump_cycles,
-            static_cast<const void*>(&neutron_sdk_version_uint16),
-            sizeof(uint16_t));
+            static_cast<const void*>(neutron_dump_metadata),
+            sizeof(neutron_dump_metadata));
       }
     }
 #endif
