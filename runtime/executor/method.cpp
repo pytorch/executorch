@@ -1450,7 +1450,23 @@ Method::set_input(const EValue& input_evalue, size_t input_idx) {
         input_idx,
         numel,
         executorch::runtime::elementSize(t_src.scalar_type()));
-    auto tensor_meta = this->method_meta().input_tensor_meta(input_idx);
+    // Read the serialized tensor directly, because method_meta() looks the
+    // method up by name on every call.
+    const auto* s_tensor = serialization_plan_->values()
+                               ->Get(get_input_index(input_idx))
+                               ->val_as_Tensor();
+    ET_CHECK_OR_RETURN_ERROR(
+        s_tensor != nullptr && s_tensor->sizes() != nullptr &&
+            s_tensor->dim_order() != nullptr,
+        InvalidProgram,
+        "Null tensor metadata for input %" ET_PRIsize_t,
+        input_idx);
+    // This refuses sizes whose byte count overflows. Program verification
+    // leaves that check to set_input() for a dynamic input.
+    const auto tensor_meta = TensorLayout::create(
+        {s_tensor->sizes()->data(), s_tensor->sizes()->size()},
+        {s_tensor->dim_order()->data(), s_tensor->dim_order()->size()},
+        t_dst.scalar_type());
     ET_CHECK_OK_OR_RETURN_ERROR(
         tensor_meta.error(),
         "Error getting tensor metadata at input %" ET_PRIsize_t,
@@ -1461,9 +1477,6 @@ Method::set_input(const EValue& input_evalue, size_t input_idx) {
     // below only rejects shapes whose total numel exceeds it. A shape that
     // trades size between dimensions stays under that product and would
     // otherwise be accepted. Rank mismatches are left to resize_tensor.
-    const auto* s_tensor = serialization_plan_->values()
-                               ->Get(get_input_index(input_idx))
-                               ->val_as_Tensor();
     if (s_tensor->shape_dynamism() ==
         executorch_flatbuffer::TensorShapeDynamism::DYNAMIC_BOUND) {
       const Span<const int32_t> bound_sizes = tensor_meta->sizes();
@@ -1499,7 +1512,9 @@ Method::set_input(const EValue& input_evalue, size_t input_idx) {
     t_dst.unsafeGetTensorImpl()->set_sizes_and_strides(
         t_src.sizes(), t_src.strides());
 #endif
-    if (tensor_meta->is_memory_planned()) {
+    // The same rule as in MethodMeta::input_tensor_meta().
+    if (s_tensor->allocation_info() != nullptr ||
+        s_tensor->data_buffer_idx() != 0) {
       ET_CHECK_OK_OR_RETURN_ERROR(
           internal::copy_tensor_data(t_dst, t_src),
           "Error copying tensor data at input %" ET_PRIsize_t,
