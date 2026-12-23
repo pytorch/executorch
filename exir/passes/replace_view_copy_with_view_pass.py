@@ -188,19 +188,24 @@ def is_copy_to_view_safe(
         if copy_root in input_roots:
             last_copy_read = index
 
-    # The pass goes backwards. If the base is an in-place result on an earlier view,
-    # the spec that they share is replaced after this node, and a mutated view would
-    # keep the old spec with its own memory. "Read until the end" keeps it a copy.
-    source = _alias_root(node.args[0], frozenset(), {})
-    if _is_view_copy(source) or source.target in aliases:
-        last_base_read = len(nodes)
+    # 2 kinds of bases need a copy if the view is mutated:
+    # - An input, a parameter or a buffer. The caller or the next call may need it.
+    # - An in-place result on an earlier view. If the pass replaces the spec of that
+    #   view later, this view would keep the old spec, with its own memory. ensures
+    #   runs after the pass, so the earlier view can already be a memory.view.
+    in_place_root = _alias_root(node.args[0], frozenset(), {})
+    copy_if_mutated = (
+        base_root.op != "call_function"
+        or _is_view_copy(in_place_root)
+        or in_place_root.target == _VIEW_OP
+    )
 
     for index, current in enumerate(nodes[copy_index + 1 :], copy_index + 1):
         mutated_roots = {
             _alias_root(input_node, aliases, roots)
             for input_node in _mutated_inputs(current)
         }
-        if copy_root in mutated_roots and index <= last_base_read:
+        if copy_root in mutated_roots and (copy_if_mutated or index <= last_base_read):
             return False
         if base_root in mutated_roots and index <= last_copy_read:
             return False

@@ -414,20 +414,15 @@ class TestRemoveViewCopy(unittest.TestCase):
             graph_module.graph.output_node().meta["spec"][0], view_node.meta["spec"]
         )
 
-    def test_mutated_view_of_mutated_view_runtime(self) -> None:
+    def test_mutated_views_in_a_row_runtime(self) -> None:
         class TestModel(nn.Module):
-            def forward(self, x, indices, values1, values2):
-                y = torch.relu(x).view(3, 4)
-                y = y.index_put((indices,), values1).view(4, 3)
-                y = y.index_put((indices,), values2)
-                return y, y.view(2, 6) + 1
+            def forward(self, x, indices, values):
+                y = torch.relu(x).view(2, 6).index_put((indices,), values)
+                y = y.view(3, 4).index_put((indices,), values[:, :4] + 1)
+                y = y.view(4, 3).index_put((indices,), values[:, :3] + 2)
+                return y, y.view(12) + 1
 
-        inputs = (
-            torch.arange(12, dtype=torch.float32).reshape(4, 3),
-            torch.tensor([1]),
-            torch.full((1, 4), 100.0),
-            torch.full((1, 3), 200.0),
-        )
+        inputs = (torch.arange(12.0), torch.tensor([1]), torch.full((1, 6), 100.0))
         expected = TestModel()(*inputs)
         for alloc_graph_output in (True, False):
             with self.subTest(alloc_graph_output=alloc_graph_output):
@@ -445,10 +440,47 @@ class TestRemoveViewCopy(unittest.TestCase):
                 actual = tuple(runtime.run_method("forward", inputs))
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-                # Only the second view has to stay a copy.
-                targets = [n.target for n in program.exported_program().graph.nodes]
-                self.assertEqual(targets.count(ops.edge.aten.index_put_.default), 2)
-                self.assertEqual(targets.count(memory.view), 2)
+                # Only the first write goes through a view, the others need a copy.
+                bases = [
+                    node.args[0].target
+                    for node in program.exported_program().graph.nodes
+                    if node.target == ops.edge.aten.index_put_.default
+                ]
+                view_copy = torch.ops.aten.view_copy.out
+                self.assertEqual(bases, [memory.view, view_copy, view_copy])
+
+    def test_mutated_view_of_buffer_and_input_runtime(self) -> None:
+        class TestModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("table", torch.arange(12.0))
+
+            def forward(self, x, indices, values):
+                table = self.table.view(4, 3).index_put((indices,), values)
+                return table + 1, x.view(4, 3).index_put((indices,), values)
+
+        model = TestModel()
+        x = torch.arange(12.0)
+        values = torch.full((1, 3), 100.0)
+        program = to_edge(
+            torch.export.export(model, (x, torch.tensor([1]), values), strict=True)
+        ).to_executorch(
+            config=ExecutorchBackendConfig(
+                run_reinplace_pass=True,
+                memory_planning_pass=MemoryPlanningPass(
+                    alloc_graph_input=False, alloc_graph_output=False
+                ),
+            )
+        )
+        runtime = _load_for_executorch_from_buffer(program.buffer)
+
+        # The first call must not change the buffer or the input of the second call.
+        for index in (1, 2):
+            inputs = (x, torch.tensor([index]), values)
+            expected = model(*inputs)
+            actual = tuple(runtime.run_method("forward", inputs))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertTrue(torch.equal(x, torch.arange(12.0)))
 
     def test_base_mutation_after_last_view_read_allows_replacement(self) -> None:
         class TestModel(nn.Module):
