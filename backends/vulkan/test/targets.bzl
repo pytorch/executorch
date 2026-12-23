@@ -60,6 +60,7 @@ def define_common_targets(is_fbcode = False):
             name = "test_vulkan_graph_builder",
             srcs = ["test_vulkan_graph_builder.py"],
             deps = [
+                "//executorch/backends/vulkan/_passes:vulkan_passes",
                 "//caffe2:torch",
                 "//executorch/backends/vulkan/serialization:lib",
                 "//executorch/backends/vulkan:vulkan_preprocess",
