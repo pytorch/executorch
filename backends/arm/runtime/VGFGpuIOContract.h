@@ -222,7 +222,9 @@ class Binding final {
 
   bool matches_pending(const runtime::BackendInitContext& context) const {
     const auto specs = context.runtime_specs();
-    return specs.size() == 1 && specs.data() && specs.data() == pending_.load();
+    const size_t expected = storage_ == Storage::ApplicationMemory ? 4u : 1u;
+    return specs.size() == expected && specs.data() &&
+        specs.data() == pending_.load();
   }
 
   [[nodiscard]] Decision claim(
