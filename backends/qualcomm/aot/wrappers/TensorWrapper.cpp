@@ -125,13 +125,9 @@ Error TensorWrapper::FillDataBuffer(const void* data) {
 #ifdef __hexagon__
     // data's address is already aligned in idl skel implementation. e.g.
     // QnnExecuTorchIdlWrapper.cpp Here, we are ensuring we pass data size that
-    // is also multiple of 64. QnnExecuTorchIdlWrapper.cpp should have created
-    // sufficient space for tensor.
-    auto align_size = [](size_t alignment, size_t sz) {
-      return (sz + (alignment - 1)) & ~(alignment - 1);
-    };
-    QNN_TENSOR_VER_PTR(tensor_)->clientBuf.dataSize =
-        align_size(QNN_TENSOR_ALIGNMENT, bytes_);
+    // is also a multiple of the size alignment. QnnExecuTorchIdlWrapper.cpp
+    // should have created sufficient space for tensor.
+    QNN_TENSOR_VER_PTR(tensor_)->clientBuf.dataSize = GetRoundedSize(bytes_);
 #else
     QNN_TENSOR_VER_PTR(tensor_)->clientBuf.dataSize = bytes_;
 #endif

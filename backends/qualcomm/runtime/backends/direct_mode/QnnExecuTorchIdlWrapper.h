@@ -9,7 +9,11 @@
 
 #include "HAP_farf.h"
 
+#include <executorch/backends/qualcomm/runtime/backends/QnnAlignment.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnCustomProtocol.h>
+#ifdef QNN_LPAI_DIRECT_MODE
+#include <executorch/backends/qualcomm/runtime/backends/lpai/LpaiMemManager.h>
+#endif
 #include <executorch/devtools/etdump/etdump_flatcc.h>
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/runtime/core/memory_allocator.h>
@@ -26,6 +30,16 @@ namespace qnn {
 class QnnExecuTorchIdlWrapper {
  public:
   QnnExecuTorchIdlWrapper(const char* pte_path, const int method_index);
+  QnnExecuTorchIdlWrapper(
+      const char* pte_path,
+      const int method_index,
+      const int lpai_mem_type);
+  ~QnnExecuTorchIdlWrapper();
+
+  bool is_loaded() const {
+    return method_ != nullptr;
+  }
+
   executorch::runtime::Error execute_all(
       const char* input_list_path,
       const char* output_folder_path,
@@ -41,6 +55,10 @@ class QnnExecuTorchIdlWrapper {
       const char* debug_output_path);
 
  private:
+  executorch::runtime::Error load(const char* pte_path, const int method_index);
+  void* allocate_tensor_buffer(size_t size);
+  void free_tensor_buffer(void* buffer);
+
   uint8_t method_allocator_pool_[4 * 1024U * 1024U];
 
   executorch::etdump::ETDumpGen etdump_gen_;
@@ -58,12 +76,18 @@ class QnnExecuTorchIdlWrapper {
 
   std::vector<std::unique_ptr<uint8_t[]>> planned_buffers_;
   std::vector<executorch::runtime::Span<uint8_t>> planned_spans_;
-  std::vector<std::vector<uint8_t>> input_tensors_;
-  std::vector<std::vector<uint8_t>> output_tensors_;
+  std::vector<void*> input_tensors_;
+  std::vector<void*> output_tensors_;
   // Tracks the outputs whose data pointer could not be overridden because they
   // are memory planned or constant. Those are read back from the method itself.
   std::vector<bool> output_is_preallocated_;
   std::vector<executorch::aten::TensorImpl> input_tensor_impls_;
+
+#ifdef QNN_LPAI_DIRECT_MODE
+  // Store this value to retrieve the correct LPAI memory type when freeing the
+  // allocated memory in the destructor.
+  QnnLpaiMem_MemType_t lpai_mem_type_;
+#endif
 };
 
 } // namespace qnn

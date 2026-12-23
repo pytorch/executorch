@@ -73,6 +73,14 @@ target_sources(
           ${HOST_ARCHITECTURE_LPAI}/LpaiDevice.cpp
 )
 
+# qnn_lpai_mem
+target_sources(
+  qnn_lpai_mem
+  PUBLIC ${CMAKE_CURRENT_LIST_DIR}/lpai/LpaiMemManager.h
+  PRIVATE ${CMAKE_CURRENT_LIST_DIR}/lpai/LpaiMemManager.cpp
+          ${HOST_ARCHITECTURE_LPAI}/LpaiTcmAllocator.cpp
+)
+
 # qnn_context
 target_sources(
   qnn_context
@@ -178,4 +186,11 @@ target_sources(
   qnn_backend_unified_registry
   PUBLIC ${CMAKE_CURRENT_LIST_DIR}/QnnBackendUnifiedRegistry.h
   PRIVATE ${CMAKE_CURRENT_LIST_DIR}/QnnBackendUnifiedRegistry.cpp
+)
+
+# qnn_alignment
+target_sources(
+  qnn_alignment
+  PUBLIC ${CMAKE_CURRENT_LIST_DIR}/QnnAlignment.h
+  PRIVATE ${CMAKE_CURRENT_LIST_DIR}/QnnAlignment.cpp
 )

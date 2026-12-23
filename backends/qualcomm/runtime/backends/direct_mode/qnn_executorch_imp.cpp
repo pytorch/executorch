@@ -34,15 +34,46 @@ AEEResult qnn_executorch_load(
     const char* pte_path,
     const int method_index) {
   FARF(RUNTIME_HIGH, __func__);
+  AEEResult status = 0;
   std::string key(pte_path);
   if (loaded_models.count(key)) {
     FARF(RUNTIME_HIGH, "%s is already loaded.", pte_path);
   } else {
-    loaded_models[key] =
+    auto model =
         std::make_unique<executorch::backends::qnn::QnnExecuTorchIdlWrapper>(
             pte_path, method_index);
+    if (!model->is_loaded()) {
+      FARF(RUNTIME_ERROR, "Failed to load model %s.", pte_path);
+      status = -1;
+    } else {
+      loaded_models[key] = std::move(model);
+    }
   }
-  return 0;
+  return status;
+}
+
+AEEResult qnn_executorch_load_with_lpai_mem_type(
+    remote_handle64 _h,
+    const char* pte_path,
+    const int method_index,
+    const int lpai_mem_type) {
+  FARF(RUNTIME_HIGH, __func__);
+  AEEResult status = 0;
+  std::string key(pte_path);
+  if (loaded_models.count(key)) {
+    FARF(RUNTIME_HIGH, "%s is already loaded.", pte_path);
+  } else {
+    auto model =
+        std::make_unique<executorch::backends::qnn::QnnExecuTorchIdlWrapper>(
+            pte_path, method_index, lpai_mem_type);
+    if (!model->is_loaded()) {
+      FARF(RUNTIME_ERROR, "Failed to load model %s.", pte_path);
+      status = -1;
+    } else {
+      loaded_models[key] = std::move(model);
+    }
+  }
+  return status;
 }
 
 AEEResult qnn_executorch_execute_all(

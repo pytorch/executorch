@@ -59,6 +59,12 @@ class QnnBackend {
       std::vector<const QnnBackend_Config_t*>& config) {
     return executorch::runtime::Error::Ok;
   };
+  // Gives backends a chance to run additional setup once the backend handle
+  // is valid, e.g. querying backend-specific properties. Called at the end
+  // of Configure(), after handle_ has been created.
+  virtual executorch::runtime::Error AfterConfigure() {
+    return executorch::runtime::Error::Ok;
+  };
 
  private:
   void BackendRegisterOpPackage(

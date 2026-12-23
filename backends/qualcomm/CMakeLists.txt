@@ -168,6 +168,7 @@ include_directories(
 # declare targets
 #
 add_library(executorch_backend INTERFACE)
+add_library(qnn_alignment STATIC)
 add_library(qnn_backend STATIC)
 add_library(qnn_backend_cache STATIC)
 add_library(qnn_backend_options STATIC)
@@ -184,6 +185,7 @@ add_library(qnn_function_interface INTERFACE)
 add_library(qnn_graph STATIC)
 add_library(qnn_implementation STATIC)
 add_library(qnn_logger STATIC)
+add_library(qnn_lpai_mem STATIC)
 add_library(qnn_manager STATIC)
 add_library(qnn_mem_manager STATIC)
 add_library(qnn_op_package_manager STATIC)
@@ -198,7 +200,7 @@ add_library(wrappers STATIC)
 #
 # declare dependency
 #
-target_link_libraries(wrappers PRIVATE qnn_executorch_logging)
+target_link_libraries(wrappers PRIVATE qnn_executorch_logging qnn_alignment)
 target_link_libraries(
   qnn_implementation PRIVATE qnn_function_interface qnn_executorch_logging
                              qnn_pal ${CMAKE_DL_LIBS}
@@ -208,9 +210,11 @@ target_link_libraries(
   PRIVATE qnn_sys_function_interface qnn_executorch_logging qnn_pal
           ${CMAKE_DL_LIBS}
 )
+target_link_libraries(qnn_alignment PRIVATE qnn_backend_options)
 target_link_libraries(qnn_executorch_logging PRIVATE qnn_schema)
 target_link_libraries(qnn_profiler PRIVATE qnn_executorch_logging)
 target_link_libraries(qnn_logger PRIVATE qnn_implementation ${android_log})
+target_link_libraries(qnn_lpai_mem PRIVATE qnn_executorch_logging qnn_alignment)
 target_link_libraries(
   qnn_backend PRIVATE qnn_implementation qnn_logger qnn_op_package_manager
 )
@@ -222,7 +226,7 @@ target_link_libraries(
 target_link_libraries(qnn_backend_cache PRIVATE qnn_sys_implementation)
 target_link_libraries(
   qnn_context PRIVATE qnn_implementation qnn_logger qnn_backend qnn_device
-                      qnn_backend_cache
+                      qnn_backend_cache qnn_lpai_mem
 )
 target_link_libraries(
   qnn_graph PRIVATE qnn_executorch_logging qnn_implementation qnn_context
