@@ -163,8 +163,11 @@ class LiftConstantScalarOperands(ExportPass):
                 schema.type, torch.TensorType
             ) and isinstance(arg, Number)
 
+            # A symbolic scalar (e.g. a dynamic size) is an fx.Node, not a constant.
             is_scalar_arg = (
-                isinstance(schema.type, torch.NumberType) and node.target in SCALAR_OPS
+                isinstance(schema.type, torch.NumberType)
+                and node.target in SCALAR_OPS
+                and isinstance(arg, Number)
             )
 
             # This is for showing warning of new-coming op
