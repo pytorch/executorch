@@ -2288,6 +2288,61 @@ class TestVulkanPasses(unittest.TestCase):
             "Expected non-aligned OC linear to fuse into q8ta_linear_gemv",
         )
 
+    def test_fuse_linear_q8ta_q8csw_takes_float_input(self):
+        """linear_q8ta_q8csw quantizes its input itself, so it must get a float
+        tensor, whether the int8 input comes from a quantize node or from a
+        fused q8ta_linear."""
+        import dataclasses
+
+        from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
+            get_symmetric_quantization_config,
+            XNNPACKQuantizer,
+        )
+
+        class TwoLinearModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear1 = torch.nn.Linear(64, 32)
+                self.linear2 = torch.nn.Linear(32, 16)
+
+            def forward(self, x):
+                return self.linear2(self.linear1(x))
+
+        # Static input quantization without output quantization, so the last
+        # linear takes the linear_q8ta_q8csw route.
+        operator_config = dataclasses.replace(
+            get_symmetric_quantization_config(is_per_channel=True, is_dynamic=False),
+            output_activation=None,
+        )
+        sample_inputs = (torch.randn(8, 64),)
+
+        for model in (torch.nn.Linear(64, 32), TwoLinearModule()):
+            with self.subTest(model=type(model).__name__):
+                quantizer = XNNPACKQuantizer()
+                quantizer.set_global(operator_config)
+                edge_program = quantize_and_lower_module(
+                    model.eval(), sample_inputs, quantizer
+                )
+                ep = edge_program._edge_programs["forward"]
+                expected = ep.module()(*sample_inputs)
+
+                fuse_pass = FusePatternsPass()
+                fuse_pass._exported_program = ep
+                fuse_pass.call(ep.graph_module)
+
+                q8csw_nodes = [
+                    node
+                    for node in ep.graph_module.graph.nodes
+                    if get_target_canonical_name(node) == "linear_q8ta_q8csw.default"
+                ]
+                self.assertEqual(len(q8csw_nodes), 1)
+                self.assertEqual(
+                    q8csw_nodes[0].args[0].meta["val"].dtype, torch.float32
+                )
+                torch.testing.assert_close(
+                    ep.module()(*sample_inputs), expected, atol=1e-5, rtol=1e-5
+                )
+
     def test_fuse_quantized_pixel_shuffle(self):
         """An un-decomposed pixel_shuffle wrapped in dequantize/quantize_per_tensor
         ops should fuse into a single et_vk.q8ta_pixel_shuffle.default node, and
