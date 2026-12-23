@@ -1,3 +1,4 @@
+load("@fbsource//xplat/executorch/backends/vulkan/test:compute_api_tests.bzl", "vulkan_lavapipe_test")
 load("@fbsource//tools/build_defs:platform_defs.bzl", "ANDROID")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbsource//xplat/caffe2:pt_defs.bzl", "get_pt_ops_deps")
@@ -71,6 +72,10 @@ def define_common_targets(is_fbcode = False):
     )
 
     if is_fbcode:
+        vulkan_lavapipe_test(
+            name = "cat_test",
+            srcs = ["cat_test.cpp"],
+        )
         return
 
     runtime.python_library(
@@ -175,6 +180,8 @@ def define_common_targets(is_fbcode = False):
         "compute_graph_op_tests",
         src_file=":generated_op_correctness_tests_cpp[op_tests.cpp]"
     )
+
+    define_test_targets("cat_test")
 
     runtime.cxx_binary(
         name = "sdpa_bench",
