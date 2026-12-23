@@ -78,6 +78,7 @@ from executorch.backends.qualcomm.tests.models import (
     FullLikeShapeOnly,
     HardSigmoid,
     Reciprocal,
+    RotaryComplex,
     ScaledRmsNorm,
     TopKandIndex,
     Unfold,
@@ -3936,6 +3937,31 @@ class TestPasses(unittest.TestCase):
         self._assert_cpu_conv_keeps_its_weight_dequantize(
             QuantDtype.use_fp16a8w, use_fp16=True
         )
+
+    def test_constant_folding_of_a_complex_constant(self):
+        model, x = RotaryComplex(), torch.randn(8, 3, 4)
+        ep = torch.export.export(model, (x,), strict=True)
+        for real in (True, False):
+            with self.subTest(real=real):
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                passes.append(LiftConstantTensors())
+                # to_edge_transform_and_lower replaces complex numbers with real
+                # ones, to_edge keeps them.
+                if real:
+                    edge = to_edge_transform_and_lower(
+                        ep, transform_passes=passes, compile_config=qnn_edge_config()
+                    )
+                else:
+                    edge = to_edge(ep, compile_config=qnn_edge_config())
+                    edge = edge.transform(passes)
+                edge_ep = edge.exported_program()
+                # The table is folded. Only the real and the imaginary part of x
+                # are still sliced.
+                slices = edge_ep.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.slice_copy.Tensor
+                )
+                self.assertEqual(2 if real else 0, len(slices))
+                torch.testing.assert_close(edge_ep.module()(x), model(x))
 
     def test_constant_only_partition_stays_on_cpu(self):
         """An int64 buffer gets an int32 cast from I64toI32. When the buffer's consumer is

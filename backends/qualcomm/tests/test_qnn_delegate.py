@@ -2570,6 +2570,11 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_rotary_complex(self):
+        module = RotaryComplex()  # noqa: F405
+        sample_input = (torch.randn(3, 3, 4),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_round(self):
         module = Round()  # noqa: F405
         sample_input = (torch.randn([3, 4]),)

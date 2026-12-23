@@ -380,7 +380,7 @@ class QnnPassManager(ExportedProgramPassManager):
         This is a classmethod that can be invoked without instantiating the
         pass manager, e.g. ``QnnHtpPassManager.get_capture_program_passes()``.
 
-        Introspects each pass's ``__init__`` signature to extract default
+        Introspects the signature of each pass class to extract default
         keyword arguments, which are later used by
         :meth:`get_to_edge_transform_passes` to instantiate active passes.
 
@@ -391,12 +391,11 @@ class QnnPassManager(ExportedProgramPassManager):
         """
         passes = OrderedDict()
         for p, act in cls.get_default_pass_activations():
-            init_signature = inspect.signature(p.__init__)
+            signature = inspect.signature(p)
 
             args_kwargs_defaults = {
                 k: v.default if v.default is not inspect.Parameter.empty else None
-                for k, v in init_signature.parameters.items()
-                if k != "self"
+                for k, v in signature.parameters.items()
             }
 
             passes[p] = {

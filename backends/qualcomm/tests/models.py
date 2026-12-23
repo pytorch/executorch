@@ -2658,6 +2658,18 @@ class Roll(torch.nn.Module):
         return torch.roll(x, shifts=self.shifts, dims=self.dims)
 
 
+class RotaryComplex(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        angle = torch.outer(torch.arange(16.0), torch.tensor([1.0, 0.1]))
+        self.register_buffer("freqs", torch.polar(torch.ones_like(angle), angle))
+
+    def forward(self, x):
+        tokens, heads, size = x.shape
+        x = torch.view_as_complex(x.reshape(tokens, heads, size // 2, 2))
+        return torch.view_as_real(x * self.freqs[:tokens, None]).flatten(-2)
+
+
 class RotaryPositions(torch.nn.Module):
     def __init__(self, return_positions=False):
         super().__init__()
