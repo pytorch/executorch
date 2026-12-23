@@ -71,8 +71,8 @@ function(gen_selected_ops)
         "${_model}"
         OPS_SCHEMA_YAML
         "${GEN_OPS_SCHEMA_YAML}"
-        ROOT_OPS
-        "${GEN_ROOT_OPS}"
+        SELECT_OPS_LIST
+        "${GEN_SELECT_OPS_LIST}"
         INCLUDE_ALL_OPS
         "${GEN_INCLUDE_ALL_OPS}"
       )
