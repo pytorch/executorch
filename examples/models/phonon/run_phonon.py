@@ -172,8 +172,6 @@ class PhononRunner:
         self.run = programs
         self.tokenize = tokenize
         c = programs.constant
-        if c("format_version") != 2:
-            raise ValueError("Unsupported Phonon program; re-export it")
         self.mimi_state_in_program = bool(c("mimi_state_in_program"))
         self.sample_rate = c("sample_rate")
         self.frame_samples = c("frame_samples")

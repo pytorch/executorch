@@ -29,7 +29,6 @@ using executorch::runtime::EValue;
 
 // The official runtime's sentence chunk size.
 constexpr size_t kMaxChunkTokens = 50;
-constexpr int kFormatVersion = 2;
 
 std::vector<EValue> execute(
     Module& model,
@@ -288,9 +287,6 @@ Runner::Runner(
   const auto real = [this](const char* name) {
     return execute(model_, name).at(0).toDouble();
   };
-  if (integer("format_version") != kFormatVersion) {
-    throw std::runtime_error("Unsupported Phonon program; re-export it");
-  }
   sample_rate_ = integer("sample_rate");
   frame_samples_ = integer("frame_samples");
   dim_ = integer("dim");
