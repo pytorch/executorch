@@ -2438,6 +2438,7 @@ class Interpreter {
     }
 
     size_t idx = 0;
+    size_t attn_count = 0;
     for (const auto& instr : chain) {
       st.begin_op(idx, op_name(instr.op));
       if (instr.op == OpCode::SCAN) {
@@ -2462,6 +2463,19 @@ class Interpreter {
       // Release before evaluating, so the barrier skips dead temps.
       if (last_use != nullptr) {
         release_temp_slots(instr, st, *last_use, static_cast<uint32_t>(idx));
+      }
+
+      // Pipeline CPU graph construction with GPU execution: exponential-ramp
+      // non-blocking async_eval (layers 1, 2, 4, 8) wakes Metal immediately
+      // while avoiding extra command-buffer splits across the remaining layers.
+      if (!accumulate_only && !st.is_init_chain &&
+          instr.op == OpCode::UPDATE_AND_ATTEND) {
+        ++attn_count;
+        if (attn_count == 1 || attn_count == 2 || attn_count == 4 ||
+            attn_count == 8) {
+          const auto& u = std::get<UpdateAndAttendNode>(instr.node);
+          ::mlx::core::async_eval(st.const_tensor_ref(u.out));
+        }
       }
 
       ++idx;

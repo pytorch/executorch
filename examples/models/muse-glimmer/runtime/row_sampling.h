@@ -126,6 +126,129 @@ inline batching::Token sample_top_k_row(
   return static_cast<batching::Token>(kept[order[drawn]]);
 }
 
+// Fused single-pass NEON samplability check + argmax for greedy/draft rows:
+// rejects rows with any NaN/+inf or no finite logit, breaking ties by lowest
+// token index exactly as samplable_row() + argmax_index() does.
+inline std::optional<batching::Token> samplable_and_argmax(
+    const float* values,
+    int64_t vocab_size) {
+  if (vocab_size <= 0) {
+    return std::nullopt;
+  }
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float32x4_t vpos_inf = vdupq_n_f32(kInf);
+  const float32x4_t vneg_inf = vdupq_n_f32(-kInf);
+  const uint32x4_t vstride = vdupq_n_u32(16);
+
+  float32x4_t bv0 = vneg_inf, bv1 = vneg_inf, bv2 = vneg_inf, bv3 = vneg_inf;
+  uint32x4_t bi0 = vdupq_n_u32(0), bi1 = vdupq_n_u32(0), bi2 = vdupq_n_u32(0),
+             bi3 = vdupq_n_u32(0);
+  uint32x4_t i0 = {0, 1, 2, 3};
+  uint32x4_t i1 = {4, 5, 6, 7};
+  uint32x4_t i2 = {8, 9, 10, 11};
+  uint32x4_t i3 = {12, 13, 14, 15};
+  uint32x4_t rej0 = vdupq_n_u32(0), rej1 = vdupq_n_u32(0);
+  uint32x4_t fin0 = vdupq_n_u32(0), fin1 = vdupq_n_u32(0);
+
+  int64_t offset = 0;
+  for (; offset + 16 <= vocab_size; offset += 16) {
+    const float32x4_t x0 = vld1q_f32(values + offset);
+    const float32x4_t x1 = vld1q_f32(values + offset + 4);
+    const float32x4_t x2 = vld1q_f32(values + offset + 8);
+    const float32x4_t x3 = vld1q_f32(values + offset + 12);
+
+    // Rejected if NaN (x != x) or +inf (x == +inf).
+    const uint32x4_t r0 =
+        vorrq_u32(vmvnq_u32(vceqq_f32(x0, x0)), vceqq_f32(x0, vpos_inf));
+    const uint32x4_t r1 =
+        vorrq_u32(vmvnq_u32(vceqq_f32(x1, x1)), vceqq_f32(x1, vpos_inf));
+    const uint32x4_t r2 =
+        vorrq_u32(vmvnq_u32(vceqq_f32(x2, x2)), vceqq_f32(x2, vpos_inf));
+    const uint32x4_t r3 =
+        vorrq_u32(vmvnq_u32(vceqq_f32(x3, x3)), vceqq_f32(x3, vpos_inf));
+    rej0 = vorrq_u32(rej0, vorrq_u32(r0, r1));
+    rej1 = vorrq_u32(rej1, vorrq_u32(r2, r3));
+
+    // Finite if -inf < x < +inf.
+    const uint32x4_t f0 =
+        vandq_u32(vcgtq_f32(x0, vneg_inf), vcltq_f32(x0, vpos_inf));
+    const uint32x4_t f1 =
+        vandq_u32(vcgtq_f32(x1, vneg_inf), vcltq_f32(x1, vpos_inf));
+    const uint32x4_t f2 =
+        vandq_u32(vcgtq_f32(x2, vneg_inf), vcltq_f32(x2, vpos_inf));
+    const uint32x4_t f3 =
+        vandq_u32(vcgtq_f32(x3, vneg_inf), vcltq_f32(x3, vpos_inf));
+    fin0 = vorrq_u32(fin0, vorrq_u32(f0, f1));
+    fin1 = vorrq_u32(fin1, vorrq_u32(f2, f3));
+
+    const uint32x4_t m0 = vcgtq_f32(x0, bv0);
+    const uint32x4_t m1 = vcgtq_f32(x1, bv1);
+    const uint32x4_t m2 = vcgtq_f32(x2, bv2);
+    const uint32x4_t m3 = vcgtq_f32(x3, bv3);
+    bv0 = vbslq_f32(m0, x0, bv0);
+    bi0 = vbslq_u32(m0, i0, bi0);
+    bv1 = vbslq_f32(m1, x1, bv1);
+    bi1 = vbslq_u32(m1, i1, bi1);
+    bv2 = vbslq_f32(m2, x2, bv2);
+    bi2 = vbslq_u32(m2, i2, bi2);
+    bv3 = vbslq_f32(m3, x3, bv3);
+    bi3 = vbslq_u32(m3, i3, bi3);
+
+    i0 = vaddq_u32(i0, vstride);
+    i1 = vaddq_u32(i1, vstride);
+    i2 = vaddq_u32(i2, vstride);
+    i3 = vaddq_u32(i3, vstride);
+  }
+
+  bool rejected = vmaxvq_u32(vorrq_u32(rej0, rej1)) != 0;
+  bool has_finite = vmaxvq_u32(vorrq_u32(fin0, fin1)) != 0;
+
+  float lane_v[16];
+  uint32_t lane_i[16];
+  vst1q_f32(lane_v, bv0);
+  vst1q_f32(lane_v + 4, bv1);
+  vst1q_f32(lane_v + 8, bv2);
+  vst1q_f32(lane_v + 12, bv3);
+  vst1q_u32(lane_i, bi0);
+  vst1q_u32(lane_i + 4, bi1);
+  vst1q_u32(lane_i + 8, bi2);
+  vst1q_u32(lane_i + 12, bi3);
+
+  float best_val = -kInf;
+  uint64_t best_idx = 0;
+  if (offset > 0) {
+    best_val = lane_v[0];
+    best_idx = lane_i[0];
+    for (int lane = 1; lane < 16; ++lane) {
+      if (lane_v[lane] > best_val ||
+          (lane_v[lane] == best_val && lane_i[lane] < best_idx)) {
+        best_val = lane_v[lane];
+        best_idx = lane_i[lane];
+      }
+    }
+  }
+  for (; offset < vocab_size; ++offset) {
+    const float v = values[offset];
+    rejected |= (v != v) | (v == kInf);
+    has_finite |= (v > -kInf) & (v < kInf);
+    if (v > best_val) {
+      best_val = v;
+      best_idx = static_cast<uint64_t>(offset);
+    }
+  }
+  if (rejected || !has_finite) {
+    return std::nullopt;
+  }
+  return static_cast<batching::Token>(best_idx);
+#else
+  if (!samplable_row(values, vocab_size)) {
+    return std::nullopt;
+  }
+  return ::muse_glimmer::argmax_index(values, vocab_size);
+#endif
+}
+
 // Samples one row of float32 logits, or yields nothing for a row that
 // `samplable_row` rejects, whatever its temperature. Greedy and draft rows
 // take the argmax. Other rows apply temperature, top-k, then top-p over the
@@ -139,11 +262,11 @@ inline std::optional<batching::Token> sample_logits_row(
     batching::Position prediction_position,
     bool draft,
     ::muse_glimmer::SamplingWorkspace& workspace) {
+  if (draft || params.temperature <= 0.0f) {
+    return samplable_and_argmax(values, vocab_size);
+  }
   if (!samplable_row(values, vocab_size)) {
     return std::nullopt;
-  }
-  if (draft || params.temperature <= 0.0f) {
-    return ::muse_glimmer::argmax_index(values, vocab_size);
   }
   auto rng = draw_rng(seed, prediction_position, 0);
   if (params.top_k > 0 && params.top_k < vocab_size) {

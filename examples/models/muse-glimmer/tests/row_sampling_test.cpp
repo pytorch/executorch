@@ -168,4 +168,35 @@ TEST(RowSamplingTest, TopKRowsDrawAsTheDenseDistribution) {
   }
 }
 
+TEST(RowSamplingTest, GreedyNeonHandlesTailsTiesAndNonFiniteValues) {
+  for (int64_t size : {1, 3, 15, 16, 17, 31, 32, 33, 65, 257}) {
+    std::vector<float> row(static_cast<size_t>(size), -1.0f);
+    // Exact tie across lanes/chunks: lowest index must win.
+    const size_t first_tie = static_cast<size_t>(size / 3);
+    const size_t second_tie = static_cast<size_t>(size - 1);
+    row[first_tie] = 3.5f;
+    row[second_tie] = 3.5f;
+    EXPECT_EQ(
+        sample(row, SamplingParams{0.0f, 1.0f, 0}, 0), Token{first_tie})
+        << size;
+
+    // Non-finite value in the last lane (covers both SIMD body and scalar tail).
+    auto with_nan = row;
+    with_nan.back() = std::nanf("");
+    EXPECT_EQ(sample(with_nan, SamplingParams{0.0f, 1.0f, 0}, 0), std::nullopt)
+        << size;
+
+    auto with_pos_inf = row;
+    with_pos_inf.back() = kInf;
+    EXPECT_EQ(
+        sample(with_pos_inf, SamplingParams{0.0f, 1.0f, 0}, 0), std::nullopt)
+        << size;
+
+    std::vector<float> all_neg_inf(static_cast<size_t>(size), -kInf);
+    EXPECT_EQ(
+        sample(all_neg_inf, SamplingParams{0.0f, 1.0f, 0}, 0), std::nullopt)
+        << size;
+  }
+}
+
 } // namespace

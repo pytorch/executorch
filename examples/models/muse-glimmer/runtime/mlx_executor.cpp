@@ -24,6 +24,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <unordered_set>
 
 namespace executorch::extension::llm {
 namespace {
@@ -1063,6 +1064,7 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     }
     size_t input_index = 0;
     size_t consumed = 0;
+    std::unordered_set<batching::SessionId> rejected_verify_sessions;
     while (input_index < batch.inputs.size()) {
       std::vector<batching::Input> slices;
       std::vector<int64_t> positions;
@@ -1161,19 +1163,37 @@ bool MuseGlimmerMLXExecutor::execute_impl(
       }
       // Consume selected rows once, before the next materialization or forward
       // reuses the module arena. Dummy prefill logits are discarded.
+      // During DFlash verification, stop sampling a session's rows as soon as
+      // a prediction mismatches the next proposed token in its block: later
+      // rows in that block are discarded by speculate().
       for (size_t row = 0; row < selected_inputs.size(); ++row) {
         const size_t index = selected_inputs[row];
         const auto& input = batch.inputs[index];
+        if (verification && rejected_verify_sessions.count(input.sid)) {
+          continue;
+        }
         const auto end = static_cast<batching::Position>(
             static_cast<int64_t>(input.position) + input.offset + input.size);
         const auto token =
             sample_row(logits, static_cast<int>(row), input.sid, end);
         if (!token) {
           // Only this session fails: the runner rejects its missing output.
+          if (verification) {
+            rejected_verify_sessions.insert(input.sid);
+          }
           continue;
         }
         // This singleton prediction remains uncommitted until runner feedback.
         pending.outputs[index] = batching::Output{input.sid, {*token}};
+        if (verification) {
+          const auto* block_ptr =
+              std::get_if<batching::TokenInputPtr>(&input.payload);
+          if (block_ptr && *block_ptr &&
+              (input.offset + 1 >= (*block_ptr)->size() ||
+               *token != (**block_ptr)[input.offset + 1])) {
+            rejected_verify_sessions.insert(input.sid);
+          }
+        }
       }
     }
     if (dflash_ && !verification && !speculate(batch, pending)) {
