@@ -17,6 +17,7 @@ from executorch.backends.cuda.tests.q4_zpf16_test_utils import (
     q4_zpf16_codes,
     random_q4_zpf16_weight,
     shifted_activations,
+    SWEPT_GROUP_SIZES,
 )
 from executorch.backends.cuda.tests.triton_test_utils import (
     shared_memory_capped_at_99_kb,
@@ -94,7 +95,7 @@ def run(triple, weight):
     return op(*triple, pack_q4_zpf16_linear(qdata), scale, offset)
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 @pytest.mark.parametrize("config", prefill.q4_zpf16_a8_prefill_configs(), ids=str)
 def test_every_config_matches_exact(config, group_size):
     """M = 600 and N = 200 leave row and column tails for every tile and a
@@ -167,7 +168,7 @@ def test_op_matches_exact(m, k, group_size):
     assert (y.float() - expected).norm() <= (fake - expected).norm()
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 def test_edge_values(group_size):
     """Extreme codes (|dot| = group_size * 15 * 127 per group), constant
     groups, large offsets, all-zero rows and constant activations."""
@@ -198,7 +199,7 @@ def test_edge_values(group_size):
 
 @pytest.mark.parametrize(
     "k, group_size",
-    [(6656, gs) for gs in Q4_ZPF16_GROUP_SIZES] + [(19968, 256), (19968, 64)],
+    [(6656, gs) for gs in SWEPT_GROUP_SIZES] + [(19968, 256), (19968, 64)],
 )
 @pytest.mark.parametrize("name", ["mean_1", "abs", "rms_norm"])
 def test_shifted_activations(name, k, group_size):

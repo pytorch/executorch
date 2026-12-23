@@ -579,6 +579,18 @@ jobs:
           backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
+        # These tests spend most of their time compiling Triton kernels on one CPU
+        # core, so four workers share the GPU. Tests that rank measured times, or
+        # that skip without most of the GPU's memory free, run on their own.
+        ALONE="test_autotune_inputs or test_autotune_launch_params or RealMeasurementTest"
+        ALONE+=" or 64_bit_indexing or exceed_int32 or exceeds_int32 or past_32_bit_offsets"
+        gpu_pytest() {
+          local status=0
+          python -m pytest "$@" -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+          python -m pytest "$@" -k "${ALONE}" -v -rs -o "addopts=" --durations=20 || status=$?
+          return "${status}"
+        }
+
         # Install executorch in editable mode so custom op libs land in-tree
         TIMEFORMAT='CUDA CI: ExecuTorch install: %3R s'
         time bash ./install_executorch.sh
@@ -595,7 +607,7 @@ jobs:
             exit 1
           fi
           TIMEFORMAT='CUDA CI: variable-length SDPA tests: %3R s'
-          time python -m pytest "${ATTENTION_TEST}" -v -o "addopts=" --durations=20
+          time python -m pytest "${ATTENTION_TEST}" -n 4 --dist worksteal -v -o "addopts=" --durations=20
           exit 0
         fi
 
@@ -718,7 +730,7 @@ jobs:
 
         if [ "${SHARD}" = "kernel" ]; then
           TIMEFORMAT='CUDA CI: backend kernel tests: %3R s'
-          time python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
+          time gpu_pytest "${KERNEL_TESTS[@]}"
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
           TIMEFORMAT='CUDA CI: GGUF install: %3R s'
@@ -734,8 +746,7 @@ jobs:
             IGNORES+=("--ignore=${t}")
           done
           TIMEFORMAT='CUDA CI: backend system and pass tests: %3R s'
-          time python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
-            "${IGNORES[@]}"
+          time gpu_pytest backends/cuda/tests backends/cuda/passes/tests "${IGNORES[@]}"
 
           # Run Qwen 3.5 MoE tests (quantize roundtrip + TurboQuant KV cache + sampler)
           TIMEFORMAT='CUDA CI: Qwen 3.5 MoE tests: %3R s'
@@ -886,11 +897,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: int4
-            tests: backends/cuda/tests/test_int4_quantized_gemm.py
-          # The int4 shard alone takes ~60 min, so the large-M suites go here.
-          - shard: large-int5-int6-int8-graph-timing
+          - shard: int4-int5-int6-int8-graph-timing
             tests: >-
+              backends/cuda/tests/test_int4_quantized_gemm.py
               backends/cuda/tests/test_int4_large_quantized_gemm.py
               backends/cuda/tests/test_int5_quantized_gemm.py
               backends/cuda/tests/test_int6_quantized_gemm.py
@@ -925,7 +934,13 @@ jobs:
         conda install -y -c conda-forge 'libstdcxx-ng>=12'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
-        python -m pytest ${{ matrix.tests }} -v -o "addopts=" --durations=20
+        # Four workers share the GPU, as in unittest-cuda. Tests that rank
+        # measured times run on their own; not every shard has one (exit code 5).
+        ALONE="test_cuda_graph_timing or Int4AutotunePickTest"
+        status=0
+        python -m pytest ${{ matrix.tests }} -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+        python -m pytest ${{ matrix.tests }} -k "${ALONE}" -v -o "addopts=" --durations=20 || test $? -eq 5 || status=1
+        exit "${status}"
 
   unittest-cuda-runtime:
     name: unittest-cuda-runtime
