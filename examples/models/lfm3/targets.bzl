@@ -100,6 +100,39 @@ def define_common_targets(is_fbcode = False):
         visibility = ["PUBLIC"],
     )
 
+    runtime.python_library(
+        name = "dflash2_tree",
+        srcs = ["dflash2/tree.py"],
+        _is_external_target = True,
+        base_module = "executorch.examples.models.lfm3",
+        deps = [
+            ":dflash2",
+            "//caffe2:torch",
+            "//executorch/backends/mlx:llm_attention",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
+    python_unittest(
+        name = "test_dflash2_tree",
+        srcs = [
+            "dflash2/test_dflash2.py",
+            "dflash2/test_tree.py",
+        ],
+        base_module = "executorch.examples.models.lfm3",
+        deps = [
+            ":dflash2",
+            ":dflash2_tree",
+            ":lfm3",
+            ":test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/mlx:llm_attention",
+            "//executorch/examples/models/llama:llama_transformer",
+            "//executorch/examples/models/llama:transformer_modules",
+            "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        ],
+    )
+
     python_unittest(
         name = "test_dflash2",
         srcs = ["dflash2/test_dflash2.py"],
