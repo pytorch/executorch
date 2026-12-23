@@ -63,19 +63,21 @@ class SDPAWithKVCacheModel(torch.nn.Module):
 
 class KVCacheSDPAPatternTest(unittest.TestCase):
     def test_partition_exported_sdpa_with_kv_cache(self) -> None:
-        inputs = (
-            torch.zeros(1, 3, 2, 8),
-            torch.zeros(1, 3, 1, 8),
-            torch.ones(1, 3, 1, 8),
-            torch.zeros(1, 16, 1, 8),
-            torch.ones(1, 16, 1, 8),
-            torch.zeros(3, 16),
-        )
-        for use_v2, form in product(
+        for use_v2, form, dtype in product(
             (False, True),
             ("omitted", "false_no_mask", "true_no_mask", "masked_false"),
+            # The ops take a float32 mask whatever the query dtype.
+            (torch.float32, torch.float16),
         ):
-            with self.subTest(use_v2=use_v2, form=form):
+            inputs = (
+                torch.zeros(1, 3, 2, 8, dtype=dtype),
+                torch.zeros(1, 3, 1, 8, dtype=dtype),
+                torch.ones(1, 3, 1, 8, dtype=dtype),
+                torch.zeros(1, 16, 1, 8, dtype=dtype),
+                torch.ones(1, 16, 1, 8, dtype=dtype),
+                torch.zeros(3, 16),
+            )
+            with self.subTest(use_v2=use_v2, form=form, dtype=dtype):
                 with torch._export.config.patch(
                     enable_auto_functionalized_v2_for_export=use_v2
                 ):
@@ -156,7 +158,8 @@ class KVCacheSDPAPatternTest(unittest.TestCase):
                 "masked_false",
                 "masked_true",
                 "masked_wrong_rank",
-                "masked_mixed_dtype",
+                "masked_float_mask_half_query",
+                "masked_half_mask_float_query",
                 "masked_noncontiguous",
             ),
         ):
@@ -185,9 +188,13 @@ class KVCacheSDPAPatternTest(unittest.TestCase):
                     tensor.meta["val"] = fake_mode.from_tensor(torch.empty(sizes))
                 if form == "masked_wrong_rank":
                     mask.meta["val"] = fake_mode.from_tensor(torch.empty(1, 4, 16))
-                elif form == "masked_mixed_dtype":
+                elif form == "masked_float_mask_half_query":
                     q.meta["val"] = fake_mode.from_tensor(
                         torch.empty(1, 4, 2, 8, dtype=torch.float16)
+                    )
+                elif form == "masked_half_mask_float_query":
+                    mask.meta["val"] = fake_mode.from_tensor(
+                        torch.empty(4, 16, dtype=torch.float16)
                     )
                 elif form == "masked_noncontiguous":
                     mask.meta["val"] = fake_mode.from_tensor(torch.empty(16, 4).t())
@@ -210,7 +217,11 @@ class KVCacheSDPAPatternTest(unittest.TestCase):
                 node = graph.call_function(target, args, kwargs)
                 node.meta["val"] = fake_mode.from_tensor(torch.empty(1, 4, 2, 8))
                 graph.output(node)
-                expected = form in ("true_no_mask", "masked_false")
+                expected = form in (
+                    "true_no_mask",
+                    "masked_false",
+                    "masked_float_mask_half_query",
+                )
                 self.assertEqual(
                     get_op_features(target).are_node_inputs_supported_fn(node), expected
                 )

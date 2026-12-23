@@ -16,6 +16,8 @@ sdpa_compute_attn_weights_coop:
     # kFusedSoftmaxMaxContextTexels in SDPA.cpp.
     MAX_CONTEXT_TEXEL_LEN: 64
     HAS_BIAS: false
+    # Read a float bias in a half variant, converting it to DTYPE.
+    FLOAT_BIAS: false
   generate_variant_forall:
     combination:
       parameter_names: [IO_STORAGE, K_CACHE_STORAGE]
@@ -32,3 +34,16 @@ sdpa_compute_attn_weights_coop:
       FUSE_SOFTMAX: true
     - NAME: sdpa_compute_attn_weights_coop_bias
       HAS_BIAS: true
+    - NAME: sdpa_compute_attn_weights_coop_bias
+      HAS_BIAS: true
+      FLOAT_BIAS: true
+      generate_variant_forall:
+        combination:
+          parameter_names: [IO_STORAGE, K_CACHE_STORAGE]
+          combos:
+            - parameter_values: [texture3d, texture3d]
+            - parameter_values: [buffer, texture3d]
+            - parameter_values: [buffer, buffer]
+        DTYPE:
+          - VALUE: half
+            SUFFIX: half_float
