@@ -63,14 +63,14 @@ write_sha256() {
 
 copy_lib() {
   local name="$1"
-  local src="${BUILD_DIR}/lib/${name}"
-  if [ ! -f "${src}" ]; then
-    echo "ERROR: ${name} not found at ${src}; run build_desktop_native.sh first" >&2
+  local lib_path="${BUILD_DIR}/lib/${name}"
+  if [ ! -f "${lib_path}" ]; then
+    echo "ERROR: ${name} not found at ${lib_path}; run build_desktop_native.sh first" >&2
     exit 1
   fi
-  cp "${src}" "${DEST}/${name}"
+  cp "${lib_path}" "${DEST}/${name}"
   write_sha256 "${name}"
-  echo "packaged ${name} <- ${src}"
+  echo "packaged ${name} <- ${lib_path}"
 }
 
 copy_lib "${LIBEXEC}"
