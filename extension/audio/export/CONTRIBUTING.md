@@ -79,6 +79,22 @@ If only some linear layers should be quantized by default, set the bundle's
 module. An explicit scope replaces this filter. A per-method linear override
 replaces it for that method alone.
 
+#### Sharing code across families
+
+Keep checkpoint loading and assets in each family. When families share
+method signatures and state conventions, put the shared layers, configuration
+and export wrappers in a package named for the architecture.
+
+For example, Phonon and Pocket TTS share the [FlowLM adapter](flow_lm/adapter.py)
+and [method declarations](flow_lm/methods.py). The [FlowLM step](flow_lm/step.py)
+uses the [flow network](flow_lm/flow_net.py) to produce a latent frame.
+The [Mimi decoder](flow_lm/mimi.py) defines the codec layers, and the
+[Mimi step](flow_lm/mimi_step.py) turns a latent frame into PCM and updates
+the streaming state.
+
+Put reusable operator replacements in [transforms.py](transforms.py).
+Keep the rules for selecting them in the architecture's [rewrite function](flow_lm/rewrites.py).
+
 ### 3. Register the family
 
 Add the family directory name to `FAMILIES`. Define a Buck library for the
