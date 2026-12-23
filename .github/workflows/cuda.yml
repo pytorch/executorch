@@ -638,7 +638,7 @@ jobs:
           # Helion's own requirements come after it. The probe covers the private
           # modules the pass reads outside the test's skip guard and the C
           # export, so a renamed module is a collection error, not a skip.
-          pip install --no-deps "helion==1.6.4"
+          pip install --no-deps "helion==1.6.5"
           # Helion's own requirements, from its installed metadata
           python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
           pip install -r /tmp/helion_requirements.txt

@@ -95,8 +95,10 @@ class MaxDimConfig(XNNPartitionerConfig):
         output_0 = node_val[0]
 
         input_node = node.all_input_nodes[0]
-        if len(input_node.meta.get("val").shape) != 4:
-            why(node, f"Unsupported input rank {input_node.meta.get('val').shape}")
+        if input_node.meta["val"].dim() == 0:
+            why(node, "A scalar input has no dim to reduce")
+            return False
+        if not self._check_tensor_ranks(node):
             return False
         # Don't check indicies dtype
         if output_0.dtype not in supported_dtypes:
@@ -198,6 +200,10 @@ class PreluConfig(XNNPartitionerConfig):
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
         if not self.check_common_constraints(node, ep):
+            return False
+
+        if node.all_input_nodes[0].meta["val"].dim() == 0:
+            why(node, reason="scalar inputs are not supported")
             return False
 
         weight = node.all_input_nodes[1]

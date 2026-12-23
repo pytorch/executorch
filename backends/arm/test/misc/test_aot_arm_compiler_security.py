@@ -5,34 +5,12 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import sys
-
 from pathlib import Path
 
 import pytest
 import torch
-
-
-ARM_ROOT = Path(__file__).resolve().parents[2]
-COMPILER_PATH = ARM_ROOT / "scripts" / "aot_arm_compiler_backend.py"
-
-
-def _load_compiler():
-    spec = importlib.util.spec_from_file_location(
-        "_test_arm_aot_arm_compiler",
-        COMPILER_PATH,
-    )
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-compiler = _load_compiler()
+from executorch.backends.arm.scripts import aot_arm_compiler_backend as compiler
 
 
 class _UnsafePayload:

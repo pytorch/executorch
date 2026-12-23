@@ -1,11 +1,17 @@
 load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
-load(":compute_api_tests.bzl", "define_compute_api_test_targets")
+load(":compute_api_tests.bzl", "define_compute_api_test_targets", "vulkan_lavapipe_test")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets(is_fbcode = False):
     """Combined fbcode + xplat targets for backends/vulkan/test."""
     if is_fbcode:
+        vulkan_lavapipe_test(
+            name = "vulkan_fp16_staging_test",
+            srcs = ["float_to_half_staging_test.cpp"],
+            env = {"ETVK_REQUIRE_FP16_BUFFERS": "1"},
+        )
+
         python_unittest(
             name = "test_vulkan_delegate",
             srcs = [

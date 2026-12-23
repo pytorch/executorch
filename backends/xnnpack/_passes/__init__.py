@@ -45,7 +45,9 @@ from executorch.backends.xnnpack._passes.fuse_pad_into_conv_pass import (
     FusePadIntoConvPass,
 )
 from executorch.backends.xnnpack._passes.insert_pad_qdq import InsertPadQDQPass
-from executorch.backends.xnnpack._passes.prelu_reshape_pass import PReLUReshapePass
+from executorch.backends.xnnpack._passes.pool2d_unsqueeze_pass import (
+    Pool2dUnsqueezePass,
+)
 from executorch.backends.xnnpack._passes.propagate_custom_meta_pass import (
     PropagateCustomMetaPass,
 )
@@ -108,7 +110,7 @@ class XNNPACKPassManager:
                 RemoveGetItemPass,
                 InsertPadQDQPass,
                 Conv1dUnsqueezePass,
-                PReLUReshapePass,
+                Pool2dUnsqueezePass,
                 ChannelsLastTaggedReshapePass,
                 RemoveRedundantCopyPass,
                 FusePadIntoConvPass,
