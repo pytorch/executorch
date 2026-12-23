@@ -13,25 +13,33 @@ from importlib.util import find_spec
 from unittest.mock import patch
 
 
-def _run_in_fresh_process(script: str) -> None:
-    subprocess.run([sys.executable, "-c", textwrap.dedent(script)], check=True)
-
-
 class TestLazyImports(unittest.TestCase):
+    def _run_in_fresh_process(self, script: str) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(script)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_leaf_imports_do_not_load_torchtune(self):
-        _run_in_fresh_process(
+        self._run_in_fresh_process(
             """
             import sys
+            sys.modules["torchtune"] = None
+
             import executorch.extension.llm.modules as modules
-            import executorch.extension.llm.modules.rope
-            import executorch.extension.llm.modules.turboquant
+            from executorch.extension.llm.modules import rope
+            from executorch.extension.llm.modules.turboquant import TurboQuantKVCache
 
             submodules = {"_position_embeddings", "attention", "kv_cache"}
             expected = {"__path__", "rope", "turboquant", *submodules, *modules.__all__}
-            assert expected <= set(dir(modules))
+            missing = expected.difference(dir(modules))
+            assert not missing, f"Missing from dir(modules): {missing}"
             for name in submodules:
-                assert f"{modules.__name__}.{name}" not in sys.modules
-            assert "torchtune" not in sys.modules
+                qualified_name = f"{modules.__name__}.{name}"
+                assert qualified_name not in sys.modules, f"Loaded {qualified_name} eagerly"
             """
         )
 
@@ -39,27 +47,41 @@ class TestLazyImports(unittest.TestCase):
         find_spec("torchtune"), "attention and kv_cache require torchtune"
     )
     def test_submodules_and_reexports(self):
-        _run_in_fresh_process(
+        self._run_in_fresh_process(
             """
             from importlib import import_module
             import executorch.extension.llm.modules as modules
 
-            for name in ("kv_cache", "attention", "_position_embeddings"):
-                submodule = getattr(modules, name)
-                assert submodule is import_module(f"{modules.__name__}.{name}")
-            for name in modules.__all__:
-                obj = getattr(modules, name)
-                assert obj is getattr(import_module(obj.__module__), name)
+            exports = {
+                "kv_cache": ("KVCache",),
+                "attention": ("MultiHeadAttention", "replace_mha_with_inference_mha"),
+                "_position_embeddings": (
+                    "TilePositionalEmbedding",
+                    "TiledTokenPositionalEmbedding",
+                    "replace_tile_positional_embedding",
+                    "replace_tiled_token_positional_embedding",
+                ),
+            }
+            expected = set().union(*exports.values())
+            assert set(modules.__all__) == expected, modules.__all__
+            for owner, names in exports.items():
+                submodule = getattr(modules, owner)
+                assert submodule is import_module(f"{modules.__name__}.{owner}"), owner
+                for name in names:
+                    actual = getattr(modules, name)
+                    assert actual is getattr(submodule, name), f"{name} should come from {owner}"
             """
         )
 
-    def test_from_import_preserves_dependency_error(self):
-        from executorch.extension.llm import modules
-
+    def test_from_import_chains_dependency_attribute_error(self):
         error = AttributeError("missing dependency attribute")
         with patch.object(importlib, "import_module", side_effect=error):
             with self.assertRaises(ImportError) as caught:
                 from executorch.extension.llm.modules import KVCache  # noqa: F401
 
         self.assertIs(caught.exception.__cause__, error)
+
+    def test_unknown_attribute(self):
+        from executorch.extension.llm import modules
+
         self.assertFalse(hasattr(modules, "KVCach"))
