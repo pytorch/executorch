@@ -22,7 +22,7 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
   if (!node.is_call()) {
     return false;
   }
-  constexpr std::array<std::string_view, 12> kOps{
+  constexpr std::array<std::string_view, 13> kOps{
       "torch.ops.aten._to_copy.default",
       "torch.ops.aten.add.Tensor",
       "torch.ops.aten.cat.default",
@@ -32,6 +32,7 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
       "torch.ops.aten.mul.Tensor",
       "torch.ops.aten.repeat.default",
       "torch.ops.aten.slice_copy.Tensor",
+      "torch.ops.aten.view_copy.default",
       "torch.ops.aten.where.self",
       "torch.ops.et_vk.sdpa.default",
       "torch.ops.native.rope.default",
