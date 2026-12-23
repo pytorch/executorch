@@ -101,8 +101,12 @@ def lower_to_openvino(
                     r".+\.one2one_cv[23]\.\d+", path
                 ):
                     head_inputs.setdefault(path, node.name)
-        if not head_inputs:
-            raise RuntimeError("Could not find the one-to-one Detect head branches.")
+        # yolo26 has a box and a class branch on each of its three levels.
+        if len(head_inputs) != 6:
+            raise RuntimeError(
+                "Expected 6 one-to-one Detect head branches, "
+                f"found {sorted(head_inputs)}."
+            )
         quantizer = OpenVINOQuantizer(mode=QuantizationMode.INT8_MIXED)
         quantizer.set_ignored_scope(
             subgraphs=[(list(head_inputs.values()), ["output"])]
@@ -268,6 +272,9 @@ def main(
 
     example_args = (transform_fn(np_dummy_tensor),)
     with torch.no_grad():
+        output = pt_model(*example_args)[0]
+        if output.shape[-1] != 6:
+            raise RuntimeError(f"Expected [1, N, 6] output, got {list(output.shape)}.")
         aten_dialect = torch.export.export(pt_model, args=example_args)
 
     if backend == "openvino":

@@ -27,6 +27,10 @@ class YOLO26Model(EagerModelBase):
         self.model = self.yolo.predictor.model.model.eval().to(
             memory_format=torch.contiguous_format
         )
+        with torch.no_grad():
+            output = self.model(*self.get_example_inputs())[0]
+        if output.shape[-1] != 6:
+            raise RuntimeError(f"Expected [1, N, 6] output, got {list(output.shape)}.")
 
     def get_eager_model(self) -> torch.nn.Module:
         logging.info("Loading " + self.model_name + " model")
