@@ -25,7 +25,8 @@ struct Generation {
 };
 
 // Greedy plain and DFlash2 speculative decoding over the target and draft
-// methods exported by export_mlx.py.
+// methods exported by export_mlx.py. Programs exported with --tree-nodes verify
+// a draft tree (tree.py) instead of a chain.
 class Runner {
  public:
   explicit Runner(const std::string& model_path);
@@ -48,6 +49,17 @@ class Runner {
       int max_new_tokens);
 
  private:
+  // Extra target inputs of a tree program for one call (tree.py, TreeTarget).
+  struct Layout {
+    std::vector<int64_t> depth;
+    std::vector<float> mask;
+    std::vector<int64_t> conv_prev;
+  };
+  Layout chain_layout(size_t n) const;
+  Generation speculative_tree(
+      const std::vector<int64_t>& prompt,
+      int max_new_tokens);
+
   bool is_eos(int64_t token) const;
   // Writes past the end of a cache are not reported on the device, so check
   // before generating: the last call writes `rows` rows at the last position.
@@ -57,7 +69,8 @@ class Runner {
   std::vector<int64_t> target(
       const std::vector<int64_t>& tokens,
       int64_t start_pos,
-      std::vector<uint8_t>* taps);
+      std::vector<uint8_t>* taps,
+      const Layout* layout = nullptr);
   std::vector<int64_t>
   draft(int64_t anchor, std::vector<uint8_t>& new_taps, int64_t start_pos);
   int64_t prefill(
@@ -74,6 +87,11 @@ class Runner {
   size_t taps_row_bytes_ = 0;
   int64_t taps_width_ = 0;
   std::vector<int64_t> eos_ids_;
+  // Tree programs only: the cache rows the next target call moves into place.
+  int64_t tree_nodes_ = 0;
+  int64_t conv_width_ = 0;
+  std::vector<int64_t> keep_;
+  int64_t keep_start_ = 0;
 };
 
 } // namespace example::lfm3_dflash2

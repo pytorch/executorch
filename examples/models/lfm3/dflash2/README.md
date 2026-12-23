@@ -139,6 +139,38 @@ block and speculative decoding goes from 1.60x to 1.78x (100 to 112 tok/s). Text
 the list does not cover (other languages, other domains) accepts fewer tokens, so
 build it from text like the model's real workload.
 
+## Tree verification
+
+The chain checks one drafted continuation. `--tree-nodes N` checks a tree of the N
+likeliest drafted tokens in one target call instead, so a wrong first choice does
+not end the run when the drafter's second choice was right:
+
+```bash
+python -m executorch.examples.models.lfm3.dflash2.export_mlx \
+  --block-size 16 --tree-nodes 15 --draft-vocab draft_vocab.json \
+  --output lfm3_dflash2_mlx_tree15.pte
+```
+
+`run.py` and the C++ runner detect a tree program and need no extra flags. In
+`tree.py`, each row attends to and convolves only its own ancestors, and the next
+call first moves the accepted path's cache rows into place.
+
+Whether it pays off depends on how much a 16-token target call costs over an
+8-token one. On an iPhone 17 Pro (A19 Pro), with MLX's matrix-unit (NAX) kernels,
+they cost about the same (18.7 and 18.2 ms) and the tree wins. On an M4 Pro they
+do not, and the chain wins. Decoding speed in tok/s, both with the 32k vocabulary:
+
+| Prompt | iPhone 17 Pro: chain, block 8 | 15-node tree | M4 Pro: chain, block 8 | 15-node tree |
+|---|---|---|---|---|
+| Code | 140 | 240 | 335 | 295 |
+| Math | 213 | 243 | 460 | 345 |
+| Explanation | 83 | 98 | 187 | 152 |
+| Summary | 81 | 95 | 222 | 155 |
+
+Plain decoding is slower in a tree program (54 against 63 tok/s on the iPhone), as
+every call takes the tree inputs. The default stays the chain. An fp32 tree export
+matched plain decoding token for token on all four prompts.
+
 ## C++ runner
 
 `runner/` has the same decoding loop in C++, on the `Module` API. Build
@@ -170,7 +202,8 @@ explanation 1.19x, summary 1.55x).
 ## Tests
 
 ```bash
-python -m pytest examples/models/lfm3/dflash2/test_dflash2.py
+python -m pytest examples/models/lfm3/dflash2/test_dflash2.py \
+  examples/models/lfm3/dflash2/test_tree.py
 ```
 
 The tests use a tiny random LFM3 target and drafter, so they run without

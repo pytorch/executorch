@@ -30,6 +30,7 @@ from executorch.examples.models.lfm3.dflash2.convert_draft import (
     load_lfm3_dflash2_draft,
 )
 from executorch.examples.models.lfm3.dflash2.proposer import (
+    DraftLattice,
     DraftProposer,
     reduced_lm_head,
 )
@@ -113,6 +114,12 @@ def main() -> None:
         "--draft-vocab",
         help="JSON list of token ids the drafter may propose (build_draft_vocab.py)",
     )
+    parser.add_argument(
+        "--tree-nodes",
+        type=int,
+        default=0,
+        help="Verify a draft tree of this many nodes instead of a chain (tree.py)",
+    )
     args = parser.parse_args()
 
     import executorch.exir as exir
@@ -165,24 +172,53 @@ def main() -> None:
                 qlinear_config=args.qlinear,
                 qlinear_group_size=args.qgroup_size,
             )
-    proposer = DraftProposer(
+    proposer = (DraftLattice if args.tree_nodes else DraftProposer)(
         draft,
         target.model.tok_embeddings,
         lm_head,
         args.max_context_len,
         draft_vocab,
     ).eval()
+    constants = {}
+    if args.tree_nodes:
+        from executorch.examples.models.lfm3.dflash2.tree import TreeTarget
+
+        if args.tree_nodes + 1 > args.max_seq_len:
+            raise ValueError("--tree-nodes must leave room for the anchor")
+        conv_width = next(m.L_cache for m in target.modules() if hasattr(m, "L_cache"))
+        target = TreeTarget(target).eval()
+        constants = {"get_tree_nodes": args.tree_nodes, "get_conv_width": conv_width}
 
     taps_dim = len(draft.config.target_layers) * draft.config.dim
     seq = Dim("seq", min=1, max=args.max_seq_len)
     ctx = Dim("new_ctx", min=1, max=args.max_context_len)
     with torch.no_grad():
-        target_ep = torch.export.export(
-            target,
-            (torch.zeros(1, block_size, dtype=torch.long), torch.tensor([0])),
-            dynamic_shapes=({1: seq}, None),
-            strict=False,
-        )
+        if args.tree_nodes:
+            from executorch.examples.models.lfm3.dflash2.tree import chain_inputs
+
+            n = args.tree_nodes + 1
+            target_ep = torch.export.export(
+                target,
+                (torch.zeros(1, n, dtype=torch.long), torch.tensor([0]))
+                + chain_inputs(n, block_size, constants["get_conv_width"]),
+                dynamic_shapes=(
+                    {1: seq},
+                    None,
+                    {0: seq},
+                    {0: seq, 1: seq},
+                    {0: seq},
+                    None,
+                    None,
+                ),
+                strict=False,
+            )
+        else:
+            target_ep = torch.export.export(
+                target,
+                (torch.zeros(1, block_size, dtype=torch.long), torch.tensor([0])),
+                dynamic_shapes=({1: seq}, None),
+                strict=False,
+            )
         draft_ep = torch.export.export(
             proposer,
             (
@@ -207,6 +243,7 @@ def main() -> None:
             "get_block_size": block_size,
             "get_bos_id": 124894,
             "get_eos_ids": [124900],
+            **constants,
         },
     )
     for method in ("target", "draft"):

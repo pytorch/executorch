@@ -81,9 +81,11 @@ class DraftProposer(nn.Module):
             persistent=False,
         )
 
-    def forward(
+    def lattice(
         self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Candidates ``[block_size - 1, k]`` and selector scores
+        ``[block_size - 1, k, k]`` (previous candidate, candidate)."""
         block = torch.cat([anchor, self.masks])[None]
         hidden = self.draft_forward(self.embeddings(block), new_taps, input_pos)[:, 1:]
         logits = self.lm_head(hidden).float()
@@ -93,11 +95,17 @@ class DraftProposer(nn.Module):
                 self.draft_vocab, 0, candidates.reshape(-1)
             ).view(candidates.shape)
         scores = self.draft.candidate_selector(candidates, unary, hidden, block[:, 0])
+        return candidates[0], scores[0]
+
+    def forward(
+        self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
+    ) -> torch.Tensor:
+        candidates, scores = self.lattice(anchor, new_taps, input_pos)
         previous = torch.zeros(1, dtype=torch.long, device=anchor.device)
         chosen = []
-        for step in range(scores.shape[1]):
-            previous = torch.index_select(scores[0, step], 0, previous).argmax(-1)
-            chosen.append(torch.index_select(candidates[0, step], 0, previous))
+        for step in range(scores.shape[0]):
+            previous = torch.index_select(scores[step], 0, previous).argmax(-1)
+            chosen.append(torch.index_select(candidates[step], 0, previous))
         return torch.cat(chosen)
 
     def draft_forward(
@@ -124,6 +132,21 @@ class DraftProposer(nn.Module):
         for layer in draft.layers:
             x = layer(x, ctx, cos, sin, ctx_start, total_ctx)
         return draft.norm(x)
+
+
+class DraftLattice(DraftProposer):
+    """Like ``DraftProposer``, but returns the selector's whole lattice for tree
+    verification: the top-k candidates of each drafted position
+    ``[block_size - 1, k]`` and the log-probability of each candidate given the
+    previous position's ``[block_size - 1, k, k]`` (row 0 of the first position
+    is given the anchor).
+    """
+
+    def forward(
+        self, anchor: torch.Tensor, new_taps: torch.Tensor, input_pos: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        candidates, scores = self.lattice(anchor, new_taps, input_pos)
+        return candidates, torch.log_softmax(scores.float(), dim=-1)
 
 
 def reduced_lm_head(weight: torch.Tensor, draft_vocab: torch.Tensor) -> nn.Linear:

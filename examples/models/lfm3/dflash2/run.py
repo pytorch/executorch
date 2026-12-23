@@ -33,6 +33,16 @@ class ProgramMethods:
         self.max_context_len = self._constant(program, "get_max_context_len")
         self.block_size = self._constant(program, "get_block_size")
         self.eos = {int(t) for t in program.load_method("get_eos_ids").execute([])}
+        self.tree_nodes = 0
+        if "get_tree_nodes" in program.method_names:
+            from executorch.examples.models.lfm3.dflash2.tree import TreeCalls
+
+            self.tree_nodes = self._constant(program, "get_tree_nodes")
+            self.target = TreeCalls(
+                lambda *inputs: self._target.execute(list(inputs)),
+                self.block_size,
+                self._constant(program, "get_conv_width"),
+            )
 
     @staticmethod
     def _constant(program, name: str) -> int:
@@ -44,6 +54,34 @@ class ProgramMethods:
 
     def draft(self, anchor, new_taps, input_pos):
         return self._draft.execute([anchor, new_taps, input_pos])[0]
+
+    def lattice(self, anchor, new_taps, input_pos):
+        return self._draft.execute([anchor, new_taps, input_pos])
+
+    def speculative_greedy(self, prompt, max_new: int):
+        if self.tree_nodes:
+            from executorch.examples.models.lfm3.dflash2 import tree
+
+            return tree.speculative_greedy(
+                self.target,
+                self.lattice,
+                self.tree_nodes,
+                prompt,
+                max_new,
+                self.eos,
+                self.max_seq_len,
+                self.max_context_len,
+            )
+        return decode.speculative_greedy(
+            self.target,
+            self.draft,
+            prompt,
+            max_new,
+            self.eos,
+            self.max_seq_len,
+            self.max_context_len,
+            self.block_size,
+        )
 
 
 def main() -> None:
@@ -73,7 +111,7 @@ def main() -> None:
         decode.check_context(
             len(prompt),
             args.max_new_tokens,
-            methods.block_size,
+            max(methods.block_size, methods.tree_nodes + 1),
             methods.max_context_len,
         )
         decode.prefill(methods.target, prompt, chunk)  # warm-up
@@ -93,16 +131,7 @@ def main() -> None:
         plain_s = time.perf_counter() - start - prefill_s
 
         start = time.perf_counter()
-        spec, committed = decode.speculative_greedy(
-            methods.target,
-            methods.draft,
-            prompt,
-            args.max_new_tokens,
-            methods.eos,
-            chunk,
-            methods.max_context_len,
-            methods.block_size,
-        )
+        spec, committed = methods.speculative_greedy(prompt, args.max_new_tokens)
         spec_s = time.perf_counter() - start - prefill_s
 
         print(tokenizer.decode(spec))
