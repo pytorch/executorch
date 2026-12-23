@@ -12,6 +12,7 @@ import executorch.exir as exir
 from executorch.backends.xnnpack._passes.remove_noop_expand_copy_pass import (
     RemoveNoopExpandCopyPass,
 )
+from executorch.backends.xnnpack.utils.constant_prop_pass import ConstantPropagationPass
 from executorch.exir.pass_manager import PassType
 
 
@@ -28,6 +29,7 @@ def get_transform_passes(additional_passes=None) -> List[PassType]:
     passes = [RemoveNoopExpandCopyPass()]
     if additional_passes:
         passes.extend(additional_passes)
+    passes.append(ConstantPropagationPass(max_folded_bytes=1024 * 1024))
     return passes
 
 
