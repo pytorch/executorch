@@ -39,6 +39,21 @@ from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch.fx.node import map_arg
 
 
@@ -211,7 +226,7 @@ class PropagateViewCopyPermutePass(ExportPass, ABC):
         kwargs = map_arg(node.kwargs, lambda input_node: input_node.meta["val"])
         fake_mode = next(
             (
-                value.fake_mode
+                get_fake_mode(value)
                 for input_node in node.all_input_nodes
                 if isinstance((value := input_node.meta.get("val")), FakeTensor)
             ),

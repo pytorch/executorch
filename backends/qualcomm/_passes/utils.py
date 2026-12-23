@@ -27,6 +27,19 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch._subclasses import FakeTensor
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 def _normalize_dtype(quant_attrs: Optional[Dict] = None) -> Optional[Dict]:
     # Containers like dtype=torch.int32 are sometimes used for ranges PyTorch
@@ -231,12 +244,12 @@ def _unify_fake_mode(node: torch.fx.Node, fake_mode) -> None:
     val = node.meta.get("val")
     if val is None:
         return
-    if isinstance(val, FakeTensor) and val.fake_mode is not fake_mode:
+    if isinstance(val, FakeTensor) and get_fake_mode(val) is not fake_mode:
         node.meta["val"] = fake_mode.from_tensor(val)
     elif isinstance(val, (list, tuple)):
         unified = []
         for v in val:
-            if isinstance(v, FakeTensor) and v.fake_mode is not fake_mode:
+            if isinstance(v, FakeTensor) and get_fake_mode(v) is not fake_mode:
                 unified.append(fake_mode.from_tensor(v))
             else:
                 unified.append(v)
@@ -257,11 +270,11 @@ def merge_decomposed_graph(  # noqa: C901
     target_fake_mode = None
     target_val = target_node.meta.get("val")
     if isinstance(target_val, FakeTensor):
-        target_fake_mode = target_val.fake_mode
+        target_fake_mode = get_fake_mode(target_val)
     elif isinstance(target_val, (list, tuple)):
         for v in target_val:
             if isinstance(v, FakeTensor):
-                target_fake_mode = v.fake_mode
+                target_fake_mode = get_fake_mode(v)
                 break
 
     def default_output_process(node):
@@ -482,7 +495,7 @@ def create_const_node(
     tensor = torch.tensor(value, dtype=dtype)
     graph_module.register_buffer(attr_name, tensor)
 
-    fake_mode = source_node.meta["val"].fake_mode
+    fake_mode = get_fake_mode(source_node.meta["val"])
     with graph.inserting_before(next(iter(graph.nodes))):
         const_node = graph.get_attr(attr_name)
         const_node.meta["val"] = fake_mode.from_tensor(

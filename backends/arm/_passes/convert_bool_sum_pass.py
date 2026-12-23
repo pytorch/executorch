@@ -29,6 +29,15 @@ class ConvertBoolSumPass(ArmOpTargetedPass):
     )
     check_allowed_to_transform = True
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        value = self._tensor_value(node.args[0])
+        spec = get_context_spec()
+        return (
+            (value is None or value.dtype == torch.bool)
+            and spec.support_integer()
+            and not spec.support_float()
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         tosa_spec = get_context_spec()
         if (

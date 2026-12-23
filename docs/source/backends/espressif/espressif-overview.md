@@ -46,7 +46,7 @@ examples/espressif/setup.sh --targets=esp32s3,esp32 --idf-version=v6.1
 source ~/.cache/executorch-espressif/setup_path.sh
 ```
 
-Run the script with your ExecuTorch virtual environment or conda environment active. ESP-IDF installs its Python dependencies there. With `esp32` in `--targets`, the script also installs ESP-IDF's QEMU for the original ESP32, which needs the system's `libSDL2` and `libslirp`.
+Run the script with your ExecuTorch virtual environment or conda environment active. ESP-IDF installs its Python dependencies there.
 
 ----
 
