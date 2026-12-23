@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -22,7 +23,6 @@
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/Validation.h>
 #include <executorch/backends/native/runtime/api/Session.h>
-#include <executorch/backends/native/runtime/deserialize/CheckedMath.h>
 #include <executorch/backends/native/runtime/deserialize/Limits.h>
 #include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
@@ -39,6 +39,16 @@ class ModelImpl final {
   std::unordered_map<std::string, MethodInfo> method_info;
 };
 
+struct DynamicInput {
+  size_t index;
+  std::vector<int64_t> sizes;
+};
+
+struct PreparedMethod {
+  std::unique_ptr<EngineExecutable> executable;
+  std::vector<DynamicInput> dynamic_inputs;
+};
+
 // Defined here to keep the private Session implementation out of its API.
 // @lint-ignore CLANGTIDY
 class SessionImpl final {
@@ -50,8 +60,9 @@ class SessionImpl final {
 
   std::shared_ptr<const ModelImpl> model;
   std::unique_ptr<EngineContext> context;
-  std::unordered_map<std::string, std::unique_ptr<EngineExecutable>>
-      executables;
+  std::unordered_map<std::string, PreparedMethod> executables;
+  std::vector<size_t> input_numel;
+  std::vector<size_t> output_numel;
 };
 
 } // namespace detail
@@ -82,30 +93,53 @@ bool same_extents(
       std::equal(expected.begin(), expected.end(), actual.begin());
 }
 
-template <typename View>
-void validate_view(const TensorInfo& spec, const View& view) {
-  if (spec.dtype() != view.dtype() ||
-      !same_extents(spec.sizes(), view.sizes()) ||
-      !same_extents(spec.strides(), view.strides())) {
-    throw std::invalid_argument("tensor dtype, shape, or strides do not match");
+size_t validate_dynamic_layout(
+    const TensorInfo& spec,
+    std::span<const int64_t> sizes,
+    std::span<const int64_t> strides) {
+  if (sizes.size() != spec.sizes().size() || strides.size() != sizes.size()) {
+    throw std::invalid_argument("tensor rank does not match");
   }
-  size_t numel = 1;
-  for (const int64_t size : view.sizes()) {
-    if (size < 0 ||
-        !detail::checked_mul(numel, static_cast<size_t>(size), numel)) {
-      throw std::invalid_argument("tensor shape is not representable");
+  int64_t stride = 1;
+  bool empty = false;
+  for (const auto dim : std::views::reverse(spec.dim_order())) {
+    const int64_t extent = sizes[dim];
+    if (extent < spec.lower_bounds()[dim] || extent > spec.sizes()[dim]) {
+      throw std::invalid_argument(
+          "tensor shape is outside the method's bounds");
     }
+    if (strides[dim] != stride) {
+      throw std::invalid_argument("tensor strides do not match its layout");
+    }
+    // TensorInfo checked the stride product at the upper bounds.
+    stride *= std::max<int64_t>(extent, 1);
+    empty |= extent == 0;
   }
-  size_t required = 0;
-  if (!detail::checked_mul(numel, element_size(view.dtype()), required)) {
-    throw std::invalid_argument("tensor byte size overflows");
-  }
-  if (view.nbytes() < required || (required != 0 && view.data() == nullptr)) {
-    throw std::invalid_argument("tensor storage is too small or null");
-  }
+  return empty ? 0 : static_cast<size_t>(stride);
 }
 
-void validate_executable(
+template <typename View>
+size_t validate_view(const TensorInfo& spec, const View& view) {
+  if (spec.dtype() != view.dtype()) {
+    throw std::invalid_argument("tensor dtype does not match");
+  }
+  size_t numel = spec.numel();
+  if (spec.lower_bounds().empty()) {
+    if (!same_extents(spec.sizes(), view.sizes()) ||
+        !same_extents(spec.strides(), view.strides())) {
+      throw std::invalid_argument("tensor shape or strides do not match");
+    }
+  } else {
+    numel = validate_dynamic_layout(spec, view.sizes(), view.strides());
+  }
+  const size_t nbytes = numel * element_size(spec.dtype());
+  if (view.nbytes() < nbytes || (nbytes != 0 && view.data() == nullptr)) {
+    throw std::invalid_argument("tensor storage is too small or null");
+  }
+  return numel;
+}
+
+std::vector<detail::DynamicInput> validate_executable(
     const MethodInfo& info,
     const EngineExecutable& executable) {
   if (executable.num_inputs() != info.inputs().size() ||
@@ -113,20 +147,45 @@ void validate_executable(
     throw std::runtime_error(
         "engine executable signature count does not match the method");
   }
+  std::vector<detail::DynamicInput> dynamic_inputs;
   for (size_t i = 0; i < info.inputs().size(); ++i) {
-    const std::vector<int64_t> sizes = executable.input_sizes(i);
+    auto sizes = executable.input_sizes(i);
     if (executable.input_dtype(i) != info.inputs()[i].dtype() ||
         !same_extents(info.inputs()[i].sizes(), sizes)) {
       throw std::runtime_error(
           "engine executable input does not match the method");
     }
+    if (!info.inputs()[i].lower_bounds().empty()) {
+      dynamic_inputs.push_back({i, std::move(sizes)});
+    }
   }
   for (size_t i = 0; i < info.outputs().size(); ++i) {
-    const std::vector<int64_t> sizes = executable.output_sizes(i);
-    if (executable.output_dtype(i) != info.outputs()[i].dtype() ||
-        !same_extents(info.outputs()[i].sizes(), sizes)) {
+    const TensorInfo& output = info.outputs()[i];
+    if (executable.output_dtype(i) != output.dtype() ||
+        (output.lower_bounds().empty() &&
+         !same_extents(output.sizes(), executable.output_sizes(i)))) {
       throw std::runtime_error(
           "engine executable output does not match the method");
+    }
+  }
+  return dynamic_inputs;
+}
+
+void resize_inputs(
+    detail::PreparedMethod& method,
+    std::span<const ConstTensorView> inputs) {
+  for (auto& [index, current] : method.dynamic_inputs) {
+    // A failed resize may have changed the engine's shape. Dynamic inputs
+    // always have positive rank, so an empty vector marks an unknown shape.
+    if (current.empty()) {
+      current = method.executable->input_sizes(index);
+    }
+    const auto sizes = inputs[index].sizes();
+    if (!same_extents(current, sizes)) {
+      auto next = std::exchange(current, {});
+      next.assign(sizes.begin(), sizes.end());
+      method.executable->resize_input(index, next);
+      current = std::move(next);
     }
   }
 }
@@ -208,6 +267,13 @@ Session Model::create_session(EngineHost& host) const {
       std::make_unique<detail::SessionImpl>(impl_, std::move(context)));
 }
 
+OutputShapeMismatch::OutputShapeMismatch(
+    size_t output_index,
+    std::vector<int64_t> actual_sizes)
+    : std::runtime_error("output shape mismatch after execution"),
+      output_index_(output_index),
+      actual_sizes_(std::move(actual_sizes)) {}
+
 Session::Session(std::unique_ptr<detail::SessionImpl> impl)
     : impl_(std::move(impl)) {}
 
@@ -231,8 +297,10 @@ void Session::prepare(std::string_view method_name) {
   if (executable == nullptr) {
     throw std::runtime_error("engine context returned a null executable");
   }
-  validate_executable(metadata->second, *executable);
-  impl_->executables.emplace(name, std::move(executable));
+  auto dynamic_inputs = validate_executable(metadata->second, *executable);
+  impl_->executables.emplace(
+      name,
+      detail::PreparedMethod{std::move(executable), std::move(dynamic_inputs)});
 }
 
 void Session::release(std::string_view method_name) {
@@ -268,30 +336,42 @@ void Session::run(
       outputs.size() != info.outputs().size()) {
     throw std::invalid_argument("tensor argument count does not match");
   }
+  auto& input_numel = impl_->input_numel;
+  input_numel.resize(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
-    validate_view(info.inputs()[i], inputs[i]);
+    input_numel[i] = validate_view(info.inputs()[i], inputs[i]);
   }
+  auto& output_numel = impl_->output_numel;
+  output_numel.resize(outputs.size());
   for (size_t i = 0; i < outputs.size(); ++i) {
-    validate_view(info.outputs()[i], outputs[i]);
+    output_numel[i] = validate_view(info.outputs()[i], outputs[i]);
   }
 
   prepare(name);
-  EngineExecutable& executable = *impl_->executables.at(name);
+  auto& method = impl_->executables.at(name);
+  resize_inputs(method, inputs);
+  EngineExecutable& executable = *method.executable;
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const size_t numel =
-        info.inputs()[i].nbytes() / element_size(info.inputs()[i].dtype());
-    executable.set_input(i, inputs[i].data(), numel, info.inputs()[i].dtype());
+    executable.set_input(
+        i, inputs[i].data(), input_numel[i], inputs[i].dtype());
   }
   executable.execute();
 
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (info.outputs()[i].lower_bounds().empty()) {
+      continue;
+    }
+    auto actual = executable.output_sizes(i);
+    if (!same_extents(actual, outputs[i].sizes())) {
+      throw OutputShapeMismatch(i, std::move(actual));
+    }
+  }
   std::vector<std::vector<uint8_t>> pending;
   pending.reserve(outputs.size());
   for (size_t i = 0; i < outputs.size(); ++i) {
-    const size_t numel =
-        info.outputs()[i].nbytes() / element_size(info.outputs()[i].dtype());
-    pending.emplace_back(info.outputs()[i].nbytes());
-    executable.get_output(
-        i, pending.back().data(), numel, info.outputs()[i].dtype());
+    const ScalarType dtype = outputs[i].dtype();
+    pending.emplace_back(output_numel[i] * element_size(dtype));
+    executable.get_output(i, pending.back().data(), output_numel[i], dtype);
   }
   for (size_t i = 0; i < outputs.size(); ++i) {
     if (!pending.at(i).empty()) {
