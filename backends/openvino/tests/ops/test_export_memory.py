@@ -1,16 +1,17 @@
 # mypy: disable-error-code=import-not-found
 
-import contextlib
-import sys
 import weakref
 from unittest import mock
 
 import torch
+from executorch.backends.openvino import preprocess
 from executorch.backends.openvino.tests.ops.base_openvino_op_test import (
     BaseOpenvinoOpTest,
 )
-from executorch.exir.backend.backend_details import BackendDetails
+from executorch.exir import to_edge
+from executorch.exir.backend.backend_details import CompileSpec
 from openvino import compile_model  # type: ignore[import-untyped]
+from torch.export import export
 
 
 class Add(torch.nn.Module):
@@ -36,18 +37,12 @@ class TestExportMemory(BaseOpenvinoOpTest):
                 alive_at_copy.extend(ref() is not None for ref in compiled_models)
                 return bytes(self) + blob
 
-        with contextlib.ExitStack() as stack:
-            # Under pytest the backend can be registered from two module paths.
-            for cls in BackendDetails.__subclasses__():
-                if cls.__name__ == "OpenvinoBackend":
-                    module = sys.modules[cls.__module__]
-                    stack.enter_context(
-                        mock.patch.object(
-                            module, "compile_model", tracked_compile_model
-                        )
-                    )
-                    stack.enter_context(
-                        mock.patch.object(module, "_HEADER", Header(module._HEADER))
-                    )
-            self.execute_layer_test(Add(), (torch.randn(2, 3),))
+        program = to_edge(export(Add(), (torch.randn(2, 3),))).exported_program()
+        with (
+            mock.patch.object(preprocess, "compile_model", tracked_compile_model),
+            mock.patch.object(preprocess, "_HEADER", Header(preprocess._HEADER)),
+        ):
+            preprocess.OpenvinoBackend.preprocess(
+                program, [CompileSpec("device", self.device.encode())]
+            )
         self.assertEqual(alive_at_copy, [False])
