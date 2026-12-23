@@ -5536,6 +5536,20 @@ class TestQNNQuantizedOperator(TestQNN):
             module, sample_input, assert_output_equal=False
         )
 
+    def test_qnn_backend_interpolate_nearest_2d_activation_cat(self):
+        self.rtol = 1e-1
+        sample_input = (torch.randn(1, 2, 4, 4), 3 * torch.randn(1, 2, 8, 8))
+        for activation, quant_dtype in itertools.product(
+            (torch.nn.ReLU(), torch.nn.Hardsigmoid()),
+            (QuantDtype.use_8a8w, QuantDtype.use_16a8w),
+        ):
+            with self.subTest(activation=activation, quant_dtype=quant_dtype):
+                module = Conv2dActivationUpsampleCat(activation)  # noqa: F405
+                module = self.get_qdq_module(
+                    module, sample_input, quant_dtype=quant_dtype
+                )
+                self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_up_sampling_nearest_2d_with_scale_factor(self):
         module = UpsampleNearest2D(scale_factor=2)  # noqa: F405
         sample_input = (torch.randn(1, 16, 72, 104),)

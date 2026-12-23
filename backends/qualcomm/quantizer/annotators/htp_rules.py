@@ -1885,7 +1885,12 @@ class UpsampleBilinear2d(GeneralOpDef):
     QnnConstants.OpResizeNearestNeighbor.op_name,
 )
 class UpsampleNearest2d(GeneralOpDef):
-    pass
+    @staticmethod
+    def annotate(node: Node, quantization_config: QuantizationConfig) -> None:
+        # HTP loses a change of the range between an activation and the resize.
+        annotate_in_out_obs_sharing_op(node, quantization_config)
+        if not _is_annotated([node]):
+            annotate_single_in_share_out(node, quantization_config)
 
 
 @register_annotator(

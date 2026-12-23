@@ -709,6 +709,18 @@ class Conv1dReluLogSoftmax(torch.nn.Module):
         return x
 
 
+class Conv2dActivationUpsampleCat(torch.nn.Module):
+    def __init__(self, activation):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(2, 2, 3, padding=1)
+        self.activation = activation
+
+    def forward(self, x, y):
+        x = self.activation(self.conv(x))
+        x = torch.nn.functional.interpolate(x, scale_factor=2)
+        return torch.cat((x, y), 1)
+
+
 class Conv2dArgmin(torch.nn.Module):
     def __init__(self):
         super().__init__()
