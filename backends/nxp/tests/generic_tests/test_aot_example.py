@@ -268,6 +268,48 @@ def test_aot_example__mlperf_tiny_ic__profiling():
         _assert_profiling(result, pte_file, etrecord_file)
 
 
+def test_aot_example__mlperf_tiny_ic__qat():
+    """Test that models can be quantized with QAT and lowered to Neutron backend via `aot_neutron_compile.py`
+    and all ops are delegated."""
+
+    num_random_samples = 1
+    num_epochs = 1
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "examples.nxp.aot_neutron_compile",
+        "--model_name",
+        "mlperf_tiny_image_classification",
+        "--delegate",
+        "--quantize",
+        "--use_qat",
+        "--qat_num_epochs",
+        str(num_epochs),
+        "--target",
+        "imxrt700",
+        "--use_random_dataset",  # Avoid downloading the dataset.
+        "--num_random_samples",
+        str(num_random_samples),
+    ]
+
+    pte_file = Path(
+        os.path.join(
+            EXECUTORCH_ROOT, "mlperf_tiny_image_classification_nxp_delegate.pte"
+        )
+    )
+
+    with _cleanup_generated_files(pte_file):
+        result = _run_compile(cmd)
+
+        # Make sure the QAT flow was used and not the post-training quantization.
+        assert (
+            f"Starting {num_epochs} epochs of QAT training with mlperf_tiny_image_classification model..."
+            in result.stdout
+        ), f"QAT training was not started.\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        _assert_delegation(result, pte_file)
+
+
 def test_aot_example__mlperf_tiny_kws():
     """Test that the MLPerf Tiny keyword spotting model (DS-CNN) can be lowered to Neutron backend via
     `aot_neutron_compile.py` and all ops are delegated."""
