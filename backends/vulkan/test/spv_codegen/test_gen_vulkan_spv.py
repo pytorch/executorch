@@ -11,6 +11,7 @@ import stat
 import struct
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 
 from runtime import gen_vulkan_spv
@@ -96,6 +97,30 @@ class TestNestedShaderSources(unittest.TestCase):
                 (output_dir / "winograd" / "winograd_kernel.glsl").is_file()
             )
             self.assertTrue((output_dir / "winograd" / "common.glslh").is_file())
+
+    def test_header_path_imports_only_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, chdir(temp_dir):
+            root = Path(temp_dir)
+            shared = root / "shared"
+            self._write_shader(shared, "unrelated_kernel")
+            (shared / "types.h").write_text("const int count = 2;\n")
+            local = root / "local"
+            local.mkdir()
+            (local / "kernel.glsl").write_text(
+                '#version 450\n#include "types.h"\n#include "common.glslh"\nvoid main() {}\n'
+            )
+            output = root / "out"
+            output.mkdir()
+            cache = root / "cache"
+            cache.mkdir()
+            generator = gen_vulkan_spv.SPVGenerator(
+                str(local), {}, glslc_path=None, header_dir_paths="shared"
+            )
+            generator.generateSPV(str(output), str(cache), nthreads=1)
+            self.assertEqual(
+                {path.name for path in output.iterdir()},
+                {"common.glslh", "types.h", "kernel.glsl"},
+            )
 
     def test_multi_dot_source_preserves_legacy_template_name(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
