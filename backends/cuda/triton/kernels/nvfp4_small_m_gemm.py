@@ -556,11 +556,22 @@ def launch_w4a16(
 def launch_w4a4(bucket, x, qdata, scale, pts, act_scale, split, output_dtype=None):
     if not _has_native_fp4_conversion():
         raise InvalidLaunchParam("NVFP4 W4A4 needs native FP4 (SM100, SM103 or SM120+)")
-    m, k = x.shape
+    # Reject the split before the quantization launches.
+    _check_split(x.shape[1], split, m=bucket, n=qdata.shape[0])
+    activation = _quantize_activation(x, act_scale)
+    return _launch_w4a4_codes_impl(
+        bucket, *activation, qdata, scale, pts, output_dtype or x.dtype, split=split
+    )
+
+
+def _launch_w4a4_codes_impl(
+    bucket, a, sa, g, qdata, scale, pts, output_dtype, *, split
+):
+    """W4A4 on activations already quantized to ``(a, sa, g)``."""
+    m, k = a.shape[0], qdata.shape[1] * 2
     n = qdata.shape[0]
     _check_split(k, split, m=bucket, n=n)
-    a, sa, g = _quantize_activation(x, act_scale)
-    out, partial = _workspace(x, m, n, split, output_dtype or x.dtype)
+    out, partial = _workspace(a, m, n, split, output_dtype)
     _launch_w4a4_kernel(
         _W4A4_SMALL,
         bucket,
@@ -581,6 +592,13 @@ _CANDIDATES = tuple(
     for mode in sorted(_MODE_IDS.values())
     for split in SMALL_M_SPLITS
 )
+
+
+launch_w4a4_codes = autotune_launch_param(
+    "split",
+    SMALL_M_SPLITS,
+    candidate_prepass=_compile_every_candidate_at_once,
+)(_launch_w4a4_codes_impl)
 
 
 def _launch_impl(

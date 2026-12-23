@@ -122,6 +122,7 @@ fbcode_target(
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
+        "passes/fuse_residual_norm.py",
         "passes/inline_cond_scalar_constants.py",
         "passes/move_cond_predicate_to_cpu.py",
         "passes/lower_nvfp4_kv.py",
@@ -401,6 +402,7 @@ fbcode_target(
         "triton/kernels/nvfp4_quantized_gemm.py",
         "triton/kernels/nvfp4_small_m_gemm.py",
         "triton/kernels/nvfp4_tuning.py",
+        "triton/kernels/residual_norm.py",
         "triton/kernels/int4_matmul.py",
         "triton/kernels/q4_zpf16_a8_gated_gemm.py",
         "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
