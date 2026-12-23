@@ -40,6 +40,7 @@ from executorch.exir import (
 from executorch.exir.backend.canonical_partitioners.config_partitioner import (
     format_target_name,
 )
+from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.passes import SpecPropPass
 
@@ -146,6 +147,14 @@ def op_node_count(graph_module: torch.fx.GraphModule, canonical_op_name: str) ->
         if canonical_name is not None and canonical_name == canonical_op_name:
             count += 1
     return count
+
+
+def delegate_backends(graph_module: torch.fx.GraphModule) -> List[str]:
+    return [
+        getattr(graph_module, node.args[0].target).backend_id
+        for node in graph_module.graph.nodes
+        if node.target == executorch_call_delegate
+    ]
 
 
 def cast_count(graph_module: torch.fx.GraphModule) -> int:
@@ -2075,6 +2084,50 @@ class TestVulkanPasses(unittest.TestCase):
         )
         gm = edge_program.exported_program().graph_module
         self.assertEqual(op_node_count(gm, "dequantize_affine.default"), 1)
+        self.assertEqual(delegate_backends(gm), [])
+
+    def test_partitioner_leaves_unfused_quantized_linear_whole(self):
+        """An 8-bit dynamically quantized linear with 8-bit weights has no Vulkan
+        kernel. No node of it may be delegated, not even the linear, the views
+        of an N-D linear or the choose_qparams op that Vulkan supports alone, so
+        that another backend can take the whole pattern.
+        """
+        from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
+            VulkanPartitioner,
+        )
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import (
+            XnnpackPartitioner,
+        )
+        from executorch.exir import to_edge_transform_and_lower
+        from torchao.quantization.granularity import PerAxis
+        from torchao.quantization.quant_api import (
+            Int8DynamicActivationIntxWeightConfig,
+            quantize_,
+        )
+        from torchao.utils import unwrap_tensor_subclass
+
+        for shape, bias, with_xnnpack in product(
+            [(2, 64), (1, 2, 64)], [True, False], [False, True]
+        ):
+            with self.subTest(shape=shape, bias=bias, with_xnnpack=with_xnnpack):
+                model = torch.nn.Sequential(torch.nn.Linear(64, 64, bias=bias))
+                quantize_(
+                    model,
+                    Int8DynamicActivationIntxWeightConfig(
+                        weight_dtype=torch.int8, weight_granularity=PerAxis(0)
+                    ),
+                )
+                unwrap_tensor_subclass(model)
+                partitioner = [VulkanPartitioner()]
+                if with_xnnpack:
+                    partitioner.append(XnnpackPartitioner())
+                edge_program = to_edge_transform_and_lower(
+                    torch.export.export(model, (torch.randn(*shape),), strict=True),
+                    partitioner=partitioner,
+                    compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                )
+                gm = edge_program.exported_program().graph_module
+                self.assertNotIn("VulkanBackend", delegate_backends(gm))
 
     def test_fuse_q8ta_linear(self):
         """Test that sequential quantized linears fuse into q8ta_linear when output quantization is present."""
