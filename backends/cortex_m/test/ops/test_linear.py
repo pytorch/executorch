@@ -663,9 +663,14 @@ def test_dialect_linear_a8w4_falls_back_when_weights_need_more_than_4_bits(
     assert linear.target == exir_ops.edge.cortex_m.quantized_linear.default
 
 
-def test_implementation_linear_a8w4(cortex_m_target):
-    model = _W4Linear(5, 5, bias=True).eval()
-    example_inputs = (torch.linspace(-0.5, 0.5, 10).reshape(2, 5),)
+# On MVE, 5 inputs only reach the kernel's predicated tail. 37 adds its 32-wide
+# loop, and 89 its 16-wide step too. Odd widths misalign the second batch row.
+@pytest.mark.parametrize("in_features,out_features", [(5, 5), (37, 13), (89, 21)])
+def test_implementation_linear_a8w4(in_features, out_features, cortex_m_target):
+    model = _W4Linear(in_features, out_features, bias=True).eval()
+    example_inputs = (
+        torch.linspace(-0.5, 0.5, 2 * in_features).reshape(2, in_features),
+    )
     case = McuTestCase(model=model, example_inputs=example_inputs)
     tester = _lower_linear(case, cortex_m_target, INT4_PER_TENSOR_CONFIG)
     tester.to_executorch().serialize()

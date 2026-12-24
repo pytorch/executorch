@@ -65,6 +65,10 @@ quantizer = CortexMQuantizer().set_node_target(
 )
 ```
 
+Use this preset for linear only. Convolutions have no packed int4 path yet, so
+targeting one limits its weights to the 4-bit range but still stores them as
+int8, losing precision without saving space.
+
 Run the packing, lowering, and reference tests from the repository root.
 
 ```sh
