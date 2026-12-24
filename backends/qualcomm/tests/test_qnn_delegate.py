@@ -529,6 +529,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn([4, 8, 32]), torch.randn([4, 32, 8]))
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_bucketize_position_embed(self):
+        module = BucketizePositionEmbed()  # noqa: F405
+        sample_input = (torch.randn(1, 16, 8),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_cast(self):
         modules = [
             Cast(),  # noqa: F405
@@ -4011,6 +4016,12 @@ class TestQNNQuantizedOperator(TestQNN):
                     module, sample_input, quant_dtype=qdtype
                 )
                 self.lower_module_and_test_output(qdq_module, sample_input)
+
+    def test_qnn_backend_bucketize_position_embed(self):
+        module = BucketizePositionEmbed()  # noqa: F405
+        sample_input = (torch.randn(1, 16, 8),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_cast(self):
         # With rtol 1, any output between 0 and twice the reference passes, so
