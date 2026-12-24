@@ -624,10 +624,43 @@ def test_tool_stream_reasoning_before_eof_with_unused_stop(return_reasoning):
     )
     early = _streamed_text(events, "reasoning_content", through=len(parts))
     assert bool(early) == return_reasoning
+    assert not _streamed_text(events, through=len(parts))  # Even a safe prefix waits.
     assert _streamed_text(events, "reasoning_content") == (
         "Compare the routes." if return_reasoning else ""
     )
     assert _streamed_text(events) == "Take the left path."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("prefilled", [False, True], ids=["generated", "prefilled"])
+def test_tool_stream_releases_reasoning_past_hidden_paragraph_stop(prefilled):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+    from executorch.examples.models.muse_glimmer.tests.test_serve import _StubTemplate
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    header = " to=self" + message
+
+    class Template(_StubTemplate):
+        def generation_preamble(self, template_kwargs=None, tools=None):
+            return header if prefilled else ""
+
+        def render(self, messages, tools=None, template_kwargs=None):
+            return self.assistant_header() + self.generation_preamble()
+
+    _, serving = client_for("", template=Template())
+    parts = [
+        ("" if prefilled else header) + "First.",
+        "\n\n",
+        "Second paragraph.",
+        " Still thinking.",
+        eom + " to=user" + message + "Short answer.",
+    ]
+    events = asyncio.run(_timed_tool_stream(serving, parts, stop="\n\n"))
+    thought = "First.\n\nSecond paragraph."
+    assert _streamed_text(events, "reasoning_content", through=4).startswith(thought)
+    assert _streamed_text(events, "reasoning_content") == thought + " Still thinking."
+    assert not _streamed_text(events, through=len(parts))
+    assert _streamed_text(events) == "Short answer."
     assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
