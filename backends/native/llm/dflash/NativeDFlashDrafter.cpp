@@ -328,6 +328,10 @@ std::unique_ptr<NativeDFlashDrafter> NativeDFlashDrafter::create(
   state->on_host = config.context_on_host;
   state->before_draft_call = std::move(config.before_draft_call_for_testing);
   state->before_publish = std::move(config.before_publish_for_testing);
+  std::optional<int> draft_initial = config.initial_capacity;
+  if (draft_initial && *draft_initial >= config.max_session_tokens) {
+    draft_initial = static_cast<int>(cells);
+  }
   state->draft = DFlashDraft::load(
       host,
       config.draft_path,
@@ -336,7 +340,10 @@ std::unique_ptr<NativeDFlashDrafter> NativeDFlashDrafter::create(
       config.half,
       config.import_base,
       std::move(config.shared_constants),
-      config.execution_policy);
+      config.execution_policy,
+      config.max_sessions,
+      config.kv_storage,
+      draft_initial);
   state->width = state->draft->context_width();
   state->max_context = state->draft->max_context();
   state->block = state->draft->block_size();

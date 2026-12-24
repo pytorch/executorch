@@ -15,6 +15,7 @@
 
 #include <executorch/backends/native/runtime/Imports.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
+#include <executorch/extension/llm/cache/cache.h>
 
 namespace ptn {
 
@@ -110,7 +111,11 @@ class DFlashDraft {
       bool half,
       const ImportBase& base = {},
       SharedConstantCandidates candidates = {},
-      const EngineExecutionPolicy& policy = {});
+      const EngineExecutionPolicy& policy = {},
+      std::optional<int> max_seqs = std::nullopt,
+      std::optional<executorch::extension::llm::cache::KVStorage> kv_storage =
+          std::nullopt,
+      std::optional<int> initial_capacity = std::nullopt);
 
   // The tap names and share candidates of the draft package at `path`, from
   // its metadata: `blk.{i}.inp` for each target layer i and, with a `base`,

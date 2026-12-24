@@ -200,7 +200,10 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
     bool half,
     const ImportBase& base,
     SharedConstantCandidates candidates,
-    const EngineExecutionPolicy& policy) {
+    const EngineExecutionPolicy& policy,
+    std::optional<int> max_seqs,
+    std::optional<cache::KVStorage> kv_storage,
+    std::optional<int> initial_capacity) {
   auto state = std::make_unique<State>();
   state->path = path;
   Package loaded = Package::load(path);
@@ -227,6 +230,14 @@ std::unique_ptr<DFlashDraft> DFlashDraft::load(
   cache::CacheConfig cfg;
   cfg.capacity = capacity;
   cfg.kv_dtype = static_cast<int>(half ? ScalarType::Half : ScalarType::Float);
+  cfg.max_write = static_cast<int>(state->max_context + state->block);
+  cfg.max_seqs = max_seqs;
+  if (kv_storage && *kv_storage != cache::KVStorage::FP32) {
+    cfg.layer_storage = cache::full_attention_storage(*geometry, *kv_storage);
+  }
+  if (initial_capacity && *initial_capacity > 0) {
+    cfg.initial_capacity = std::min(*initial_capacity, capacity);
+  }
   auto built = cache::CacheFactory::global().build(
       cache_backend_id, cache::kind::kBatchedCell, *geometry, cfg);
   if (!built.ok()) {

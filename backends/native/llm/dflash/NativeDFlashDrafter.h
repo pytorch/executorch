@@ -16,6 +16,7 @@
 #include <executorch/backends/native/llm/dflash/DFlashDraft.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/cache/cache.h>
 
 namespace ptn {
 
@@ -29,6 +30,10 @@ struct NativeDFlashDrafterConfig {
   int max_session_tokens = 0;
   // F16 draft cache cells; F32 otherwise.
   bool half = false;
+  // Optional draft KV cache storage format and initial reservation.
+  std::optional<executorch::extension::llm::cache::KVStorage> kv_storage =
+      std::nullopt;
+  std::optional<int> initial_capacity = std::nullopt;
   EngineExecutionPolicy execution_policy = {};
   // The base the draft imports constants from: its target.
   ImportBase import_base = {};
