@@ -124,7 +124,7 @@ def annotate_single_in(node: Node, quantization_config: QuantizationConfig) -> N
     input_act_qspec = quantization_config.input_activation
     input_act = node.args[0]
     assert isinstance(input_act, Node)
-    if input_act_qspec is not None:
+    if _is_float_tensor(input_act) and input_act_qspec is not None:
         input_qspec_map[input_act] = input_act_qspec
 
     if len(input_qspec_map) > 0:
