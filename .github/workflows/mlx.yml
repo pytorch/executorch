@@ -231,7 +231,7 @@ jobs:
         # an MPS device. Helion is pinned to a revision on its main branch, MLX
         # to the version of the runtime's submodule.
         echo "::group::Install Helion and MLX"
-        ${CONDA_RUN} pip install --no-deps "helion @ git+https://github.com/pytorch/helion.git@b36ebfa3d5b7e820f45daad682e0827cd96807a5"
+        ${CONDA_RUN} pip install --no-deps "helion @ git+https://github.com/pytorch/helion.git@d357bab86926e11943b3556cffc6d0168043a813"
         ${CONDA_RUN} pip install filecheck psutil rich scikit-learn mlx==0.32.5
         ${CONDA_RUN} python -c "import helion, mlx.core as mx, torch; from helion._compiler.metal.mpp_support import mpp_available; assert torch.backends.mps.is_available(), 'MPS is not available'; print('mlx', mx.__version__, 'MPP', mpp_available(torch.device('mps')))"
         echo "::endgroup::"
@@ -241,12 +241,20 @@ jobs:
           backends/mlx/helion/test/test_packed_8da4w_kernels.py -v -rs
         echo "::endgroup::"
 
-        # The M5 Max 8da4w target pins the Helion commit that captures its
-        # pipelines (HELION); check them with that Helion.
-        echo "::group::Run the M5 Max 8da4w target's tests with its Helion"
-        helion=$(${CONDA_RUN} python -c "from executorch.examples.models.muse_glimmer.helion_kernels import m5_max_8da4w; print(m5_max_8da4w.HELION)")
-        ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@${helion}"
-        ${CONDA_RUN} python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py -v -rs
+        # Each 8da4w target pins the Helion commit that captures its pipelines
+        # (HELION); run its tests with that Helion.
+        echo "::group::Run the 8da4w target tests with their pinned Helion"
+        m5_helion=$(${CONDA_RUN} python -c "from executorch.examples.models.muse_glimmer.helion_kernels import m5_max_8da4w; print(m5_max_8da4w.HELION)")
+        m4_helion=$(${CONDA_RUN} python -c "from executorch.examples.models.muse_glimmer.helion_kernels import m4_max_8da4w; print(m4_max_8da4w.HELION)")
+        if [ "${m5_helion}" = "${m4_helion}" ]; then
+          ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@${m5_helion}"
+          ${CONDA_RUN} python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py -v -rs
+        else
+          ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@${m5_helion}"
+          ${CONDA_RUN} python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py -k "not _m4_" -v -rs
+          ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@${m4_helion}"
+          ${CONDA_RUN} python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py -k "_m4_" -v -rs
+        fi
         echo "::endgroup::"
 
         # A generated cache kernel source records the Helion commit that
