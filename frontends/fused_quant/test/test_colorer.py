@@ -5,10 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import io
 import unittest
 
 import executorch.exir.dialects.fused_quant.ops  # noqa: F401
 import torch
+from executorch import exir
 from executorch.backends.test.program_builder import ProgramBuilder
 from executorch.backends.transforms.fused_quant.decompose_fused_quant import (
     AssertNoFusedQuantOps,
@@ -245,6 +247,41 @@ class ClaimTest(unittest.TestCase):
 
         self.assertEqual(_tagged(program), {second.name: "toy"})
         self.assertIs(first.meta["val"], second.meta["val"])
+
+    def test_claim_does_not_leak_through_shared_custom_meta(self) -> None:
+        program = _build_two_relu_program()
+        first, second = program.graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.relu.default
+        )
+        second.meta = first.meta.copy()
+
+        claim(first, "toy")
+
+        self.assertEqual(_tagged(program), {first.name: "toy"})
+
+    def test_release_does_not_leak_through_shared_custom_meta(self) -> None:
+        program = _build_two_relu_program()
+        first, second = program.graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.relu.default
+        )
+        claim(first, "toy")
+        second.meta = first.meta.copy()
+
+        release_claim(first)
+
+        self.assertEqual(_tagged(program), {second.name: "toy"})
+
+    def test_claims_survive_save_and_load(self) -> None:
+        program = _build_relu_add_program()
+        ReluOnlyColorer()(program)
+        buffer = io.BytesIO()
+
+        exir.save(program, buffer)
+        buffer.seek(0)
+        loaded = exir.load(buffer)
+
+        self.assertEqual(_tagged(loaded), _tagged(program))
+        self.assertEqual(list(_tagged(loaded).values()), ["toy"])
 
 
 def _build_requantize_edge_program() -> EdgeProgramManager:
