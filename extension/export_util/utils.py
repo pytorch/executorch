@@ -143,6 +143,14 @@ def save_pte_program(
     model_name: str,
     output_dir: str = "",
 ) -> str:
+    """Return the PTE path once the program and external tensor files are saved.
+
+    A model_name ending in .pte is used as the PTE path directly. Otherwise,
+    the program is saved as <output_dir>/<model_name>.pte. External tensor
+    files are always written to output_dir.
+
+    Errors propagate to the caller. A failed write can leave partial files.
+    """
     if model_name.endswith(".pte"):
         filename = model_name
     else:
