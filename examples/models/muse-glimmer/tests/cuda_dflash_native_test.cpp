@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
+#include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
@@ -937,18 +938,20 @@ TEST(CudaDFlashNearTie, AcceptsOnlyABoundedGapForAnNVFP4Fixture) {
 
 void check_8da4w_projector(
     const std::string& dir,
-    const llm::MuseGlimmerBackendConfig& config,
-    const llm::MuseGlimmerPreparationSpec& spec,
+    int64_t hidden_dim,
+    int64_t max_soft_tokens,
     const llm::MuseGlimmerRGBImage& image,
     bool shared) {
-  Module module(config.model_path, std::vector<std::string>{config.data_path});
+  Module module(
+      dir + "/model.pte",
+      std::vector<std::string>{dir + "/aoti_cuda_blob.ptd"});
   std::mutex mutex;
   llm::MuseGlimmerVisionRuntimeConfig vision_config;
   vision_config.module = &module;
   vision_config.execution_mutex = &mutex;
-  vision_config.pos_embed_path = config.pos_embed_path;
-  vision_config.expected_hidden_dim = spec.hidden_dim;
-  vision_config.max_image_tokens = spec.max_soft_tokens;
+  vision_config.pos_embed_path = dir + "/pos_embed.bin";
+  vision_config.expected_hidden_dim = hidden_dim;
+  vision_config.max_image_tokens = max_soft_tokens;
   vision_config.shared_pooling = shared;
   vision_config.pos_emb_ij = shared;
   llm::MuseGlimmerVisionRuntime vision(vision_config);
@@ -964,7 +967,7 @@ void check_8da4w_projector(
     ASSERT_TRUE(actual.ok());
     ASSERT_EQ(actual->num_soft_tokens, rows);
     ASSERT_EQ(
-        actual->embeddings.size(), rows * static_cast<size_t>(spec.hidden_dim));
+        actual->embeddings.size(), rows * static_cast<size_t>(hidden_dim));
     std::vector<float> expected(actual->embeddings.size());
     std::ifstream reference(dir + "/" + file, std::ios::binary);
     ASSERT_TRUE(reference.read(
@@ -1011,10 +1014,7 @@ void check_8da4w_projector(
   }
 }
 
-void run_8da4w_image_fixture(
-    const std::string& dir,
-    bool use_dflash,
-    bool shared = false) {
+void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
   config.model_path = dir + "/model.pte";
@@ -1036,7 +1036,7 @@ void run_8da4w_image_fixture(
   const auto& spec = backend->preparation;
   ASSERT_TRUE(spec && spec->has_vision);
 #ifdef MUSE_GLIMMER_VIDEO
-  EXPECT_EQ(spec->has_video, shared);
+  EXPECT_TRUE(spec->has_video);
 #else
   EXPECT_FALSE(spec->has_video);
 #endif
@@ -1049,8 +1049,8 @@ void run_8da4w_image_fixture(
   llm::MuseGlimmerRGBImage image{
       std::vector<std::uint8_t>(kWidth * kHeight * 3, 127), kWidth, kHeight};
   if (!use_dflash) {
-    ASSERT_NO_FATAL_FAILURE(
-        check_8da4w_projector(dir, config, *spec, image, shared));
+    ASSERT_NO_FATAL_FAILURE(check_8da4w_projector(
+        dir, spec->hidden_dim, spec->max_soft_tokens, image, true));
   }
   b::PreparedInputPtr prompt = std::make_shared<llm::MuseGlimmerPreparedInput>(
       spec,
@@ -1115,7 +1115,7 @@ TEST(Cuda8da4wVision, SoloImagePrefillAndDecode) {
   }
   rt::runtime_init();
   ASSERT_NO_FATAL_FAILURE(
-      run_8da4w_image_fixture(std::string(dir) + "/solo", false, true));
+      run_8da4w_image_fixture(std::string(dir) + "/dflash2", false));
 }
 
 TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
@@ -1124,9 +1124,33 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
     GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
   }
   rt::runtime_init();
-  const auto artifact = std::string(dir) + "/dflash2";
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false));
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true));
+  ASSERT_NO_FATAL_FAILURE(
+      run_8da4w_image_fixture(std::string(dir) + "/dflash2", true));
+}
+
+TEST(Cuda8da4wVision, ImageOnlyEncoder) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  const auto artifact = std::string(dir) + "/dflash2/image_encoder";
+  constexpr int32_t kHiddenDim = 256;
+  Module module(artifact + "/model.pte");
+  const auto vision = llm::muse_glimmer_abi::check_vision_abi(
+      module, kHiddenDim, aten::ScalarType::BFloat16, 0, "CudaBackend");
+  ASSERT_TRUE(vision.ok());
+  EXPECT_EQ(vision->max_soft_tokens, 16);
+  EXPECT_FALSE(vision->has_video);
+  const auto pos_emb_ij = llm::read_vision_pos_emb_ij(module);
+  ASSERT_TRUE(pos_emb_ij.ok());
+  EXPECT_FALSE(*pos_emb_ij);
+  constexpr int kWidth = 56;
+  constexpr int kHeight = 28;
+  const llm::MuseGlimmerRGBImage image{
+      std::vector<std::uint8_t>(kWidth * kHeight * 3, 127), kWidth, kHeight};
+  ASSERT_NO_FATAL_FAILURE(check_8da4w_projector(
+      artifact, kHiddenDim, vision->max_soft_tokens, image, false));
 }
 
 TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
@@ -1135,7 +1159,7 @@ TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
     GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
   }
   rt::runtime_init();
-  const auto artifact = std::string(dir) + "/solo";
+  const auto artifact = std::string(dir) + "/dflash2";
   const auto soft_tokens = [&](int max_vision_patches) -> rt::Result<int64_t> {
     llm::MuseGlimmerBackendConfig config;
     config.backend = "cuda";
