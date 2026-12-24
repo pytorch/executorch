@@ -197,3 +197,12 @@ fbcode_target(_kind = runtime.cxx_test,
         "//executorch/runtime/core:memory_allocator",
     ],
 )
+
+fbcode_target(_kind = runtime.cxx_test,
+    name = "qnn_backend_cache_test",
+    srcs = ["QnnBackendCacheTest.cpp"],
+    platforms = [CXX],
+    deps = [
+        "//executorch/backends/qualcomm/runtime:runtime",
+    ],
+)
