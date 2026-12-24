@@ -5476,7 +5476,7 @@ TEST(GgmlEngineTest, PackedQ4_1CachesStopAtOneConversion) {
 }
 
 // A device without a free-memory report, such as the CPU, grows its K/V
-// storage whatever headroom is asked for.
+// storage directly (never host-staged) whatever headroom is asked for.
 TEST(GgmlEngineTest, KvGrowthWithoutADeviceMemoryReportIsNotChecked) {
   GgmlCellCache cells(
       kv::CacheGeometry{{kv::LayerGeometry{.n_kv_heads = 2, .head_dim = 64}}},
@@ -5515,6 +5515,48 @@ TEST(GgmlEngineTest, KvGrowthFitsTheLargestStepThatLeavesRoom) {
   EXPECT_EQ(fit(1000, 2048, bytes(1024)), 1024);
   EXPECT_EQ(fit(1000, 2048, bytes(1024) - 1), 1000);
   EXPECT_EQ(fit(1000, 2048, bytes(1000) - 1), std::nullopt);
+}
+
+// Growth takes the direct device-to-device path whenever doubling fits in
+// `free - headroom`, and falls back to host staging ONLY when it does not,
+// reclaiming `old_bytes` before allocating the fitted row count.
+TEST(GgmlEngineTest, KvGrowthStagesToHostOnlyWhenDirectGrowthDoesNotFit) {
+  const auto bytes = [](int rows) {
+    return (static_cast<size_t>(rows) * 1000 + 4095) / 4096 * 4096;
+  };
+  constexpr size_t kOld = 128000;
+  constexpr size_t kHeadroom = 50000;
+  const auto plan = [&](size_t free_bytes) {
+    return plan_kv_growth(129, 256, 64, free_bytes, kOld, kHeadroom, bytes);
+  };
+
+  // 1. Direct doubling fits -> Direct, full `most` (256).
+  const auto direct = plan(kHeadroom + bytes(256));
+  ASSERT_TRUE(direct.has_value());
+  EXPECT_EQ(direct->mode, GgmlKvGrowthMode::Direct);
+  EXPECT_EQ(direct->rows, 256);
+
+  // 2. Direct doubling misses by 1 byte, reclaiming old fits 256 -> HostStaged.
+  const auto staged_full = plan(kHeadroom + bytes(256) - 1);
+  ASSERT_TRUE(staged_full.has_value());
+  EXPECT_EQ(staged_full->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_full->rows, 256);
+
+  // 3. Reclaiming old fits 192 (largest multiple of 64) -> HostStaged, 192.
+  const auto staged_step = plan(kHeadroom + bytes(200) - kOld);
+  ASSERT_TRUE(staged_step.has_value());
+  EXPECT_EQ(staged_step->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_step->rows, 192);
+
+  // 4. Reclaiming old fits only exact `least` (129) -> HostStaged, 129.
+  const auto staged_min = plan(kHeadroom + bytes(192) - 1 - kOld);
+  ASSERT_TRUE(staged_min.has_value());
+  EXPECT_EQ(staged_min->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_min->rows, 129);
+
+  // 5. Even reclaiming old cannot fit `least` + headroom -> nullopt (OOM).
+  const auto oom = plan(kHeadroom + bytes(129) - 1 - kOld);
+  EXPECT_FALSE(oom.has_value());
 }
 
 // Only where attention converts packed K/V: GPU flash attention reads the

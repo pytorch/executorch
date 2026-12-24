@@ -272,6 +272,49 @@ void copy_device_rows(
       sources.data(), destinations.data(), sources.size());
 }
 
+struct StagedTensor {
+  std::vector<uint8_t> bytes;
+  int64_t ne1 = 0;
+  int64_t ne2 = 0;
+  size_t nb1 = 0;
+  size_t nb2 = 0;
+};
+
+std::vector<StagedTensor> stage_storage_to_host(
+    const GgmlKvPool::Storage& from_storage) {
+  std::vector<StagedTensor> staged;
+  staged.reserve(from_storage.layers.size() * 2);
+  for (const auto& old : from_storage.layers) {
+    for (ggml_tensor* from : {old.k, old.v}) {
+      StagedTensor entry;
+      entry.bytes.resize(ggml_nbytes(from));
+      entry.ne1 = from->ne[1];
+      entry.ne2 = from->ne[2];
+      entry.nb1 = from->nb[1];
+      entry.nb2 = from->nb[2];
+      ggml_backend_tensor_get(from, entry.bytes.data(), 0, entry.bytes.size());
+      staged.push_back(std::move(entry));
+    }
+  }
+  return staged;
+}
+
+void restore_storage_from_host(
+    const std::vector<StagedTensor>& staged,
+    const GgmlKvPool::Storage& to_storage) {
+  size_t idx = 0;
+  for (const auto& next : to_storage.layers) {
+    for (ggml_tensor* to : {next.k, next.v}) {
+      const StagedTensor& entry = staged.at(idx++);
+      const size_t head_bytes = static_cast<size_t>(entry.ne1) * entry.nb1;
+      for (int64_t h = 0; h < entry.ne2; ++h) {
+        ggml_backend_tensor_set(
+            to, entry.bytes.data() + h * entry.nb2, h * to->nb[2], head_bytes);
+      }
+    }
+  }
+}
+
 void copy_host_rows(
     const GgmlKvPool::Storage& from_storage,
     const GgmlKvPool::Storage& to_storage) {
@@ -413,6 +456,36 @@ std::optional<int> fit_kv_growth_rows(
   return fitted;
 }
 
+std::optional<GgmlKvGrowthDecision> plan_kv_growth(
+    int least,
+    int most,
+    int step,
+    size_t free_bytes,
+    size_t old_bytes,
+    size_t headroom_bytes,
+    const std::function<size_t(int)>& bytes) {
+  // Fast path: keep old device storage alive and double straight to `most`.
+  const size_t direct_room =
+      free_bytes > headroom_bytes ? free_bytes - headroom_bytes : 0;
+  if (bytes(most) <= direct_room) {
+    return GgmlKvGrowthDecision{
+        .mode = GgmlKvGrowthMode::Direct, .rows = most};
+  }
+  // Fallback path: direct doubling would exceed headroom while old storage is
+  // resident. Stage old tensors to host RAM, release old storage, and pick the
+  // largest valid size in [least, most] that fits once old_bytes are reclaimed.
+  const size_t freed_room = free_bytes + old_bytes > headroom_bytes
+      ? free_bytes + old_bytes - headroom_bytes
+      : 0;
+  const std::optional<int> fitted =
+      fit_kv_growth_rows(least, most, step, freed_room, bytes);
+  if (!fitted) {
+    return std::nullopt;
+  }
+  return GgmlKvGrowthDecision{
+      .mode = GgmlKvGrowthMode::HostStaged, .rows = *fitted};
+}
+
 std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::fit_growth(
     ggml_backend_t backend,
     ggml_backend_buffer_type_t buffer_type,
@@ -479,7 +552,77 @@ void GgmlKvPool::reserve(
   std::shared_ptr<Storage> next =
       describe(static_cast<int>(std::min<int64_t>(target, capacity_)));
   if (storage_) {
-    next = fit_growth(backend, buffer_type, rows, std::move(next), limit);
+    const std::optional<size_t> free = gpu_free_bytes(backend);
+    if (free) {
+      const size_t old_bytes =
+          allocation_bytes(storage_->context.get(), buffer_type);
+      const auto bytes = [&](int n) {
+        const std::shared_ptr<Storage> storage =
+            n == next->rows ? next : describe(n);
+        return allocation_bytes(storage->context.get(), buffer_type);
+      };
+      const std::optional<GgmlKvGrowthDecision> decision = plan_kv_growth(
+          rows,
+          next->rows,
+          kGrowthRowStep,
+          *free,
+          old_bytes,
+          limit.headroom_bytes,
+          bytes);
+      if (!decision) {
+        throw ResourceExhausted(
+            "ggml cache: growing K/V storage to " + std::to_string(rows) +
+            " rows takes " + std::to_string(bytes(rows)) +
+            " bytes (free=" + std::to_string(*free) +
+            ", old=" + std::to_string(old_bytes) +
+            ", headroom=" + std::to_string(limit.headroom_bytes) + ")");
+      }
+      if (decision->mode == GgmlKvGrowthMode::HostStaged) {
+        // Fallback path: direct doubling would exceed device headroom while
+        // the old buffer is still alive. Copy to host RAM, drop bindings and
+        // old device storage so its memory is freed, allocate the grown buffer,
+        // and restore each head's slice.
+        ET_LOG(
+            Info,
+            "ggml cache: free VRAM (%zu B) insufficient for direct growth to "
+            "%d rows (%zu B + %zu B headroom); staging %zu B to host RAM and "
+            "reallocating %d rows",
+            *free,
+            next->rows,
+            bytes(next->rows),
+            limit.headroom_bytes,
+            old_bytes,
+            decision->rows);
+        std::vector<StagedTensor> staged = stage_storage_to_host(*storage_);
+        const size_t old_layers = storage_->layers.size();
+        for (Binding* binding : bindings_) {
+          binding->invalidate_kv_storage();
+        }
+        storage_.reset();
+        next = describe(decision->rows);
+        ET_DCHECK_MSG(
+            next->layers.size() == old_layers,
+            "KV growth cannot change the layer count");
+        next->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+            next->context.get(), buffer_type));
+        if (!next->buffer) {
+          throw ResourceExhausted(
+              "ggml cache: failed to allocate K/V storage of " +
+              std::to_string(next->rows) + " rows after host staging");
+        }
+        ggml_backend_buffer_clear(next->buffer.get(), 0);
+        restore_storage_from_host(staged, *next);
+        buffer_type_ = buffer_type;
+        storage_ = std::move(next);
+        return;
+      }
+      // Fast path: direct doubling fits on device alongside old storage.
+      if (decision->rows != next->rows) {
+        next = describe(decision->rows);
+      }
+    }
+    // Devices without a free-memory report (e.g. CPU) always take the direct
+    // path without host staging.
   }
   next->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(
       next->context.get(), buffer_type));
