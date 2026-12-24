@@ -489,6 +489,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_triton_sdpa_splitk",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_triton_sdpa_splitk.py",
         ],
@@ -746,6 +747,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_q4_zpf16_a8_gate_up",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_q4_zpf16_a8_gate_up.py",
         ],
@@ -770,6 +772,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_q4_zpf16_a8_prefill_gemm",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_q4_zpf16_a8_prefill_gemm.py",
         ],
@@ -794,6 +797,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_q4_zpf16_a8_small_m_gemm",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_q4_zpf16_a8_small_m_gemm.py",
         ],
@@ -818,6 +822,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_q4_zpf16_a8_gemv",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_q4_zpf16_a8_gemv.py",
         ],

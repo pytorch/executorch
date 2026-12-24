@@ -297,31 +297,38 @@ def get_groups_from_conv(conv_node: torch.fx.Node) -> int:
     raise RuntimeError(f"expected {conv_node} to be a conv or conv_transpose node")
 
 
-def conv3d_to_linear_rejection_reason(
-    node: torch.fx.Node, ep: ExportedProgram
-) -> Optional[str]:
-    """Check the unquantized projection geometry, dtypes and buffer immutability.
+def is_full_volume_conv3d(node: torch.fx.Node) -> bool:
+    """Check if an accepted Conv3d is one linear projection of each input volume."""
+    x, weight, _, _, padding, dilation, _, _, _ = node.args
+    return (
+        x.meta["val"].shape[1:] == weight.meta["val"].shape[1:]
+        and not any(padding)
+        and all(d == 1 for d in dilation)
+    )
 
-    The partitioner additionally resolves static weight and bias dependencies.
-    With one receptive field per example, any stride gives the same projection.
+
+def conv3d_rejection_reason(node: torch.fx.Node, ep: ExportedProgram) -> Optional[str]:
+    """Check the unquantized geometry, dtypes and buffer immutability.
+
+    The partitioner additionally resolves static weight and bias dependencies and
+    checks the batch and the memory formats.
+    A kernel covering the whole unpadded input depth gives one output frame for
+    any depth stride, so the Conv3d is a Conv2d over the merged channels and
+    frames.
     """
-    x, weight, bias, _, padding, dilation, transposed, out_padding, groups = node.args
+    x, weight, bias, _, padding, _, transposed, out_padding, _ = node.args
     features = x.meta["val"].shape[1:]
     kernel = weight.meta["val"].shape
     if transposed:
-        return "Transposed Conv3d cannot be lowered to a full-volume projection"
-    if groups != 1:
-        return f"Conv3d requires groups=1 (got {groups})"
-    if any(padding) or any(out_padding):
-        return f"Conv3d requires zero padding (got {padding}, output padding {out_padding})"
-    if any(d != 1 for d in dilation):
-        return f"Conv3d requires unit dilation (got {dilation})"
+        return "Transposed Conv3d cannot be lowered to a Conv2d"
+    if padding[0] or any(out_padding):
+        return f"Conv3d requires zero depth padding (got {padding}, output padding {out_padding})"
     if (
         len(kernel) != 5
         or not all(isinstance(d, int) for d in (*features, *kernel))
-        or features != kernel[1:]
+        or features[1] != kernel[2]
     ):
-        return "Conv3d requires a kernel covering the full static input volume"
+        return "Conv3d requires a kernel covering the full depth of a static input"
 
     dtype = x.meta["val"].dtype
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
