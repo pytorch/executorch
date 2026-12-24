@@ -4,9 +4,11 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import os
 from collections import Counter
 from typing import List, Tuple, Union
 
+import pytest
 import torch
 import torch.nn.functional as F
 from executorch.backends.arm.quantizer.arm_quantizer import (
@@ -1131,6 +1133,11 @@ def test_convolution_2d_u85_INT_a16w8(test_data: input_t):
     pipeline.run()
 
 
+@pytest.mark.xfail(
+    os.environ.get("TEST_RUNTIME_IS_NOT_OSS") == "1",
+    raises=FileNotFoundError,
+    reason="infer_shapes from tosa-tools is not available internally",
+)
 def test_convolution_2d_tosa_FP_shape():
     from torch.export import Dim
 

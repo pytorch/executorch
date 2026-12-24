@@ -43,6 +43,14 @@ class DecomposeTOSAUnsupportedClampPass(ArmOpTargetedPass):
             updated=True,
         )
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        return (
+            node.target
+            not in (exir_ops.edge.aten.clamp.default, torch.ops.aten.clamp.default)
+            or (value := self._tensor_value(node)) is None
+            or value.dtype == torch.int32
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         val = meta["val"]
 

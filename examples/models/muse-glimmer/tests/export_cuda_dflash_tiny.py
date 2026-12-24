@@ -22,7 +22,8 @@ and, for DFlash2, `dflash2_sample_argmax`. Their `no_argmax/` exposes the
 Gumbel samplers without `dflash_verify_argmax`, as exported in between. Use
 `--dflash2 controlled` to export just `controlled/` and `coupled/`. Pass
 `--kv-layout sequence` to generate artifacts with eight declared owners for
-runtime column-resize tests. `--nvfp4-target` exports only the quantized-GGUF
+runtime column-resize tests. With `--dflash2` it leaves out `sequence/` and
+`8da4w/`, which the default layout already exports. `--nvfp4-target` exports only the quantized-GGUF
 fixture, with an NVFP4 target, in the sequence layout, and marks it with an
 `nvfp4_target` file; `--kv-cache-dtype` sets its target cache.
 """
@@ -425,8 +426,11 @@ def main() -> None:
     elif args.dflash2:
         if args.dflash2 == "all":
             export_dflash2(args.output_dir, kv_layout)
-            export_dflash2(args.output_dir / "sequence", kv_layout="sequence")
-            export_8da4w_dflash2(args.output_dir / "8da4w")
+            # These do not depend on --kv-layout: a sequence export would only
+            # repeat them, the first one as its own main fixture.
+            if kv_layout == "cell":
+                export_dflash2(args.output_dir / "sequence", kv_layout="sequence")
+                export_8da4w_dflash2(args.output_dir / "8da4w")
         export_controlled_dflash2(args.output_dir / "controlled", kv_layout)
         export_controlled_dflash2(args.output_dir / "coupled", kv_layout, coupled=True)
     else:

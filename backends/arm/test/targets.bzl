@@ -97,6 +97,7 @@ def define_arm_tests():
         "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
+        "misc/test_aot_arm_compiler_security.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
         "misc/test_external_vela_blocks.py",
         "misc/test_generate_ethosu_linux_pmu_events.py",
@@ -126,6 +127,8 @@ def define_arm_tests():
         "misc/test_debug_hook.py",
         "misc/test_mxfp_conv2d_ao.py",
         "misc/test_mxfp_linear_ao.py",
+        "misc/test_mxfp_conversion.py",
+        "misc/test_mxfp_scaling.py",
         "misc/test_post_quant_device_switch.py",
         "misc/test_vgf_check_env.py",
         "misc/test_vulkan_validation_layer.py",
@@ -214,7 +217,9 @@ def define_arm_tests():
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
             ] if preload_custom_sdpa else []) + ([
                 "//executorch/backends/arm/scripts:generate_ethosu_linux_pmu_events",
-            ] if test_name == "generate_ethosu_linux_pmu_events" else []) + [
+            ] if test_name == "generate_ethosu_linux_pmu_events" else []) + ([
+                "//executorch/backends/arm/scripts:mlsdk_utils",
+            ] if test_name == "runner_utils_test" else []) + [
                 "//executorch/backends/arm/test:arm_tester" if runtime.is_oss else "//executorch/backends/arm/test/tester/fb:arm_tester_fb",
                 "//executorch/backends/arm/test:conftest",
                 "//executorch/backends/arm/test:mxfp_test_common",
@@ -234,6 +239,8 @@ def define_arm_tests():
                 "fbsource//third-party/tosa_tools:serializer",
                 "fbsource//third-party/tosa_tools:tosa_reference_model",
             ] + ([
+                "fbsource//third-party/tosa_tools:tosa_reference_model_cli",
+            ] if not runtime.is_oss and test_file == "misc/test_mxfp_conversion.py" else []) + ([
                 # Needed only by the OSS-only public API manifest tests above.
                 # Depending on them everywhere drags the top-level package
                 # __init__ (and its torch import) into pytest collection.
@@ -254,6 +261,8 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
                 "fbsource//third-party/pypi/packaging:packaging",
             ] if test_file == "misc/test_version_xfail.py" else []) + ([
+                "//executorch/backends/arm/scripts:aot_arm_compiler_backend",
+            ] if test_file == "misc/test_aot_arm_compiler_security.py" else []) + ([
                 "//executorch/exir:schema",
                 "//executorch/exir/_serialize:lib",
             ] if test_file == "misc/test_diff_pte.py" else []) + ([

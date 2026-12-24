@@ -11,6 +11,19 @@ from executorch.exir.pass_base import ExportPass, PassResult
 
 from .utils import copy_meta
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 class DecomposeDiagonal(ExportPass):
     """
@@ -89,7 +102,7 @@ class DecomposeDiagonal(ExportPass):
     ):
         """Build the decomposed graph: permute → view → arange → index_select."""
         meta = node.meta
-        fake_mode = meta["val"].fake_mode
+        fake_mode = get_fake_mode(meta["val"])
 
         with graph.inserting_before(node):
             # Step 1: Permute dim1, dim2 to last positions (if needed)

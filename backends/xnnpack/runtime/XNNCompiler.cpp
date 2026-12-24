@@ -132,6 +132,8 @@ xnn_datatype getDataType(const DataType& data_type) {
       return xnn_datatype::xnn_datatype_pfp32;
     case DataType::xnn_datatype_bf16:
       return xnn_datatype::xnn_datatype_bf16;
+    case DataType::xnn_datatype_qcint2:
+      return xnn_datatype::xnn_datatype_qcint2;
     default:
       return xnn_datatype::xnn_datatype_invalid;
   }
@@ -145,6 +147,7 @@ bool isQuantizedDataType(const xnn_datatype data_type) {
     case xnn_datatype::xnn_datatype_qcint8:
     case xnn_datatype::xnn_datatype_qcint32:
     case xnn_datatype::xnn_datatype_qcint4:
+    case xnn_datatype::xnn_datatype_qcint2:
     case xnn_datatype::xnn_datatype_qdint8:
       return true;
     default:
@@ -2227,6 +2230,7 @@ _DEFINE_BINARY_NODE_NO_PARAMS(Maximum, xnn_binary_maximum)
 
 // Reduce Ops
 _DEFINE_REDUCE_NODE(StaticMean, xnn_reduce_mean)
+_DEFINE_REDUCE_NODE(StaticMax, xnn_reduce_max)
 
 DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
   switch (nodeType) {
@@ -2274,6 +2278,7 @@ DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
     _DEFINE(Convert)
     _DEFINE(GlobalAvgPooling2d)
     _DEFINE(StaticMean)
+    _DEFINE(StaticMax)
     _DEFINE(StaticReshape)
     _DEFINE(DepthToSpace2d)
     _DEFINE(ArgMaxPooling2d)
@@ -2309,7 +2314,7 @@ another node also reads (a bias reused by a subtract, for example).
 std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
   using fb_xnnpack::XNodeUnion;
   static_assert(
-      XNodeUnion::MAX == XNodeUnion::XNNStaticMean,
+      XNodeUnion::MAX == XNodeUnion::XNNStaticMax,
       "Handle the new XNodeUnion member in the switch below");
   std::unordered_set<uint32_t> packed_ids;
   std::vector<uint32_t> read_ids;
@@ -2468,6 +2473,9 @@ std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
           continue;
         case XNodeUnion::XNNStaticMean:
           unary(node->xnode_union_as_XNNStaticMean());
+          continue;
+        case XNodeUnion::XNNStaticMax:
+          unary(node->xnode_union_as_XNNStaticMax());
           continue;
         case XNodeUnion::XNNConcatenate2:
           concat(node->xnode_union_as_XNNConcatenate2());

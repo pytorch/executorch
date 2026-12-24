@@ -212,7 +212,6 @@ class DecomposeGroupedConvPass(ArmOpTargetedPass):
             # Get quantization params of the weights and slice them.
             w_qarg = new_qparams[1]
             if DecomposeGroupedConvPass._is_per_channel_qparams(w_qarg):
-
                 # For transpose conv, axis=1 corresponds to output channels and
                 # does not align with grouped slicing.
                 # Per-channel quantization on axis=0 on the other hand could align here but
@@ -244,6 +243,26 @@ class DecomposeGroupedConvPass(ArmOpTargetedPass):
             meta_copy.data["input_qparams"] = new_qparams
 
         return meta_copy
+
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        if len(node.args) < 7 or (
+            node.target == exir_ops.edge.aten.convolution.default and len(node.args) < 9
+        ):
+            return True
+        groups, transposed = self._get_groups_and_transposed(node.target, node.args)
+        if type(groups) is not int:
+            return True
+        if groups == 1:
+            return False
+        value = self._tensor_value(node.args[0])
+        return (
+            transposed
+            or value is None
+            or value.ndim < 2
+            or value.ndim == 5
+            or type(value.shape[1]) is not int
+            or value.shape[1] != groups
+        )
 
     def call_operator(self, op, args, kwargs, meta):
         groups, transposed = DecomposeGroupedConvPass._get_groups_and_transposed(
@@ -295,7 +314,6 @@ class DecomposeGroupedConvPass(ArmOpTargetedPass):
         for i, (input_slice, filter_slice, bias_slice) in enumerate(
             zip(input_slices, weight_slices, bias_slices)
         ):
-
             meta_copy = DecomposeGroupedConvPass._get_meta_copy(
                 meta,
                 i,

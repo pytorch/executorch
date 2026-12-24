@@ -19,6 +19,19 @@ from torch.fx import GraphModule, Node
 from torch.fx.node import Argument
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 class ScalarsToAttributePass(ArmPass):
     """For ops in 'targeted_ops', convert inputs that are scalar values to
@@ -100,7 +113,7 @@ class ScalarsToAttributePass(ArmPass):
                 dtype=output_fake_tensor.dtype,
             ).reshape((1,) * biggest_rank)
             graph_module.register_buffer(tensor_constant_name, float_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
 
             with graph_module.graph.inserting_before(n):
                 get_attr_node = graph_module.graph.create_node(

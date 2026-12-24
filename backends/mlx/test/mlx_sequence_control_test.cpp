@@ -666,6 +666,42 @@ TEST_P(MLXSequenceControlTest, DFlashRejectsCellOrPersistsOnlyContext) {
   }
 }
 
+TEST(
+    MLXSequenceCacheStorageTest,
+    AllocationGuardAcceptsLimitAndRejectsOverflow) {
+  using namespace ::mlx::core;
+  EXPECT_NO_THROW(check_allocation_bounded({65536, 65536}, uint8, "test"));
+  EXPECT_THROW(
+      check_allocation_bounded({65536, 65537}, uint8, "test"),
+      std::runtime_error);
+  EXPECT_THROW(
+      check_allocation_bounded({1, 0}, uint8, "test"), std::runtime_error);
+  EXPECT_THROW(
+      check_allocation_bounded({1 << 30, 1 << 30, 4}, float32, "test"),
+      std::runtime_error);
+}
+
+TEST(MLXSequenceCacheStorageTest, ReportsCheckedShapeForQuantizedFlatCache) {
+  // The guard checks the logical K or V shape, not the smaller quantized one.
+  // Construction writes no K/V, so neither capacity allocates its rows.
+  constexpr int kSlotsAtLimit = 1 << 23; // 2 heads * 128 dims * 2 bytes
+  auto args = flat_config(
+      kSlotsAtLimit, 1, 2, 128, static_cast<int>(ScalarType::BFloat16));
+  args.config.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16};
+  EXPECT_NO_THROW(MLXSequenceCache(args.geometry, args.config));
+
+  args.config.capacity = kSlotsAtLimit + 1;
+  try {
+    MLXSequenceCache oversized(args.geometry, args.config);
+    FAIL() << "Expected the checked K or V tensor to exceed the limit";
+  } catch (const std::runtime_error& e) {
+    EXPECT_STREQ(
+        e.what(),
+        "sequence storage (K or V): checked bfloat16 shape=(1,2,8388609,128): "
+        "4294967808 bytes > per-tensor limit 4294967296 bytes");
+  }
+}
+
 TEST(MLXSequenceControlFactoryTest, InvalidConstructionIsRejected) {
   using namespace ::mlx::core;
   const auto valid_args =
@@ -941,6 +977,34 @@ TEST_F(
   EXPECT_TRUE(allclose(continued->v, expected, 1e-5f));
   EXPECT_EQ(continued->k.buffer_size(), 2 * values.nbytes());
   EXPECT_EQ(continued->v.buffer_size(), 2 * values.nbytes());
+}
+
+TEST(MLXSequenceStorageTest, ClampsRingSlotsBeforeNarrowing) {
+  auto args = ring_config(
+      3,
+      std::numeric_limits<int>::max(),
+      2,
+      1,
+      128,
+      static_cast<int>(ScalarType::Float));
+  sequence::detail::Storage storage(args.geometry.layers[0], args.config);
+  EXPECT_EQ(storage.slots(), 3);
+}
+
+TEST(MLXSequenceStorageTest, ShortHistoryBoundsRingAllocation) {
+  // At 512 bytes per token, a window this wide would need more than 4 GiB.
+  constexpr int kWindow = (1 << 23) + 1;
+  auto args =
+      ring_config(3, kWindow, 2, 1, 128, static_cast<int>(ScalarType::Float));
+  const auto& layer = args.geometry.layers[0];
+  sequence::detail::Storage storage(layer, args.config);
+  const auto input = ::mlx::core::ones({1, 1, 1, 128});
+  storage.update(0, sequence::KV{input, input}, {});
+  EXPECT_EQ(storage.buffer_slots(), 3);
+
+  args.config.capacity = kWindow;
+  EXPECT_THROW(
+      (sequence::detail::Storage{layer, args.config}), std::runtime_error);
 }
 
 TEST_F(
