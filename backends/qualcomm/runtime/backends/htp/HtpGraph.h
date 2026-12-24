@@ -35,6 +35,7 @@ class HtpGraph : public QnnGraph {
 
  protected:
   executorch::runtime::Error MakeConfig(
+      const std::string& graph_name,
       std::vector<const QnnGraph_Config_t*>& config) override;
 
  private:
