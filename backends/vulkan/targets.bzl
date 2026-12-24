@@ -344,6 +344,16 @@ def define_common_targets(is_fbcode = False):
             link_whole = True,
         )
 
+    if is_fbcode and not runtime.is_oss:
+        # The fbcode runtime links SwiftShader directly instead of loading
+        # Lavapipe, so suppress SwiftShader's own leaks there.
+        shared_device_test_env = {
+            "ETVK_RUN_GPU_TESTS": "1",
+            "LSAN_OPTIONS": "suppressions=$(location //executorch/backends/vulkan/test:swiftshader_lsan_suppressions)",
+        }
+    else:
+        shared_device_test_env = runtime.lavapipe_test_env({"ETVK_RUN_GPU_TESTS": "1"})
+
     # Only the volk variant: the no_volk variants link libvulkan, which the
     # test hosts do not have.
     runtime.cxx_test(
@@ -354,6 +364,7 @@ def define_common_targets(is_fbcode = False):
         ],
         headers = ["runtime/ResolveSharedDevice.h"],
         compiler_flags = get_vulkan_compiler_flags(),
+        env = shared_device_test_env,
         platforms = get_platforms(),
         deps = [
             ":vulkan_backend_lib",

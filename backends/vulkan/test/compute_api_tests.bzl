@@ -1,4 +1,3 @@
-load("@fbsource//third-party/mesa/lavapipe:defs.bzl", "lavapipe_env_vars", "lavapipe_lsan_options_env_vars", "lavapipe_tsan_options_env_vars")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load("@fbsource//tools/build_defs:fb_xplat_cxx_binary.bzl", "fb_xplat_cxx_binary")
@@ -15,7 +14,7 @@ def vulkan_lavapipe_test(name, srcs, env = {}):
     runtime.cxx_test(
         name = name,
         srcs = srcs,
-        env = lavapipe_env_vars() | lavapipe_lsan_options_env_vars() | lavapipe_tsan_options_env_vars() | env,
+        env = runtime.lavapipe_test_env(env),
         deps = ["//executorch/backends/vulkan/test:lavapipe_runtime"],
     )
 
