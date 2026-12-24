@@ -161,6 +161,9 @@ bool load_and_prepare_model(
   return true;
 }
 
+#ifdef USE_MOBILENET_V2
+bool run_inference(Method& method); // mobilenet_v2.cpp
+#else
 bool run_inference(Method& method) {
   printf(
       "🔥 ExecuTorch MLP MNIST Demo (Neural network) on Pico2 (microcontroller) 🔥\n");
@@ -363,6 +366,7 @@ bool run_inference(Method& method) {
       "🎉 All tests complete! ExecuTorch inference of neural network works on Pico2!\n");
   return true;
 }
+#endif
 
 int executor_runner() {
   init_gpio_pins();

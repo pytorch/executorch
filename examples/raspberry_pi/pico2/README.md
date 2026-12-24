@@ -33,7 +33,8 @@ While this example targets the Pico2 board, the same pattern — embedding the `
 
 ### Always apply optimization techniques on large models that do not fit in Pico2 memory:
 
-Large models will not fit. Keep your `.pte` files small!
+Large models do not fit as exported. An int8 MobileNetV2 at 224x224 does not load on the
+Pico2 as exported, and runs after `tigris export` rewrites it; see "MobileNetV2" below.
 
 - Quantization (INT8, INT4)
 - Model pruning
@@ -113,6 +114,7 @@ python export_mlp_mnist_cmsis.py # Creates balanced_tiny_mlp_mnist_cmsis.pte
 |------|-------------|
 | `--model=FILE` | Specify model file to embed (relative to pico2/) |
 | `--cmsis` | Build with CMSIS-NN INT8 kernels for Cortex-M33 acceleration |
+| `--mobilenet-v2` | Build the MobileNetV2 example (implies `--cmsis`) |
 | `--clean` | Clean build directories and exit (run separately before building) |
 
 ### Flash Firmware
@@ -219,5 +221,30 @@ The Pico2 uses an RP2350 SoC with a Cortex-M33 core. The CMSIS-NN library provid
 - Lower latency on supported ops (linear, conv2d)
 - Smaller model size (INT8 weights vs FP32)
 - Trade-off: slight accuracy loss from quantization
+
+## MobileNetV2
+
+`export_mobilenet_v2.py` quantizes torchvision's trained MobileNetV2 (224x224) to INT8. As exported, the program needs 1.44 MiB of planned memory, and the Pico2 has 520KB of SRAM. `tigris export` from [TiGrIS](https://github.com/raws-labs/tigris) rewrites it to compute the large layers in row bands. The rewritten program needs 194.25 KiB of planned memory, runs on the same ExecuTorch kernels, returns the same outputs, and does 12.4% more multiply-accumulates.
+
+```bash
+# In the dir examples/raspberry_pi/pico2
+pip install tigris-ml
+python export_mobilenet_v2.py         # Creates mobilenet_v2.pte and mobilenet_v2_data.h
+tigris export mobilenet_v2.pte        # Creates mobilenet_v2_export.pte
+./build_firmware_pico.sh --mobilenet-v2
+```
+
+The firmware classifies two photos and prints the three highest-scoring classes of each. On a Pico 2 W:
+
+```
+📊 Memory usage after method load:
+   Method allocator: 159601 / 204800 bytes used
+   Activation pool: 204800 bytes allocated
+ExecuTorch MobileNetV2 (224x224, INT8) on Pico2
+butterfly.jpg: monarch, ringlet, lycaenid (7406 ms)
+cat.jpg: tiger cat, tabby, Egyptian cat (7406 ms)
+```
+
+With `--model=mobilenet_v2.pte`, the firmware embeds the program as exported and stops at "Not enough memory to load method".
 
 Result: A complete PyTorch → ExecuTorch → Pico2 demo MNIST deployment!
