@@ -359,6 +359,7 @@ class AccuracyTest(_GemmTest):
 
     def test_64_bit_indexing(self):
         k, n = 256, 32
+        torch.cuda.empty_cache()
         if torch.cuda.mem_get_info()[0] < 12 * 2**30:
             self.skipTest("needs 12 GiB of free device memory")
         storage = torch.randn(2**31 + k, device="cuda")

@@ -4,9 +4,19 @@
 # LICENSE file in the root directory of this source tree.
 """Reference math for the q4_zpf16 kernels."""
 
+import os
+
 import torch
 
 GROUP_SIZE = 256
+# The group sizes the sweeps over every config, split or edge case run. Without
+# EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1, the smallest and the largest; the op and
+# routing tests run every size.
+SWEPT_GROUP_SIZES = (
+    (32, 64, 128, 256)
+    if os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
+    else (32, 256)
+)
 
 
 def int8_act_quant(x):

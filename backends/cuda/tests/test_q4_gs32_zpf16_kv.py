@@ -341,6 +341,7 @@ class StoreTest(unittest.TestCase):
         # 2^31 elements into its buffer, past what 32-bit offsets reach.
         stride = 1 << 30
         buffer = 2 * stride + 64
+        torch.cuda.empty_cache()
         if torch.cuda.mem_get_info()[0] < 2 * buffer + (1 << 30):
             raise unittest.SkipTest("needs 5 GiB of free device memory")
         x = torch.empty(buffer, device="cuda", dtype=torch.bfloat16)
