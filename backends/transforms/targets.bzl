@@ -165,6 +165,22 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "expose_conv_bn_fusion",
+        srcs = ["expose_conv_bn_fusion.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_test(
+        name = "test_expose_conv_bn_fusion",
+        srcs = ["test/test_expose_conv_bn_fusion.py"],
+        deps = [
+            ":expose_conv_bn_fusion",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
         name = "fuse_consecutive_linears",
         srcs = ["fuse_consecutive_linears.py"],
         visibility = ["//executorch/backends/..."],
