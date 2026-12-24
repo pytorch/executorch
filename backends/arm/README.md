@@ -1,3 +1,10 @@
+<!--
+Copyright 2026 Arm Limited and/or its affiliates.
+
+This source code is licensed under the BSD-style license found in the
+LICENSE file in the root directory of this source tree.
+-->
+
 # ExecuTorch Arm&reg; Backend
 
 This subtree contains the Arm&reg; Backend implementation for ExecuTorch.
@@ -487,6 +494,7 @@ Below is an overview of some of the testing options this script provides:
 
 | Command                                              | Description                                                  |
 | ---------------------------------------------------- | ------------------------------------------------------------ |
+| `test_arm_backend.sh test_buck_declarations`         | Checks changed Arm Python Buck declarations without Arm tool setup. |
 | `test_arm_backend.sh test_pytest_ops_no_target`    | Runs operator unit tests for non-target specific use-cases.  |
 | `test_arm_backend.sh test_pytest_models_no_target` | Runs model unit tests for non-target specific use-cases.     |
 | `test_arm_backend.sh test_pytest_ops_tosa`         | Runs operator unit tests for TOSA specific use-cases.        |
@@ -555,6 +563,76 @@ bash backends/arm/scripts/install_models_for_test.sh
 Installing model test dependencies is a standalone process. The script installs
 only the dependencies needed for model tests, skipping all other setup
 procedures.
+
+### Buck2 CI coverage
+
+The GitHub Buck2 job builds the Vela parser C++ tests once and runs each case in a
+separate process, so a test cannot depend on runtime initialization by an earlier
+case. A separate OSS-only test main leaves runtime initialization to the fixture;
+CMake and internal builds retain their normal entrypoints. The runner attempts every
+case and reports all failures before exiting. With the
+revision-pinned Buck2 on your `PATH`, run this check from the repository root:
+
+```bash
+bash .ci/scripts/unittest-arm-buck2.sh
+```
+
+The separate **test-arm-backend-buck-declarations** job checks Python library and
+test dependencies throughout `backends/arm/`, plus registration of tests under
+`backends/arm/test/`. It runs on every PR because changes outside Arm can affect
+providers used by these libraries. It requires only Git and Python 3, without Arm
+tool setup or third-party Python packages:
+
+```bash
+backends/arm/test/test_arm_backend.sh test_buck_declarations
+```
+
+By default, local runs compare tracked working-tree files against `HEAD^`, including
+staged additions and unstaged edits. Untracked scratch files are ignored; stage new
+files with `git add` to include them. To check a change spanning several commits,
+set `BASE_REVISION` to the commit before your change:
+
+```bash
+BASE_REVISION=<base-commit> backends/arm/test/test_arm_backend.sh test_buck_declarations
+```
+
+GitHub pull requests check the merged PR tree against its first parent (the target
+branch), using the default merge ref and a checkout depth of two. This catches a
+PR that relies on a provider the target branch has removed. Pushes use the previous
+commit from the event, fetching that revision if needed. Manual runs and new
+branches use `HEAD^`. The job has a 15-minute timeout. Declaration checks are
+excluded from the `all` suite because they need a change-specific baseline. The
+checker, entrypoint and runner self-tests run in the existing Python unittest jobs;
+the declaration entrypoint does not run them again.
+
+This static check follows supported in-repository Python library and test
+declarations, including per-test conditional dependencies and transitive edges.
+Dependency checks use the public OSS branch. They do not infer the contents of
+private targets such as `arm_tester_fb`, and do not validate internal-only
+dependencies. Registration counts test targets emitted in either runtime branch;
+an unused `test_files` list does not register tests. Static loops, membership
+conditions, `continue`, `break`, `return`, and list `append`/`extend` operations are
+modeled. Unsupported expressions retain the full expression and referenced static
+values in diagnostics, while known additive operands remain available.
+
+Findings are compared against the base revision after loading the same reachable
+packages in both snapshots. Existing findings do not fail the job; making an
+existing dependency gap provable does not reintroduce it as a new failure. New
+confirmed missing dependencies, gaps for Arm modules despite unresolved external
+targets, and lost source ownership fail the check. Unsupported syntax is reported
+as a warning, without cascading import failures from a rule's unknown dependency
+expression. An unsupported construct that makes test registration uncertain is an
+error. A surviving previously registered test losing registration is also an error;
+new or renamed unregistered tests are warnings. Adding an OSS test therefore does
+not require adding it to Meta's internal list. The diagnostics describe the
+unsupported construct and its declaration file so contributors can extend the
+model without having to rewrite valid Buck code solely for this check.
+
+Arm backend contributors maintain this checker and the regression tests in
+`.ci/scripts/tests/test_arm_buck_*.py`. Moving Arm Python tests onto the public
+runtime wrapper would allow Buck2 queries to replace this limited static analysis.
+The checker does not run Meta's internal Python Buck tests or validate third-party
+dependencies. Those tests remain necessary for full packaged-test coverage.
 
 ## Using git hooks
 
