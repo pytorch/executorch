@@ -63,6 +63,22 @@ def _get_class_from_union(json_dict: Dict[str, Any], key: str, cls: Any) -> Any:
 
 
 # pyre-ignore
+def _convert_union_value(value: Any, candidates: Any, key: str) -> Any:
+    """Convert value to the matching member type of a Union.
+    A JSON integer is also accepted by a float member, since JSON does not
+    distinguish 1 from 1.0.
+    """
+    matched = [x for x in candidates if x == type(value)]
+    if not matched and type(value) is int:
+        matched = [x for x in candidates if x is float]
+    if not matched:
+        raise TypeError(
+            f"Invalid value for field {key}: {value!r} does not match {candidates}"
+        )
+    return matched[0](value)
+
+
+# pyre-ignore
 def _json_to_dataclass(json_dict: Dict[str, Any], cls: Any = None) -> Any:
     """Initializes a dataclass given a dictionary loaded from a json,
     `json_dict`, and the expected class, `cls`, by iterating through the fields
@@ -140,8 +156,9 @@ def _json_to_dataclass(json_dict: Dict[str, Any], cls: Any = None) -> Any:
         # If T is a Union, then check which type in the Union it is and initialize.
         # eg. Double type in schema.py
         if get_origin(T) is Union:
-            res = [x for x in get_args(get_type_hints(cls)[key]) if x == type(value)]
-            data[key] = res[0](value)
+            data[key] = _convert_union_value(
+                value, get_args(get_type_hints(cls)[key]), key
+            )
             continue
 
         # If T is an enum then lookup the value in the enum otherwise try to
