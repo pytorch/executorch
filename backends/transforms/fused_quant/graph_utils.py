@@ -14,7 +14,7 @@ from executorch.backends.transforms.utils import get_constant
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.dialects.fused_quant.ops import QuantParamsStruct
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim, get_claim
 from torch import fx
 from torch._ops import OpOverload
 from torch.export import ExportedProgram
@@ -49,8 +49,10 @@ def insert_op_with_source_meta(
     node = source.graph.call_function(target, args)
     keys = _SOURCE_META
     if inherit_source_identity:
-        keys += ("debug_handle", "delegation_tag", "custom", CLAIM_KEY)
+        keys += ("debug_handle", "delegation_tag", "custom")
     node.meta.update({key: source.meta[key] for key in keys if key in source.meta})
+    if inherit_source_identity and (backend := get_claim(source)) is not None:
+        claim(node, backend)
     value = target(*fx.map_arg(args, lambda arg: arg.meta["val"]))
     node.meta["val"] = value
     if source.meta.get("tensor_meta") is not None:
