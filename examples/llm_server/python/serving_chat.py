@@ -278,6 +278,7 @@ class ToolContext:
     incomplete: bool = False
     skip_replay: bool = False
     content_stopped: bool = False
+    replay_guidance: Optional[str] = None
 
 
 @dataclass
@@ -1180,11 +1181,14 @@ class ServingChat:
                     "invalid_value",
                 )
 
-    def _reject_unsupported_params(self, req: ChatCompletionRequest) -> None:
+    def _reject_unsupported_params(
+        self, req: ChatCompletionRequest, *, allow_forced_tools: bool = False
+    ) -> None:
         """Reject params we don't honor rather than silently ignoring them (a
         client relying on e.g. penalties/logprobs would otherwise get wrong
         behavior). Only the no-op/default value of each passes: penalties 0;
-        response_format type "text"; tool_choice none/auto/unset;
+        response_format type "text"; tool_choice none/auto/unset unless the
+        adapter enforces forced choices;
         parallel_tool_calls true (false can't be guaranteed without
         constraining); logprobs are not returned at all."""
         rf = req.response_format
@@ -1243,8 +1247,13 @@ class ServingChat:
             (req.top_logprobs is not None, "top_logprobs"),
             (req.parallel_tool_calls is False, "parallel_tool_calls=false"),
             (
-                req.tool_choice not in (None, "none", "auto"),
-                "tool_choice (only 'none' or 'auto')",
+                req.tool_choice not in (None, "none", "auto")
+                and not (allow_forced_tools and req.requires_tool_call),
+                (
+                    "tool_choice"
+                    if allow_forced_tools
+                    else "tool_choice (only 'none' or 'auto')"
+                ),
             ),
         ]
         unsupported = [label for cond, label in flags if cond]
@@ -1645,6 +1654,7 @@ class ServingChat:
             generated_token_ids=self._replay_ids(
                 req, stats, tool_context, preamble, content, tool_calls, stopped
             ),
+            replay_guidance=tool_context.replay_guidance,
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
             preamble=preamble or "",
         )
@@ -1913,9 +1923,11 @@ class ServingChat:
             parser = None
         # User stops are resolved against visible spans during extraction. Until then
         # keep the answer buffered, but don't delay reasoning on an unmatched stop.
+        # Forced calls must validate before any visible answer can be sent.
         stream_content = (
             isinstance(parser, ToolStreamingParser)
             and not req.ignore_eos
+            and not req.requires_tool_call
             and self._content_filter is None
             and not self._request_stops(req)
         )
@@ -2089,6 +2101,7 @@ class ServingChat:
             generated_token_ids=self._replay_ids(
                 req, stats, tool_context, preamble, content, tool_calls, stop_hit[0]
             ),
+            replay_guidance=tool_context.replay_guidance,
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
             preamble=preamble or "",
         )

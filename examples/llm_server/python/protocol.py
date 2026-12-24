@@ -151,6 +151,10 @@ class ChatCompletionRequest(BaseModel):
                 raise ValueError("tool result requires a tool_call_id")
         return messages
 
+    @property
+    def requires_tool_call(self) -> bool:
+        return self.tool_choice == "required" or isinstance(self.tool_choice, dict)
+
     def resolved_max_tokens(self) -> int:
         # `is not None` (not `or`): an explicit 0 must not be treated as unset.
         # Callers validate positivity; -1 means "unset / auto".

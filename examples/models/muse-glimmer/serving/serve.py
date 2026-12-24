@@ -11,6 +11,7 @@ The Python control plane drives ``muse_glimmer_worker`` over JSONL.
 
 import argparse
 import base64
+import json
 import logging
 import os
 import uuid
@@ -22,7 +23,10 @@ from executorch.examples.llm_server.python.chat_template import (
 )
 from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
 from executorch.examples.llm_server.python.hud.metrics import Turn
-from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+from executorch.examples.llm_server.python.protocol import (
+    ChatCompletionRequest,
+    ChatMessage,
+)
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.serving_chat import (
     add_default_max_tokens_argument,
@@ -57,6 +61,7 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
     ToolOutputBudget,
+    ToolOutputError,
     ToolSchema,
 )
 
@@ -399,12 +404,54 @@ class MuseGlimmerServingChat(ServingChat):
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
 
+    def _uses_atem(self) -> bool:
+        return self._tool_detector_cls is not None and issubclass(
+            self._tool_detector_cls, AtemToolCallDetector
+        )
+
+    def _tool_prompt(self, req: ChatCompletionRequest):
+        if not req.requires_tool_call:
+            return (None if req.tool_choice == "none" else req.tools), None
+        if not req.tools:
+            raise APIError(
+                400,
+                "Forced tool_choice requires nonempty tools.",
+                "invalid_request_error",
+                "invalid_value",
+            )
+        if req.tool_choice == "required":
+            return (
+                req.tools,
+                "You must call at least one of the provided tools on this turn.",
+            )
+        for tool in req.tools:
+            name = tool["function"]["name"]
+            if req.tool_choice == {"type": "function", "function": {"name": name}}:
+                wire = self._format_tool_name(name)
+                guidance = (
+                    f"You must call {json.dumps(wire)} on this turn. "
+                    "Do not call any other function."
+                )
+                # Keep the declaration prefix stable unless the template cannot
+                # represent all the names (e.g. both edit and edit.edit).
+                try:
+                    names = {
+                        self._format_tool_name(t["function"]["name"]) for t in req.tools
+                    }
+                except APIError:
+                    return [tool], guidance  # An unselected name cannot be rendered.
+                return (req.tools if len(names) == len(req.tools) else [tool]), guidance
+        raise APIError(
+            400,
+            "Named tool_choice must select a declared function by name.",
+            "invalid_request_error",
+            "invalid_value",
+        )
+
     def _parse_tools(
         self, req, text, finish_reason, raw_text, context, request_stopped
     ):
-        if self._tool_detector_cls is not None and issubclass(
-            self._tool_detector_cls, AtemToolCallDetector
-        ):
+        if self._uses_atem():
             detector = self._tool_detector_cls()
             parsed = detector.detect_and_parse(
                 raw_text,
@@ -412,6 +459,13 @@ class MuseGlimmerServingChat(ServingChat):
                 finish_reason=finish_reason,
                 truncated=request_stopped,
             )
+            if req.requires_tool_call and not parsed.calls:
+                if finish_reason == "length" and not request_stopped:
+                    raise ToolOutputError(
+                        "Reached the output token limit before a complete tool call. "
+                        "Increase max_completion_tokens or max_tokens and try again."
+                    )
+                raise ToolOutputError("Expected at least one complete tool call")
             if any(
                 emitted != self._format_tool_name(resolved)
                 for emitted, resolved in getattr(detector, "emitted_names", ())
@@ -501,15 +555,21 @@ class MuseGlimmerServingChat(ServingChat):
         # The inherited create() owns the transaction around preparation and
         # response cleanup; only image-aware prompt construction differs here.
         req = self._normalize_reasoning(req)
-        self._reject_unsupported_params(req)
+        self._reject_unsupported_params(req, allow_forced_tools=self._uses_atem())
         self._reject_unsupported_images(req)
-        tool_context = ToolContext()
+        template_tools, guidance = self._tool_prompt(req)
+        tool_context = ToolContext(replay_guidance=guidance)
         if self._tools_active(req):
             budget = ToolOutputBudget()
             tool_context.schemas = {
                 name: ToolSchema(schema, budget=budget)
                 for name, schema in self._tool_schemas(req).items()
             }
+            # Validate all declarations, but resolve wire names only against the
+            # selected tool: both "edit" and "edit.edit" can render as "edit.edit".
+            if isinstance(req.tool_choice, dict):
+                selected = req.tool_choice["function"]["name"]
+                tool_context.schemas = {selected: tool_context.schemas[selected]}
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
 
@@ -523,8 +583,9 @@ class MuseGlimmerServingChat(ServingChat):
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
         order_repeated_tool_results(messages, format_name=self._format_tool_name)
+        if guidance:
+            messages = [*messages, ChatMessage(role="developer", content=guidance)]
         req = req.model_copy(update={"messages": messages})
-        template_tools = None if req.tool_choice == "none" else req.tools
         template_kwargs = dict(req.chat_template_kwargs or {})
         template_kwargs.pop("return_reasoning", None)
         prompt = self._template.render(
