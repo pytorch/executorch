@@ -83,8 +83,9 @@ class _OpeningTag:
         self.phase = "space"
         self.attribute_pos = 0
 
-    def pending(self, text):
-        for char in text:
+    def pending(self, text, start=0):
+        for pos in range(start, len(text)):
+            char = text[pos]
             if self.phase == "space":
                 if not char.isspace():
                     return False
@@ -103,6 +104,22 @@ class _OpeningTag:
             elif not char.isspace():
                 return False
         return True
+
+
+def _parameter_tail(tail, text):
+    """Bounded suffix to carry, or None once the close has a real follower."""
+    tail += text
+    close = _PARAMETER_END_RE.search(tail)
+    if close is not None and close.end() < len(tail):
+        return None
+    marker = "</atem:parameter>"
+    cut = tail.rfind(marker)
+    suffix = tail[cut + len(marker) :].lstrip() if cut >= 0 else None
+    if suffix is not None and any(
+        token.startswith(suffix) for token in ("<atem:parameter", "</atem:invoke>")
+    ):
+        return marker + suffix
+    return tail[-len(marker) :]
 
 
 class MuseGlimmerStreamParser:
@@ -128,31 +145,9 @@ class MuseGlimmerStreamParser:
         self._wait_tail = ""
         self._opening = None
         self._consumed = self._last_control_end = 0
-        self._self_from: int | None = None
-        self._header_in_attribute = False
 
-    def _stop_bounds(self, fed_end: int) -> tuple[int, int | None, str | None]:
-        """Stable source end, current self interval start, and unresolved grammar.
-
-        Offsets precede any stripping or joining of bodies. They classify the
-        source of request stops, not tool eligibility.
-        """
-        end = self._consumed
-        if self._has_header and self._header_allowed:
-            # Whitespace after a terminator can still be framing or body text.
-            end = self._last_control_end
-        elif self._has_header and self._wait_for == "header":
-            # This adjacent header can only be quoted in the current body. Its
-            # bare prefix is literal either way. A leading special or partial
-            # message delimiter might still resolve to a stripped control.
-            prefix = self._wait_tail
-            if not prefix.startswith("<"):
-                _, sep, delimiter = prefix.partition("<")
-                end = fed_end - len(sep) - len(delimiter)
-        hidden = None if self._header_in_attribute else self._self_from
-        return end, hidden, self._wait_for
-
-    def _body(self, text: str) -> list[DeltaMessage]:
+    def _body_range(self, text, start, end, base) -> list[DeltaMessage]:
+        text = text[start:end]
         # Leading visible whitespace is stripped even if the block ends here.
         if not self._in_block and self._field == "content":
             text = text.lstrip()
@@ -210,25 +205,18 @@ class MuseGlimmerStreamParser:
             if not text:
                 return False
             self._wait_for = "backtick_info"
-        tail = self._wait_tail + text
         if self._wait_for in ("line", "backtick_info"):
+            tail = self._wait_tail + text
             self._wait_tail = tail[-8:]
             return (
                 (self._wait_for == "backtick_info" and "`" in text)
                 or "\n" in tail
                 or re.search(r"<\|eo[mt]\|>", tail) is not None
             )
-        if re.search(r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>)", tail):
+        suffix = _parameter_tail(self._wait_tail, text)
+        if suffix is None:
             return True
-        marker = "</atem:parameter>"
-        cut = tail.rfind(marker)
-        suffix = tail[cut + len(marker) :].lstrip() if cut >= 0 else None
-        if suffix is not None and any(
-            token.startswith(suffix) for token in ("<atem:parameter", "</atem:invoke>")
-        ):
-            self._wait_tail = marker + suffix
-        else:
-            self._wait_tail = tail[-len(marker) :]
+        self._wait_tail = suffix
         return False
 
     def feed(self, text: str) -> Iterable[DeltaMessage]:
@@ -271,10 +259,6 @@ class MuseGlimmerStreamParser:
                 return None
         opening = _OPEN_RE.match(text, pos)
         if opening is not None:
-            # We consume the whole opening tag, but buffered extraction masks
-            # parameter values, not name attributes. A quoted header here
-            # means only the buffered spans can certify the current channel.
-            self._header_in_attribute |= bool(HEADER_RE.search(text, *opening.span(2)))
             if opening.group(1) == "invoke":
                 self._in_invocation = True
                 self._fences.scan(text, pos, opening.end())
@@ -300,7 +284,7 @@ class MuseGlimmerStreamParser:
         for marker in ("<atem:invoke", "<atem:parameter"):
             if text.startswith(marker, pos):
                 self._opening = _OpeningTag()
-                if self._opening.pending(text[pos + len(marker) :]):
+                if self._opening.pending(text, pos + len(marker)):
                     self._wait_for = "opening"
                     return True
         return False
@@ -374,7 +358,7 @@ class MuseGlimmerStreamParser:
             if atem is None:
                 break
             if atem > pos:
-                result.extend(self._body(text[body_start:atem]))
+                result.extend(self._body_range(text, body_start, atem, base))
                 self._header_allowed = False
                 pos = body_start = atem
                 continue
@@ -386,12 +370,11 @@ class MuseGlimmerStreamParser:
                     self._fences.scan(text, pos, header.end())
                     pos = header.end()
                     continue
-                result.extend(self._body(text[body_start:pos]))
+                result.extend(self._body_range(text, body_start, pos, base))
                 result.extend(self._close_block())
                 self._field = (
                     "reasoning_content" if header.group(1) == "self" else "content"
                 )
-                self._self_from = base + pos if header.group(1) == "self" else None
                 self._fences.new_body()
                 self._has_header = True
                 self._header_allowed = False
@@ -401,11 +384,11 @@ class MuseGlimmerStreamParser:
             hold = self._hold_header(text, pos, control, final)
             if hold:
                 if hold == "discard":
-                    result.extend(self._body(text[body_start:pos]))
+                    result.extend(self._body_range(text, body_start, pos, base))
                     pos = body_start = len(text)
                 break
             if control and pos >= preamble_end:
-                body_start, deltas = self._control(text, pos, body_start, control)
+                body_start, deltas = self._control(text, pos, body_start, control, base)
                 result.extend(deltas)
                 pos = control.end()
                 self._last_control_end = base + pos
@@ -414,18 +397,18 @@ class MuseGlimmerStreamParser:
                 if not text[pos].isspace():
                     self._header_allowed = False
                 pos += 1
-        result.extend(self._body(text[body_start:pos]))
+        result.extend(self._body_range(text, body_start, pos, base))
         self._pending = text[pos:]
         self._consumed = base + pos
         self._previous = text[pos - 1 : pos] if pos else ""
         return result
 
-    def _control(self, text, pos, body_start, control):
+    def _control(self, text, pos, body_start, control, base):
         quoted = self._fences.in_fence
         self._fences.scan(text, pos, control.end())
         if quoted:
             return body_start, []
-        result = self._body(text[body_start:pos])
+        result = self._body_range(text, body_start, pos, base)
         # This control proves that whitespace after any previous terminator
         # belongs to the body. Only a new terminator can start another hold.
         self._header_allowed = control.group() in ("<|eom|>", "<|eot|>")

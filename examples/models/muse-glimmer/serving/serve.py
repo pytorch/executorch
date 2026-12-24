@@ -369,17 +369,14 @@ class MuseGlimmerServingChat(ServingChat):
         if (
             self._reasoning_extractor is not _extract_muse_glimmer_reasoning
             or not self._content_stops_only(req)
+            or self._visible_spans
+            != MuseGlimmerServingChat._visible_spans.__get__(self)
         ):
             return super()._content_stop_watch(req, preamble)
         from .stop_watch import MuseGlimmerStopWatch
 
-        def visible_match(text, start, end):
-            return (
-                self._content_stop_match(text, req, preamble, start, end)[0] is not None
-            )
-
         return MuseGlimmerStopWatch(
-            self._request_stops(req), self._preamble_for_parser(preamble), visible_match
+            self._request_stops(req), self._preamble_for_parser(preamble)
         )
 
     def _visible_content(self, text: str) -> str:
