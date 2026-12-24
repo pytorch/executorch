@@ -19,6 +19,7 @@
 #include <xnnpack.h>
 #include <atomic>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace executorch {
@@ -46,6 +47,16 @@ class XNNExecutor {
   profiling::XNNProfiler profiler_;
   std::vector<uint32_t> input_ids_;
   std::vector<uint32_t> output_ids_;
+  // The datatype XNNPACK expects for each external value, keyed by
+  // external id, as recorded when the graph was compiled. Empty when
+  // the executor was built directly (tests), in which case no record
+  // exists to check against; see external_datatypes_known_.
+  std::vector<std::pair<uint32_t, xnn_datatype>> external_datatypes_;
+  // True when compileModel supplied a datatype record. A compiled
+  // graph always supplies one, so an external with no record on such
+  // an executor is rejected; directly built executors have no record
+  // and keep the previous unchecked behavior.
+  bool external_datatypes_known_ = false;
   std::vector<xnn_external_value> externals_;
   std::vector<std::string> packed_data_names_;
   std::shared_ptr<XNNWorkspace> workspace_;
@@ -110,13 +121,17 @@ class XNNExecutor {
   /**
    * Initialize the XNNExecutor with a given runtime and input/output ids.
    * The input/output ids are expected to be sorted in order of their
-   * flatbuffer id_outs
+   * flatbuffer id_outs. external_datatypes, when supplied by
+   * compileModel, records the datatype XNNPACK expects for each
+   * external value, keyed by external id; prepare_args() checks each
+   * live tensor against it before handing its storage to XNNPACK.
    */
   ET_NODISCARD executorch::runtime::Error initialize(
       xnn_runtime_t runtime,
       std::vector<uint32_t>&& input_ids,
       std::vector<uint32_t>&& output_ids,
-      std::vector<std::string>&& packed_data_names);
+      std::vector<std::string>&& packed_data_names,
+      std::vector<std::pair<uint32_t, xnn_datatype>>&& external_datatypes = {});
 
   /**
    * Prepares the arguments for runtime graph execution.
