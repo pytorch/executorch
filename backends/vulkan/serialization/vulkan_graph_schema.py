@@ -69,6 +69,7 @@ class VkTensor:
     storage_type: VkStorageType = VkStorageType.DEFAULT_STORAGE
     memory_layout: VkMemoryLayout = VkMemoryLayout.DEFAULT_LAYOUT
     staging_datatype: VkDataType = VkDataType.UNSET
+    persistent: bool = False
 
 
 @dataclass

@@ -123,7 +123,7 @@ backends/transforms/fused_quant/
 └── test/                     including test_op_numerics.py
 
 frontends/fused_quant/
-├── colorer.py                CLAIM_KEY, ColorerBase (claims ops for a backend),
+├── colorer.py                claim accessors, ColorerBase (claims ops for a backend),
 │                             ReleaseClaims (backward compatibility only)
 ├── recipe.py                 the building blocks of a fused_quant ExportRecipe, and
 │                             the portable recipe built from them
@@ -536,9 +536,9 @@ The portable recipe takes a scheme in place of a quantizer and resolves it with
 `ColorerBase` is the step between optimization and lowering. A backend implements
 `can_lower(ep, node)`, which says whether it can lower a node: its op, then any limits on
 the node's qparams, attributes or users. The base class walks the graph and claims every
-node the backend can lower by setting `node.meta[CLAIM_KEY]` to the backend's name. The
-claim has its own key rather than `delegation_tag`, which partitioners write per partition
-and `to_backend` consumes. Colorers compose by priority: the first to claim a node keeps
+node the backend can lower with `claim(node, backend)`. Read claims with `get_claim` and
+`is_colored`, and drop one with `release_claim`. The claim has its own key rather than
+`delegation_tag`, which partitioners write per partition and `to_backend` consumes. Colorers compose by priority: the first to claim a node keeps
 it, and a later colorer skips claimed nodes.
 
 The claim is a statement of ownership, and the generic passes honour it: `ToChannelsLast`

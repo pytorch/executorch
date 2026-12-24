@@ -71,6 +71,7 @@ def define_common_targets():
             "//executorch/backends/native/runtime:method",
             "//executorch/backends/native/runtime/deserialize:package",
             "//executorch/backends/native/runtime/vulkan:constant_materialization_tracker",
+            "//executorch/backends/native/runtime/graph:aliases",
             "//executorch/backends/native/runtime/graph:argument",
             "//executorch/backends/native/runtime/graph:graph",
             "//executorch/backends/native/runtime/graph:ids",

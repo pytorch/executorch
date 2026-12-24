@@ -22,7 +22,7 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import claim, CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim, get_claim
 from torch.fx.passes.shape_prop import ShapeProp
 
 
@@ -235,11 +235,11 @@ class ToChannelsFirstTest(unittest.TestCase):
         )
         self.assertEqual(get_arg(claimed, "inp", torch.fx.Node).op, "placeholder")
         self.assertEqual(tuple(claimed.meta["val"].shape), (1, 3, 3, 2))
-        self.assertEqual(claimed.meta[CLAIM_KEY], "test_backend")
+        self.assertEqual(get_claim(claimed), "test_backend")
         [fallback] = graph.find_nodes(
             op="call_function", target=exir_ops.edge.fused_quant.avg_pool2d.default
         )
         permute = get_arg(fallback, "inp", torch.fx.Node)
         self.assertEqual(permute.target, exir_ops.edge.aten.permute_copy.default)
         self.assertIs(permute.args[0], claimed)
-        self.assertNotIn(CLAIM_KEY, permute.meta)
+        self.assertIsNone(get_claim(permute))

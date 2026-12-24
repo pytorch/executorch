@@ -549,7 +549,7 @@ class HelionLaunchContractTest(unittest.TestCase):
         self.assertIn("return max_propagate_nan(x, 0)", bound)
 
     def test_rejects_old_helion_version(self) -> None:
-        requirement = "Helion 1.6.4 or newer; found Helion 1.5.2"
+        requirement = "Helion 1.6.5 or newer; found Helion 1.5.2"
         with mock.patch.object(
             lower_helion.importlib.metadata,
             "version",
@@ -567,21 +567,19 @@ class HelionLaunchContractTest(unittest.TestCase):
                 lower_helion._helion_capture_modules.cache_clear()
 
     def test_helion_version_by_its_whole_version(self) -> None:
-        # The release is the oldest taken and the one tested, by the whole
-        # version: a development build or release candidate of 1.6.4 (Helion
-        # main before the release) is refused, a newer Helion warns, and so
-        # does a build of 1.6.4 with a local version.
+        # Only the published minimum is accepted without a warning.
         for version, outcome in (
-            ("1.6.4", None),
-            ("1.6.4.dev99+g02864129c", "refused"),
-            ("1.6.4.dev99", "refused"),
-            ("1.6.4rc1", "refused"),
+            ("1.6.5", None),
+            ("1.6.5.dev99+g02864129c", "refused"),
+            ("1.6.5.dev99", "refused"),
+            ("1.6.5rc1", "refused"),
+            ("1.6.4", "refused"),
             ("1.6.3", "refused"),
             ("1.5.2", "refused"),
             ("not a version", "refused"),
-            ("1.6.4+g0123abcde", "warns"),
-            ("1.6.5.dev3+g0123abcde", "warns"),
-            ("1.6.5", "warns"),
+            ("1.6.5+g0123abcde", "warns"),
+            ("1.6.6.dev3+g0123abcde", "warns"),
+            ("1.6.6", "warns"),
             ("1.7.0", "warns"),
         ):
             with self.subTest(version=version), mock.patch.object(
@@ -679,6 +677,28 @@ class HelionLaunchContractTest(unittest.TestCase):
         call = lower_helion._HelionCall(captured, [], (), ())
         with self.assertRaisesRegex(NotImplementedError, "host tensor descriptors"):
             lower_helion._render_triton_entrypoint(call)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_lowering_annotates_specialized_dynamic_size(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # Bypass Dynamo to exercise the binding diagnostic on a symbolic size.
+        kernel = helion.kernel(
+            backend="triton",
+            config=helion.Config(block_sizes=[256]),
+            static_shapes=False,
+        )(_add_specialized_m)
+        mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=False)
+        x = mode.from_tensor(torch.empty(64, device="cuda"))
+        call = lower_helion._HelionCall(self._captured(kernel=kernel), [], (), (x, x))
+        with self.assertRaises(TypeError) as caught:
+            lower_helion._render_triton_entrypoint(call)
+        self.assertTrue(
+            any(
+                "hl.specialize" in note
+                for note in getattr(caught.exception, "__notes__", [])
+            )
+        )
 
     def test_capture_keeps_the_triton_side_table(self) -> None:
         # Dynamo's reset inside a capture leaves the process-wide Triton side
@@ -3240,6 +3260,7 @@ class LowerHelionTest(unittest.TestCase):
     def test_rejects_specialized_dynamic_size(self) -> None:
         if self.BACKEND != "triton":
             self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch._dynamo.exc import UserError
         from torch.export import Dim
 
         kernel = self._kernel(
@@ -3251,20 +3272,16 @@ class LowerHelionTest(unittest.TestCase):
             def forward(self, x):
                 return kernel(x, x)
 
-        program = torch.export.export(
-            Model(),
-            (x,),
-            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
-            strict=True,
-        )
-        with self.assertRaises(TypeError) as caught:
-            LowerHelionPass()(program)
-        self.assertTrue(
-            any(
-                "hl.specialize" in note
-                for note in getattr(caught.exception, "__notes__", [])
+        # Helion 1.6.5 propagates hl.specialize to Dynamo during strict export.
+        with self.assertRaisesRegex(
+            UserError, r"marked m as dynamic.*specialized.*constant \(64\)"
+        ):
+            torch.export.export(
+                Model(),
+                (x,),
+                dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+                strict=True,
             )
-        )
 
     def test_rejects_dynamic_shapes_for_static_kernel(self) -> None:
         if self.BACKEND != "triton":
