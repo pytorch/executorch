@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <executorch/backends/xnnpack/runtime/XNNStatus.h>
 #include <executorch/runtime/core/result.h>
 #include <xnnpack.h>
 
@@ -74,8 +75,8 @@ class XNNWorkspace {
     if (status != xnn_status_success) {
       ET_LOG(
           Error,
-          "Failed to create XNN workspace, XNNPACK status: 0x%x",
-          (unsigned int)status);
+          "Failed to create XNN workspace, XNNPACK status: %s",
+          delegate::xnn_status_to_string(status));
       return runtime::Error::Internal;
     }
 
