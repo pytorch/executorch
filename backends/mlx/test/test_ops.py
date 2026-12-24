@@ -4699,6 +4699,9 @@ class AddmmTest(OpTestCase):
             cls(
                 batch_size=2, in_features=64, out_features=32, alpha=2.0, beta=0.5
             ),  # custom alpha/beta
+            cls(
+                batch_size=0, in_features=5, out_features=10, bias=False
+            ),  # empty input and output
         ]
 
     def create_model(self) -> nn.Module:
