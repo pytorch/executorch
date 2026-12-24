@@ -551,6 +551,46 @@ class TestTosaAOTRoundTrip(_ArmRecipeTestCase):
         delegates, _ = self._instruction_kinds(session.get_executorch_program())
         self.assertEqual(len(delegates), 1)
 
+    def test_tosa_int8_relu_fusion_opt_in(self) -> None:
+        from executorch.export import export
+
+        class Permute(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.permute(0, 2, 3, 1)
+
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 4, 3), Permute(), torch.nn.ReLU()
+        ).eval()
+        inputs = (torch.randn(2, 3, 9, 7),)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                recipe = ExportRecipe.get_recipe(
+                    ArmRecipeType.TOSA_INT8, move_relu_before_permute=enabled
+                )
+                recipe.release_intermediate_artifacts = False
+                assert recipe.quantization_recipe is not None
+                if enabled:
+                    passes = recipe.quantization_recipe.pre_prepare_passes
+                    assert passes is not None
+                    captured = torch.export.export(model, inputs).module()
+                    result = passes[0](captured)
+                    torch.testing.assert_close(
+                        result(*inputs), model(*inputs), check_stride=True
+                    )
+                session = export(
+                    model=model, example_inputs=[inputs], export_recipe=recipe
+                )
+                graph = session.get_exported_program().graph
+                (conv,) = graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.conv2d.default
+                )
+                quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+                self.assertEqual(
+                    any(user.target == quantize for user in conv.users), not enabled
+                )
+                delegates, _ = self._instruction_kinds(session.get_executorch_program())
+                self.assertEqual(len(delegates), 1)
+
     def test_tosa_int8_export(self) -> None:
         # INT8 path: boundary quantize/dequantize remain outside the delegate
         # and ReplaceQuantNodesPass rewrites them to cortex_m::*.
