@@ -268,10 +268,10 @@ class M5Max8da4wTargetTest(unittest.TestCase):
         g = torch.Generator().manual_seed(4)
         for (n, k), rows_checked in (
             ((6656, 4096), None),
-            ((8704, 6656), (16,)),
-            ((6656, 19968), (1, 16, 70)),
-            ((39936, 6656), (1, 16)),
-            ((202048, 6656), (16,)),
+            ((8704, 6656), (12, 16, 24, 48)),
+            ((6656, 19968), (1, 12, 16, 24, 48, 70)),
+            ((39936, 6656), (1, 12, 16, 24, 48)),
+            ((202048, 6656), (12, 16, 24, 48)),
         ):
             weights = Weights(n, k, m4_max_8da4w.GROUP)
             for rows, pipeline in sorted(m4_max_8da4w.KERNELS[(n, k)].items()):
@@ -406,9 +406,17 @@ class M5Max8da4wTargetTest(unittest.TestCase):
         if not mlx_can_compile():
             self.skipTest("MLX cannot compile Metal here")
         group = m4_max_8da4w.GROUP
-        rows = 16
         expected_val = -127.0 * (2.0**-24) * 4096.0
-        for n, k in sorted(m4_max_8da4w.KERNELS):
+        for (n, k), rows in (
+            ((6656, 4096), 12),
+            ((6656, 4096), 16),
+            ((6656, 4096), 24),
+            ((6656, 4096), 48),
+            ((8704, 6656), 16),
+            ((39936, 6656), 16),
+            ((6656, 19968), 16),
+            ((202048, 6656), 16),
+        ):
             pipeline = m4_max_8da4w.KERNELS[(n, k)][rows]
             x = torch.zeros((rows, k), dtype=torch.bfloat16)
             x[:, 0], x[:, 128], x[:, 192] = 127, -127, 127
