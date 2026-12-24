@@ -120,7 +120,7 @@ def export_to_exec_prog(
 ) -> ExecutorchProgramManager:
     m = model.eval()
     # pre-autograd export. eventually this will become torch.export
-    m = export(m, example_inputs, strict=True).module()
+    m = export(m, example_inputs, example_kwarg_inputs, strict=True).module()
 
     core_aten_ep = _to_core_aten(
         m,
