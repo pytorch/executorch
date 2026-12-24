@@ -203,6 +203,26 @@ class GgmlKvPool {
   std::vector<Binding*> bindings_;
 };
 
+// Host-RAM copy of one K or V tensor captured during host-staged KV growth.
+struct GgmlStagedKvTensor {
+  std::vector<uint8_t> bytes;
+  int64_t ne1 = 0;
+  int64_t ne2 = 0;
+  size_t nb1 = 0;
+  size_t nb2 = 0;
+};
+
+// Stages every layer's K/V tensors of `from_storage` into host RAM.
+std::vector<GgmlStagedKvTensor> stage_kv_storage_to_host(
+    const GgmlKvPool::Storage& from_storage);
+
+// Restores per-head slices from `staged` into `to_storage`. Throws
+// std::runtime_error if the layer count, row stride, head count, or row/head
+// capacities do not match the staged layout.
+void restore_kv_storage_from_host(
+    const std::vector<GgmlStagedKvTensor>& staged,
+    const GgmlKvPool::Storage& to_storage);
+
 // The off-graph KV cache of one sequence for the ggml engine: the neutral
 // SequenceCache controller over a GgmlKvPool. A flat layer's row r holds
 // logical position r; a ring layer holds its window + max_write - 1 rows, and

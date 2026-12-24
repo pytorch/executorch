@@ -272,54 +272,6 @@ void copy_device_rows(
       sources.data(), destinations.data(), sources.size());
 }
 
-struct StagedTensor {
-  std::vector<uint8_t> bytes;
-  int64_t ne1 = 0;
-  int64_t ne2 = 0;
-  size_t nb1 = 0;
-  size_t nb2 = 0;
-};
-
-std::vector<StagedTensor> stage_storage_to_host(
-    const GgmlKvPool::Storage& from_storage) {
-  std::vector<StagedTensor> staged;
-  staged.reserve(from_storage.layers.size() * 2);
-  for (const auto& old : from_storage.layers) {
-    for (ggml_tensor* from : {old.k, old.v}) {
-      StagedTensor entry;
-      entry.bytes.resize(ggml_nbytes(from));
-      entry.ne1 = from->ne[1];
-      entry.ne2 = from->ne[2];
-      entry.nb1 = from->nb[1];
-      entry.nb2 = from->nb[2];
-      ggml_backend_tensor_get(from, entry.bytes.data(), 0, entry.bytes.size());
-      staged.push_back(std::move(entry));
-    }
-  }
-  return staged;
-}
-
-void restore_storage_from_host(
-    const std::vector<StagedTensor>& staged,
-    const GgmlKvPool::Storage& to_storage) {
-  size_t idx = 0;
-  for (const auto& next : to_storage.layers) {
-    for (ggml_tensor* to : {next.k, next.v}) {
-      const StagedTensor& entry = staged.at(idx++);
-      const size_t head_bytes = static_cast<size_t>(entry.ne1) * entry.nb1;
-      if (to->nb[1] != entry.nb1 || to->ne[1] < entry.ne1 ||
-          to->ne[2] != entry.ne2 || to->nb[2] < head_bytes) {
-        throw std::runtime_error(
-            "ggml cache: incompatible tensor layout when restoring staged K/V");
-      }
-      for (int64_t h = 0; h < entry.ne2; ++h) {
-        ggml_backend_tensor_set(
-            to, entry.bytes.data() + h * entry.nb2, h * to->nb[2], head_bytes);
-      }
-    }
-  }
-}
-
 void copy_host_rows(
     const GgmlKvPool::Storage& from_storage,
     const GgmlKvPool::Storage& to_storage) {
@@ -461,6 +413,50 @@ std::optional<int> fit_kv_growth_rows(
   return fitted;
 }
 
+std::vector<GgmlStagedKvTensor> stage_kv_storage_to_host(
+    const GgmlKvPool::Storage& from_storage) {
+  std::vector<GgmlStagedKvTensor> staged;
+  staged.reserve(from_storage.layers.size() * 2);
+  for (const auto& old : from_storage.layers) {
+    for (ggml_tensor* from : {old.k, old.v}) {
+      GgmlStagedKvTensor entry;
+      entry.bytes.resize(ggml_nbytes(from));
+      entry.ne1 = from->ne[1];
+      entry.ne2 = from->ne[2];
+      entry.nb1 = from->nb[1];
+      entry.nb2 = from->nb[2];
+      ggml_backend_tensor_get(from, entry.bytes.data(), 0, entry.bytes.size());
+      staged.push_back(std::move(entry));
+    }
+  }
+  return staged;
+}
+
+void restore_kv_storage_from_host(
+    const std::vector<GgmlStagedKvTensor>& staged,
+    const GgmlKvPool::Storage& to_storage) {
+  if (staged.size() != to_storage.layers.size() * 2) {
+    throw std::runtime_error(
+        "ggml cache: layer count mismatch when restoring staged K/V");
+  }
+  size_t idx = 0;
+  for (const auto& next : to_storage.layers) {
+    for (ggml_tensor* to : {next.k, next.v}) {
+      const GgmlStagedKvTensor& entry = staged.at(idx++);
+      const size_t head_bytes = static_cast<size_t>(entry.ne1) * entry.nb1;
+      if (to->nb[1] != entry.nb1 || to->ne[1] < entry.ne1 ||
+          to->ne[2] != entry.ne2 || to->nb[2] < head_bytes) {
+        throw std::runtime_error(
+            "ggml cache: incompatible tensor layout when restoring staged K/V");
+      }
+      for (int64_t h = 0; h < entry.ne2; ++h) {
+        ggml_backend_tensor_set(
+            to, entry.bytes.data() + h * entry.nb2, h * to->nb[2], head_bytes);
+      }
+    }
+  }
+}
+
 std::optional<GgmlKvGrowthDecision> plan_kv_growth(
     int least,
     int most,
@@ -598,7 +594,8 @@ void GgmlKvPool::reserve(
             limit.headroom_bytes,
             old_bytes,
             decision->rows);
-        std::vector<StagedTensor> staged = stage_storage_to_host(*storage_);
+        std::vector<GgmlStagedKvTensor> staged =
+            stage_kv_storage_to_host(*storage_);
         const size_t old_layers = storage_->layers.size();
         for (Binding* binding : bindings_) {
           binding->invalidate_kv_storage();
@@ -616,7 +613,7 @@ void GgmlKvPool::reserve(
               std::to_string(next->rows) + " rows after host staging");
         }
         ggml_backend_buffer_clear(next->buffer.get(), 0);
-        restore_storage_from_host(staged, *next);
+        restore_kv_storage_from_host(staged, *next);
         buffer_type_ = buffer_type;
         storage_ = std::move(next);
         return;
