@@ -16,6 +16,7 @@
 #include <deque>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -58,6 +59,7 @@
 #include <executorch/backends/vulkan/runtime/api/api.h>
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
 
 namespace ptn {
 namespace {
@@ -524,7 +526,9 @@ void for_each_output_value(const Node& node, Fn&& fn) {
 }
 
 // cppcheck-suppress-begin useStlAlgorithm
-void validate_user_io(const Method& method) {
+void validate_user_io(
+    const Method& method,
+    const std::vector<size_t>& user_output_positions) {
   for (const ValueId id : method.graph.input_ids) {
     if (!method.graph.value(id).is_tensor()) {
       throw std::runtime_error("vulkan: user inputs must be tensors");
@@ -548,9 +552,11 @@ void validate_user_io(const Method& method) {
     return method.graph.value(id).tensor_meta().is_contiguous();
   };
   if (!std::ranges::all_of(method.graph.input_ids, is_contiguous) ||
-      !std::ranges::all_of(method.graph.output_ids, is_contiguous)) {
+      !std::ranges::all_of(user_output_positions, [&](size_t i) {
+        return is_contiguous(method.graph.output_ids.at(i));
+      })) {
     throw std::runtime_error(
-        "vulkan: graph inputs and outputs must be contiguous");
+        "vulkan: user inputs and user outputs must be contiguous");
   }
 }
 // cppcheck-suppress-end useStlAlgorithm
@@ -681,6 +687,7 @@ class VulkanEngineExecutable final : public EngineExecutable {
   // clone, may convert layouts.
   std::unordered_set<NodeId> view_copies_;
   MemoryPlan memory_plan_;
+  size_t writeback_bytes_ = 0;
   VkRef none_ref_ = -1;
   // Staging refs, aligned to inputs_ / outputs_.
   std::vector<VkRef> input_staging_;
@@ -729,6 +736,10 @@ class VulkanEngineExecutable final : public EngineExecutable {
   }
 
  public:
+  size_t writeback_bytes() const {
+    return writeback_bytes_;
+  }
+
   VulkanEngineExecutable(
       const Method& method,
       const Package& package,
@@ -751,7 +762,6 @@ class VulkanEngineExecutable final : public EngineExecutable {
     // After the fusions, which match dims as exported.
     vulkan::make_dims_non_negative(method_.graph);
     validate_graph(method_.graph);
-    validate_user_io(method_);
     nodes_ = method_.graph.schedule;
     inputs_ = method_.graph.input_ids;
     outputs_ = method_.graph.output_ids;
@@ -781,6 +791,7 @@ class VulkanEngineExecutable final : public EngineExecutable {
         user_output_positions_.push_back(i);
       }
     }
+    validate_user_io(method_, user_output_positions_);
     build(package);
   }
 
@@ -915,7 +926,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
     return weights < limit;
   }
 
-  void assign_layouts() {
+  void assign_layouts(
+      const std::vector<ValueId>& width_packed_writebacks = {}) {
     layout_.assign(g().values.size(), utils::kChannelsPacked);
     storage_.assign(g().values.size(), utils::kTexture3D);
 
@@ -950,6 +962,11 @@ class VulkanEngineExecutable final : public EngineExecutable {
       });
       return output_is_width;
     };
+
+    for (const ValueId id : width_packed_writebacks) {
+      mark_width(id);
+      storage_at(id) = utils::kBuffer;
+    }
 
     for (const NodeId nid : nodes_) {
       const Node& n = g().node(nid);
@@ -2505,10 +2522,58 @@ class VulkanEngineExecutable final : public EngineExecutable {
     memory_plan_ = plan_memory(g(), requests);
   }
 
-  // execute() never copies a mutation output into its target, so the output
-  // must already be the target's storage: the buffer itself or an alias chain
-  // ending at it. Writes to a user input never reach the caller's host copy.
-  void check_mutation_outputs() const {
+  struct StateWriteback {
+    ValueId output;
+    ValueId source_root;
+    VkRef src;
+  };
+
+  void emit_state_writebacks(std::map<ValueId, StateWriteback>& pending) {
+    std::unordered_map<ValueId, size_t> readers;
+    for (const auto& [target, copy] : pending) {
+      ++readers[copy.source_root];
+    }
+    std::vector<ValueId> ready;
+    for (const auto& [target, copy] : pending) {
+      if (!readers.contains(target)) {
+        ready.push_back(target);
+      }
+    }
+    while (!pending.empty()) {
+      if (ready.empty()) {
+        // Every remaining target has a reader. With one source per copy,
+        // these are disjoint cycles. Snapshot one source before overwriting it.
+        auto& [target, copy] = *pending.begin();
+        copy.src = repack(
+            copy.src,
+            g().value(copy.output),
+            storage_at(target),
+            layout_at(target));
+        writeback_bytes_ += logical_nbytes(device_meta(copy.output));
+        ready.push_back(copy.source_root);
+        continue;
+      }
+      const ValueId target = ready.back();
+      ready.pop_back();
+      const StateWriteback copy = pending.at(target);
+      pending.erase(target);
+      writeback_bytes_ += logical_nbytes(device_meta(copy.output));
+      VK_GET_OP_FN("aten.clone.default")
+      (*graph_, {copy.src, none_ref_, vref_at(target)});
+      if (--readers.at(copy.source_root) == 0 &&
+          pending.contains(copy.source_root)) {
+        ready.push_back(copy.source_root);
+      }
+    }
+  }
+
+  std::string state_shape_error(ValueId output, ValueId target) {
+    return "vulkan: mutation output '" + g().value(output).name +
+        "' must match the shape and dtype of buffer '" +
+        binding_at(target)->key + "'";
+  }
+
+  void validate_state_mutations() {
     for (size_t i = 0; i < method_.output_specs.size(); ++i) {
       const OutputSpec& spec = method_.output_specs[i];
       if (spec.kind == OutputKind::UserOutput) {
@@ -2520,16 +2585,55 @@ class VulkanEngineExecutable final : public EngineExecutable {
             g().value(spec.target_id).name +
             "' is not supported; results are not copied back to the caller");
       }
-      ValueId id = outputs_.at(i);
-      while (id != spec.target_id && valid(g().value(id).alias_id)) {
-        id = g().value(id).alias_id;
-      }
-      if (id != spec.target_id) {
+      const ValueId output = outputs_.at(i);
+      const ValueId target = spec.target_id;
+      const DataBinding& binding = *binding_at(target);
+      if (!binding.mutated) {
         throw std::runtime_error(
-            "vulkan: mutation output '" + g().value(outputs_.at(i)).name +
-            "' is not written in place to '" + g().value(spec.target_id).name +
-            "'; copying mutation results back is not implemented");
+            "vulkan: mutation target '" + binding.key + "' is bound read-only");
       }
+      const TensorMeta& meta = meta_of(output);
+      if (meta.dtype != meta_of(target).dtype ||
+          meta.sizes != meta_of(target).sizes) {
+        throw std::runtime_error(state_shape_error(output, target));
+      }
+    }
+  }
+
+  void add_state_writebacks() {
+    std::map<ValueId, StateWriteback> pending;
+    for (size_t i = 0; i < method_.output_specs.size(); ++i) {
+      const OutputSpec& spec = method_.output_specs[i];
+      if (spec.kind != OutputKind::BufferMutation) {
+        continue;
+      }
+      const ValueId output = outputs_.at(i);
+      const ValueId target = spec.target_id;
+      if (output == target || logical_numel(meta_of(output)) == 0) {
+        continue;
+      }
+      const VkRef dst = vref_at(target);
+      const VkRef src = vkcompute::prepack_standard_like(
+          *graph_, vref_at(output), dst, /*passthrough=*/true);
+      if (is_dynamic(output) || is_dynamic(target)) {
+        graph_->execute_nodes().emplace_back(new vkcompute::ExecuteNode(
+            [mismatch = state_shape_error(output, target)](
+                ComputeGraph* graph, const auto&, const auto& refs) {
+              if (graph->sizes_of(refs.at(0)) != graph->sizes_of(refs.at(1))) {
+                throw std::runtime_error(mismatch);
+              }
+            },
+            {src, dst}));
+      }
+      const ValueId root = alias_root(g(), output);
+      if (root == target &&
+          same_element_order(meta_of(output), meta_of(target))) {
+        continue;
+      }
+      pending.emplace(target, StateWriteback{output, root, src});
+    }
+    if (!pending.empty()) {
+      emit_state_writebacks(pending);
     }
   }
 
@@ -2621,7 +2725,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
   }
 
   void build(const Package& package) {
-    check_mutation_outputs();
+    index_bindings();
+    validate_state_mutations();
     // Unmarking first lets views that feed a functional in-place op become
     // copies too; layout assignment then sees the final aliases.
     unmark_functional_in_place_mutations();
@@ -2630,10 +2735,25 @@ class VulkanEngineExecutable final : public EngineExecutable {
       view_copies_.insert(id);
     }
     assign_layouts();
+    // Width-packed buffers can alias strided writebacks into a contiguous root.
+    // Texture selection already accounts for the propagated layouts.
+    std::vector<ValueId> width_packed_writebacks;
+    for (size_t i = 0; i < method_.output_specs.size(); ++i) {
+      const ValueId id = outputs_.at(i);
+      if (method_.output_specs[i].kind == OutputKind::BufferMutation &&
+          valid(g().value(id).alias_id) && storage_at(id) == utils::kBuffer &&
+          layout_at(id) != utils::kWidthPacked &&
+          !meta_of(id).is_contiguous() &&
+          meta_of(alias_root(g(), id)).is_contiguous()) {
+        width_packed_writebacks.push_back(id);
+      }
+    }
+    if (!width_packed_writebacks.empty()) {
+      assign_layouts(width_packed_writebacks);
+    }
     materialize_packed_views();
     detach_in_place_outputs();
     index_output_kinds();
-    index_bindings();
     validate_marked_zero_constants(package);
     plan_allocations();
 
@@ -2706,7 +2826,16 @@ class VulkanEngineExecutable final : public EngineExecutable {
       }
     }
 
-    // 5. Finalize and upload constants. TensorRef owns the remaining shared
+    // 5. Write back only after staging user outputs that may alias the old
+    // state.
+    add_state_writebacks();
+    for (const DataBinding& binding : method_.data_bindings) {
+      if (binding.mutated && logical_numel(meta_of(binding.value_id)) != 0) {
+        graph_->mark_persistent(vref_at(binding.value_id));
+      }
+    }
+
+    // 6. Finalize and upload constants. TensorRef owns the remaining shared
     // references and releases each source after its final prepack consumer.
     source_constants_.clear();
     derived_constants_.clear();
@@ -2725,9 +2854,12 @@ std::unique_ptr<EngineExecutable> create_vulkan_engine_executable(
     const Package& package,
     VulkanConstantMaterializationTracker& materializations,
     VulkanMutableStateOwners& mutable_state_owners,
-    const GraphConfig& config) {
-  return std::make_unique<VulkanEngineExecutable>(
+    const GraphConfig& config,
+    size_t& writeback_bytes) {
+  auto executable = std::make_unique<VulkanEngineExecutable>(
       method, package, materializations, mutable_state_owners, config);
+  writeback_bytes = executable->writeback_bytes();
+  return executable;
 }
 
 } // namespace ptn
