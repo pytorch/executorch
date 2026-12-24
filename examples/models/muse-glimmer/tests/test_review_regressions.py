@@ -561,3 +561,89 @@ def test_tool_stop_watch_bounds_visibility_rescans(monkeypatch):
     assert finish == "length"
     # Count inspected characters, not elapsed time. Includes final extraction.
     assert sum(scanned) <= 4 * len(raw)
+
+
+def _post_stop_chunks(parts, stop, stream):
+    """A cancellable worker with one already-queued chunk and known replay IDs."""
+    client, serving = client_for("")
+    cancelled = []
+    step = 0
+
+    async def generate(session_id, prompt, options, stats, **kwargs):
+        nonlocal step
+        assert stop not in options.stop
+        for part in parts:
+            step += 1
+            yield part
+            if cancelled:
+                # Draining the queue must neither generate nor expose more output.
+                yield " queued text"
+                break
+        stats.generated_token_ids = [7, 8]
+        stats.finish_reason = "length"
+
+    serving._runtime.generate_stream = generate
+    serving._runtime.stop = lambda: cancelled.append(step)
+    body = dict(request({}, stream), stop=stop, session_id="stop-watch")
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    result, finish = response_message(response, stream)
+    assert not result.get("tool_calls")
+    record = serving._transcript._turns["stop-watch"][0]
+    return result, finish, cancelled, record["ids"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize(
+    "fragmented", [False, True], ids=["paragraphs", "split-framing"]
+)
+def test_fresh_visible_stop_cancels_at_its_chunk(stream, fragmented):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    stop = "HALT" if fragmented else "\n\n"
+    paragraph = ["Plan step. ", "More detail.", stop]
+    parts = [" to=self" + message] + paragraph * 5
+    if fragmented:
+        # Neither the new recipient nor the stop arrives in a single chunk.
+        parts += [eom[:3], eom[3:] + " to=u", "ser" + message[:4], message[4:]]
+        parts += ["Short answer.HA", "LT"]
+        stop_chunk = 22
+    else:
+        parts += [eom, " to=user" + message, "Short answer.", stop]
+        stop_chunk = 20
+    parts += ["unneeded", " generation"]
+    result, finish, cancelled, ids = _post_stop_chunks(parts, stop, stream)
+    assert cancelled == [stop_chunk]
+    assert result["reasoning_content"] == "".join(paragraph) * 5
+    assert result["content"] == "Short answer."
+    assert finish == "stop" and ids is None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize("per_char", [True, False], ids=["one-char", "whole"])
+def test_unfinished_self_header_must_not_stop_generation(stream, per_char):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    raw = f" to=self{message}thinking{eom} to=user{message}answer"
+    result, finish, cancelled, ids = _post_stop_chunks(
+        list(raw) if per_char else [raw], "self", stream
+    )
+    assert cancelled == []
+    assert result["reasoning_content"] == "thinking"
+    assert result["content"] == "answer"
+    assert finish == "length" and ids == [7, 8]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
+@pytest.mark.parametrize("at_eof", [False, True], ids=["disproved", "at-eof"])
+def test_stop_in_unfinished_header_can_become_literal(stream, at_eof):
+    parts = ["Example: to=self"]
+    if not at_eof:
+        parts += ["/notes"]  # '/' cannot continue the recipient or header.
+    result, finish, cancelled, ids = _post_stop_chunks(parts, "self", stream)
+    assert 1 not in cancelled  # Still a possible header until disproof or EOF.
+    assert result["content"] == "Example: to="
+    assert not result.get("reasoning_content")
+    assert finish == "stop" and ids is None

@@ -17,7 +17,7 @@ import math
 import re
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable, Iterable, Optional, Protocol
+from typing import AsyncIterator, Callable, Iterable, NamedTuple, Optional, Protocol
 
 from .chat_template import ChatTemplate, validate_request_template_kwargs
 from .errors import (
@@ -81,11 +81,21 @@ def _earliest_stop(text: str, stops: list[str]) -> Optional[int]:
     return _earliest_stop_match(text, stops)[0]
 
 
-def _occurrences(text: str, stop: str, start: int) -> Iterable[int]:
-    position = text.find(stop, start)
+def _first_new_stop(text: str, stops: list[str], old_end: int, start: int = 0):
+    """Earliest complete match ending after old_end (including overlaps)."""
+    first = None
+    for stop in stops:
+        at = text.find(stop, max(start, old_end - len(stop) + 1))
+        if at >= 0 and (first is None or at < first):
+            first = at
+    return first
+
+
+def _occurrences(text: str, stop: str, start: int, end: int) -> Iterable[int]:
+    position = text.find(stop, start, end)
     while position != -1:
         yield position
-        position = text.find(stop, position + 1)
+        position = text.find(stop, position + 1, end)
 
 
 # A private-use character appended to raw output: it lands in the visible
@@ -159,6 +169,15 @@ class _ChatStream:
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
         await SessionRuntime._finish_cleanup(self._close_task)
+
+
+class ContentStopDecision(NamedTuple):
+    cancel: bool = False
+    # Absolute raw offset of a match that may still become visible.
+    hold_from: Optional[int] = None
+
+
+ContentStopWatch = Callable[[str, int], ContentStopDecision]
 
 
 class StreamingResponseParser(Protocol):
@@ -528,19 +547,28 @@ class ServingChat:
         text: str,
         req: ChatCompletionRequest,
         preamble: Optional[str],
+        start: int = 0,
+        end: Optional[int] = None,
     ) -> tuple[Optional[int], Optional[str]]:
-        """Earliest raw request stop that lies in the extracted visible content."""
+        """Earliest raw request stop in [start, end) within visible content.
+
+        Always parse the entire framing context, not a slice of the turn.
+        """
         stops = self._request_stops(req)
-        if _earliest_stop(text, stops) is None:
+        end = len(text) if end is None else end
+        if _earliest_stop_match(text, stops, start, end)[0] is None:
             return None, None
         prefix = self._preamble_for_parser(preamble)
         framed = prefix + text
         spans = self._visible_spans(framed)
         if spans is not None:
             # Search the ordered source spans, not every match against every span.
-            for start, end in spans:
+            for a, b in spans:
                 at, stop = _earliest_stop_match(
-                    framed, stops, max(len(prefix), start), end
+                    framed,
+                    stops,
+                    max(len(prefix) + start, a),
+                    min(len(prefix) + end, b),
                 )
                 if at is not None:
                     return at - len(prefix), stop
@@ -549,7 +577,7 @@ class ServingChat:
         matches = sorted(
             (position, order, stop)
             for order, stop in enumerate(stops)
-            for position in _occurrences(text, stop, 0)
+            for position in _occurrences(text, stop, start, end)
         )
         for position, _, stop in matches:
             _, content = self._split_reasoning(
@@ -561,28 +589,29 @@ class ServingChat:
 
     def _content_stop_watch(
         self, req: ChatCompletionRequest, preamble: Optional[str]
-    ) -> Optional[Callable[[str, int], bool]]:
-        """For raw output that grew from index `new_from`: whether a request stop
-        now ends its visible content. None when request stops match raw text."""
+    ) -> Optional[ContentStopWatch]:
         if not self._content_stops_only(req):
             return None
         stops = self._request_stops(req)
-        overlap = max(len(stop) for stop in stops) - 1
-        scanned = 0
+        hold = None
+        recheck_at = 0
 
-        def watch(text: str, new_from: int) -> bool:
-            nonlocal scanned
-            # A previously hidden match may now be visible, even without a new
-            # match. Recheck on growth, or sooner on another candidate, without
-            # spending more than twice the generated length on full-prefix scans.
-            if scanned > len(text):
-                return False
-            if not scanned or len(text) < 2 * scanned:
-                start = max(0, new_from - overlap)
-                if _earliest_stop_match(text, stops, start)[0] is None:
-                    return False
-            scanned += len(text)
-            return self._content_stop_match(text, req, preamble)[0] is not None
+        def watch(text: str, new_from: int) -> ContentStopDecision:
+            nonlocal hold, recheck_at
+            start = _first_new_stop(text, stops, new_from)
+            # A generic extractor cannot certify that a hidden match is final.
+            # Hold live deltas there. Revisit old matches on geometric growth,
+            # but never charge fresh matches against the retrospective budget.
+            if hold is not None and len(text) >= recheck_at:
+                start = hold if start is None else min(hold, start)
+                recheck_at = 2 * len(text)
+            if start is not None:
+                if self._content_stop_match(text, req, preamble, start)[0] is not None:
+                    return ContentStopDecision(cancel=True)
+                if hold is None:
+                    recheck_at = 2 * len(text)
+                hold = start if hold is None else min(hold, start)
+            return ContentStopDecision(hold_from=hold)
 
         return watch
 
@@ -660,7 +689,7 @@ class ServingChat:
         self,
         stream: AsyncIterator[str],
         stops: list[str],
-        content_stop: Optional[Callable[[str, int], bool]] = None,
+        content_stop: Optional[ContentStopWatch] = None,
     ):
         """Accumulate a buffered (non-streamed) generation into one string,
         halting the runtime early once a stop string (special token or request
@@ -672,12 +701,11 @@ class ServingChat:
         stopped = False
         overlap = max((len(stop) - 1 for stop in stops if stop), default=0)
         async for tok in stream:
-            # Only a match ending in the new chunk can be new.
             new_from = len(text)
             start = max(0, new_from - overlap)
             text += tok
             if (stops and _earliest_stop(text[start:], stops) is not None) or (
-                content_stop is not None and content_stop(text, new_from)
+                content_stop is not None and content_stop(text, new_from).cancel
             ):
                 stopped = True
                 self._cancel_generation(stream)
@@ -1825,43 +1853,49 @@ class ServingChat:
             stop_hit[0] = stop_hit[0] or stopped
             return
 
-        # These matches end incremental parsing, not necessarily generation. A
-        # request stop outside today's visible spans may be inside tomorrow's.
-        # Never feed past its start, even in the chunk that completed it.
-        parser_boundaries = self._visible_stops(req) if req.ignore_eos else []
+        # Raw generation stops cancel. Ignore-EOS boundaries only end live
+        # parsing; a provisional content stop instead pauses it at a raw offset.
+        boundaries = self._visible_stops(req) if req.ignore_eos else []
+        prefixes = stops + boundaries
         if content_stop is not None:
-            parser_boundaries += self._request_stops(req)
-        parser_stops = stops + parser_boundaries
-        seen = pending = ""
+            prefixes += self._request_stops(req)
+        text = ""
+        fed = 0
         async for token in generation:
             parts.append(token)
-            pending += token
-            new_from = len(seen)
-            if content_stop is not None:
-                seen += token
-            if _earliest_stop(pending, stops) is not None or (
-                content_stop is not None and content_stop(seen, new_from)
+            new_from = len(text)
+            text += token
+            decision = (
+                content_stop(text, new_from) if content_stop is not None else None
+            )
+            if _first_new_stop(text, stops, new_from) is not None or (
+                decision is not None and decision.cancel
             ):
                 stop_hit[0] = True
                 self._cancel_generation(generation)
                 async for _ in generation:
                     pass
-                # Neither a partial stop nor parser-held framing is EOF text.
-                # Final extraction has the entire fragment containing the match.
                 return
 
             if parser is not None:
-                cut = _earliest_stop(pending, parser_boundaries)
-                # A longer marker can still begin before the one just found.
-                end = _safe_emit_end(pending[:cut], parser_stops)
+                cut = _earliest_stop_match(text, boundaries, fed)[0]
+                limit = decision.hold_from if decision is not None else None
+                fragment = text[fed : cut if cut is not None else limit]
+                # Even an incomplete, longer stop can start before the boundary.
+                end = _safe_emit_end(fragment, prefixes)
                 if end:
-                    for delta in parser.feed(pending[:end]):
+                    for delta in parser.feed(fragment[:end]):
                         yield delta
-                if cut is None:
-                    pending = pending[end:]
-                    continue
-                parser = None
-            pending = pending[_safe_emit_end(pending, stops) :]
+                    fed += end
+                if cut is not None:
+                    parser = None
+            if content_stop is None:
+                # No content watch needs framing history: retain only a prefix
+                # of a split marker, including while draining past an EOS.
+                text = text[
+                    fed if parser is not None else _safe_emit_end(text, stops) :
+                ]
+                fed = 0
 
         # Don't flush pending raw text or parser-held framing. At EOF both
         # fields come from extraction, including any worker-stripped stop trim.

@@ -183,9 +183,11 @@ Send `"stream": true` for streaming responses. With `--tool-parser atem` and
 active tools (`tool_choice` unset or `"auto"`), ordinary answer text streams as
 soon as it cannot be tool markup or a partial control token. An explicit `stop`
 or `ignore_eos: true` keeps visible text buffered until final extraction.
-Enabled reasoning can still stream before a possible stop. If later framing could
-change whether a matched `stop` is visible, subsequent reasoning waits for final
-extraction too. Complete tool calls are delivered only after validation.
+Enabled reasoning can still stream across a request-stop string inside an established
+`to=self` body: only visible answer text can trigger a request stop. A match inside
+an unfinished recipient header is provisional; it does not cancel generation.
+If later framing could make a match visible, subsequent reasoning waits until the
+match is resolved. Complete tool calls are delivered only after validation.
 Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
 `--preserve-tool-names` keeps the client's spelling in the prompt instead, including
 bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM

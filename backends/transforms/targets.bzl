@@ -159,10 +159,38 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "aten_affine_utils",
+        srcs = ["aten_affine_utils.py"],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_library(
         name = "fuse_consecutive_linears",
         srcs = ["fuse_consecutive_linears.py"],
         visibility = ["//executorch/backends/..."],
-        deps = ["//caffe2:torch"],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_depthwise_conv_affine",
+        srcs = ["fuse_depthwise_conv_affine.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_depthwise_conv_affine",
+        srcs = ["test/test_fuse_depthwise_conv_affine.py"],
+        deps = [
+            ":fuse_depthwise_conv_affine",
+            "//caffe2:torch",
+        ],
     )
 
     runtime.python_test(
@@ -1118,6 +1146,33 @@ def define_common_targets():
             "//executorch/exir/dialects/edge:lib",
             "//executorch/exir/dialects:lib",
             ":permute_pass_utils",
+        ],
+    )
+
+    runtime.python_library(
+        name = "remove_redundant_scatter_gather",
+        srcs = ["remove_redundant_scatter_gather.py"],
+        visibility = [
+            "//executorch/backends/...",
+        ],
+        deps = [
+            ":permute_pass_utils",
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_remove_redundant_scatter_gather",
+        srcs = ["test/test_remove_redundant_scatter_gather.py"],
+        deps = [
+            ":remove_redundant_scatter_gather",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/exir:lib",
+            "//executorch/exir/dialects:lib",
         ],
     )
 

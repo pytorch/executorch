@@ -370,6 +370,23 @@ class MuseGlimmerServingChat(ServingChat):
             return _muse_glimmer_visible_spans(text)
         return super()._visible_spans(text)
 
+    def _content_stop_watch(self, req, preamble):
+        if (
+            self._reasoning_extractor is not _extract_muse_glimmer_reasoning
+            or not self._content_stops_only(req)
+        ):
+            return super()._content_stop_watch(req, preamble)
+        from .stop_watch import MuseGlimmerStopWatch
+
+        def visible_match(text, start, end):
+            return (
+                self._content_stop_match(text, req, preamble, start, end)[0] is not None
+            )
+
+        return MuseGlimmerStopWatch(
+            self._request_stops(req), self._preamble_for_parser(preamble), visible_match
+        )
+
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
         # resulting bodies again would reinterpret a quoted header at offset 0.

@@ -114,9 +114,11 @@ class MuseGlimmerStreamParser:
         self._field = "content"
         self._seen: set[str] = set()
         self._in_block = False
-        self._space = ""
-        self._after_end = False
-        self._end_space = ""
+        # Whitespace after the last terminator is discarded at a boundary;
+        # earlier whitespace is retained in reasoning. Mark the split without
+        # copying either side when another control arrives.
+        self._space: list[str] = []
+        self._end_space_start: int | None = None
         self._has_header = False
         self._header_allowed = True
         self._fences = FenceTracker()
@@ -125,26 +127,51 @@ class MuseGlimmerStreamParser:
         self._held = []
         self._wait_tail = ""
         self._opening = None
+        self._consumed = self._last_control_end = 0
+        self._self_from: int | None = None
+        self._header_in_attribute = False
+
+    def _stop_bounds(self, fed_end: int) -> tuple[int, int | None, str | None]:
+        """Stable source end, current self interval start, and unresolved grammar.
+
+        Offsets precede any stripping or joining of bodies. They classify the
+        source of request stops, not tool eligibility.
+        """
+        end = self._consumed
+        if self._has_header and self._header_allowed:
+            # Whitespace after a terminator can still be framing or body text.
+            end = self._last_control_end
+        elif self._has_header and self._wait_for == "header":
+            # This adjacent header can only be quoted in the current body. Its
+            # bare prefix is literal either way. A leading special or partial
+            # message delimiter might still resolve to a stripped control.
+            prefix = self._wait_tail
+            if not prefix.startswith("<"):
+                _, sep, delimiter = prefix.partition("<")
+                end = fed_end - len(sep) - len(delimiter)
+        hidden = None if self._header_in_attribute else self._self_from
+        return end, hidden, self._wait_for
 
     def _body(self, text: str) -> list[DeltaMessage]:
         # Leading visible whitespace is stripped even if the block ends here.
         if not self._in_block and self._field == "content":
             text = text.lstrip()
-            if not text:
-                return []
-        # Post-end whitespace is framing only if a header or EOF follows it.
-        if self._after_end:
-            text = self._end_space + text
-            if not text.strip():
-                self._end_space = text
-                return []
-            self._after_end = False
-            self._end_space = ""
-        text = self._space + text
-        stable = text.rstrip()
-        self._space = text[len(stable) :]
-        if not stable:
+        if not text:
             return []
+        stable = text.rstrip()
+        if not stable:
+            self._space.append(text)
+            return []
+
+        # Only join deferred whitespace when it becomes part of emitted text.
+        self._end_space_start = None
+        end = len(stable)
+        if self._space:
+            self._space.append(stable)
+            stable = "".join(self._space)
+            self._space.clear()
+        if end < len(text):
+            self._space.append(text[end:])
         if not self._in_block:
             if self._field in self._seen:
                 stable = (
@@ -156,10 +183,14 @@ class MuseGlimmerStreamParser:
 
     def _close_block(self) -> list[DeltaMessage]:
         result = []
-        if self._field == "reasoning_content" and self._in_block and self._space:
-            result.append(DeltaMessage(reasoning_content=self._space))
-        self._space = self._end_space = ""
-        self._after_end = self._in_block = False
+        if self._field == "reasoning_content" and self._in_block:
+            if self._end_space_start is not None:
+                del self._space[self._end_space_start :]
+            if self._space:
+                result.append(DeltaMessage(reasoning_content="".join(self._space)))
+        self._space.clear()
+        self._end_space_start = None
+        self._in_block = False
         return result
 
     def _ready(self, text):
@@ -201,6 +232,8 @@ class MuseGlimmerStreamParser:
         return False
 
     def feed(self, text: str) -> Iterable[DeltaMessage]:
+        if not text:
+            return []
         if self._wait_for is not None:
             self._held.append(text)
             if not self._ready(text):
@@ -238,6 +271,10 @@ class MuseGlimmerStreamParser:
                 return None
         opening = _OPEN_RE.match(text, pos)
         if opening is not None:
+            # We consume the whole opening tag, but buffered extraction masks
+            # parameter values, not name attributes. A quoted header here
+            # means only the buffered spans can certify the current channel.
+            self._header_in_attribute |= bool(HEADER_RE.search(text, *opening.span(2)))
             if opening.group(1) == "invoke":
                 self._in_invocation = True
                 self._fences.scan(text, pos, opening.end())
@@ -325,6 +362,7 @@ class MuseGlimmerStreamParser:
         # Retain one source character for the grammar's negative lookbehind.
         text = self._previous + self._pending
         pos = body_start = len(self._previous)
+        base = self._consumed - pos
         result = []
         preamble_end = 0
         while pos < len(text):
@@ -353,6 +391,7 @@ class MuseGlimmerStreamParser:
                 self._field = (
                     "reasoning_content" if header.group(1) == "self" else "content"
                 )
+                self._self_from = base + pos if header.group(1) == "self" else None
                 self._fences.new_body()
                 self._has_header = True
                 self._header_allowed = False
@@ -369,6 +408,7 @@ class MuseGlimmerStreamParser:
                 body_start, deltas = self._control(text, pos, body_start, control)
                 result.extend(deltas)
                 pos = control.end()
+                self._last_control_end = base + pos
             else:
                 self._fences.scan(text, pos, pos + 1)
                 if not text[pos].isspace():
@@ -376,6 +416,7 @@ class MuseGlimmerStreamParser:
                 pos += 1
         result.extend(self._body(text[body_start:pos]))
         self._pending = text[pos:]
+        self._consumed = base + pos
         self._previous = text[pos - 1 : pos] if pos else ""
         return result
 
@@ -387,10 +428,8 @@ class MuseGlimmerStreamParser:
         result = self._body(text[body_start:pos])
         # This control proves that whitespace after any previous terminator
         # belongs to the body. Only a new terminator can start another hold.
-        self._space += self._end_space
-        self._end_space = ""
-        self._after_end = control.group() in ("<|eom|>", "<|eot|>")
-        self._header_allowed = self._after_end
+        self._header_allowed = control.group() in ("<|eom|>", "<|eot|>")
+        self._end_space_start = len(self._space) if self._header_allowed else None
         return control.end(), result
 
 
@@ -399,7 +438,7 @@ class MuseGlimmerToolReasoningParser(ToolStreamingParser):
 
     # Extraction can remove an adjacent recipient along with the ATEM block.
     # Its bytes must never resolve pending framing in the retained text.
-    _marker = regex.compile(rf"(?:{HEADER_RE.pattern}(?P<gap>{WHITESPACE}*))?</?atem:")
+    _marker = regex.compile(rf"(?:{HEADER_RE.pattern}{WHITESPACE}*)?</?atem:")
 
     def __init__(self):
         self._parser = MuseGlimmerStreamParser()
@@ -411,7 +450,7 @@ class MuseGlimmerToolReasoningParser(ToolStreamingParser):
         self._leading = FenceTracker()
 
     def feed(self, text):
-        if self._finished:
+        if self._finished or not text:
             return []
         self._held.append(text)
         # Advance the two unbounded parts without rejoining prior chunks.
@@ -438,12 +477,20 @@ class MuseGlimmerToolReasoningParser(ToolStreamingParser):
         start = len(self._previous)
         marker = self._marker.search(text, start, partial=True)
         cut = marker.start()  # An empty partial match at EOF means all is safe.
+        self._gap = False
         if not marker.partial:
             self._finished = True
         elif cut < len(text):
             self._held.append(text[cut:])
             self._header = _header_prefix(text, cut)
-        self._gap = marker.end("gap") == len(text)
+            if self._header is None:
+                # The partial match doesn't tell whether whitespace or part of
+                # the ATEM signature followed the header. Only whitespace can
+                # be extended without reconsidering the held text.
+                header = HEADER_RE.match(text, cut)
+                self._gap = header is not None and (
+                    header.end() == len(text) or text[header.end() :].isspace()
+                )
         self._previous = text[cut - 1 : cut]
         return self._parser.feed(text[start:cut])
 
