@@ -1810,6 +1810,112 @@ class TestCoreMLPartitioner(unittest.TestCase):
                         torch.allclose(out.float(), model(x).float(), atol=1e-2)
                     )
 
+    def test_nonconstant_pad_beyond_last_two_dims_is_decomposed(self):
+        """
+        Regression test for https://github.com/pytorch/executorch/issues/11708
+        and https://github.com/pytorch/executorch/issues/11709.
+
+        Core ML only supports reflect / replicate padding on the last two
+        dimensions.  Handing it a wider pad lowers fine but the model fails to
+        load ("Padding for more than two dimensions only supports `constant`
+        mode").  The partitioner must not keep such a pad whole, so it
+        decomposes into ops Core ML can run (index / arange / clamp) and the
+        model stays delegated; 2D reflect / replicate padding is delegated
+        intact as ``pad``.
+        """
+
+        class Pad(torch.nn.Module):
+            def __init__(self, pad, mode):
+                super().__init__()
+                self.pad = pad
+                self.mode = mode
+
+            def forward(self, x):
+                return torch.nn.functional.pad(x, self.pad, mode=self.mode)
+
+        def lower(model, inputs):
+            ep = torch.export.export(model, inputs, strict=True)
+            edge = executorch.exir.to_edge_transform_and_lower(
+                ep, partitioner=[CoreMLPartitioner()]
+            )
+            op_names = [
+                n.target.__name__
+                for n in edge.exported_program().graph.nodes
+                if n.op == "call_function"
+            ]
+            delegated = format_delegated_graph(edge.exported_program().graph_module)
+            if _TEST_RUNTIME:
+                et_prog = edge.to_executorch()
+                program = Runtime.get().load_program(et_prog.buffer)
+                et_outputs = program.load_method("forward").execute(inputs)
+                expected = model(*inputs)
+                if not isinstance(expected, tuple):
+                    expected = (expected,)
+                self.assertEqual(len(et_outputs), len(expected))
+                for et_output, eager_output in zip(et_outputs, expected):
+                    self.assertTrue(
+                        torch.allclose(et_output, eager_output, atol=1e-02, rtol=1e-02)
+                    )
+            return ep, op_names, delegated
+
+        # Everything is handed to Core ML: nothing is left for the portable kernels.
+        fully_delegated = {"executorch_call_delegate", "getitem"}
+
+        x5 = torch.randn(1, 3, 6, 6, 6)
+        unsupported = [
+            ("reflection_pad3d", torch.nn.ReflectionPad3d(2)),
+            ("replication_pad3d", torch.nn.ReplicationPad3d(2)),
+            # Pads a single dimension, but not one of the last two.
+            ("reflect_depth_only", Pad((0, 0, 0, 0, 1, 1), "reflect")),
+            ("replicate_depth_only", Pad((0, 0, 0, 0, 1, 1), "replicate")),
+        ]
+        for name, model in unsupported:
+            with self.subTest(name):
+                model = model.eval()
+                ep, op_names, delegated = lower(model, (x5,))
+                not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
+                self.assertNotIn(torch.ops.aten.pad.default, not_decomposed)
+                # The pad is decomposed, not kept whole: no pad op is handed to
+                # Core ML, and all of its decomposition is delegated.
+                self.assertEqual(set(op_names), fully_delegated)
+                self.assertNotIn("aten.pad.default", delegated)
+                self.assertIn("aten.index.Tensor", delegated)
+
+        x4 = torch.randn(1, 3, 6, 6)
+        supported = [
+            ("reflect_2d", Pad((1, 1, 1, 1), "reflect"), x4),
+            ("replicate_2d", Pad((1, 1, 1, 1), "replicate"), x4),
+            # A 5D input is fine as long as only the last two dimensions are padded.
+            ("reflect_5d_last_two_dims", Pad((1, 1, 1, 1, 0, 0), "reflect"), x5),
+            ("replicate_5d_last_two_dims", Pad((1, 1, 1, 1, 0, 0), "replicate"), x5),
+        ]
+        for name, model, x in supported:
+            with self.subTest(name):
+                model = model.eval()
+                ep, op_names, delegated = lower(model, (x,))
+                not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
+                self.assertIn(torch.ops.aten.pad.default, not_decomposed)
+                # The pad itself is handed to Core ML.
+                self.assertEqual(set(op_names), fully_delegated)
+                self.assertIn("aten.pad.default", delegated)
+
+        # ops_to_not_decompose keeps or drops an op for the whole program, so one
+        # pad that Core ML cannot load decomposes the 2D pad next to it as well.
+        # Both still run in Core ML.
+        class MixedPads(torch.nn.Module):
+            def forward(self, x4, x5):
+                return (
+                    torch.nn.functional.pad(x4, (1, 1, 1, 1), mode="reflect"),
+                    torch.nn.functional.pad(x5, (0, 0, 0, 0, 1, 1), mode="reflect"),
+                )
+
+        with self.subTest("mixed_2d_and_depth"):
+            ep, op_names, delegated = lower(MixedPads().eval(), (x4, x5))
+            not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
+            self.assertNotIn(torch.ops.aten.pad.default, not_decomposed)
+            self.assertEqual(set(op_names), fully_delegated)
+            self.assertNotIn("aten.pad.default", delegated)
+
     def test_tied_embedding_is_quantized_with_its_linear(self):
         """A weight that is both an embedding table and an output projection lowers.
 
@@ -1949,6 +2055,7 @@ if __name__ == "__main__":
     test_runner.test_take_over_constant_data_false()
     test_runner.test_aten_rand_default_falls_back_to_portable()
     test_runner.test_aten_randn_is_still_delegated()
+    test_runner.test_nonconstant_pad_beyond_last_two_dims_is_decomposed()
     test_runner.test_tied_embedding_is_quantized_with_its_linear()
     test_runner.test_deprecation_warning_for_to_backend_workflow()
     test_runner.test_no_warning_for_to_edge_transform_and_lower_workflow()
