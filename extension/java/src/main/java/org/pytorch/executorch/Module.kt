@@ -10,8 +10,6 @@ package org.pytorch.executorch
 
 import com.facebook.jni.HybridData
 import com.facebook.jni.annotations.DoNotStrip
-import com.facebook.soloader.nativeloader.NativeLoader
-import com.facebook.soloader.nativeloader.SystemDelegate
 import java.io.Closeable
 import java.util.concurrent.locks.ReentrantLock
 import org.pytorch.executorch.annotations.Experimental
@@ -251,13 +249,6 @@ private constructor(
   }
 
   companion object {
-    init {
-      if (!NativeLoader.isInitialized()) {
-        NativeLoader.init(SystemDelegate())
-      }
-      NativeLoader.loadLibrary("executorch")
-    }
-
     /** Load mode for the module. Load the whole file as a buffer. */
     const val LOAD_MODE_FILE = 0
 
@@ -282,6 +273,7 @@ private constructor(
     @JvmStatic
     @JvmOverloads
     fun load(modelPath: String?, loadMode: Int = LOAD_MODE_FILE, numThreads: Int = 0): Module {
+      NativeLoaderFacade.loadExecuTorch()
       ExecuTorchRuntime.validateFilePath(modelPath, "model path")
       return Module(modelPath!!, loadMode, numThreads, null)
     }
@@ -307,6 +299,7 @@ private constructor(
         loadMode: Int = LOAD_MODE_FILE,
         numThreads: Int = 0,
     ): Module {
+      NativeLoaderFacade.loadExecuTorch()
       ExecuTorchRuntime.validateFilePath(modelPath, "model path")
       // Non-null already guaranteed by validateFilePath above.
       return Module(checkNotNull(modelPath), loadMode, numThreads, options)
@@ -344,7 +337,12 @@ private constructor(
         optionStringValues: Array<String>,
     ): HybridData
 
-    @DoNotStrip @JvmStatic fun readLogBufferStatic(): Array<String>? = readLogBufferStaticNative()
+    @DoNotStrip
+    @JvmStatic
+    fun readLogBufferStatic(): Array<String>? {
+      NativeLoaderFacade.loadExecuTorch()
+      return readLogBufferStaticNative()
+    }
 
     @DoNotStrip @JvmStatic private external fun readLogBufferStaticNative(): Array<String>?
   }

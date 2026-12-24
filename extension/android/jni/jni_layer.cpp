@@ -400,8 +400,22 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
     // Based on testing, this is almost universally faster than using all
     // cores, as efficiency cores can be quite slow. In extreme cases, using
     // all cores can be 10x slower than using cores/2.
+#ifdef __ANDROID__
     int thread_count =
         numThreads != 0 ? numThreads : cpuinfo_get_processors_count() / 2;
+#else
+    int thread_count = numThreads;
+    if (thread_count == 0) {
+      // cpuinfo must be initialized before querying the processor count.
+      if (cpuinfo_initialize()) {
+        thread_count = cpuinfo_get_processors_count() / 2;
+      } else {
+        ET_LOG(
+            Error,
+            "cpuinfo initialization failed; keeping thread count unchanged");
+      }
+    }
+#endif
 #ifdef EXECUTORCH_HAS_THREADPOOL_USE_N_THREADS_GUARD
     num_threads_ = thread_count;
 #else
@@ -721,7 +735,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
 
     return ret;
 #else
-    return facebook::jni::JArrayClass<String>::newArray(0);
+    return facebook::jni::JArrayClass<jstring>::newArray(0);
 #endif
   }
 
