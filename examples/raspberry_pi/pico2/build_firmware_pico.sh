@@ -49,9 +49,10 @@ echo "Using ARM toolchain: $(which arm-none-eabi-gcc)"
 DEFAULT_MODEL="default_model.pte"
 
 usage() {
-  echo "Usage: $0 [--clean] [--cmsis] [--model=path/to/model.pte]"
+  echo "Usage: $0 [--clean] [--cmsis] [--mobilenet-v2] [--model=path/to/model.pte]"
   echo "  --clean           Clean build directories"
   echo "  --cmsis           Build with CMSIS-NN INT8 kernels (requires cortex_m backend)"
+  echo "  --mobilenet-v2    Build the MobileNetV2 example (implies --cmsis)"
   echo "  --model=FILE      Specify model file to embed (relative to pico2/)"
   exit 1
 }
@@ -60,6 +61,7 @@ usage() {
 MODEL_INPUT=""
 CLEAN_BUILD=0
 USE_CMSIS=0
+MOBILENET_V2=OFF
 
 for arg in "$@"; do
   case $arg in
@@ -69,6 +71,12 @@ for arg in "$@"; do
       ;;
     --cmsis)
       USE_CMSIS=1
+      shift
+      ;;
+    --mobilenet-v2)
+      USE_CMSIS=1
+      MOBILENET_V2=ON
+      DEFAULT_MODEL="mobilenet_v2_export.pte"
       shift
       ;;
     --model=*)
@@ -133,7 +141,12 @@ echo "ExecuTorch cross compile complete."
 
 cd "${PICO2_DIR}"
 
-PICO_CMAKE_FLAGS=(-DPICO_BOARD=pico2 -DCMAKE_BUILD_TYPE=Release)
+PICO_CMAKE_FLAGS=(
+  -DPICO_BOARD=pico2
+  -DCMAKE_BUILD_TYPE=Release
+  -DUSE_MOBILENET_V2=${MOBILENET_V2}
+  -DUSE_SELECTIVE_BUILD=${MOBILENET_V2} # All its operators are cortex_m ones
+)
 
 if [ $USE_CMSIS -eq 1 ]; then
   PICO_CMAKE_FLAGS+=(-DUSE_CMSIS_NN=ON)

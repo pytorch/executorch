@@ -53,6 +53,7 @@ tokenizer.json
 # turn into the model.h their sketches include. 1.1 KB for the add models,
 # 53 KB for the keyword spotting DS-CNN.
 !examples/arduino/examples/*/model.pte
+examples/raspberry_pi/pico2/mobilenet_v2_data.h
 
 # Editor temporaries
 *.idea
