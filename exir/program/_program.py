@@ -84,6 +84,7 @@ from executorch.exir.passes.replace_view_copy_with_view_pass import (
     ReplaceViewCopyWithViewPass,
 )
 from executorch.exir.passes.spec_prop_pass import SpecPropPass
+from executorch.exir.passes.sym_shape_eval_pass import tighten_masked_select_ranges
 from executorch.exir.passes.weights_to_outputs_pass import weights_to_outputs_pass
 from executorch.exir.print_program import pretty_print, print_program
 from executorch.exir.schema import Program
@@ -955,6 +956,7 @@ def _generate_edge_program(
     )
 
     edge_program = _transform(edge_program, *post_op_replace_passes)
+    tighten_masked_select_ranges(edge_program.graph_module)
 
     return edge_program
 
