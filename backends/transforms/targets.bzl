@@ -1150,6 +1150,33 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "remove_redundant_scatter_gather",
+        srcs = ["remove_redundant_scatter_gather.py"],
+        visibility = [
+            "//executorch/backends/...",
+        ],
+        deps = [
+            ":permute_pass_utils",
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_remove_redundant_scatter_gather",
+        srcs = ["test/test_remove_redundant_scatter_gather.py"],
+        deps = [
+            ":remove_redundant_scatter_gather",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/exir:lib",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
         name = "remove_clone_ops_transform_imported",
         srcs = ["remove_clone_ops_transform_imported.py"],
         visibility = [
