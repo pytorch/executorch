@@ -467,7 +467,7 @@ def test_tool_stop_becomes_visible_after_the_candidate(stream, split, tab):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
-@pytest.mark.parametrize("boundary", ["immediate", "on-growth", "at-eof"])
+@pytest.mark.parametrize("boundary", ["immediate", "revealed", "at-eof"])
 def test_tool_visible_stop_cancellation_and_drain(stream, boundary):
     from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
 
@@ -477,13 +477,16 @@ def test_tool_visible_stop_cancellation_and_drain(stream, boundary):
         answer, stop = "ready", "HALT"
         parts = [user + answer + "HA", "LT", "queued"]
         expected_cancel = [2]
-    else:
+    elif boundary == "revealed":
         answer, stop = "~~~\na longer fenced line", "\t"
-        parts = [user + answer + eom + stop, f"\n~~~\n{eom}{private}late"]
+        parts = [user + answer + eom + stop, f"\n~~~\n{eom}{private}late", "queued"]
+        # The second chunk settles the old match. Don't wait for more generation.
+        expected_cancel = [2]
+    else:
+        answer, stop = "Example: to=", "self"
+        # Could still complete a recipient header; only EOF makes it literal.
+        parts = [answer, stop]
         expected_cancel = []
-        if boundary == "on-growth":
-            parts.extend(["more reasoning " * 10, "queued"])
-            expected_cancel = [3]
 
     client, serving = client_for("")
     step = 0
@@ -508,6 +511,27 @@ def test_tool_visible_stop_cancellation_and_drain(stream, boundary):
     assert step == len(parts) + 1
     assert result["content"] == answer and not result.get("reasoning_content")
     assert finish == "stop"
+
+
+@pytest.mark.parametrize("tail,visible", [("`\nanswer", False), ("\nanswer", True)])
+def test_protected_backtick_does_not_decide_fence_visibility(tail, visible):
+    from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, stop = CONTROLS[1], CONTROLS[4]
+    _, serving = client_for("")
+    req = ChatCompletionRequest(**dict(request({}, True), stop=stop))
+    watch = serving._content_stop_watch(req, None)
+    text = f'<atem:invoke name="edit.edit">\n```{stop}<atem:parameter name="q"> to=self{message}`'
+    assert not watch(text, 0).cancel
+    close = "</atem:parameter></atem:invoke>"
+    assert not watch(text + close, len(text)).cancel
+    text += close
+    # The tick inside the parameter is masked. Only the unmasked tail decides
+    # whether the earlier control was quoted by the fence or stripped.
+    assert watch(text + tail, len(text)).cancel is visible
+    cut, _ = serving._content_stop_match(text + tail, req, None)
+    assert cut == (text.index(stop) if visible else None)
 
 
 def test_tool_hidden_stop_preserves_disproved_prefix_and_final_reasoning():
@@ -538,21 +562,40 @@ def test_tool_hidden_stop_preserves_disproved_prefix_and_final_reasoning():
     assert _streamed_text(events) == "Answer."
 
 
+def test_tool_stop_watch_honors_custom_visible_source_ranges():
+    from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+
+    _, serving = client_for("")
+    marker = "[public]"
+
+    def custom_spans(text):
+        start = text.find(marker)
+        return [] if start < 0 else [(start + len(marker), len(text))]
+
+    serving._visible_spans = custom_spans
+    req = ChatCompletionRequest(**dict(request({}, True), stop="!"))
+    watch = serving._content_stop_watch(req, None)
+    first = "one!"
+    assert not watch(first, 0).cancel
+    assert watch(first + marker + "two!", len(first)).cancel
+
+
 def test_tool_stop_watch_bounds_visibility_rescans(monkeypatch):
+    from executorch.examples.models.muse_glimmer.serving import serve
     from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
 
     message, eom = CONTROLS[1], CONTROLS[5]
     raw = f" to=self{message}" + "a!" * 64 + f"{eom} to=user{message}ok"
     client, serving = client_for(raw, split=1)
     serving._runtime._outputs[0]["finish_reason"] = "length"
-    spans = serving._visible_spans
+    spans = serve._muse_glimmer_visible_spans
     scanned = []
 
     def counted(text):
         scanned.append(len(text))
         return spans(text)
 
-    monkeypatch.setattr(serving, "_visible_spans", counted)
+    monkeypatch.setattr(serve, "_muse_glimmer_visible_spans", counted)
     response = client.post(
         "/v1/chat/completions", json=dict(request({}, True), stop="!")
     )
