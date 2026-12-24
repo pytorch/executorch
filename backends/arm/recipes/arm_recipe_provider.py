@@ -27,6 +27,9 @@ from executorch.backends.transforms.fuse_consecutive_linears import (
 from executorch.backends.transforms.fuse_depthwise_conv_affine import (
     fuse_depthwise_conv_affine,
 )
+from executorch.backends.transforms.move_relu_before_permute import (
+    move_relu_before_permute,
+)
 from executorch.exir.capture import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.pass_manager import PassType
 from executorch.exir.program import EdgeProgramManager
@@ -49,6 +52,7 @@ _PTQ_REWRITES = {
     "expose_conv_bn_fusion": expose_conv_bn_fusion,
     "fuse_consecutive_linears": fuse_consecutive_linears,
     "fuse_depthwise_conv_affine": fuse_depthwise_conv_affine,
+    "move_relu_before_permute": move_relu_before_permute,
 }
 
 # (target prefix, default MAC count). Which counts are *accepted* is Vela's to
