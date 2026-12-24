@@ -208,6 +208,15 @@ void check_plans() {
   constexpr auto borrowed = Storage::BorrowedViews;
   constexpr auto supplied = Storage::ApplicationMemory;
   REQUIRE(evaluate(borrowed, fp, ctx).error == Error::Ok);
+  auto wrong = ctx;
+  wrong.device = reinterpret_cast<VkDevice>(&fp);
+  REQUIRE(evaluate(borrowed, fp, wrong).error == Error::NotSupported);
+  std::swap(fp[0], fp[1]);
+  REQUIRE(evaluate(borrowed, fp, ctx).argument == 0);
+  std::swap(fp[0], fp[1]);
+  out.has_alias_group = true;
+  REQUIRE(evaluate(borrowed, fp, ctx).argument == 1);
+  out.has_alias_group = false;
   REQUIRE(evaluate(supplied, app, ctx).error == Error::Ok);
   REQUIRE(
       evaluate(supplied, app, ctx, Variant::ChannelsLast).error == Error::Ok);
@@ -412,6 +421,7 @@ void check_identity() {
   uint8_t order[] = {0, 1, 2, 3};
   int32_t strides[] = {16384, 4096, 64, 1};
   std::vector<float> input(16384, 3.0f), output(16384, -1.0f);
+  std::vector<uint8_t> sentinel(output.size() * sizeof(float), 0xa5);
   executorch::aten::TensorImpl impl(
       executorch::aten::ScalarType::Float,
       4,
@@ -467,7 +477,15 @@ void check_identity() {
       REQUIRE(first.execute(a.get(), value) == Error::InvalidState);
     }
     REQUIRE(backend.direct_calls == 0);
-    REQUIRE(first.execute(a.get(), value) == Error::Ok);
+    const auto bytes_out = sentinel.size();
+    REQUIRE(
+        first.execute(a.get(), value, {sentinel.data(), bytes_out - 1}) ==
+        Error::InvalidArgument);
+    REQUIRE(
+        first.execute(a.get(), value, {sentinel.data(), bytes_out}) ==
+        Error::Ok);
+    REQUIRE(std::all_of(
+        sentinel.begin(), sentinel.end(), [](uint8_t x) { return x == 0xa5; }));
     REQUIRE(second.execute(b.get(), value) == Error::Ok);
     REQUIRE(backend.direct_calls == 2);
     stale = a.get();
@@ -523,6 +541,19 @@ void check_aliases() {
         fake_handle<VkTensorARM>(i + 4),
         fake_handle<VkTensorViewARM>(i + 7)};
   }
+  const Span<const BoundSlot> views(slots, size_t{2});
+  constexpr auto borrowed = Storage::BorrowedViews;
+  REQUIRE(check_storage(borrowed, views).error == Error::Ok);
+  const auto original = slots[1];
+  slots[1].view = slots[0].view;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
+  slots[1].tensor = slots[0].tensor;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
+  slots[1].memory = slots[0].memory;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
   constexpr auto storage = Storage::ApplicationMemory;
   REQUIRE(check_storage(storage, slots).error == Error::Ok);
   slots[1].memory = slots[0].memory;

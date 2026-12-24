@@ -9,6 +9,7 @@
 
 // The opt-in loader consumes program_schema. Keep serialization dependencies
 // out of the VGF backend and the ordinary CPU I/O path.
+#include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
 #include <executorch/backends/arm/runtime/VGFGpuIOContract.h>
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/runtime/backend/backend_options_map.h>
@@ -196,9 +197,43 @@ class DirectMethod final {
     return binding_.generation_;
   }
 
+  // Keep user data and app command resources valid through the last frame.
+  // Release descriptors referencing the views before destroying this Method.
+  [[nodiscard]] runtime::Result<uint64_t> load_borrowed(
+      Span<const uint8_t> bytes,
+      const char* name,
+      runtime::MemoryManager& manager,
+      vulkan_shared::SharedVulkanDevicePtr device,
+      RecordViews record,
+      void* user,
+      runtime::EventTracer* tracer = nullptr) {
+    if (CallbackScope::active()) {
+      return Error::InvalidState;
+    }
+    if (!device || !record) {
+      return Error::InvalidArgument;
+    }
+    detail::BorrowedLoad pending(binding_, std::move(device), record, user);
+    if (!pending.active()) {
+      return Error::InvalidState;
+    }
+    return load(
+        bytes,
+        name,
+        manager,
+        detail::kBorrowedKey,
+        Storage::BorrowedViews,
+        tracer);
+  }
+
   // Set the required input metadata through the ordinary runtime API.
   // The direct delegate leaves the caller's CPU tensor contents untouched.
-  [[nodiscard]] Error execute(uint64_t token, const runtime::EValue& input) {
+  // Optional CPU output backing is for checking that direct execution leaves
+  // storage untouched. It must remain alive while attached to the Method.
+  [[nodiscard]] Error execute(
+      uint64_t token,
+      const runtime::EValue& input,
+      Span<uint8_t> output_storage = {}) {
     if (CallbackScope::active() || busy_.test_and_set()) {
       return Error::InvalidState;
     }
@@ -209,6 +244,17 @@ class DirectMethod final {
     }
     if (logs_values(method_->get_event_tracer())) {
       return Error::NotSupported;
+    }
+    if (output_storage.size()) {
+      if (!output_storage.data() ||
+          binding_.storage_ != Storage::BorrowedViews) {
+        return Error::InvalidArgument;
+      }
+      const auto output = method_->set_output_data_ptr(
+          output_storage.data(), output_storage.size(), 0);
+      if (output != Error::Ok) {
+        return output;
+      }
     }
     const auto status = method_->set_input(input, 0);
     if (status != Error::Ok) {

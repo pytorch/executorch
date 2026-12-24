@@ -113,3 +113,10 @@ else()
   target_link_libraries(vgf_zero_copy_test PRIVATE gtest gtest_main)
 endif()
 add_test(NAME vgf_zero_copy_test COMMAND vgf_zero_copy_test)
+
+option(EXECUTORCH_VGF_BORROWED_VIEWS_TEST
+       "Run synchronous FP32 shader/VGF integration tests" OFF
+)
+if(EXECUTORCH_VGF_BORROWED_VIEWS_TEST)
+  add_subdirectory(borrowed_views)
+endif()
