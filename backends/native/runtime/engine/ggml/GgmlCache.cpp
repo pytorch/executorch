@@ -307,6 +307,11 @@ void restore_storage_from_host(
     for (ggml_tensor* to : {next.k, next.v}) {
       const StagedTensor& entry = staged.at(idx++);
       const size_t head_bytes = static_cast<size_t>(entry.ne1) * entry.nb1;
+      if (to->nb[1] != entry.nb1 || to->ne[1] < entry.ne1 ||
+          to->ne[2] != entry.ne2 || to->nb[2] < head_bytes) {
+        throw std::runtime_error(
+            "ggml cache: incompatible tensor layout when restoring staged K/V");
+      }
       for (int64_t h = 0; h < entry.ne2; ++h) {
         ggml_backend_tensor_set(
             to, entry.bytes.data() + h * entry.nb2, h * to->nb[2], head_bytes);
