@@ -751,8 +751,8 @@ jobs:
         output=$(ls -la cmake-out/test/size_test)
         arr=($output)
         size=${arr[4]}
-        # Current CI size: 48392 (clang12, 2026-12-08, +pow.Scalar)
-        threshold="49000"
+        # Current CI size: 44280 (clang12, 2026-12-15)
+        threshold="45000"
         if [[ "$size" -le "$threshold" ]]; then
           echo "Success $size <= $threshold"
         else
