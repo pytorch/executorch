@@ -53,7 +53,9 @@ from executorch.backends.qualcomm.builders.op_custom_op import (
 from executorch.backends.qualcomm.builders.qnn_constants import (
     OpCast,
     OpContextLoader,
+    OpGroupNorm,
     OpQuantize,
+    OpReshape,
 )
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.partition.qnn_partitioner import (
@@ -62,6 +64,7 @@ from executorch.backends.qualcomm.partition.qnn_partitioner import (
 )
 from executorch.backends.qualcomm.partition.utils import (
     filter_fn,
+    get_htp_skip_reason,
     get_skip_decomp_table,
 )
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
@@ -2132,6 +2135,59 @@ class TestPasses(unittest.TestCase):
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
                 )
 
+    def test_group_norm_reshapes_a_batch_only_on_htp(self):
+        import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        norm, reshape = OpGroupNorm.op_name, OpReshape.op_name
+        quant_attrs = {
+            QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            QCOM_SCALE: 0.25,
+            QCOM_ZERO_POINT: 0,
+            QCOM_QUANT_MIN: 0,
+            QCOM_QUANT_MAX: 255,
+            QCOM_DTYPE: torch.uint8,
+        }
+        cases = [
+            ((2, 8), htp, None, [reshape, norm, reshape], [2, 1, 1, 8]),
+            ((2, 8, 4), htp, None, [reshape, norm, reshape], [2, 1, 4, 8]),
+            ((1, 8, 4), htp, None, [norm], [1, 4, 8]),
+            ((2, 8, 4, 4), htp, quant_attrs, [norm], [2, 4, 4, 8]),
+            ((2, 8, 2, 3, 4), htp, None, [norm], [2, 2, 3, 4, 8]),
+            ((2, 8, 2, 3, 4), htp, quant_attrs, [reshape, norm, reshape], [2, 6, 4, 8]),
+            ((2, 8, 4), gpu, None, [norm], [2, 4, 8]),
+        ]
+        for shape, backend_type, quant, expected, dims in cases:
+            with self.subTest(
+                shape=shape, backend_type=backend_type, quantized=bool(quant)
+            ):
+                module = torch.nn.GroupNorm(2, 8)
+                ep = torch.export.export(module, (torch.randn(shape),), strict=True)
+                ep = to_edge(ep).exported_program()
+                visitors = get_node_visitors(ep, backend_type=backend_type)
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                LayoutTransform().mark_as_transformed(node)
+                if quant:
+                    node.args[0].meta[QCOM_QUANT_ATTRS] = quant
+                    node.meta[QCOM_QUANT_ATTRS] = {**quant, QCOM_SCALE: 0.5}
+                visitor = visitors[node.target.__name__]
+                ops = visitor.define_node(node, defaultdict(dict))
+                ops = [op.GetOpWrapper() for op in ops]
+                self.assertEqual(expected, [op.GetOpType() for op in ops])
+                norm_op = ops[expected.index(norm)]
+                outer_dims = [shape[0], *shape[2:], shape[1]]
+                for tensor, tensor_dims, scale in (
+                    (norm_op.GetInputTensors()[0], dims, 0.25),
+                    (norm_op.GetOutputTensors()[0], dims, 0.5),
+                    (ops[0].GetInputTensors()[0], outer_dims, 0.25),
+                    (ops[-1].GetOutputTensors()[0], outer_dims, 0.5),
+                ):
+                    tensor = PyQnnManager.PyQnnTensorWrapper(tensor)
+                    self.assertEqual(tensor_dims, list(tensor.GetDims()))
+                    scales = tensor.GetEncodings().data["scale"].tolist()
+                    self.assertEqual([scale] if quant else [], scales)
+
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could
         # delegate it.
@@ -3143,6 +3199,34 @@ class TestPasses(unittest.TestCase):
                     raise
                 self.assertIn(exir_ops.edge.aten.mul.Tensor, delegated_ops(edge))
                 self.assertNotIn(exir_ops.edge.aten.full.default, delegated_ops(edge))
+
+    def test_htp_skips_large_quantized_group_norms(self):
+        batch, width = "a batch of 2048 or more", "more than 1024 channels per group"
+        cases = [
+            ((2047, 8), 2, True, None),
+            ((2048, 8), 2, True, batch),
+            ((2048, 8), 2, False, None),
+            ((2048, 8, 1, 1), 2, True, batch),
+            ((2, 2048, 4), 2, True, None),
+            ((2, 2050, 4), 2, True, width),
+            ((1, 1025, 2, 2, 2), 1, True, width),
+            ((1, 1025, 4, 4), 1, True, width),
+            ((1, 1025, 4, 4), 1, False, None),
+        ]
+        for shape, groups, quantized, reason in cases:
+            with self.subTest(shape=shape, quantized=quantized):
+                module = torch.nn.GroupNorm(groups, shape[1])
+                ep = torch.export.export(module, (torch.randn(shape),), strict=True)
+                ep = to_edge(ep).exported_program()
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                if quantized:
+                    node.args[0].meta[QCOM_QUANT_ATTRS] = {QCOM_SCALE: 1.0}
+                if reason:
+                    reason = f"quantized GroupNorm with {reason}"
+                self.assertEqual(
+                    reason, get_htp_skip_reason(node, ep, True, not quantized)
+                )
+                self.assertIsNone(get_htp_skip_reason(node, ep, False, False))
 
     def test_partitioner_keeps_bool_cat_of_static_tensor_on_cpu(self):
         class CatConstant(torch.nn.Module):

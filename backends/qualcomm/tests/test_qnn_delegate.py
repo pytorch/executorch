@@ -1530,6 +1530,28 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_group_norm_batch(self):
+        module = torch.nn.GroupNorm(2, 8)
+        # The defaults of 1 and 0 would hide a lost weight or bias.
+        module.weight.data = torch.linspace(0.5, 2, 8)
+        module.bias.data = torch.linspace(-1, 1, 8)
+        sample_inputs = [
+            torch.arange(16.0).reshape(2, 8),
+            torch.arange(64.0).reshape(2, 8, 4),
+        ]
+        for i, x in enumerate(sample_inputs):
+            # Without this, both samples have the same expected output.
+            x[1] = x[1].flip(0)
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, (x,))
+
+        # HTP refuses 5 dims in fp16, so the op stays on CPU.
+        if get_backend_type(self.backend) == QnnExecuTorchBackendType.kHtpBackend:
+            with self.subTest(msg="rank5"):
+                self.lower_module_and_test_output(
+                    module, (torch.randn(2, 8, 2, 3, 4),), expected_partitions=0
+                )
+
     def test_qnn_backend_hardsigmoid(self):
         module = HardSigmoid()  # noqa: F405
         sample_input = (torch.randn(2, 5, 1, 3),)
@@ -4962,6 +4984,40 @@ class TestQNNQuantizedOperator(TestQNN):
             with self.subTest(i=i):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_group_norm_batch(self):
+        large_batch = torch.outer(torch.linspace(1, 4, 2048), torch.arange(4.0))
+        sample_inputs = [
+            (2, torch.arange(16.0).reshape(2, 8), 1),
+            (2, torch.arange(64.0).reshape(2, 8, 4), 1),
+            (4, torch.arange(2.0**15).reshape(2, 16, 4, 16, 16), 1),
+            (1, torch.arange(2.0**19).reshape(1, 64, 8, 32, 32), 1),
+            (2, torch.arange(2.0**14).reshape(2, 2048, 4), 1),
+            # HTP gets these wrong, so they stay on CPU.
+            (1, large_batch.reshape(2048, 4, 1, 1), 0),
+            (1, torch.arange(8200.0).reshape(2, 1025, 4), 0),
+            (1, torch.arange(5 * 2.0**18).reshape(1, 1280, 32, 32), 0),
+        ]
+        # The default rtol of 1 would pass a norm output of zeros. In 8a8w, rounding
+        # alone gives an error of about 0.2.
+        tolerances = {QuantDtype.use_8a8w: 3e-1, QuantDtype.use_16a8w: 1e-2}
+        for groups, x, partitions in sample_inputs:
+            channels = x.shape[1]
+            module = torch.nn.GroupNorm(groups, channels)
+            # The defaults of 1 and 0 would hide a lost weight or bias.
+            module.weight.data = torch.linspace(0.5, 2, channels)
+            module.bias.data = torch.linspace(-1, 1, channels)
+            # Without this, both samples of a batch have the same expected output.
+            x[-1] = x[-1].flip(0)
+            for quant_dtype, atol in tolerances.items():
+                self.atol, self.rtol = atol, 1e-1
+                with self.subTest(shape=x.shape, quant_dtype=quant_dtype):
+                    qdq_module = self.get_qdq_module(
+                        module, (x,), quant_dtype=quant_dtype
+                    )
+                    self.lower_module_and_test_output(
+                        qdq_module, (x,), expected_partitions=partitions
+                    )
 
     @unittest.skipIf(
         is_qnn_sdk_version_less_than("2.47"),
