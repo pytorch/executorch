@@ -768,3 +768,28 @@ TEST_F(OpMeanOutTest, EmptyInput) {
   op_mean_out(x, dim_list, /*keepdim=*/true, dtype, out);
   EXPECT_TENSOR_CLOSE(out, tf.make({2, 0, 1}, {}));
 }
+
+TEST_F(OpMeanOutTest, LargeReductionKeepsFloatPrecision) {
+  TensorFactory<ScalarType::Float> tf;
+  // Summed one by one in float, 2^20 values of 0.1 give a mean of about 0.101.
+  constexpr int32_t N = 1 << 20;
+  // Innermost dim (fast path), then outermost dim (generic path).
+  for (const int64_t dim : {1, 0}) {
+    SCOPED_TRACE(::testing::Message() << "dim=" << dim);
+    Tensor x = dim == 1 ? tf.full({1, N}, 0.1) : tf.full({N, 1}, 0.1);
+    Tensor out = tf.zeros({1});
+    op_mean_out(
+        x, ArrayRef<int64_t>{&dim, 1}, /*keepdim=*/false, /*dtype=*/{}, out);
+    EXPECT_TENSOR_CLOSE(out, tf.full({1}, 0.1));
+  }
+}
+
+TEST_F(OpMeanOutTest, DoubleOutputDividesByExactCount) {
+  TensorFactory<ScalarType::Byte> tf_byte;
+  TensorFactory<ScalarType::Double> tf_double;
+  // 2^24 + 1 is the first integer that float cannot represent.
+  Tensor x = tf_byte.ones({(1 << 24) + 1});
+  Tensor out = tf_double.zeros({});
+  op_mean_dtype_out(x, ScalarType::Double, out);
+  EXPECT_TENSOR_EQ(out, tf_double.ones({}));
+}
