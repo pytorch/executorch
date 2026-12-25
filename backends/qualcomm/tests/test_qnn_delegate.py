@@ -625,7 +625,12 @@ class TestQNNFloatingPointOperator(TestQNN):
                 self.assert_batch_norm_folded(module, sample_input)
 
     def test_qnn_backend_conv2d(self):
-        modules = [Conv2dSequential(), Conv2dSequential(bias=False)]  # noqa: F405
+        modules = [
+            Conv2dSequential(),  # noqa: F405
+            Conv2dSequential(bias=False),  # noqa: F405
+            # The weight is computed from 2 parameters.
+            torch.nn.utils.parametrizations.weight_norm(torch.nn.Conv2d(1, 2, 3)),
+        ]
         sample_input = (torch.randn([1, 1, 3, 3]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -1927,6 +1932,11 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_layer_norm_conv2d(self):
+        module = LayerNormConv2d()  # noqa: F405
+        sample_input = (torch.randn([1, 3, 6, 8]),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_leaky_relu(self):
         torch.manual_seed(8)
         test_comb = [
@@ -2172,6 +2182,12 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_max_pool2d_topk_indices(self):
+        module = MaxPool2dTopKIndices()  # noqa: F405
+        # distinct values, so the order is well defined
+        sample_input = (torch.randperm(256, dtype=torch.float).view(1, 4, 8, 8),)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_pool3d(self):
         # NOTE: The pad should be at most half of effective kernel size.
@@ -2832,20 +2848,31 @@ class TestQNNFloatingPointOperator(TestQNN):
                         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_stack(self):
-        module = Stack()  # noqa: F405
-        sample_input = (
-            torch.randn([1, 2, 3, 4]),
-            torch.randn([1, 2, 3, 4]),
-            torch.randn([1, 2, 3, 4]),
-        )
-        self.lower_module_and_test_output(module, sample_input)
+        modules = [Stack(), Conv2dReadTwice()]  # noqa: F405
+        sample_inputs = [
+            (
+                torch.randn([1, 2, 3, 4]),
+                torch.randn([1, 2, 3, 4]),
+                torch.randn([1, 2, 3, 4]),
+            ),
+            (torch.randn([1, 2, 4, 4]),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_softmax(self):
-        modules = [Softmax(dim=1), Softmax(dim=-1)]  # noqa: F405
+        modules = [Softmax(dim=1), Softmax(dim=-1), Conv2dSoftmax()]  # noqa: F405
         sample_input = (torch.randn([1, 4, 8, 8]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_stateful_conv2d_weight(self):
+        module = StatefulConv2dWeight()  # noqa: F405
+        sample_input = (torch.randn([1, 3, 8, 8]),)
+        # The conv builders need a static weight, so only the adds are delegated
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
 
     def test_qnn_backend_stft(self):
         test_comb = [
@@ -5507,6 +5534,13 @@ class TestQNNQuantizedOperator(TestQNN):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_layer_norm_conv2d(self):
+        self.rtol = 1e-1
+        module = LayerNormConv2d()  # noqa: F405
+        sample_input = (torch.randn([1, 3, 6, 8]),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_leaky_relu(self):
         test_comb = [
             {
@@ -5807,6 +5841,15 @@ class TestQNNQuantizedOperator(TestQNN):
                     test_module, sample_input, quant_dtype=qtype
                 )
                 self.lower_module_and_test_output(qdq_module, sample_input)
+
+    def test_qnn_backend_max_pool2d_topk_indices(self):
+        module = MaxPool2dTopKIndices()  # noqa: F405
+        # distinct values after quantization, so the order is well defined
+        sample_input = (torch.randperm(256, dtype=torch.float).view(1, 4, 8, 8),)
+        # The default rtol of 1 would pass the index of another channel.
+        self.rtol = 1e-1
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_pool3d(self):
         # NOTE: The pad should be at most half of effective kernel size.
@@ -6661,7 +6704,9 @@ class TestQNNQuantizedOperator(TestQNN):
                         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_softmax(self):
-        modules = [Softmax(dim=1), Softmax(dim=-1)]  # noqa: F405
+        # The default rtol of 1 would pass a softmax of zeros.
+        self.rtol = 1e-1
+        modules = [Softmax(dim=1), Softmax(dim=-1), Conv2dSoftmax()]  # noqa: F405
         sample_input = (torch.randn([1, 4, 8, 8]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -6692,14 +6737,21 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_stack(self):
-        module = Stack()  # noqa: F405
-        sample_input = (
-            torch.randn([1, 2, 3, 4]),
-            torch.randn([1, 2, 3, 4]),
-            torch.randn([1, 2, 3, 4]),
-        )
-        module = self.get_qdq_module(module, sample_input)
-        self.lower_module_and_test_output(module, sample_input)
+        # The default rtol of 1 would pass a stack of zeros.
+        self.rtol = 1e-1
+        modules = [Stack(), Conv2dReadTwice()]  # noqa: F405
+        sample_inputs = [
+            (
+                torch.randn([1, 2, 3, 4]),
+                torch.randn([1, 2, 3, 4]),
+                torch.randn([1, 2, 3, 4]),
+            ),
+            (torch.randn([1, 2, 4, 4]),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_sum_int_list(self):
         module = SumIntList()  # noqa: F405
@@ -8058,12 +8110,20 @@ class TestQNNFloatingPointUtils(TestQNN):
                         <TR><TD BGCOLOR="white">dims: [1, 28, 28, 32]</TD></TR>
                         <TR><TD BGCOLOR="white">quantization_encoding: Qnn_QuantizationEncoding_t.QNN_QUANTIZATION_ENCODING_UNDEFINED</TD></TR>
                     </TABLE>> color=black fillcolor=transparent shape=box style=rounded]
-            "output_aten_add_tensor@0" [label=<
+            "aten_add_tensor@0" [label=<
                         <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="4">
-                        <TR><TD BGCOLOR="lightgreen">name: output_aten_add_tensor@0</TD></TR>
+                        <TR><TD BGCOLOR="white">name: aten_add_tensor@0</TD></TR>
+                        <TR><TD BGCOLOR="white">data_type: Qnn_DataType_t.QNN_DATATYPE_FLOAT_32</TD></TR>
+                        <TR><TD BGCOLOR="white">tensor_type: Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE</TD></TR>
+                        <TR><TD BGCOLOR="white">dims: [1, 28, 28, 32]</TD></TR>
+                        <TR><TD BGCOLOR="white">quantization_encoding: Qnn_QuantizationEncoding_t.QNN_QUANTIZATION_ENCODING_UNDEFINED</TD></TR>
+                    </TABLE>> color=black fillcolor=transparent shape=box style=rounded]
+            "output_aten_permute_copy_default_1@0" [label=<
+                        <TABLE BORDER="0" CELLBORDER="1" CELLSPACING="0" CELLPADDING="4">
+                        <TR><TD BGCOLOR="lightgreen">name: output_aten_permute_copy_default_1@0</TD></TR>
                         <TR><TD BGCOLOR="lightgreen">data_type: Qnn_DataType_t.QNN_DATATYPE_FLOAT_32</TD></TR>
                         <TR><TD BGCOLOR="lightgreen">tensor_type: Qnn_TensorType_t.QNN_TENSOR_TYPE_APP_READ</TD></TR>
-                        <TR><TD BGCOLOR="lightgreen">dims: [1, 28, 28, 32]</TD></TR>
+                        <TR><TD BGCOLOR="lightgreen">dims: [1, 32, 28, 28]</TD></TR>
                         <TR><TD BGCOLOR="lightgreen">quantization_encoding: Qnn_QuantizationEncoding_t.QNN_QUANTIZATION_ENCODING_UNDEFINED</TD></TR>
                     </TABLE>> color=black fillcolor=transparent shape=box style=rounded]
             "aten_convolution_default_1@0" [label=<
@@ -8131,8 +8191,9 @@ class TestQNNFloatingPointUtils(TestQNN):
             "aten_permute_copy_default@0" -> "aten_convolution_default_1@0"
             "p_conv2_weight@0" -> "aten_convolution_default_1@0"
             "p_conv2_bias@0" -> "aten_convolution_default_1@0"
-            "aten_relu_default@0" -> "output_aten_add_tensor@0"
-            "aten_relu_default_1@0" -> "output_aten_add_tensor@0"
+            "aten_relu_default@0" -> "aten_add_tensor@0"
+            "aten_relu_default_1@0" -> "aten_add_tensor@0"
+            "aten_add_tensor@0" -> "output_aten_permute_copy_default_1@0"
         }
         """
         module = DrawGraphModel()  # noqa: F405

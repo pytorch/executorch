@@ -123,6 +123,18 @@ def is_mutable_buffer_input(
         return fqn in edge_program.graph_signature.buffers_to_mutate.values()
 
 
+def is_static_parameter(
+    node: torch.fx.Node, edge_program: torch.export.ExportedProgram
+) -> bool:
+    """
+    Check if the given tensor is a parameter, buffer or constant that the model never
+    writes
+    """
+    return is_parameter(node, edge_program) and not is_mutable_buffer_input(
+        node, edge_program
+    )
+
+
 def is_graph_output(node: torch.fx.Node, output_index: Optional[int] = None) -> bool:
     """
     Check if the given tensor is used as a graph output
