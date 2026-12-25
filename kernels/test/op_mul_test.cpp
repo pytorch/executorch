@@ -14,6 +14,8 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -1120,4 +1122,265 @@ TEST_F(OpMulOutTest, ChannelsLastBroadcastMiddleDim) {
       tf.make({1, 2, 2, 2}, {10, 40, 30, 80, 150, 240, 210, 320}));
   EXPECT_TENSOR_CLOSE(op_mul_out(a, b, out), expected);
   EXPECT_TENSOR_CLOSE(op_mul_out(b, a, out), expected);
+}
+
+TEST_F(OpMulOutTest, SignedIntegerOverflowWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+    Tensor a = tf.make({5}, {842093637, kMax, kMin, kMin, 100000});
+    Tensor b = tf.make({5}, {842093637, 2, -1, kMin, -100000});
+    Tensor out = tf.zeros({5});
+    Tensor expected = tf.make({5}, {1378310809, -2, kMin, 0, -1410065408});
+    EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+
+    // Exercise the full vectorized main loop and tail on >= 16 elements.
+    Tensor a_vec = tf.full({18}, 842093637);
+    Tensor b_vec = tf.full({18}, 842093637);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_mul_out(a_vec, b_vec, out_vec), tf.full({18}, 1378310809));
+  }
+
+  {
+    TensorFactory<ScalarType::Long> tf;
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    Tensor a = tf.make({5}, {kMax, kMin, kMin, 3037000500LL, 1LL << 40});
+    Tensor b = tf.make({5}, {2, -1, kMin, 3037000500LL, 1LL << 40});
+    Tensor out = tf.zeros({5});
+    Tensor expected = tf.make({5}, {-2, kMin, 0, -9223372036709301616LL, 0});
+    EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+
+    Tensor a_vec = tf.full({18}, 3037000500LL);
+    Tensor b_vec = tf.full({18}, 3037000500LL);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_mul_out(a_vec, b_vec, out_vec),
+        tf.full({18}, -9223372036709301616LL));
+  }
+
+  {
+    TensorFactory<ScalarType::Short> tf;
+    constexpr int16_t kMin = std::numeric_limits<int16_t>::min();
+    constexpr int16_t kMax = std::numeric_limits<int16_t>::max();
+    Tensor a = tf.make({5}, {kMin, kMax, 200, kMin, -1});
+    Tensor b = tf.make({5}, {kMin, 2, 200, -1, -1});
+    Tensor out = tf.zeros({5});
+    Tensor expected = tf.make({5}, {0, -2, -25536, kMin, 1});
+    EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+
+    // Exercise the full vectorized main loop and tail on >= 32 elements.
+    Tensor a_vec = tf.full({34}, 200);
+    Tensor b_vec = tf.full({34}, 200);
+    Tensor out_vec = tf.zeros({34});
+    EXPECT_TENSOR_EQ(op_mul_out(a_vec, b_vec, out_vec), tf.full({34}, -25536));
+  }
+
+  {
+    TensorFactory<ScalarType::Char> tf;
+    constexpr int8_t kMin = std::numeric_limits<int8_t>::min();
+    constexpr int8_t kMax = std::numeric_limits<int8_t>::max();
+    Tensor a = tf.make({5}, {kMin, kMax, 100, kMin, -1});
+    Tensor b = tf.make({5}, {kMin, 2, 100, -1, -1});
+    Tensor out = tf.zeros({5});
+    Tensor expected = tf.make({5}, {0, -2, 16, kMin, 1});
+    EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+
+    // Exercise the full vectorized main loop and tail on >= 64 elements.
+    Tensor a_vec = tf.full({66}, 100);
+    Tensor b_vec = tf.full({66}, 100);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(op_mul_out(a_vec, b_vec, out_vec), tf.full({66}, 16));
+  }
+
+  {
+    TensorFactory<ScalarType::Byte> tf;
+    Tensor a = tf.make({4}, {255, 200, 128, 16});
+    Tensor b = tf.make({4}, {255, 200, 2, 16});
+    Tensor out = tf.zeros({4});
+    Tensor expected = tf.make({4}, {1, 64, 0, 0});
+    EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+
+    Tensor a_vec = tf.full({66}, 200);
+    Tensor b_vec = tf.full({66}, 200);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(op_mul_out(a_vec, b_vec, out_vec), tf.full({66}, 64));
+  }
+}
+
+TEST_F(OpMulOutTest, SignedIntegerOverflowBroadcastAndMixedDtypeWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    // Scalar-tensor broadcast in both operand orders.
+    Tensor a = tf.make({4}, {842093637, kMin, 100000, -100000});
+    Tensor scalar_b = tf.make({1}, {842093637});
+    Tensor out = tf.zeros({4});
+    Tensor expected = tf.make({4}, {1378310809, kMin, -2060072672, 2060072672});
+    EXPECT_TENSOR_EQ(op_mul_out(a, scalar_b, out), expected);
+    EXPECT_TENSOR_EQ(op_mul_out(scalar_b, a, out), expected);
+
+    // 2D-by-1D and last-dim broadcasts.
+    Tensor mat = tf.make(
+        {2, 4},
+        {842093637, kMin, 842093637, 100000, kMin, 842093637, 100000, kMin});
+    Tensor row = tf.make({4}, {842093637, -1, 842093637, -100000});
+    Tensor out_2d = tf.zeros({2, 4});
+    Tensor expected_2d = tf.make(
+        {2, 4},
+        {1378310809,
+         kMin,
+         1378310809,
+         -1410065408,
+         kMin,
+         -842093637,
+         -2060072672,
+         0});
+    EXPECT_TENSOR_EQ(op_mul_out(mat, row, out_2d), expected_2d);
+    EXPECT_TENSOR_EQ(op_mul_out(row, mat, out_2d), expected_2d);
+
+    Tensor col = tf.make({2, 1}, {842093637, -1});
+    Tensor expected_col = tf.make(
+        {2, 4},
+        {1378310809,
+         kMin,
+         1378310809,
+         -2060072672,
+         kMin,
+         -842093637,
+         -100000,
+         kMin});
+    EXPECT_TENSOR_EQ(op_mul_out(mat, col, out_2d), expected_col);
+    EXPECT_TENSOR_EQ(op_mul_out(col, mat, out_2d), expected_col);
+
+    // Non-contiguous channels-last broadcast fallback.
+    Tensor cl_a = tf.channels_last_like(
+        tf.make({1, 2, 1, 2}, {842093637, kMin, 100000, 842093637}));
+    Tensor cl_b = tf.channels_last_like(tf.make({1, 2, 1, 1}, {842093637, -1}));
+    Tensor cl_out = tf.zeros_channels_last({1, 2, 1, 2});
+    Tensor cl_expected = tf.channels_last_like(
+        tf.make({1, 2, 1, 2}, {1378310809, kMin, -100000, -842093637}));
+    EXPECT_TENSOR_EQ(op_mul_out(cl_a, cl_b, cl_out), cl_expected);
+  }
+
+  {
+    // Mixed-dtype fallback (Short * Int -> Int and Int * Long -> Long).
+    TensorFactory<ScalarType::Short> tf_short;
+    TensorFactory<ScalarType::Int> tf_int;
+    TensorFactory<ScalarType::Long> tf_long;
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    constexpr int64_t kLongMin = std::numeric_limits<int64_t>::min();
+
+    Tensor s = tf_short.make({3}, {20000, -1, 2});
+    Tensor i = tf_int.make(
+        {3}, {200000, kIntMin, std::numeric_limits<int32_t>::max()});
+    Tensor out_i = tf_int.zeros({3});
+    Tensor expected_i = tf_int.make({3}, {-294967296, kIntMin, -2});
+    EXPECT_TENSOR_EQ(op_mul_out(s, i, out_i), expected_i);
+
+    Tensor i_long = tf_int.make({2}, {2, -1});
+    Tensor l =
+        tf_long.make({2}, {std::numeric_limits<int64_t>::max(), kLongMin});
+    Tensor out_l = tf_long.zeros({2});
+    Tensor expected_l = tf_long.make({2}, {-2, kLongMin});
+    EXPECT_TENSOR_EQ(op_mul_out(i_long, l, out_l), expected_l);
+  }
+}
+
+TEST_F(OpMulScalarOutTest, SignedIntegerOverflowWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+    Tensor a = tf.make({4}, {842093637, kMax, kMin, 100000});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, 842093637, out),
+        tf.make({4}, {1378310809, 1305390011, kMin, -2060072672}));
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, -1, out),
+        tf.make({4}, {-842093637, -kMax, kMin, -100000}));
+
+    Tensor a_vec = tf.full({18}, 842093637);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a_vec, 842093637, out_vec),
+        tf.full({18}, 1378310809));
+  }
+
+  {
+    TensorFactory<ScalarType::Long> tf;
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    Tensor a = tf.make({4}, {kMax, kMin, 3037000500LL, 1LL << 40});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, 2, out),
+        tf.make({4}, {-2, 0, 6074001000LL, 1LL << 41}));
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, -1, out),
+        tf.make({4}, {-kMax, kMin, -3037000500LL, -(1LL << 40)}));
+
+    Tensor a_vec = tf.full({18}, 3037000500LL);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a_vec, 3037000500LL, out_vec),
+        tf.full({18}, -9223372036709301616LL));
+  }
+
+  {
+    TensorFactory<ScalarType::Short> tf;
+    constexpr int16_t kMin = std::numeric_limits<int16_t>::min();
+    Tensor a = tf.make({3}, {200, kMin, -1});
+    Tensor out = tf.zeros({3});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, 200, out), tf.make({3}, {-25536, 0, -200}));
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, -1, out), tf.make({3}, {-200, kMin, 1}));
+
+    Tensor a_vec = tf.full({34}, 200);
+    Tensor out_vec = tf.zeros({34});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a_vec, 200, out_vec), tf.full({34}, -25536));
+  }
+
+  {
+    TensorFactory<ScalarType::Char> tf;
+    constexpr int8_t kMin = std::numeric_limits<int8_t>::min();
+    Tensor a = tf.make({3}, {100, kMin, -1});
+    Tensor out = tf.zeros({3});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, 100, out), tf.make({3}, {16, 0, -100}));
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, -1, out), tf.make({3}, {-100, kMin, 1}));
+
+    Tensor a_vec = tf.full({66}, 100);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(op_mul_scalar_out(a_vec, 100, out_vec), tf.full({66}, 16));
+  }
+
+  {
+    TensorFactory<ScalarType::Byte> tf;
+    Tensor a = tf.make({4}, {255, 200, 128, 16});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, 200, out), tf.make({4}, {56, 64, 0, 128}));
+
+    Tensor a_vec = tf.full({66}, 200);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(op_mul_scalar_out(a_vec, 200, out_vec), tf.full({66}, 64));
+  }
+
+  {
+    // Scalar promotion fallback (Bool tensor * Int scalar -> Long).
+    TensorFactory<ScalarType::Bool> tf_bool;
+    TensorFactory<ScalarType::Long> tf_long;
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    Tensor a = tf_bool.make({2}, {true, false});
+    Tensor out = tf_long.zeros({2});
+    EXPECT_TENSOR_EQ(
+        op_mul_scalar_out(a, kMax, out), tf_long.make({2}, {kMax, 0}));
+  }
 }
