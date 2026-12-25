@@ -35,8 +35,8 @@ def _saved_cache_entry_names(path):
     index_start, count, magic, version = struct.unpack_from(
         "<QIII", data, len(data) - 20
     )
-    if (magic, version) != (0x58505743, 2):
-        raise ValueError(f"Not a version 2 cache file: {magic:#x}, {version}")
+    if (magic, version) != (0x58505743, 3):
+        raise ValueError(f"Not a version 3 cache file: {magic:#x}, {version}")
     names, cursor = [], index_start
     for _ in range(count):
         (length,) = struct.unpack_from("<I", data, cursor)

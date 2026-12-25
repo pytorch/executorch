@@ -19,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +48,12 @@ struct PackedDataMeta {
   // and then save_packed_index-ed). delete_packed_data preserves these
   // entries so the next init reuses the saved file instead of re-packing.
   bool from_load{false};
+  // Two kernels packed different bytes under this name. look_up misses on it
+  // and save_packed_index skips it; nodes under it pack unnamed.
+  bool conflicted{false};
+  // Packing without a usable name, keyed by a synthetic name look_up never
+  // produces. Owned by its runtime and left out of the cache file.
+  bool unnamed{false};
   // Per-ukernel seed from xnn_weights_cache_look_up_key.seed. XNNPACK
   // guarantees this is consistent across runs of the same ukernel; when
   // XNNPACK upgrades and a ukernel implementation changes, the seed
@@ -163,6 +170,15 @@ class XNNWeightsCache {
   Result<const uint8_t*> load_unpacked_data(const std::string& name);
 
   /**
+   * Appends `suffix` to the cache name of a buffer from load_unpacked_data,
+   * so packings that differ in parameters XNNPACK folds into the packed
+   * weights get separate entries. Call once per node that packs the buffer;
+   * if nodes disagree on the suffix, the buffer loses its name and each node
+   * packs it unnamed.
+   */
+  void qualify_unpacked_name(const void* data_ptr, const std::string& suffix);
+
+  /**
    * Deletes the packed data associated with the names given.
    * Decrements the ref_count if the packed data is used by other
    * models
@@ -242,11 +258,17 @@ class XNNWeightsCache {
   // v2: per-entry seed added — old v1 files don't carry seeds and would
   // load with seed=0, mismatching every fresh look_up with a non-zero
   // seed, causing a stampede of re-packs. Reject v1 outright.
-  static constexpr uint32_t kCacheVersion = 2;
+  // v3: names of quantized kernels carry a qualifier (see
+  // quantizedKernelQualifier in XNNCompiler.cpp); v2 names would all miss.
+  static constexpr uint32_t kCacheVersion = 3;
   bool load_packed_cache();
   void reset_for_fresh_write();
   void release_entry(void* packed_data_ptr);
   void full_unload();
+  size_t insert_unnamed(size_t offset, size_t size, uint32_t seed);
+  // Cache name for this kernel and bias; nullopt if either has no name.
+  std::optional<std::string> packed_name(
+      const xnn_weights_cache_look_up_key* cache_key) const;
   // Runtime Allocator used to reserve memory for packed weights
   MemoryAllocator* runtime_allocator_{nullptr};
 
@@ -255,10 +277,14 @@ class XNNWeightsCache {
 
   // Map of unpacked pointers to the data name
   std::unordered_map<const void*, std::string> unpacked_data_to_name_;
+  // Map of unpacked pointers to the suffix qualify_unpacked_name applied
+  std::unordered_map<const void*, std::string> unpacked_data_to_qualifier_;
   // Map of data names to offset into the packed data
   std::unordered_map<std::string, PackedDataMeta> name_to_packed_data_metadata_;
   // Vector holding list of pointers to the packed data
   std::vector<void*> packed_data_ptrs_;
+  // Size of the packing in each slot of packed_data_ptrs_
+  std::vector<size_t> packed_data_sizes_;
   // Owns heap allocations backing packed_data_ptrs_. XNNPACK initializes the
   // allocation before packing, so these buffers do not need value
   // initialization.
@@ -301,12 +327,15 @@ class XNNWeightsCache {
   // in mmap_regions_, so delete_packed_data() can munmap when ref_count==0.
   std::unordered_map<void*, size_t> file_ptr_to_region_index_;
 
-  // Set by look_up when the kernel pointer is not in unpacked_data_to_name_
-  // (i.e., the constant is unnamed / embedded in the delegate blob). Checked
+  // Set by look_up when the kernel or bias pointer is not in
+  // unpacked_data_to_name_ (i.e., the constant is unnamed / embedded in the
+  // delegate blob). Checked
   // by reserve_space to route unnamed constants to heap instead of the
   // file-backed mmap — unnamed entries can never be found by name on reload,
   // so persisting them to disk wastes space and triggers spurious saves.
   bool last_lookup_unnamed_{false};
+  // Set by look_up on a miss caused by a conflicted name.
+  bool last_lookup_conflicted_{false};
 
   // True after load_packed_cache succeeds. When set, reserve_space routes
   // to heap — all named entries are already in the file, so any new

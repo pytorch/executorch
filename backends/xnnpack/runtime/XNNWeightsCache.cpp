@@ -247,6 +247,7 @@ Error XNNWeightsCache::initialize_for_runtime(
   }
   unpacked_data_.clear();
   unpacked_data_to_name_.clear();
+  unpacked_data_to_qualifier_.clear();
 
 #ifndef _WIN32
   if (packed_cache_path_.empty() || packed_file_fd_ >= 0) {
@@ -363,6 +364,7 @@ Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
   }
   unpacked_data_.clear();
   unpacked_data_to_name_.clear();
+  unpacked_data_to_qualifier_.clear();
 
   std::vector<std::string> packed_data_names;
   // update the reference count of all the packed data
@@ -419,6 +421,29 @@ Result<const uint8_t*> XNNWeightsCache::load_unpacked_data(
   return data_pointer;
 }
 
+void XNNWeightsCache::qualify_unpacked_name(
+    const void* data_ptr,
+    const std::string& suffix) {
+  auto entry = unpacked_data_to_name_.find(data_ptr);
+  if (entry == unpacked_data_to_name_.end()) {
+    return;
+  }
+  auto qualifier = unpacked_data_to_qualifier_.find(data_ptr);
+  if (qualifier == unpacked_data_to_qualifier_.end()) {
+    unpacked_data_to_qualifier_.emplace(data_ptr, suffix);
+    entry->second.append(suffix);
+  } else if (qualifier->second != suffix) {
+    ET_LOG(
+        Info,
+        "Unpacked data '%s' is packed with conflicting parameters ('%s' vs "
+        "'%s'); packing it unnamed",
+        entry->second.c_str(),
+        qualifier->second.c_str(),
+        suffix.c_str());
+    unpacked_data_to_name_.erase(entry);
+  }
+}
+
 void XNNWeightsCache::release_entry(void* packed_data_ptr) {
   packed_pointer_to_container_.erase(packed_data_ptr);
 #ifndef _WIN32
@@ -450,6 +475,7 @@ void XNNWeightsCache::full_unload() {
   mmap_regions_.clear();
   mmap_regions_synced_ = 0;
   packed_data_ptrs_.clear();
+  packed_data_sizes_.clear();
   ptr_to_file_offset_.clear();
   file_ptr_to_region_index_.clear();
   if (packed_file_fd_ >= 0) {
@@ -490,8 +516,8 @@ Error XNNWeightsCache::delete_packed_data(
   // so the next process can load_packed_cache and skip re-packing. If
   // reserve_space after the last save corrupted the trailer, load will
   // fall through to fresh-write — same outcome as truncating here.
-  // Unnamed entries are never released, so their slots must keep their
-  // offsets for as long as this instance lives.
+  // Unnamed packings have entries too (insert_unnamed); the slot check
+  // covers a packing without one.
   if (name_to_packed_data_metadata_.empty() &&
       std::all_of(
           packed_data_ptrs_.begin(), packed_data_ptrs_.end(), [](void* ptr) {
@@ -502,30 +528,43 @@ Error XNNWeightsCache::delete_packed_data(
   return Error::Ok;
 }
 
+std::optional<std::string> XNNWeightsCache::packed_name(
+    const xnn_weights_cache_look_up_key* cache_key) const {
+  auto kernel = unpacked_data_to_name_.find(cache_key->kernel);
+  if (kernel == unpacked_data_to_name_.end()) {
+    return std::nullopt;
+  }
+  if (cache_key->bias == nullptr) {
+    return kernel->second;
+  }
+  // A bias without a name would leave the same key as no bias.
+  auto bias = unpacked_data_to_name_.find(cache_key->bias);
+  if (bias == unpacked_data_to_name_.end()) {
+    return std::nullopt;
+  }
+  return kernel->second + bias->second;
+}
+
 size_t XNNWeightsCache::look_up(
     XNNWeightsCache* context,
     const xnn_weights_cache_look_up_key* cache_key) {
-  const void* unpacked_weights_ptr = cache_key->kernel;
-  const void* unpacked_bias_ptr = cache_key->bias;
   context->last_lookup_seed_mismatch_ = false;
-  auto entry = context->unpacked_data_to_name_.find(unpacked_weights_ptr);
-  if (entry == context->unpacked_data_to_name_.end()) {
-    context->last_lookup_unnamed_ = true;
+  context->last_lookup_conflicted_ = false;
+  const std::optional<std::string> name = context->packed_name(cache_key);
+  context->last_lookup_unnamed_ = !name;
+  if (!name) {
     return SIZE_MAX;
   }
-  context->last_lookup_unnamed_ = false;
-  std::string weight_bias_name = entry->second;
-
-  if (unpacked_bias_ptr != nullptr) {
-    auto bias_entry = context->unpacked_data_to_name_.find(unpacked_bias_ptr);
-    if (bias_entry != context->unpacked_data_to_name_.end()) {
-      weight_bias_name.append(bias_entry->second);
-    }
-  }
+  const std::string& weight_bias_name = *name;
 
   auto packed_weight_entry =
       context->name_to_packed_data_metadata_.find(weight_bias_name);
   if (packed_weight_entry == context->name_to_packed_data_metadata_.end()) {
+    return SIZE_MAX;
+  }
+  if (packed_weight_entry->second.conflicted) {
+    context->last_lookup_unnamed_ = true;
+    context->last_lookup_conflicted_ = true;
     return SIZE_MAX;
   }
   // XNNPACK upgrade detection: a ukernel whose implementation changed
@@ -549,11 +588,15 @@ size_t XNNWeightsCache::look_up(
 void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
 #ifndef _WIN32
   // XNNPACK also re-packs for a different runtime context by calling
-  // reserve_space with no preceding look_up, so consume the flag here:
-  // only the re-pack directly following a seed-mismatch look_up may take
-  // the file-backed path.
+  // reserve_space with no preceding look_up, so consume the flags here:
+  // only the re-pack directly following a look_up is routed and booked by
+  // its outcome.
   const bool seed_mismatch_repack = context->last_lookup_seed_mismatch_;
+  const bool unnamed = context->last_lookup_unnamed_;
+  const bool conflicted = context->last_lookup_conflicted_;
   context->last_lookup_seed_mismatch_ = false;
+  context->last_lookup_unnamed_ = false;
+  context->last_lookup_conflicted_ = false;
 
   // Unnamed constants never reload by name, and an incidental re-pack of an
   // already-valid loaded cache needn't persist — both go to heap. A
@@ -561,12 +604,14 @@ void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
   // upgrade), so it must take the file-backed path below, letting
   // save_packed_index persist the refreshed seed so the next launch hits
   // instead of re-packing into heap (dirty memory) every time.
-  if (context->last_lookup_unnamed_ ||
-      (context->loaded_from_disk_ && !seed_mismatch_repack)) {
-    context->record_heap_alloc(
-        n,
-        context->last_lookup_unnamed_ ? PackedCacheHeapReason::UnnamedConstant
-                                      : PackedCacheHeapReason::RepackAfterLoad);
+  if (unnamed || (context->loaded_from_disk_ && !seed_mismatch_repack)) {
+    PackedCacheHeapReason reason = PackedCacheHeapReason::RepackAfterLoad;
+    if (conflicted) {
+      reason = PackedCacheHeapReason::ConflictedName;
+    } else if (unnamed) {
+      reason = PackedCacheHeapReason::UnnamedConstant;
+    }
+    context->record_heap_alloc(n, reason);
     return context->reserve_space_heap(n);
   }
   if (context->packed_file_fd_ >= 0) {
@@ -663,7 +708,20 @@ size_t XNNWeightsCache::look_up_or_insert(
     const xnn_weights_cache_look_up_key* cache_key,
     void* ptr,
     size_t size) {
+  const std::optional<std::string> name = context->packed_name(cache_key);
+  auto existing = context->name_to_packed_data_metadata_.end();
+  if (name) {
+    existing = context->name_to_packed_data_metadata_.find(*name);
+  }
+  const bool held_by_current_runtime =
+      existing != context->name_to_packed_data_metadata_.end() &&
+      existing->second.in_current_runtime;
+
   size_t offset = context->look_up(context, cache_key);
+  // This look_up belongs to a packing that already has its space.
+  context->last_lookup_seed_mismatch_ = false;
+  context->last_lookup_unnamed_ = false;
+  context->last_lookup_conflicted_ = false;
 
   // XNNPACK calls with ptr==nullptr after a cache hit (no packing
   // happened, nothing to validate against). Return the offset as-is.
@@ -673,44 +731,65 @@ size_t XNNWeightsCache::look_up_or_insert(
 
   if (offset != SIZE_MAX) {
     void* saved_ptr = context->offset_to_addr(context, offset);
-    if (saved_ptr != nullptr && 0 == memcmp(ptr, saved_ptr, size)) {
+    if (saved_ptr != nullptr && context->packed_data_sizes_[offset] == size &&
+        0 == memcmp(ptr, saved_ptr, size)) {
       return offset;
     }
-    // Cache out of date: name hits but packed bytes differ.
-    return SIZE_MAX;
   }
 
-  // Add to Cache if it is not finalized
   size_t next_offset = context->packed_data_ptrs_.size();
-  auto entry = context->unpacked_data_to_name_.find(cache_key->kernel);
+  context->packed_data_ptrs_.push_back(ptr);
+  context->packed_data_sizes_.push_back(size);
 
-  // Check if weight_pointer has been cached
-  if (entry != context->unpacked_data_to_name_.end()) {
-    std::string weight_bias_name = entry->second;
-    if (cache_key->bias != nullptr) {
-      auto bias_entry = context->unpacked_data_to_name_.find(cache_key->bias);
-      if (bias_entry != context->unpacked_data_to_name_.end()) {
-        weight_bias_name.append(bias_entry->second);
-      }
-    }
-    PackedDataMeta packed_data_metadata;
-    packed_data_metadata.offset = next_offset;
-    packed_data_metadata.data_size = size;
-    packed_data_metadata.ref_count =
-        0; // ref_count is only incremented after finalizing for runtime
-    packed_data_metadata.in_current_runtime = true;
-    packed_data_metadata.seed = cache_key->seed;
-    context->name_to_packed_data_metadata_[weight_bias_name] =
-        packed_data_metadata;
-  } else {
+  if (!name) {
     ET_LOG(
         Info,
         "Warning: Unpacked weight and bias were not registered with names, "
         "this will add new cache entries for packed data and may affect performance.");
+    return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
-  context->packed_data_ptrs_.push_back(ptr);
+  if (offset != SIZE_MAX) {
+    // Same name, different packed bytes: store this packing unnamed and
+    // retire the name (see PackedDataMeta::conflicted).
+    ET_LOG(
+        Info,
+        "look_up_or_insert: packed bytes differ for '%s'; storing an unnamed "
+        "packing and retiring the name",
+        name->c_str());
+    existing->second.conflicted = true;
+    // Undo the look_up's mark: this runtime uses the unnamed packing.
+    existing->second.in_current_runtime = held_by_current_runtime;
+    return context->insert_unnamed(next_offset, size, cache_key->seed);
+  }
+  if (existing != context->name_to_packed_data_metadata_.end() &&
+      existing->second.conflicted) {
+    return context->insert_unnamed(next_offset, size, cache_key->seed);
+  }
 
+  PackedDataMeta packed_data_metadata;
+  packed_data_metadata.offset = next_offset;
+  packed_data_metadata.data_size = size;
+  packed_data_metadata.ref_count =
+      0; // ref_count is only incremented after finalizing for runtime
+  packed_data_metadata.in_current_runtime = true;
+  packed_data_metadata.seed = cache_key->seed;
+  context->name_to_packed_data_metadata_[*name] = packed_data_metadata;
   return next_offset;
+}
+
+// The key starts with a byte no named_key carries, so look_up never reaches
+// it; the entry makes the runtime own the packing.
+size_t
+XNNWeightsCache::insert_unnamed(size_t offset, size_t size, uint32_t seed) {
+  PackedDataMeta meta;
+  meta.offset = offset;
+  meta.data_size = size;
+  meta.in_current_runtime = true;
+  meta.seed = seed;
+  meta.unnamed = true;
+  name_to_packed_data_metadata_
+      [std::string("\x01unnamed:") + std::to_string(offset)] = meta;
+  return offset;
 }
 
 bool XNNWeightsCache::is_finalized(XNNWeightsCache* context) {
@@ -767,6 +846,9 @@ Error XNNWeightsCache::save_packed_index() {
 
   // Index entry: [name_len:u32][name][file_offset:u64][data_size:u64][seed:u32]
   for (const auto& [name, meta] : name_to_packed_data_metadata_) {
+    if (meta.conflicted || meta.unnamed) {
+      continue;
+    }
     void* ptr = packed_data_ptrs_[meta.offset];
     auto it = ptr_to_file_offset_.find(ptr);
     if (it == ptr_to_file_offset_.end()) {
@@ -819,7 +901,7 @@ Error XNNWeightsCache::save_packed_index() {
   // Promote freshly-packed entries to from_load now that they're durable
   // on disk, so delete_packed_data preserves them across unload/reload.
   for (auto& [name, meta] : name_to_packed_data_metadata_) {
-    if (!meta.from_load &&
+    if (!meta.from_load && !meta.conflicted && !meta.unnamed &&
         ptr_to_file_offset_.find(packed_data_ptrs_[meta.offset]) !=
             ptr_to_file_offset_.end()) {
       meta.from_load = true;
@@ -925,6 +1007,7 @@ bool XNNWeightsCache::load_packed_cache() {
       mmap_regions_.pop_back();
       name_to_packed_data_metadata_.clear();
       packed_data_ptrs_.clear();
+      packed_data_sizes_.clear();
       ptr_to_file_offset_.clear();
       return false;
     }
@@ -952,6 +1035,7 @@ bool XNNWeightsCache::load_packed_cache() {
       mmap_regions_.pop_back();
       name_to_packed_data_metadata_.clear();
       packed_data_ptrs_.clear();
+      packed_data_sizes_.clear();
       ptr_to_file_offset_.clear();
       return false;
     }
@@ -959,6 +1043,7 @@ bool XNNWeightsCache::load_packed_cache() {
     size_t ptr_index = packed_data_ptrs_.size();
     void* entry_ptr = static_cast<char*>(map) + file_offset;
     packed_data_ptrs_.push_back(entry_ptr);
+    packed_data_sizes_.push_back(static_cast<size_t>(data_size));
     // Tracked so a subsequent save_packed_index can rewrite the trailer
     // covering both loaded and newly-packed entries.
     ptr_to_file_offset_[entry_ptr] = file_offset;

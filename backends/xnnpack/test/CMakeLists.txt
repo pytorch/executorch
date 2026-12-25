@@ -20,13 +20,21 @@ include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 set(_test_srcs runtime/test_xnnexecutor.cpp runtime/test_workspace_manager.cpp
                ${EXECUTORCH_ROOT}/extension/threadpool/test/threadpool_test.cpp
 )
+# The weights cache tests use POSIX headers and the file-backed cache.
+if(NOT WIN32)
+  list(APPEND _test_srcs runtime/test_xnn_weights_cache.cpp
+       runtime/test_xnn_weights_cache_manager.cpp
+  )
+endif()
 
 et_cxx_test(
   backends_xnnpack_test
   SOURCES
   ${_test_srcs}
   EXTRA_LIBS
+  extension_data_loader
   extension_threadpool
+  program_schema
   xnnpack_backend
   XNNPACK
   pthreadpool
