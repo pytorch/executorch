@@ -45,11 +45,14 @@ def native_mx():
     return (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 12
+        and (
+            torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+            or torch.cuda.get_device_capability()[0] >= 12
+        )
     )
 
 
-NATIVE = pytest.mark.skipif(not native_mx(), reason="native MXFP8 MMA (SM120) required")
+NATIVE = pytest.mark.skipif(not native_mx(), reason="native MXFP8 MMA required")
 
 
 @pytest.fixture(autouse=True)
@@ -335,7 +338,44 @@ def compile_offline(fn, arch, signature, constants, **options):
         },
         constexprs={(names.index(k),): v for k, v in constants.items()},
     )
-    triton.compile(source, target=GPUTarget("cuda", arch, 32), options=options)
+    return triton.compile(source, target=GPUTarget("cuda", arch, 32), options=options)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA Triton required")
+@pytest.mark.parametrize("arch", [100, 103])
+def test_sm100_block_scaled_mma(arch):
+    from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
+        _gate_up_sm100_small,
+    )
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _w4a4_sm100_small,
+    )
+
+    for kernel in (_w4a4_sm100_small, _gate_up_sm100_small, MX._mxfp8_gemm_sm100):
+        mx = kernel is MX._mxfp8_gemm_sm100
+        signature = {
+            **dict.fromkeys(("A", "AS", "B", "BS"), "*u8"),
+            "PTS": "*fp32",
+            "C": "*bf16",
+            "M": "i32",
+        }
+        signature["GSP" if mx else "AG"] = "*fp32"
+        for config in kernel.configs:
+            constants = dict(N=512, K=1024, SPLIT_K=1, ROW_PTS=True, **config.kwargs)
+            if mx:
+                constants.update(GS=True, ROW_GS=True)
+            compiled = compile_offline(
+                kernel,
+                arch,
+                signature,
+                constants,
+                num_warps=config.num_warps,
+                num_stages=config.num_stages,
+            )
+            kind = (
+                "mxf8f6f4.block_scale.block32" if mx else "mxf4nvf4.block_scale.block16"
+            )
+            assert "tcgen05.mma.cta_group::1.kind::" + kind in compiled.asm["ptx"]
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA Triton required")

@@ -37,10 +37,11 @@ up to half an E4M3 ulp: E4M3 holds 4 significant bits, and products such as
 1.5 x a K16 scale with an odd mantissa need 5-6. Its torch reference is
 ``nvfp4_tensor.nvfp4_to_mxfp8_weight_reference``.
 
-Without native FP4 conversion and block-scaled MMA (below SM120) the op
-emulates the same grid exactly: the activations quantize-dequantized (the
-same quantizer, as FP32 values), the weights dequantized onto the MXFP8 grid
-as FP32 by ``nvfp4_dequant_mxfp8`` (the same conversion), and an FP32 matmul,
+Without native FP4 conversion and block-scaled MMA (native on SM100, SM103
+and SM120+) the op emulates the same grid exactly: the activations
+quantize-dequantized (the same quantizer, as FP32 values), the weights
+dequantized onto the MXFP8 grid as FP32 by ``nvfp4_dequant_mxfp8`` (the same
+conversion), and an FP32 matmul,
 whose products are exact (MXFP8 values have at most 4 significant bits, so
 TF32 keeps them too), scaled in FP32 and rounded once. Only the accumulation
 order differs from the native kernel. The FP32 operands cost twice the
@@ -70,8 +71,10 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
+    sm100_scaled_gemm,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
@@ -413,6 +416,9 @@ def _mxfp8_gemm(
     )
 
 
+_mxfp8_gemm_sm100 = sm100_scaled_gemm(_mxfp8_gemm)
+
+
 @triton.jit
 def _reduce_native_partials(
     P,
@@ -461,7 +467,7 @@ def _launch_native_impl(
         return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
 
     launch_nvfp4_kernel(
-        _mxfp8_gemm,
+        _mxfp8_gemm_sm100 if is_sm100() else _mxfp8_gemm,
         grid,
         (
             a,
