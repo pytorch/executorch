@@ -629,9 +629,7 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
             arg_idx++;
           } else if (slot.slot_type == SlotType::IntValueSlot) {
             Vid vid{slot.idx};
-            int64_t int_val =
-                static_cast<int64_t>(h->state.const_value_ref<int32_t>(vid));
-            *args[arg_idx] = EValue(int_val);
+            *args[arg_idx] = EValue(h->state.const_value_ref<int64_t>(vid));
             arg_idx++;
           } else {
             throw std::runtime_error(
