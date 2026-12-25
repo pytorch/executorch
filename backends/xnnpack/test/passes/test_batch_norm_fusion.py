@@ -120,6 +120,43 @@ class TestBatchNormFusion(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
+    def test_fp32_grouped_conv_transpose_batch_norm_fusion(self):
+        """
+        The weight of a transposed convolution is (in, out / groups, ...), so with
+        several groups its dim 1 does not hold the output channels.
+        """
+        for out_channels, groups in [(6, 2), (4, 4), (8, 4)]:
+            for conv, bn, size in [
+                (torch.nn.ConvTranspose1d, torch.nn.BatchNorm1d, (8,)),
+                (torch.nn.ConvTranspose2d, torch.nn.BatchNorm2d, (8, 10)),
+            ]:
+                model = torch.nn.Sequential(
+                    conv(4, out_channels, 4, stride=2, padding=1, groups=groups),
+                    bn(out_channels),
+                )
+                model[1].running_mean.uniform_(-1, 1)
+                model[1].running_var.uniform_(0.5, 2)
+                model.eval()
+                inputs = (torch.randn(2, 4, *size),)
+                with self.subTest(conv=conv, out_channels=out_channels, groups=groups):
+                    (
+                        Tester(model, inputs)
+                        .export()
+                        .to_edge()
+                        .run_passes(self.PassStage)
+                        .check_not([self.bn_name])
+                        .run_method_and_compare_outputs()
+                    )
+                    (
+                        Tester(model, inputs)
+                        .export()
+                        .to_edge_transform_and_lower()
+                        .check_not([self.bn_name, "aten_convolution"])
+                        .to_executorch()
+                        .serialize()
+                        .run_method_and_compare_outputs()
+                    )
+
     def test_q8_conv_batch_norm_fusion(self):
         for transpose in [False, True]:
             (
