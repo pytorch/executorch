@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 
 from executorch.exir._serialize._flatbuffer_program import (
@@ -160,6 +161,17 @@ class TestFlatbufferProgram(unittest.TestCase):
             program, constant_tensor_alignment=32, delegate_alignment=64
         )
         self.assertEqual(_flatbuffer_to_program(result.data), program)
+
+    def test_double_zero_keeps_its_sign(self) -> None:
+        program = self._make_program()
+        zeros = [-0.0, 0.0]
+        program.execution_plan[0].values = [EValue(Double(zero)) for zero in zeros]
+        result = _program_to_flatbuffer(program)
+        values = _flatbuffer_to_program(result.data).execution_plan[0].values
+        self.assertEqual(
+            [math.copysign(1.0, value.val.double_val) for value in values],
+            [-1.0, 1.0],
+        )
 
     def test_bad_alignment_fails(self) -> None:
         program = Program(
