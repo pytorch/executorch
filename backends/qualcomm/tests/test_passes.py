@@ -4312,6 +4312,40 @@ class TestPasses(unittest.TestCase):
                 self.skipTest(f"LPAI quantizer unavailable: {e}")
             raise
 
+    def test_shared_bias_is_quantized_for_each_use(self):
+        class SharedLayers(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+                self.linear = torch.nn.Linear(8, 8)
+
+            def forward(self, x):
+                return self.linear(self.conv(x)), self.linear(self.conv(4 * x))
+
+        sample_input = (torch.randn(1, 4, 8, 8),)
+        quantizer = QnnQuantizer()
+        quantizer.set_default_quant_config(
+            QuantDtype.use_16a8w, is_conv_per_channel=True, is_linear_per_channel=True
+        )
+        prepared = prepare_pt2e(
+            torch.export.export(SharedLayers().eval(), sample_input).module(), quantizer
+        )
+        prepared(*sample_input)
+        converted = convert_pt2e(prepared)
+
+        targets = (torch.ops.aten.conv2d.default, torch.ops.aten.linear.default)
+        uses = [node for node in converted.graph.nodes if node.target in targets]
+        self.assertEqual(len(uses), 4)
+        for node in uses:
+            act, weight, bias = node.args[:3]
+            weight_scales, bias_scales = (
+                converted.get_buffer(dq.args[1].target) for dq in (weight, bias)
+            )
+            # With per-channel weights, HTP reads the int32 bias in this scale.
+            torch.testing.assert_close(
+                bias_scales, act.args[1] * weight_scales, rtol=1e-5, atol=0
+            )
+
     def test_expand_broadcast_preserves_rank0_input_mutation(self):
         """A rank-0 user input that is BOTH broadcast (needs rank promotion) AND mutated in
         place must keep its USER_INPUT_MUTATION write-back on the rank-0 value.
