@@ -119,8 +119,9 @@ def _small_query_tile_fits(rows, head_dim, has_mask):
 # ---------------------------------------------------------------------------
 # helpers
 #
-# E4M3 conversions are native on sm_89+ and E2M1 on sm_120+ (the backend's
-# native-FP4 rule); older GPUs (A100) take the bit-exact software paths.
+# E4M3 conversions are native on sm_89+ and E2M1 on sm_100, sm_103 and sm_120+
+# (the backend's native-FP4 rule); older GPUs (A100) take the bit-exact software
+# paths.
 # Kernels receive the current device's compute capability as the ARCH
 # constexpr, the device Triton compiles for: tl.target_info queries the current
 # CUDA device while compiling, which fails in Inductor's forked compile workers.
@@ -156,7 +157,7 @@ def _e2m1_code(v):
 @triton.jit
 def _e2m1x2(lo, hi, ARCH: tl.constexpr):
     """Pack two fp32 tensors into E2M1 pairs (lo -> low nibble), RN, satfinite."""
-    if ARCH >= 120:
+    if ARCH == 100 or ARCH == 103 or ARCH >= 120:
         return tl.inline_asm_elementwise(
             "{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp,0,0,0}; }",
             constraints="=r,f,f",
@@ -214,7 +215,7 @@ def _load_kv_tile_bf16(
         sf_pair = tl.broadcast_to(sf_pair[:, :, None], (BLOCK_N, D // 16, 8)).reshape(
             (BLOCK_N, D // 2)
         )
-    if ARCH >= 120:
+    if ARCH == 100 or ARCH == 103 or ARCH >= 120:
         prod = tl.inline_asm_elementwise(
             "{ .reg .b8 tmp,z1,z2,z3; .reg .b32 h; mov.b32 {tmp,z1,z2,z3}, $1; "
             "cvt.rn.f16x2.e2m1x2 h, tmp; mul.rn.f16x2 $0, h, $2; }",

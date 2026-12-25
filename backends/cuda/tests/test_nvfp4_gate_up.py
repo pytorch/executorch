@@ -302,6 +302,37 @@ def test_gated_linear_emulated_nvfp4_activations(m, monkeypatch):
     torch.testing.assert_close(gated(x, weight).float(), expected, rtol=0.03, atol=0.04)
 
 
+@pytest.mark.parametrize("arch", [100, 103, 120])
+def test_gate_up_launch_ttir(arch):
+    """Trace the actual launch kwargs offline, including explicit constexprs."""
+    from unittest.mock import patch
+
+    from torch._higher_order_ops import triton_kernel_wrap
+    from triton.backends.compiler import GPUTarget
+
+    class Driver:
+        def get_current_target(self):
+            return GPUTarget("cuda", arch, 32)
+
+    g = nvfp4_gated_gemm
+    x = torch.empty(16, 1024)
+    q = torch.empty(512, 512, dtype=torch.uint8)
+    s = torch.empty(512, 64, dtype=torch.uint8)
+    activation = (q[:16], s[:16], torch.empty(16))
+    with (
+        patch.object(g, "is_sm100", return_value=arch in (100, 103)),
+        patch.object(g, "_quantize_activation", return_value=activation),
+        patch.object(g, "launch_nvfp4_kernel") as launch,
+    ):
+        g._launch_w4a4_gate_up_impl(x, q, s, torch.ones(1), None, 16, split_k=1)
+    kernel, _, args, _ = launch.call_args.args
+    kwargs = dict(zip(kernel.fn.arg_names, args), **launch.call_args.kwargs)
+    with patch.object(triton.runtime.driver, "_active", Driver()):
+        triton_kernel_wrap.generate_ttir(kernel, kwargs, {})
+        access = triton_kernel_wrap.identify_accessed_tensors(kernel, kwargs, {})
+        assert {item.name for item in access.read_writes.writes} == {"C"}
+
+
 @CUDA
 @NATIVE_FP4
 @pytest.mark.parametrize("wide", [False, True])
