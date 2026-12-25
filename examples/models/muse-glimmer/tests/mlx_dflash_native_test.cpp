@@ -11,6 +11,7 @@
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <mlx/memory.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -77,6 +78,19 @@ forward(b::Executor& executor, b::SessionId sid, int position, Tokens tokens) {
     require(token == 7, "verification changed the target's greedy prediction");
   }
   return result;
+}
+
+void check_per_sequence_capacity(const std::string& path) {
+  llm::MuseGlimmerBackendConfig config;
+  config.model_path = path;
+  config.use_dflash = true;
+  // The fixture has 32 tokens, one KV head and 16 FP16 elements per
+  // head. Its batch budget exceeds 4 GiB per K or V, but no one history
+  // does. Creation checks the shapes without allocating the histories.
+  config.max_sessions = (1 << 22) + 1;
+  require(
+      llm::MuseGlimmerMLXExecutor::create(config).ok(),
+      "a single KV history must not be sized for the whole batch");
 }
 
 void check_cycles(const std::string& path, int proposals, int rejected) {
@@ -887,9 +901,20 @@ int main(int argc, char** argv) {
   try {
     require(argc == 2, "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY");
     const std::string root = argv[1];
+    check_per_sequence_capacity(root + "/reject_-1/model.pte");
+    // A model load must leave the embedding application's allocator policy
+    // alone, including when the factory rejects a malformed program.
+    constexpr size_t kAppLimit = 64 * 1024 * 1024;
+    const auto previous = ::mlx::core::set_cache_limit(kAppLimit);
     check_selector_metadata(root + "/nonconstant_selector.pte");
+    require(
+        ::mlx::core::set_cache_limit(kAppLimit) == kAppLimit,
+        "rejected model changed the application cache limit");
     {
       auto executor = create(root + "/single_proposal/model.pte", 1);
+      require(
+          ::mlx::core::set_cache_limit(previous) == kAppLimit,
+          "model initialization changed the application cache limit");
       const auto sid = executor->open_session();
       require(sid.has_value(), "single proposal session allocation failed");
       require(
