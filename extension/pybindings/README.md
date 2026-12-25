@@ -285,7 +285,8 @@ docs of `executorch.runtime.cuda`.
 Like torch's allocator, the pool keeps freed memory reserved for later results
 and delegates of the same process. Other processes on the same GPU cannot use
 reserved memory: after dropping a 16 GiB result, the process still holds
-16 GiB of the device. As `torch.cuda.empty_cache()` does for torch,
+16 GiB of the device. On an integrated GPU, the CPU cannot use reserved memory
+either. As `torch.cuda.empty_cache()` does for torch,
 `executorch.runtime.cuda.empty_cache()` gives the unused memory back to the
 GPU, including the memory of shared results dropped since the last wait:
 

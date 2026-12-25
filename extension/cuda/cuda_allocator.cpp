@@ -96,7 +96,8 @@ int resolve_device(DeviceIndex index) {
 
 // The shared allocator pool on a device, creating it on first use.
 // Returns nullptr when the pool cannot be created, in which case the caller
-// falls back to the device default pool and only loses speed.
+// falls back to the device default pool, which is slower and, on an integrated
+// GPU, smaller.
 cudaMemPool_t mem_pool_for(int device) {
   auto& state = mem_pool_state();
   const std::lock_guard<std::mutex> lock(state.mutex);
@@ -110,6 +111,14 @@ cudaMemPool_t mem_pool_for(int device) {
   props.handleTypes = cudaMemHandleTypeNone;
   props.location.type = cudaMemLocationTypeDevice;
   props.location.id = device;
+  // The driver's default maximum can be far below the memory that an integrated
+  // GPU shares with the CPU: a third of it on a Jetson AGX Thor with CUDA 13.2.
+  cudaDeviceProp device_properties{};
+  if (cudaGetDeviceProperties(&device_properties, device) != cudaSuccess) {
+    (void)cudaGetLastError();
+  } else if (device_properties.integrated != 0) {
+    props.maxSize = device_properties.totalGlobalMem;
+  }
 
   cudaMemPool_t pool = nullptr;
   cudaError_t err = cudaMemPoolCreate(&pool, &props);
