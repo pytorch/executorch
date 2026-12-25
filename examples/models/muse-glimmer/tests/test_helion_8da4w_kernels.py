@@ -36,6 +36,7 @@ from executorch.backends.mlx.helion.test.test_packed_8da4w_kernels import (
     CAPTURE,
     check_formula,
     check_formula_from_x,
+    half_weights,
     mlx_can_compile,
     reference_codes,
     result,
@@ -253,7 +254,8 @@ class M5Max8da4wTargetTest(unittest.TestCase):
         rows and of gate_up at 1 row, which together launch every kernel
         of the target. Each quantizes the BF16 activation itself; the formula
         takes the codes and row scales ``quantize_per_token_int8`` gives that
-        activation."""
+        activation, and the weights as the pipeline's GEMM takes them (rounded
+        to FP16 for ``w4a8_fragq2h``)."""
         import mlx.core as mx
 
         from executorch.backends.mlx.helion.tools import (
@@ -284,7 +286,9 @@ class M5Max8da4wTargetTest(unittest.TestCase):
                 with self.subTest(n=n, k=k, rows=rows):
                     torch.testing.assert_close(
                         result(spec, written, rows, n),
-                        weights.formula(codes, scale.squeeze(-1)),
+                        weights.formula(
+                            codes, scale.squeeze(-1), half=half_weights(spec)
+                        ),
                         rtol=2**-8,
                         atol=1e-3,
                     )
