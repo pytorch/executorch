@@ -1384,6 +1384,13 @@ class TestPasses(unittest.TestCase):
                 _, _, dtype_cast = message.partition(f" has torch.{dtype}:")
                 self.assertIn(f"\n    {dtype_line}", dtype_cast)
 
+        # In a quantized graph, both gathers would get the codes of x as their index.
+        ep = edge_program(TwoGathers())
+        (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
+        x_node.meta[QCOM_QUANT_ATTRS] = {QCOM_SCALE: 0.5}
+        with self.assertRaisesRegex(RuntimeError, "they read x, which is quantized"):
+            FuseConsecutiveCast()(ep.graph_module)
+
         # InsertRequantize adds a cast without a dtype, which is not cloned.
         ep = edge_program(LongFanOut(), dim_order=False)
         (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
