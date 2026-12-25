@@ -178,3 +178,32 @@ TEST_F(OpMaskedScatterOutTest, ChannelsLastBroadcastMaskDistinctValues) {
   op_masked_scatter_out(in, mask, src, out);
   EXPECT_TENSOR_EQ(out, expected);
 }
+
+TEST_F(OpMaskedScatterOutTest, ChannelsLastSrc) {
+  TensorFactory<ScalarType::Int> tf;
+  TensorFactory<ScalarType::Bool> tfBool;
+
+  Tensor in = tf.zeros({1, 2, 2, 2});
+  Tensor mask = tfBool.make(
+      {1, 2, 2, 2}, {true, true, false, true, true, false, true, true});
+  Tensor src =
+      tf.channels_last_like(tf.make({1, 2, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8}));
+  Tensor out = tf.zeros({1, 2, 2, 2});
+
+  op_masked_scatter_out(in, mask, src, out);
+  EXPECT_TENSOR_EQ(out, tf.make({1, 2, 2, 2}, {1, 2, 0, 3, 4, 0, 5, 6}));
+}
+
+TEST_F(OpMaskedScatterOutTest, TransposedSrc) {
+  TensorFactory<ScalarType::Int> tf;
+  TensorFactory<ScalarType::Bool> tfBool;
+
+  Tensor in = tf.zeros({2, 3});
+  Tensor mask = tfBool.make({2, 3}, {true, true, true, true, true, true});
+  // {{1, 2, 3}, {4, 5, 6}} stored column by column.
+  Tensor src = tf.make_with_dimorder({2, 3}, {1, 4, 2, 5, 3, 6}, {1, 0});
+  Tensor out = tf.zeros({2, 3});
+
+  op_masked_scatter_out(in, mask, src, out);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 3}, {1, 2, 3, 4, 5, 6}));
+}
