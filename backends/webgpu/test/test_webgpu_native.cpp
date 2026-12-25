@@ -47,6 +47,7 @@ std::string g_update_cache_model_path;
 std::string g_qlinear_dir;
 std::string g_prepack_model_path, g_prepack_golden_path;
 std::string g_prepack2_model_path, g_prepack2_golden_path;
+std::string g_int32_negative_dir;
 std::string g_prepack_tied_model_path, g_prepack_tied_golden_path;
 std::string g_sdpa_dir;
 std::string g_symint_blob;
@@ -3138,6 +3139,17 @@ TEST(WebGPUNative, SelectDoubleScalars) {
       << "select Double-scalar compatibility checks failed";
 }
 
+TEST(WebGPUNative, Fp32OpsRefuseInt32) {
+  if (g_int32_negative_dir.empty()) {
+    GTEST_SKIP() << "WEBGPU_TEST_INT32_NEGATIVE_DIR not set";
+  }
+  for (const char* op : {"add", "sub", "mul", "constant_pad_nd"}) {
+    Module module(g_int32_negative_dir + "/int32_" + op + ".pte");
+    EXPECT_EQ(module.load_forward(), Error::DelegateInvalidCompatibility)
+        << op << ": an int32 program must be refused at load";
+  }
+}
+
 TEST(WebGPUNative, Prepack2) {
   if (g_prepack2_model_path.empty() || g_prepack2_golden_path.empty()) {
     GTEST_SKIP() << "WEBGPU_TEST_PREPACK2_MODEL/GOLDEN not set";
@@ -3409,6 +3421,9 @@ int main(int argc, char** argv) {
     g_prepack_golden_path = env;
   }
 
+  if (const char* env = std::getenv("WEBGPU_TEST_INT32_NEGATIVE_DIR")) {
+    g_int32_negative_dir = env;
+  }
   if (const char* env = std::getenv("WEBGPU_TEST_PREPACK2_MODEL")) {
     g_prepack2_model_path = env;
   }

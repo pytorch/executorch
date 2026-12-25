@@ -1950,6 +1950,7 @@ def _addmm_suite() -> WebGPUTestSuite:
 
 
 from executorch.backends.webgpu.test.ops.test_constant_pad_nd import (
+    _int32 as _pad_int32,
     _randn as _pad_randn,
     PadModule,
 )
@@ -1958,7 +1959,7 @@ from executorch.backends.webgpu.test.ops.test_constant_pad_nd import (
 @register_op_test("constant_pad_nd")
 def _constant_pad_nd_suite() -> WebGPUTestSuite:
     return WebGPUTestSuite(
-        module_factory=lambda pad: PadModule(pad),
+        module_factory=PadModule,
         cases=[
             Case(
                 name="last2",
@@ -1969,6 +1970,16 @@ def _constant_pad_nd_suite() -> WebGPUTestSuite:
                 name="rank3",
                 construct={"pad": [1, 1, 2, 0]},
                 inputs=(InputSpec(shape=(2, 4, 8), gen=_pad_randn),),
+            ),
+            Case(
+                name="int32_zero_value",
+                construct={"pad": [1, 2], "to_float": True},
+                inputs=(InputSpec(shape=(3, 8), gen=_pad_int32),),
+            ),
+            Case(
+                name="int32_negative_zero_value",
+                construct={"pad": [1, 2], "value": -0.0, "to_float": True},
+                inputs=(InputSpec(shape=(3, 8), gen=_pad_int32),),
             ),
         ],
         golden_dtype="float32",

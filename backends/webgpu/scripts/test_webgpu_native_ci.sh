@@ -80,6 +80,7 @@ ROPE_XK_GOLDEN="/tmp/webgpu_rope_xk_golden.bin"
 ROPE_DECODE_MODEL="/tmp/webgpu_rope_decode.pte"
 ROPE_DECODE_XQ_GOLDEN="/tmp/webgpu_rope_decode_xq_golden.bin"
 ROPE_DECODE_XK_GOLDEN="/tmp/webgpu_rope_decode_xk_golden.bin"
+INT32_NEGATIVE_DIR="/tmp/webgpu_int32_negative"
 PREPACK_MODEL="/tmp/webgpu_prepack.pte"
 PREPACK_GOLDEN="/tmp/webgpu_prepack_golden.bin"
 PREPACK2_MODEL="/tmp/webgpu_prepack_two_const.pte"
@@ -112,6 +113,11 @@ from executorch.backends.webgpu.test.ops.test_rope_hf import (
 )
 export_rope_hf_dynamic('${ROPE_HF_DIR}')
 export_rope_hf_dynamic_sequence('${ROPE_HF_DIR}')
+"
+
+$PYTHON_EXECUTABLE -c "
+from executorch.backends.webgpu.test.ops.test_integer_operands import export_int32_negative
+export_int32_negative('${INT32_NEGATIVE_DIR}')
 "
 
 $PYTHON_EXECUTABLE -c "
@@ -163,6 +169,9 @@ export_incache_decode('/tmp')
 require_file "${ROPE_HF_DIR}/rope_hf_dynamic.pte"
 require_file "${ROPE_HF_DIR}/rope_hf_dynamic_sequence.pte"
 require_file "${SYMINT_BLOB}"
+for op in add sub mul constant_pad_nd; do
+  require_file "${INT32_NEGATIVE_DIR}/int32_${op}.pte"
+done
 require_file "${OUTPUT_SUPPRESSION_DIR}/input.bin"
 
 # ── Configure (Dawn-only: no -DWEBGPU_IMPL; Dawn is the sole backend) ─────────
@@ -215,6 +224,7 @@ run_with_required_device env WEBGPU_TEST_SDPA_DIR=/tmp/ \
     WEBGPU_TEST_ROPE_DECODE_XK_GOLDEN="${ROPE_DECODE_XK_GOLDEN}" \
     WEBGPU_TEST_ROPE_HF_DIR="${ROPE_HF_DIR}" \
     WEBGPU_TEST_SYMINT_BLOB="${SYMINT_BLOB}" \
+    WEBGPU_TEST_INT32_NEGATIVE_DIR="${INT32_NEGATIVE_DIR}" \
     WEBGPU_TEST_PREPACK_MODEL="${PREPACK_MODEL}" \
     WEBGPU_TEST_PREPACK_GOLDEN="${PREPACK_GOLDEN}" \
     WEBGPU_TEST_PREPACK2_MODEL="${PREPACK2_MODEL}" \

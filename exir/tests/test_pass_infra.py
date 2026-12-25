@@ -581,6 +581,23 @@ class TestPassBaseSymbolicInputs(unittest.TestCase):
         self.assertTrue(item_node.meta.get("unbacked_bindings"))
         self.assertTrue(slice_node.meta.get("unbacked_bindings"))
 
+    def test_export_pass_keeps_fake_mode_of_constant_only_inputs(self) -> None:
+        # A fake input with a known value is replaced by that real tensor, so
+        # with no other input the mode has to come from the graph.
+        fake_mode = FakeTensorMode()
+        fake_input = fake_mode.from_tensor(torch.tensor(3))
+        graph_module = make_fx(
+            lambda tensor: tensor + 1,
+            tracing_mode="fake",
+            _allow_non_fake_inputs=True,
+        )(fake_input)
+        placeholder = next(iter(graph_module.graph.nodes))
+        set_fake_constant(placeholder.meta["val"], torch.tensor(3))
+
+        export_pass = ExportPass()
+        export_pass(graph_module)
+        self.assertIs(export_pass.fake_tensor_mode, fake_mode)
+
     def test_export_pass_rejects_unreturned_replay_symbol(self) -> None:
         shape_env = ShapeEnv()
         fake_mode = FakeTensorMode(shape_env=shape_env)

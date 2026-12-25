@@ -24,6 +24,7 @@ from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
 from executorch.exir.backend.partitioner import Partitioner, PartitionResult
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_leaves
 
 
@@ -140,6 +141,64 @@ def _permute_check(
     )
 
 
+def _binary_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    # The WebGPU kernels compute in fp32 only; Vulkan's also take int32.
+    # InsertDtypePromotionPass later casts an integer operand to fp32 when the
+    # other one is fp32. It also casts int32 with int64, which would round
+    # integers above 2^24, so that stays on CPU like other integer operands.
+    dtypes = {
+        arg.meta["val"].dtype for arg in node.args[:2] if isinstance(arg, torch.fx.Node)
+    }
+    return (
+        torch.float32 in dtypes
+        and node.meta["val"].dtype in (torch.float32, torch.bool)
+        and vulkan_check(node)
+    )
+
+
+def _compare_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    # The kernel compares element by element and does not broadcast. Shapes that
+    # differ only in leading 1s are fine, except that a resize gives the output
+    # the first operand's shape.
+    lhs, rhs, out = (n.meta["val"] for n in (*node.args[:2], node))
+    if not all(
+        statically_known_true(operand.numel() == out.numel()) for operand in (lhs, rhs)
+    ):
+        return False
+    if lhs.dim() != out.dim() and not _all_shapes_static(node):
+        return False
+    return _binary_check(node, vulkan_check)
+
+
+def _constant_pad_check(
+    node: torch.fx.Node, vulkan_check: Callable[[torch.fx.Node], bool]
+) -> bool:
+    if not _static_shape_check(node, vulkan_check):
+        return False
+    # A negative amount crops, which the kernel does not do.
+    if any(pad < 0 for pad in node.args[1]):
+        return False
+    # It copies 4-byte elements and writes the pad value as fp32, whose bits
+    # match an integer's only for 0.
+    dtype = node.meta["val"].dtype
+    value = node.args[2] if len(node.args) > 2 else node.kwargs.get("value", 0)
+    return dtype == torch.float32 or (
+        dtype in (torch.int32, torch.int64) and value in (0, None)
+    )
+
+
+def _constant_pad_features() -> OpFeatures:
+    features = _webgpu_features(
+        exir_ops.edge.aten.constant_pad_nd.default, _constant_pad_check
+    )
+    features.supports_resize = False
+    return features
+
+
 # FuseClampPass folds a convolution whose only user is one of these into
 # et_vk.conv_with_clamp, which has no transposed path.
 _CLAMP_ACTIVATIONS = (
@@ -253,13 +312,35 @@ _WEBGPU_OP_FEATURES: Dict[OpKey, OpFeatures] = {
         lambda node, vulkan_check: vulkan_check(node),
         dtypes={torch.float32},
     ),
+    **{
+        target: _webgpu_features(target, _binary_check)
+        for target in (
+            exir_ops.edge.aten.add.Tensor,
+            exir_ops.edge.aten.sub.Tensor,
+            exir_ops.edge.aten.mul.Tensor,
+            exir_ops.edge.aten.div.Tensor,
+            exir_ops.edge.aten.div.Tensor_mode,
+            exir_ops.edge.aten.minimum.default,
+            exir_ops.edge.aten.pow.Tensor_Tensor,
+        )
+    },
+    **{
+        target: _webgpu_features(target, _compare_check)
+        for target in (
+            exir_ops.edge.aten.eq.Tensor,
+            exir_ops.edge.aten.lt.Tensor,
+            exir_ops.edge.aten.le.Tensor,
+            exir_ops.edge.aten.gt.Tensor,
+            exir_ops.edge.aten.ge.Tensor,
+        )
+    },
+    exir_ops.edge.aten.constant_pad_nd.default: _constant_pad_features(),
     # The Vulkan registry marks these resizable; their WebGPU kernels have no
     # resize hook yet.
     **{
         target: _no_resize_features(target)
         for target in (
             exir_ops.edge.aten._native_batch_norm_legit_no_training.default,
-            exir_ops.edge.aten.constant_pad_nd.default,
             exir_ops.edge.aten.gather.default,
             exir_ops.edge.aten.index.Tensor,
             exir_ops.edge.aten.index_select.default,
