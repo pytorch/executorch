@@ -305,3 +305,24 @@ class TopkPlanTest(unittest.TestCase):
                     )
                 else:
                     self.assertIn("N=4097 > 4096", plan.candidates[1].reason)
+
+    def test_width_from_dynamic_sizes(self):
+        """A single size gets the limit of the kernel, a product of sizes cannot."""
+        from executorch.backends.cuda.triton.kernels.topk import plan as plan_topk
+
+        class TopK(torch.nn.Module):
+            def forward(self, x):
+                return torch.topk(x.flatten(1), 8)
+
+        for h, w, replaced in ((1, 8192, True), (64, 64, True), (64, 65, False)):
+            sizes = {2: torch.export.Dim("w", min=8, max=w)}
+            if h > 1:
+                sizes[1] = torch.export.Dim("h", max=h)
+            program = torch.export.export(
+                TopK(), (torch.randn(2, min(h, 4), 16),), dynamic_shapes=(sizes,)
+            )
+            nodes = program.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.topk.default
+            )
+            with self.subTest(h=h, w=w):
+                self.assertEqual(len(plan_topk(nodes[0]).legal()), 2 if replaced else 1)

@@ -432,6 +432,7 @@ fbcode_target(
         ":triton_routing",
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",
+        "//executorch/exir:sym_util",
     ],
 )
 
