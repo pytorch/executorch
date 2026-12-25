@@ -434,6 +434,9 @@ build at compile time, with an error asking for Release. On CMake older than 3.2
 `${EXECUTORCH_RUNTIME_DLLS_EXTRA}`, and apply `${EXECUTORCH_COMPILE_DEFINITIONS}`, which carries
 that check.
 
+A machine without Visual Studio needs the Visual C++ Redistributable from Visual Studio 2022 17.8 or
+newer: `executorch_threadpool.dll` loads `VCRUNTIME140_THREADS.dll`, which older ones do not have.
+
 The `etdump` component is not offered on Windows, because the Windows wheel is built without the
 event tracer.
 
