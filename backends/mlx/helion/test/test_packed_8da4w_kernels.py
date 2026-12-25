@@ -135,9 +135,15 @@ class Weights:
         codes = torch.randint(256, (n, k // 2), dtype=torch.uint8, generator=g)
         scale = (torch.rand(n, groups, generator=g) * 0.004 + 0.001).half()
         offset = (-torch.rand(n, groups, generator=g) * 15).half()
-        q = torch.stack((codes & 15, codes >> 4), -1).reshape(n, groups, group)
-        w = (q.double() + offset[..., None].double()) * scale[..., None].double()
-        self.n, self.k, self.w = n, k, w.flatten(1)
+        self.n, self.k, self.group = n, k, group
+        self._codes, self._scale, self._offset = codes, scale, offset
+        # Avoid materializing a 10+ GiB float64 matrix for large vocab shapes (e.g. lm_head).
+        if n <= 32768:
+            q = torch.stack((codes & 15, codes >> 4), -1).reshape(n, groups, group)
+            w = (q.double() + offset[..., None].double()) * scale[..., None].double()
+            self.w = w.flatten(1)
+        else:
+            self.w = None
         self.planes = {
             "codes": mx.array(codes.numpy()),
             "scale": mx.array(scale.T.contiguous().numpy()),
@@ -145,7 +151,28 @@ class Weights:
         }
 
     def formula(self, xq, s):
-        return (xq.double() @ self.w.T) * s.double()[:, None]
+        xq_d = xq.double()
+        s_d = s.double()[:, None]
+        if self.w is not None:
+            return (xq_d @ self.w.T) * s_d
+        groups = self.k // self.group
+        chunk = 16384
+        parts = []
+        for start in range(0, self.n, chunk):
+            end = min(start + chunk, self.n)
+            c, sc, off = (
+                self._codes[start:end],
+                self._scale[start:end],
+                self._offset[start:end],
+            )
+            q = torch.stack((c & 15, c >> 4), -1).reshape(
+                end - start, groups, self.group
+            )
+            w = (
+                (q.double() + off[..., None].double()) * sc[..., None].double()
+            ).flatten(1)
+            parts.append((xq_d @ w.T) * s_d)
+        return torch.cat(parts, dim=1)
 
 
 def run(spec, rows, planes, tag):
