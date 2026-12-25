@@ -10,8 +10,8 @@ Triton Top-K Kernel for ExecuTorch CUDA Backend.
 Replaces aten.topk with a Triton implementation so the op is compiled
 directly into the AOTInductor .so (no C++ fallback shim needed).
 
-One program loads each row into a single thread block. Sorted output takes the
-best (value, index) keys. Unsorted float32 output uses the CUDA radix cutoff
+One program loads each row into a single thread block. Sorted output uses
+K searches or a sort. Unsorted float32 output uses the CUDA radix cutoff
 and preserves ATen's gather order.
 """
 
@@ -21,12 +21,10 @@ import triton.language as tl
 from executorch.backends.cuda.triton.routing import (
     Candidate,
     REGULAR_LOWERING,
-    regular_only,
     ReplacementPlan,
 )
-from executorch.exir.sym_util import eval_upper_bound
 from torch.fx import Node
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import is_concrete_int
 from torch.library import triton_op, wrap_triton
 
 
@@ -34,10 +32,10 @@ from torch.library import triton_op, wrap_triton
 MAX_TOPK_WIDTH = 4096
 
 
-def _next_power_of_2(x: int, limit: int) -> int:
-    """Return the smallest power of 2 known to be >= a (dynamic) x, at most limit."""
+def _next_power_of_2(x: int) -> int:
+    """Return the smallest power of 2 >= x."""
     n = 1
-    while n < limit and not statically_known_true(x <= n):
+    while n < x:
         n *= 2
     return n
 
@@ -47,20 +45,13 @@ def _topk_kernel(
     X,
     OUT_V,
     OUT_I,
-    DYNAMIC_N,
-    DYNAMIC_K,
     N: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
     TOP_BLOCK: tl.constexpr,
     LARGEST: tl.constexpr,
 ):
-    """One program per row. All (value, index) keys differ. The smallest is the best."""
-    # Sizes that an export leaves open arrive at run time.
-    if DYNAMIC_N is not None:
-        N = DYNAMIC_N
-    if DYNAMIC_K is not None:
-        K = DYNAMIC_K
+    """Single-block topk: one program per row."""
     row = tl.program_id(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK)
     valid = lanes < N
@@ -73,13 +64,14 @@ def _topk_kernel(
     if X.dtype.element_ty != INT:
         vals = vals.to(tl.float64 if WIDE else tl.float32)
         # Integers in the order of the values: minus the magnitude below 0, so -0 is
-        # equal to 0, and NaN above infinity, whatever its sign.
+        # equal to 0, and NaN above infinity, whatever its sign, as on the CPU.
         bits = vals.to(INT, bitcast=True)
         sign = bits >> (63 if WIDE else 31)
         order = (bits ^ (sign & LAST)) - sign
         order = tl.where(vals != vals, LAST, order)
     order = ~order if LARGEST else order
     padding: tl.constexpr = 2**63 - 1
+    # Not for 64-bit types. The keys of a row differ, and the smallest is the best.
     keys = tl.where(valid, (order.to(tl.int64) << 32) | lanes, padding)
 
     slots = tl.arange(0, TOP_BLOCK)
@@ -114,8 +106,6 @@ def _unsorted_f32_topk_kernel(
     X,
     OUT_V,
     OUT_I,
-    DYNAMIC_N,
-    DYNAMIC_K,
     N: tl.constexpr,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -124,10 +114,6 @@ def _unsorted_f32_topk_kernel(
 ):
     # ATen's CUDA radix top-k gathers strict winners in input order, then
     # fills the remaining slots with the first elements equal to the cutoff.
-    if DYNAMIC_N is not None:
-        N = DYNAMIC_N
-    if DYNAMIC_K is not None:
-        K = DYNAMIC_K
     row = tl.program_id(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK)
     valid = lanes < N
@@ -174,7 +160,7 @@ def topk(
         k: Number of top elements.
         dim: Dimension to operate on (default -1).
         largest: If True return largest, else smallest.
-        sorted: If False, float32 follows CUDA's gather order. Others stay sorted.
+        sorted: If True, order by value. Unsorted float32 follows CUDA's gather order.
 
     Returns:
         (values, indices) tensors with the topk dimension replaced by k.
@@ -189,8 +175,7 @@ def topk(
         raise ValueError(f"k ({k}) must be non-negative")
     if k > N:
         raise ValueError(f"k ({k}) is too big for dimension {dim} of size {N}")
-    # The check of k gives a dynamic k a maximum. The memory plan needs one.
-    if N > MAX_TOPK_WIDTH or k > MAX_TOPK_WIDTH:
+    if N > MAX_TOPK_WIDTH:
         raise ValueError(
             f"N={N} exceeds max supported size {MAX_TOPK_WIDTH}. "
             "The kernel loads entire rows into one thread block."
@@ -231,22 +216,31 @@ def topk(
             indices = indices.transpose(dim, ndim - 1).contiguous()
         return values, indices
 
-    BLOCK = _next_power_of_2(N, MAX_TOPK_WIDTH)
+    BLOCK = _next_power_of_2(N)
 
     grid = (num_rows,)
-    unsorted_f32 = not sorted and self.dtype == torch.float32
-    wrap_triton(_unsorted_f32_topk_kernel if unsorted_f32 else _topk_kernel)[grid](
-        x_flat,
-        values,
-        indices,
-        DYNAMIC_N=None if isinstance(N, int) else N,
-        DYNAMIC_K=None if isinstance(k, int) else k,
-        N=N if isinstance(N, int) else None,
-        K=k if isinstance(k, int) else None,
-        BLOCK=BLOCK,
-        TOP_BLOCK=_next_power_of_2(k, BLOCK),
-        LARGEST=largest,
-    )
+    if not sorted and self.dtype == torch.float32:
+        wrap_triton(_unsorted_f32_topk_kernel)[grid](
+            x_flat,
+            values,
+            indices,
+            N=N,
+            K=k,
+            BLOCK=BLOCK,
+            TOP_BLOCK=_next_power_of_2(k),
+            LARGEST=largest,
+        )
+    else:
+        wrap_triton(_topk_kernel)[grid](
+            x_flat,
+            values,
+            indices,
+            N=N,
+            K=k,
+            BLOCK=BLOCK,
+            TOP_BLOCK=_next_power_of_2(k),
+            LARGEST=largest,
+        )
 
     # Reshape back to original batch shape with k replacing dim size
     out_shape = list(orig_shape)
@@ -286,17 +280,21 @@ def plan(node: Node) -> ReplacementPlan:
     rows of at most ``MAX_TOPK_WIDTH`` elements."""
     input_shape = node.args[0].meta["val"].shape
     dim = node.args[2] if len(node.args) > 2 else -1
-    N = input_shape[dim]
-    # The first check also limits a dynamic size, but not a sum or a product of sizes.
-    if N > MAX_TOPK_WIDTH or eval_upper_bound(N) > MAX_TOPK_WIDTH:
-        return regular_only("topk", f"N={N} > {MAX_TOPK_WIDTH}")
+    N, k = input_shape[dim], node.args[1]
+    k = k.meta["val"] if isinstance(k, Node) else k
+    reason = None
+    if not (is_concrete_int(N) and is_concrete_int(k)):
+        # The kernel is compiled for 1 row width and 1 k.
+        reason = f"row width {N} and k {k} must both be fixed numbers"
+    elif N > MAX_TOPK_WIDTH:
+        reason = f"N={N} > {MAX_TOPK_WIDTH}"
     return ReplacementPlan(
         "topk",
         (
-            Candidate(REGULAR_LOWERING),
+            Candidate(REGULAR_LOWERING, "no topk fallback kernel"),
             Candidate(
                 "topk",
-                None,
+                reason,
                 "topk",
                 torch.ops.triton.topk,
                 node.args,
