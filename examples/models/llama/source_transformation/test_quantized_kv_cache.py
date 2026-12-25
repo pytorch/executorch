@@ -124,3 +124,65 @@ class QuantizedKVCacheTest(unittest.TestCase):
         self._test_simple_update_fetch(
             is_dynamic_shape=True, use_custom_update_cache_op=True
         )
+
+    def _test_update_with_non_float32_activation_dtype(
+        self, dtype, use_custom_update_cache_op
+    ):
+        max_batch_size, max_context_len, n_kv_heads, head_dim = 1, 5, 8, 17
+        kv_cache = KVCache(
+            max_batch_size,
+            max_context_len,
+            n_kv_heads,
+            head_dim,
+            False,
+            dtype=dtype,
+        )
+        quantized_kv_cache = QuantizedKVCache.from_float(
+            kv_cache,
+            QuantizedCacheType.AffineAsymmetric,
+            use_custom_update_cache_op,
+        )
+
+        # The second update returns positions 0-2 dequantized from int8; only
+        # the positions being written are taken from the raw activations.
+        for input_pos in (torch.tensor([0, 1, 2]), torch.tensor([3])):
+            shape = (max_batch_size, n_kv_heads, input_pos.size(0), head_dim)
+            k = torch.rand(shape, dtype=dtype)
+            v = torch.rand(shape, dtype=dtype)
+            dequantized_k, dequantized_v = quantized_kv_cache.update(input_pos, k, v)
+            reference_k, reference_v = kv_cache.update(input_pos, k, v)
+
+        self.assertEqual(dequantized_k.dtype, dtype)
+        self.assertEqual(dequantized_v.dtype, dtype)
+        torch.testing.assert_close(
+            reference_k[:, :, :4].float(),
+            dequantized_k[:, :, :4].float(),
+            rtol=2e-02,
+            atol=2e-02,
+        )
+        torch.testing.assert_close(
+            reference_v[:, :, :4].float(),
+            dequantized_v[:, :, :4].float(),
+            rtol=2e-02,
+            atol=2e-02,
+        )
+
+    def test_update_bfloat16_activation(self):
+        self._test_update_with_non_float32_activation_dtype(
+            torch.bfloat16, use_custom_update_cache_op=False
+        )
+
+    def test_update_bfloat16_activation_use_custom_op(self):
+        self._test_update_with_non_float32_activation_dtype(
+            torch.bfloat16, use_custom_update_cache_op=True
+        )
+
+    def test_update_float16_activation(self):
+        self._test_update_with_non_float32_activation_dtype(
+            torch.float16, use_custom_update_cache_op=False
+        )
+
+    def test_update_float16_activation_use_custom_op(self):
+        self._test_update_with_non_float32_activation_dtype(
+            torch.float16, use_custom_update_cache_op=True
+        )
