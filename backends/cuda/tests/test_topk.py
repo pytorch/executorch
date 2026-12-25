@@ -34,7 +34,7 @@ from executorch.exir import (
     to_edge_transform_and_lower,
 )
 from executorch.exir.passes import MemoryPlanningPass
-from torch.export import export
+from torch.export import Dim, export
 
 EXECUTORCH_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "../../.."))
 RUNNER_PATH = os.environ.get(
@@ -57,7 +57,7 @@ TEST_CONFIGS = [
 
 class TopKModel(nn.Module):
     """Linear projection, then 2 topk calls. The kernel searches for the best 1 of 8
-    values and sorts for the best 2, so the exported program needs both ways."""
+    values and sorts for the best 4, so the exported program needs both ways."""
 
     def __init__(self, dim_in=8, k=2, topk_dim=-1, largest=True):
         super().__init__()
@@ -89,17 +89,18 @@ def _load_output(path, shape, dtype):
 
 
 def export_topk(output_dir):
-    """Export a TopKModel (rows=4, cols=8, k=2, largest=True) to .pte + .ptd."""
+    """Export a TopKModel (up to 16 rows, cols=8, k=4, largest=True) to .pte + .ptd."""
     torch.manual_seed(42)
     model = (
-        TopKModel(dim_in=8, k=2, largest=True)
+        TopKModel(dim_in=8, k=4, largest=True)
         .to(device="cuda", dtype=torch.bfloat16)
         .eval()
     )
     inputs = _make_inputs(42, 4, 8)
+    rows = Dim("rows", max=16)
 
     with torch.no_grad():
-        ep = export(model, inputs, strict=True)
+        ep = export(model, inputs, dynamic_shapes=({0: rows},), strict=True)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -129,13 +130,14 @@ def export_topk(output_dir):
     return pte_path, model
 
 
-def _run_cpp_runner(runner_path, pte_path, ptd_path, input_files, output_base):
+def _run_cpp_runner(runner_path, pte_path, ptd_path, input_files, output_base, rows):
     """Run executor_runner and return subprocess result."""
     cmd = [
         runner_path,
         f"--model_path={pte_path}",
         f"--data_path={ptd_path}",
         f"--inputs={','.join(input_files)}",
+        f"--input_shapes={rows}x8",
         f"--output_file={output_base}",
     ]
     env = None
@@ -199,6 +201,9 @@ class TestTopK(unittest.TestCase):
             (torch.tensor(floats).bfloat16(), (2, 13)),
             (torch.tensor(floats).half(), (2, 13)),
             (torch.tensor(ints, dtype=torch.int32), (2, 13)),
+            (torch.tensor(ints).clamp(-128, 127).to(torch.int8), (2, 13)),
+            (torch.tensor(ints).clamp(0, 255).to(torch.uint8), (2, 13)),
+            (torch.tensor(ints).clamp(-(2**15), 2**15 - 1).to(torch.int16), (2, 13)),
             # As float32, all values of 1 sign would be equal in these.
             (torch.tensor(floats).double() * 1e300, (2, 13)),
             (torch.tensor(ints).sign() * 2**62 - torch.tensor(ints), (2, 13)),
@@ -307,21 +312,24 @@ class TestTopK(unittest.TestCase):
             "Build with: cmake --build cmake-out --target executor_runner",
         )
 
-        # Exported model: rows=4, cols=8, k=2, largest=True
-        rows, cols, k = 4, 8, 2
-        e2e_seeds = [0, 7, 42, 99, 123, 2024]
+        # Exported model: up to 16 rows, cols=8, k=4, largest=True
+        max_rows, cols, k = 16, 8, 4
+        # The CPU makes the inputs, so they are the same for every GPU. The seeds avoid
+        # equal values among the best 4 of a row: torch.topk gives those in any order.
+        e2e_runs = [(0, 16), (7, 1), (42, 2), (99, 9), (123, 15), (2024, 4)]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             export_dir = os.path.join(tmpdir, "export")
             pte_path, model = export_topk(export_dir)
             ptd_path = os.path.join(export_dir, "aoti_cuda_blob.ptd")
 
-            for seed in e2e_seeds:
-                with self.subTest(seed=seed):
-                    inputs = _make_inputs(seed, rows, cols)
+            for seed, rows in e2e_runs:
+                with self.subTest(seed=seed, rows=rows):
+                    # Files of the largest size: the runner uses only the first rows.
+                    inputs = _make_inputs(seed, max_rows, cols, device="cpu")
 
                     with torch.no_grad():
-                        ref_vals, ref_idx = model(*inputs)
+                        ref_vals, ref_idx = model(inputs[0][:rows].cuda())
 
                     run_dir = os.path.join(tmpdir, f"run_seed{seed}")
                     os.makedirs(run_dir)
@@ -334,7 +342,7 @@ class TestTopK(unittest.TestCase):
 
                     output_base = os.path.join(run_dir, "output")
                     result = _run_cpp_runner(
-                        RUNNER_PATH, pte_path, ptd_path, input_files, output_base
+                        RUNNER_PATH, pte_path, ptd_path, input_files, output_base, rows
                     )
                     failure = (
                         f"seed={seed} executor_runner failed:\n"
