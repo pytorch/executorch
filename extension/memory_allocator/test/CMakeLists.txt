@@ -19,6 +19,9 @@ set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 
 include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
-set(_test_srcs malloc_memory_allocator_test.cpp)
+set(_test_srcs
+    malloc_memory_allocator_test.cpp cpu_caching_malloc_allocator_test.cpp
+    ../cpu_caching_malloc_allocator.cpp
+)
 
 et_cxx_test(extension_memory_allocator_test SOURCES ${_test_srcs} EXTRA_LIBS)
