@@ -243,6 +243,21 @@ TEST_F(VulkanLinearQCS4WTest, test_vulkan_impl_small_m) {
       /*N = */ 256);
 }
 
+TEST_F(VulkanLinearQCS4WTest, test_vulkan_impl_unaligned_n) {
+  // N % 8 == 4: the rows of the packed weight and of the output are not full
+  test_vulkan_linear_qcs4w(
+      /*B = */ 1,
+      /*M = */ 4,
+      /*K = */ 32,
+      /*N = */ 12);
+
+  test_vulkan_linear_qcs4w(
+      /*B = */ 1,
+      /*M = */ 1,
+      /*K = */ 32,
+      /*N = */ 12);
+}
+
 TEST_F(VulkanLinearQCS4WTest, test_vulkan_impl_gemm) {
   test_vulkan_linear_qcs4w(
       /*B = */ 1,

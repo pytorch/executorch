@@ -86,12 +86,14 @@ void main() {
   }
 
   VEC4_T scales[TILE_TXCOLS];
+  // The last x tile may reach past the last texel of t_scales.
+  const uint last_txcol = uint(divup4(out_sizes.x) - 1);
   $for c in range(TILE_TXCOLS):
     $if SCALES_STORAGE == "buffer":
-      scales[${c}] = VEC4_T(t_scales[out_txcol + ${c}]);
+      scales[${c}] = VEC4_T(t_scales[min(out_txcol + ${c}, last_txcol)]);
     $else:
       scales[${c}] = VEC4_T(
-        texelFetch(t_scales, ivec2(out_txcol + ${c}, 0), 0));
+        texelFetch(t_scales, ivec2(min(out_txcol + ${c}, last_txcol), 0), 0));
 
   for (int pos = (4 * wid), txpos = wid;
        pos < in_sizes.x;
