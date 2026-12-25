@@ -1214,6 +1214,63 @@ class TestPasses(unittest.TestCase):
                     targets = [node.target for node in ep.graph.nodes]
                     self.assertEqual(targets.count(permute), num_permutes)
 
+    def test_layout_transform_prelu(self):
+        class SharedWithConv2d(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.prelu1 = torch.nn.PReLU(4)
+                self.prelu2 = torch.nn.PReLU(4)
+                self.conv = torch.nn.Conv2d(4, 4, 1)
+
+            def forward(self, x):
+                y = torch.relu(self.prelu1(x))
+                return self.prelu2(y), self.conv(y)
+
+        permute = exir_ops.edge.aten.permute_copy.default
+        prelu = exir_ops.edge.aten.prelu.default
+        relu = exir_ops.edge.aten.relu.default
+        conv = exir_ops.edge.aten.convolution.default
+        for name, modules, memory_format, expected in (
+            (
+                "the ops next to a lone PReLU keep their layout",
+                (torch.nn.ReLU(), torch.nn.PReLU(4), torch.nn.ReLU()),
+                torch.contiguous_format,
+                [relu, permute, prelu, permute, relu],
+            ),
+            (
+                "next to a convolution",
+                (SharedWithConv2d(),),
+                torch.contiguous_format,
+                [permute, prelu, relu, prelu, permute, conv, permute],
+            ),
+            (
+                "1 weight works channel-last",
+                (torch.nn.Conv2d(4, 4, 1), torch.nn.PReLU(), torch.nn.Conv2d(4, 4, 1)),
+                torch.contiguous_format,
+                [permute, conv, prelu, conv, permute],
+            ),
+            (
+                "1 weight works in the PyTorch layout",
+                (torch.nn.PReLU(),),
+                torch.contiguous_format,
+                [prelu],
+            ),
+            (
+                "the channels are the last axis in memory",
+                (torch.nn.PReLU(4),),
+                torch.channels_last,
+                [prelu],
+            ),
+        ):
+            with self.subTest(name):
+                x = torch.randn(1, 4, 4, 4).to(memory_format=memory_format)
+                ep = torch.export.export(torch.nn.Sequential(*modules), (x,))
+                config = EdgeCompileConfig(preserve_ops=[torch.ops.aten.prelu.default])
+                ep = to_edge(ep, compile_config=config).exported_program()
+                ep = LayoutTransform(insert_permute=True)(ep).exported_program
+                nodes = [n for n in ep.graph.nodes if n.op == "call_function"]
+                self.assertEqual([node.target for node in nodes], expected)
+
     def _build_quantized_graph(self):
         """Build a quantized graph through AnnotateQuantAttrs + FoldQDQ."""
 

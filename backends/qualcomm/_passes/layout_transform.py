@@ -90,7 +90,6 @@ class LayoutTransform(ExportedProgramPassBase):
         exir_ops.edge.aten.atan.default,
         exir_ops.edge.aten.bitwise_or.Tensor,
         exir_ops.edge.aten.bitwise_xor.Tensor,
-        exir_ops.edge.aten.bmm.default,
         exir_ops.edge.aten.bitwise_and.Tensor,
         exir_ops.edge.aten.cat.default,
         exir_ops.edge.aten.ceil.default,
@@ -213,6 +212,10 @@ class LayoutTransform(ExportedProgramPassBase):
             # QNN only supports the last axis, and channel-last makes dim 1 the last.
             # Any other dim runs on the CPU in both layouts.
             return node.args[1] not in (-1, node.meta["val"].dim() - 1)
+        if node.target == exir_ops.edge.aten.prelu.default:
+            # QNN applies a weight per channel to the last axis.
+            per_channel = node.args[1].meta["val"].numel() > 1
+            return per_channel and node.meta["val"].dim() in (3, 4, 5)
         weight_index = self.conv_weight_index.get(node.target)
         if weight_index and node.args[weight_index] in self.runtime_nodes:
             # A convolution runs on the CPU when its weight depends on an input or a state.
@@ -233,17 +236,16 @@ class LayoutTransform(ExportedProgramPassBase):
             # FuseConsecutiveCast keeps int64 only for a cast that the output reads, so
             # the permute has to come before the cast.
             return False
-        if node.target in {
-            exir_ops.edge.aten.max.dim,
-            exir_ops.edge.aten.mean.dim,
-            exir_ops.edge.aten.min.dim,
-            exir_ops.edge.aten.sum.dim_IntList,
-            exir_ops.edge.aten.amax.default,
-        }:
-            # if dimemsion is not kept, we'll have no clue how to do layout transform
-            if len(node.args) < 3 or not node.args[2]:
-                return False
-        return node.target in self.layout_agnostic_ops
+        if node.target not in self.layout_agnostic_ops:
+            return False
+        # An op that changes the number of dims, or broadcasts a tensor with fewer dims,
+        # only works in the PyTorch layout, unless that tensor has 1 element.
+        val = node.meta["val"]
+        num_dims = (val[0] if isinstance(val, (tuple, list)) else val).dim()
+        inputs = [arg.meta["val"] for arg in node.all_input_nodes]
+        return all(
+            x.dim() == num_dims or (x.dim() < 2 and x.numel() == 1) for x in inputs
+        )
 
     def is_edge_condition(self, node, exported_program: torch.export.ExportedProgram):
         if not isinstance(node, torch.fx.Node):
@@ -346,6 +348,25 @@ class LayoutTransform(ExportedProgramPassBase):
         for user in node_users:
             self.annotate_layout(user, exported_program, revert_layout=True)
 
+    def annotate_sensitive_nodes(
+        self,
+        sensitive_nodes: List[torch.fx.Node],
+        exported_program: torch.export.ExportedProgram,
+    ) -> None:
+        graph_module = exported_program.graph_module
+        for node in sensitive_nodes:
+            if self.is_transformed_node(node):
+                continue
+            if node.target != exir_ops.edge.aten.prelu.default:
+                self.mark_as_transformed(node)
+                self.traverse(node, exported_program)
+            elif not self.is_channels_last(node):
+                # Only its weight needs channel-last, so the ops next to it do not change.
+                self.mark_as_transformed(node)
+                if not self.is_edge_condition(node.args[0], exported_program):
+                    self.insert_node(graph_module, node.args[0], revert_layout=False)
+                self.insert_node(graph_module, node, revert_layout=True)
+
     def annotate_layout(
         self,
         node: torch.fx.Node,
@@ -389,14 +410,14 @@ class LayoutTransform(ExportedProgramPassBase):
         sensitive_nodes = [
             node for node in graph.nodes if self.is_layout_sensitive(node)
         ]
+        # The layout of the op that a PReLU reads has to be final, so PReLUs come last.
+        prelu = exir_ops.edge.aten.prelu.default
+        sensitive_nodes.sort(key=lambda node: node.target == prelu)
 
         # perform first run traversal for identifying nodes subjected to layout changes
         if self.insert_permute:
             self.insert_permute, self.transformed_tag = False, QCOM_LAYOUT_CHANGE
-            for node in sensitive_nodes:
-                if not self.is_transformed_node(node):
-                    self.mark_as_transformed(node)
-                    self.traverse(node, exported_program)
+            self.annotate_sensitive_nodes(sensitive_nodes, exported_program)
             self.insert_permute, self.transformed_tag = True, QCOM_AXIS_ORDER
 
             for node in graph.nodes:
@@ -407,10 +428,7 @@ class LayoutTransform(ExportedProgramPassBase):
                     # skip them entirely, so no permute nodes would ever be inserted.
                     node.meta.pop(QCOM_AXIS_ORDER, "")
 
-        for node in sensitive_nodes:
-            if not self.is_transformed_node(node):
-                self.mark_as_transformed(node)
-                self.traverse(node, exported_program)
+        self.annotate_sensitive_nodes(sensitive_nodes, exported_program)
 
         if self.insert_permute and self.keep_channels_last:
             for node in output.all_input_nodes:

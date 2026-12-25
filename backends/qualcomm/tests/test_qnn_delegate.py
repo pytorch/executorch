@@ -529,6 +529,10 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn([4, 8, 32]), torch.randn([4, 32, 8]))
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_bmm_softmax(self):
+        module = BmmSoftmax()  # noqa: F405
+        self.lower_module_and_test_output(module, (torch.randn(2, 5, 5),))
+
     def test_qnn_backend_cast(self):
         modules = [
             Cast(),  # noqa: F405
@@ -654,6 +658,21 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn([1, 1, 3, 3]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
+                self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_conv2d_mixed_dims(self):
+        torch.manual_seed(8)
+        # The next op changes the number of dims, or reads a constant with fewer.
+        modules = [
+            AMin(dim=1),  # noqa: F405
+            GreaterThanConstant(  # noqa: F405
+                torch.tensor([-9.0, 9.0, -9.0, 9.0, -9.0])
+            ),
+        ]
+        sample_input = (torch.randn(2, 3, 5, 5),)
+        for i, module in enumerate(modules):
+            with self.subTest(i=i):
+                module = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), module)
                 self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_conv2d_permuted_output(self):
@@ -2385,6 +2404,7 @@ class TestQNNFloatingPointOperator(TestQNN):
                         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_prelu(self):
+        torch.manual_seed(8)
         test_comb = [
             {
                 QCOM_MODULE: [PReLUDefault()],  # noqa: F405
@@ -2392,7 +2412,17 @@ class TestQNNFloatingPointOperator(TestQNN):
             },
             {
                 QCOM_MODULE: [PReLUPerChannel(5)],  # noqa: F405
-                QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 1, 3),)],
+                QCOM_SAMPLE_INPUTS: [
+                    (torch.randn(2, 5, 1, 3),),
+                    (torch.randn(2, 5, 2, 1, 3),),
+                ],
+            },
+            {
+                # The next op only works in the PyTorch layout.
+                QCOM_MODULE: [
+                    torch.nn.Sequential(PReLUPerChannel(5), Sort())  # noqa: F405
+                ],
+                QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 5),)],
             },
         ]
 
@@ -4044,6 +4074,13 @@ class TestQNNQuantizedOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(qdq_module, sample_input)
 
+    def test_qnn_backend_bmm_softmax(self):
+        self.rtol = 1e-1
+        module = BmmSoftmax()  # noqa: F405
+        sample_input = (torch.randn(2, 5, 5),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_cast(self):
         # With rtol 1, any output between 0 and twice the reference passes, so
         # a uint8 cast that gives only 0 or 1 would pass too.
@@ -4204,6 +4241,23 @@ class TestQNNQuantizedOperator(TestQNN):
         sample_input = (torch.randn([1, 1, 3, 3]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_conv2d_mixed_dims(self):
+        torch.manual_seed(8)
+        self.rtol = 1e-1
+        # The next op changes the number of dims, or reads a constant with fewer.
+        modules = [
+            AMin(dim=1),  # noqa: F405
+            GreaterThanConstant(  # noqa: F405
+                torch.tensor([-9.0, 9.0, -9.0, 9.0, -9.0])
+            ),
+        ]
+        sample_input = (torch.randn(2, 3, 5, 5),)
+        for i, module in enumerate(modules):
+            with self.subTest(i=i):
+                module = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 1), module)
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
 
@@ -6224,6 +6278,9 @@ class TestQNNQuantizedOperator(TestQNN):
                         self.lower_module_and_test_output(qdq_module, sample_input)
 
     def test_qnn_backend_prelu(self):
+        torch.manual_seed(8)
+        # The default rtol of 1 would pass the weight of another channel.
+        self.rtol = 1e-1
         test_comb = [
             {
                 QCOM_MODULE: [PReLUDefault()],  # noqa: F405
@@ -6231,7 +6288,17 @@ class TestQNNQuantizedOperator(TestQNN):
             },
             {
                 QCOM_MODULE: [PReLUPerChannel(5)],  # noqa: F405
-                QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 1, 3),)],
+                QCOM_SAMPLE_INPUTS: [
+                    (torch.randn(2, 5, 1, 3),),
+                    (torch.randn(2, 5, 2, 1, 3),),
+                ],
+            },
+            {
+                # The next op only works in the PyTorch layout.
+                QCOM_MODULE: [
+                    torch.nn.Sequential(PReLUPerChannel(5), Sort())  # noqa: F405
+                ],
+                QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 5),)],
             },
         ]
 

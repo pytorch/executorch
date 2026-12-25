@@ -384,6 +384,11 @@ class Bmm(torch.nn.Module):
         return torch.matmul(x, y)
 
 
+class BmmSoftmax(torch.nn.Module):
+    def forward(self, x):
+        return torch.bmm(x.softmax(1), x)
+
+
 class Cast(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2436,6 +2441,7 @@ class PReLUPerChannel(torch.nn.Module):
     def __init__(self, channels):
         super().__init__()
         self.prelu = torch.nn.PReLU(channels)
+        self.prelu.weight.data = torch.linspace(0.1, 0.9, channels)
 
     def forward(self, x):
         return self.prelu(x)
