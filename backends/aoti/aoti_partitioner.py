@@ -19,10 +19,47 @@ from executorch.exir.backend.utils import (
     tag_constant_data,
     tag_mutated_buffer,
 )
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch._export.utils import is_buffer, is_lifted_tensor_constant, is_param
 from torch.export.exported_program import ExportedProgram
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
+
+
+def _check_as_strided_of_nonzero(graph_module: torch.fx.GraphModule) -> None:
+    # AOTInductor follows eager strides, where as_strided of a nonzero result,
+    # a view or a layout-keeping copy of it reads columns, but the retraced edge
+    # op returns rows. A dim order clone records (0, 1) even when it preserves.
+    copies = (
+        exir_ops.edge.aten.clone.default,
+        exir_ops.edge.aten._to_copy.default,
+        exir_ops.edge.dim_order_ops._clone_dim_order.default,
+        exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+    )
+    for module in graph_module.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.as_strided_copy.default
+        ):
+            source = node.args[0] if node.args else node.kwargs["self"]
+            while isinstance(source, torch.fx.Node) and source.op == "call_function":
+                if source.target == exir_ops.edge.aten.nonzero.default:
+                    raise RuntimeError(
+                        f"{node.format_node()} reads a nonzero result in eager's "
+                        "column layout, but edge programs lay it out row by row. "
+                        "Use indexing or reshape instead."
+                    )
+                keeps_layout = torch.Tag.view_copy in getattr(
+                    source.target, "tags", ()
+                ) or (
+                    source.target in copies
+                    and source.kwargs.get("memory_format")
+                    in (None, torch.preserve_format)
+                )
+                if not keeps_layout:
+                    break
+                source = source.args[0] if source.args else source.kwargs["self"]
 
 
 @experimental(
@@ -58,6 +95,7 @@ class AotiPartitioner(Partitioner):
         """
         # Only nodes not already lowered are candidates for this backend.
         non_lowered_nodes = set(get_non_lowered_nodes(exported_program.graph))
+        _check_as_strided_of_nonzero(exported_program.graph_module)
 
         control_flow_targets = [
             torch.ops.higher_order.cond,

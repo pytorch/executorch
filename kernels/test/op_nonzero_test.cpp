@@ -93,4 +93,16 @@ TEST_F(OpNonzeroTest, DynamicShapeInsufficientBuffer) {
 
   ET_EXPECT_KERNEL_FAILURE(context_, op_nonzero_out(a, out));
 }
+
+TEST_F(OpNonzeroTest, ResultOfOlderNonzeroIsReadInMemoryOrder) {
+  TensorFactory<ScalarType::Long> tf_long;
+  // Older programs declare a nonzero result in columns, but its data is in
+  // rows. A second nonzero must read that data in memory order.
+  Tensor in = tf_long.make_with_dimorder(
+      {3, 2}, {0, 1, 0, 2, 1, 0}, /*dim_order=*/{1, 0});
+  Tensor out = tf_long.zeros(
+      {6, 2}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+  op_nonzero_out(in, out);
+  EXPECT_TENSOR_EQ(out, tf_long.make({3, 2}, {0, 1, 1, 1, 2, 0}));
+}
 #endif

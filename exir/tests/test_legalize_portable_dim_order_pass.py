@@ -57,6 +57,11 @@ class ClonePoolModule(torch.nn.Module):
         return torch.nn.functional.avg_pool2d(torch.relu(x).clone(), 2)
 
 
+class NonzeroModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nonzero(x)
+
+
 class AvgPool3dModule(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.avg_pool3d(x, 2)
@@ -313,6 +318,15 @@ class TestLegalizePortableDimOrderPass(unittest.TestCase):
                 FileCheck().check("_to_dim_order_copy").check(
                     "aten.avg_pool3d.out"
                 ).run(graph_module.code)
+
+    def test_channels_last_nonzero_runtime_matches_eager(self) -> None:
+        x = torch.zeros(1, 2, 2, 3)
+        x[0, 0, 0, 1], x[0, 1, 0, 0], x[0, 0, 1, 2] = 1.0, 2.0, 3.0
+        sample_input = (x.to(memory_format=torch.channels_last),)
+        graph_module = self._assert_runtime_matches_eager(NonzeroModule(), sample_input)
+        FileCheck().check("_to_dim_order_copy").check("aten.nonzero.out").run(
+            graph_module.code
+        )
 
     def test_issue_11086_runtime_regressions(self) -> None:
         cases = (
