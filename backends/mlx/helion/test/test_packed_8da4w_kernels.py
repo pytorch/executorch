@@ -351,6 +351,149 @@ class Packed8da4wKernelsTest(unittest.TestCase):
             atol=1e-3,
         )
 
+    def test_quant_i8_g256_and_i8_centered(self):
+        # Direct M5 NAX kernel-level test for w4a8_quant_i8_g256 and
+        # w4a8_i8_centered: exact codes/sums, formula match, scale cancellation,
+        # and genuine zero-weight group (q=8, off=-8, sc=8192 -> exact 0).
+        import mlx.core as mx
+        from executorch.backends.mlx.helion.tools.generate_cache_kernels import (
+            capture_gpu,
+        )
+
+        if not capture_gpu().startswith("Apple M5"):
+            self.skipTest(f"centered INT8 NAX requires Apple M5, not {capture_gpu()}")
+        rows = 24
+        groups = K // GROUP
+        pipe = {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNELS}:w4a8_quant_i8_g256",
+                    "config": {"block_sizes": [2], "num_warps": 8},
+                    "args": {"x3": ([rows, groups, 256], "bfloat16", "x")},
+                },
+                {
+                    "kernel": f"{KERNELS}:w4a8_i8_centered",
+                    "config": {
+                        "block_sizes": [32, 64],
+                        "metal_flat_threadgroup": True,
+                        "metal_matmul": "mpp",
+                        "metal_mpp_stage_buffers": 2,
+                        "metal_mpp_stage_nibbles": 3,
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "xq": ([rows, K], "int8", "launch0.xq3"),
+                        "s": ([rows], "float32", "launch0.s_out"),
+                        "xsum": ([rows, groups], "float32", "launch0.xsum"),
+                        "w_u8": ([N, K // 2], "uint8", "codes"),
+                        "sc": ([groups, N], "float16", "scale"),
+                        "off": ([groups, N], "float16", "offset"),
+                    },
+                },
+            ],
+        }
+        spec = self.spec("i8_centered", pipe)
+        x = torch.randn(rows, K, generator=torch.Generator().manual_seed(6)).bfloat16()
+        # Include zero and subnormal-scale (+-160 * 2^-24 -> clamped +-127) rows.
+        x[0] = 0.0
+        x[1] = 160.0 * (2.0**-24)
+        x[2] = -160.0 * (2.0**-24)
+        written = run(
+            spec,
+            rows,
+            {
+                "x": mx.array(x.float().numpy()).astype(mx.bfloat16),
+                **self.weights.planes,
+            },
+            "i8_centered_rand",
+        )
+        xq3 = tensor(written[0]["xq3"]).reshape(rows, groups, 256)
+        s_out = tensor(written[0]["s_out"])
+        xsum = tensor(written[0]["xsum"]).reshape(rows, groups)
+        xq_ref, s_ref = reference_codes(x)
+        self.assertTrue(torch.equal(xq3.reshape(rows, K), xq_ref.double()))
+        self.assertTrue(torch.equal(s_out, s_ref.double()))
+        self.assertTrue(torch.equal(xsum, xq3.sum(-1)))
+        self.assertTrue((xq3[0] == 0).all() and (xsum[0] == 0).all())
+        self.assertTrue((xq3[1] == 127).all() and (xsum[1] == 127 * GROUP).all())
+        self.assertTrue((xq3[2] == -127).all() and (xsum[2] == -127 * GROUP).all())
+        torch.testing.assert_close(
+            result(spec, written, rows, N),
+            self.weights.formula(xq_ref, s_ref),
+            rtol=2**-8,
+            atol=1e-3,
+        )
+
+        # 1) Subnormal FP16 offset (-2^-24): fails as 0 if 8.0 is added to off first!
+        x_127 = torch.full((rows, K), 127.0, dtype=torch.bfloat16)
+        x_127_mx = mx.array(x_127.float().numpy()).astype(mx.bfloat16)
+        w_sub = run(
+            spec,
+            rows,
+            {
+                "x": x_127_mx,
+                "codes": mx.zeros((N, K // 2), dtype=mx.uint8),
+                "scale": mx.ones((groups, N), dtype=mx.float16),
+                "offset": mx.full((groups, N), -(2.0**-24), dtype=mx.float16),
+            },
+            "i8_centered_subnormal_off",
+        )
+        want_sub = torch.full(
+            (rows, N), -127.0 * K * (2.0**-24), dtype=torch.bfloat16
+        ).double()
+        torch.testing.assert_close(
+            result(spec, w_sub, rows, N), want_sub, rtol=0, atol=0
+        )
+
+        # 2) Integer-cancellation check (sc=1.0029296875, off=-15 -> exact 0).
+        x_c = torch.zeros((rows, K), dtype=torch.bfloat16)
+        x_c[:, :127] = 127.0
+        x_c[:, 127] = 1.0
+        x_c[:, 128] = -1.0
+        u4_c = torch.zeros((N, K), dtype=torch.uint8)
+        u4_c[:, :127] = 15
+        u4_c[:, 127] = 14
+        u4_c[:, 128] = 14
+        codes_c = u4_c[:, 0::2] | (u4_c[:, 1::2] << 4)
+        w_c = run(
+            spec,
+            rows,
+            {
+                "x": mx.array(x_c.float().numpy()).astype(mx.bfloat16),
+                "codes": mx.array(codes_c.numpy()),
+                "scale": mx.full((groups, N), 1.0029296875, dtype=mx.float16),
+                "offset": mx.full((groups, N), -15.0, dtype=mx.float16),
+            },
+            "i8_centered_cancel",
+        )
+        torch.testing.assert_close(
+            result(spec, w_c, rows, N),
+            torch.zeros((rows, N), dtype=torch.float64),
+            rtol=0,
+            atol=0,
+        )
+
+        # 3) Zero-weight group (q=8, off=-8, sc=8192 -> exact 0).
+        x_max = torch.full((rows, K), 127.0, dtype=torch.bfloat16)
+        w_zero = run(
+            spec,
+            rows,
+            {
+                "x": mx.array(x_max.float().numpy()).astype(mx.bfloat16),
+                "codes": mx.full((N, K // 2), 0x88, dtype=mx.uint8),
+                "scale": mx.full((groups, N), 8192.0, dtype=mx.float16),
+                "offset": mx.full((groups, N), -8.0, dtype=mx.float16),
+            },
+            "i8_centered_zero_group",
+        )
+        torch.testing.assert_close(
+            result(spec, w_zero, rows, N),
+            torch.zeros((rows, N), dtype=torch.float64),
+            rtol=0,
+            atol=0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
