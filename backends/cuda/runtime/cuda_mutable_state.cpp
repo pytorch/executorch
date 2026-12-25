@@ -104,7 +104,7 @@ thread_local int tl_active_token = kNoMutableSession;
 
 bool handle_has_symbols(CudaDelegateHandle* h) {
   return h->get_num_constants && h->get_constant_name &&
-      h->get_constant_original_fqn && can_list_constants(*h) &&
+      h->get_constant_original_fqn && h->extract_constants_map_entries &&
       h->update_user_managed_constant_buffer_pairs;
 }
 

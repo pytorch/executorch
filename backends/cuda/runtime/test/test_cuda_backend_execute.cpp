@@ -759,34 +759,8 @@ Error fake_extract_constants_map_entries(
   return Error::Ok;
 }
 
-// A MinGW-built AOTI library fills the map with another C++ standard library's
-// layout, which corrupts the MSVC runtime's map.
-Error refuse_extract_constants_map(
-    aoti::AOTInductorModelContainerHandle,
-    aoti::AOTInductorConstantMapHandle,
-    bool) {
-  ADD_FAILURE() << "a std::unordered_map was passed to the AOTI library";
-  return Error::Internal;
-}
-
-#ifndef _WIN32
-// As a library from torch older than 2.13, which has only the map call.
-Error fake_extract_constants_map(
-    aoti::AOTInductorModelContainerHandle,
-    aoti::AOTInductorConstantMapHandle map,
-    bool) {
-  auto* constants = reinterpret_cast<
-      std::unordered_map<std::string, aoti::AtenTensorHandle>*>(map);
-  for (const auto& entry : constant_entries) {
-    constants->emplace(entry.name, entry.handle);
-  }
-  return Error::Ok;
-}
-#endif
-
-TEST(DescribeHostConstantsTest, ListsConstantsWithoutPassingAMap) {
+TEST(DescribeHostConstantsTest, NamesAConstantInHostMemory) {
   CudaDelegateHandle handle;
-  handle.extract_constants_map = refuse_extract_constants_map;
   handle.extract_constants_map_entries = fake_extract_constants_map_entries;
   constant_entries = {
       {"weight", reinterpret_cast<aoti::AtenTensorHandle>(&device_constant)}};
@@ -798,27 +772,14 @@ TEST(DescribeHostConstantsTest, ListsConstantsWithoutPassingAMap) {
       describe_host_constants(handle), "constant 'flag' is in host memory");
 }
 
-TEST(DescribeHostConstantsTest, OlderLibraryUsesTheMapOffWindows) {
-  const char* reexport =
-      "its constants could not be listed (re-export the model with torch "
-      "2.13 or newer)";
+TEST(DescribeHostConstantsTest, OlderLibraryIsUnlisted) {
   CudaDelegateHandle handle;
-  constant_entries = {
-      {"weight", reinterpret_cast<aoti::AtenTensorHandle>(&device_constant)}};
-#ifdef _WIN32
-  handle.extract_constants_map = refuse_extract_constants_map;
-  EXPECT_EQ(describe_host_constants(handle), reexport);
-#else
-  handle.extract_constants_map = fake_extract_constants_map;
-  EXPECT_EQ(describe_host_constants(handle), "");
-  constant_entries.push_back(
-      {"flag", reinterpret_cast<aoti::AtenTensorHandle>(&host_constant)});
+  std::unordered_map<std::string, aoti::AtenTensorHandle> constants;
+  EXPECT_EQ(list_constants(handle, constants), Error::NotSupported);
   EXPECT_EQ(
-      describe_host_constants(handle), "constant 'flag' is in host memory");
-#endif
-
-  handle.extract_constants_map = nullptr;
-  EXPECT_EQ(describe_host_constants(handle), reexport);
+      describe_host_constants(handle),
+      "its constants could not be listed (re-export the model with torch 2.13 "
+      "or newer)");
 }
 
 TEST_F(

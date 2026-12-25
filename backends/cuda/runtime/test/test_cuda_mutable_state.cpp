@@ -60,16 +60,6 @@ Error fake_extract_constants_map_entries(
   return Error::Ok;
 }
 
-// A MinGW-built AOTI library fills the map with another C++ standard library's
-// layout, which corrupts the MSVC runtime's map.
-Error refuse_extract_constants_map(
-    aoti::AOTInductorModelContainerHandle,
-    aoti::AOTInductorConstantMapHandle,
-    bool) {
-  ADD_FAILURE() << "a std::unordered_map was passed to the AOTI library";
-  return Error::Internal;
-}
-
 Error fake_update_user_managed_pairs(
     aoti::AOTInductorModelContainerHandle,
     const aoti::AOTInductorConstantMapEntry*,
@@ -165,7 +155,6 @@ cu::CudaDelegateHandle fake_symbol_handle() {
   handle.get_num_constants = fake_get_num_constants;
   handle.get_constant_name = fake_get_constant_name;
   handle.get_constant_original_fqn = fake_get_constant_original_fqn;
-  handle.extract_constants_map = refuse_extract_constants_map;
   handle.extract_constants_map_entries = fake_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
       fake_update_user_managed_pairs;
@@ -179,7 +168,6 @@ cu::CudaDelegateHandle fake_container_handle(FakeContainer* container) {
   handle.get_num_constants = fake_container_get_num_constants;
   handle.get_constant_name = fake_container_get_constant_name;
   handle.get_constant_original_fqn = fake_container_get_constant_original_fqn;
-  handle.extract_constants_map = refuse_extract_constants_map;
   handle.extract_constants_map_entries =
       fake_container_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
@@ -271,17 +259,13 @@ TEST(CudaMutableStateTest, ForgetHandleDropsAssociation) {
   });
 }
 
-TEST(CudaMutableStateTest, LibraryWithOnlyTheMapCallIsUnavailableOnWindows) {
+TEST(CudaMutableStateTest, LibraryThatCannotListItsConstantsIsUnavailable) {
   cu::MutableStateContextOwner c;
   cu::CudaDelegateHandle handle = fake_symbol_handle();
   handle.extract_constants_map_entries = nullptr;
 
   c.with_load_scope([&] { cu::mutable_state_note_handle(&handle); });
-#ifdef _WIN32
   EXPECT_FALSE(c.available());
-#else
-  EXPECT_TRUE(c.available());
-#endif
 }
 
 TEST(CudaMutableStateTest, CreateSessionRejectsEmptyFqns) {

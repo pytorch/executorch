@@ -435,33 +435,15 @@ inline runtime::Result<bool> requires_offgraph_kv_storage(
   return false;
 }
 
-// Whether list_constants can list this library's constants. A library from
-// torch older than 2.13 has only the map call, and on Windows the MinGW-built
-// library would corrupt the MSVC runtime's map.
-inline bool can_list_constants(const CudaDelegateHandle& handle) {
-#ifndef _WIN32
-  if (handle.extract_constants_map != nullptr) {
-    return true;
-  }
-#endif
-  return handle.extract_constants_map_entries != nullptr;
-}
-
 // Lists the active constants by original FQN. The library keeps the tensors.
 inline runtime::Error list_constants(
     const CudaDelegateHandle& handle,
     std::unordered_map<std::string, aoti::AtenTensorHandle>& constants) {
   ET_CHECK_OR_RETURN_ERROR(
-      can_list_constants(handle),
+      handle.extract_constants_map_entries != nullptr,
       NotSupported,
       "The AOTI library cannot list its constants; re-export the model with "
       "torch 2.13 or newer");
-  if (handle.extract_constants_map_entries == nullptr) {
-    return handle.extract_constants_map(
-        handle.container_handle,
-        reinterpret_cast<aoti::AOTInductorConstantMapHandle>(&constants),
-        /*use_inactive=*/false);
-  }
   const aoti::AOTInductorConstantMapEntry* entries = nullptr;
   size_t count = 0;
   ET_CHECK_OK_OR_RETURN_ERROR(handle.extract_constants_map_entries(
@@ -476,7 +458,7 @@ inline runtime::Error list_constants(
 // could not be listed, since unknown counts as host memory. Empty when every
 // constant is on the device.
 inline std::string describe_host_constants(const CudaDelegateHandle& handle) {
-  if (!can_list_constants(handle)) {
+  if (handle.extract_constants_map_entries == nullptr) {
     return "its constants could not be listed (re-export the model with torch "
            "2.13 or newer)";
   }
