@@ -1384,13 +1384,6 @@ class TestPasses(unittest.TestCase):
                 _, _, dtype_cast = message.partition(f" has torch.{dtype}:")
                 self.assertIn(f"\n    {dtype_line}", dtype_cast)
 
-        # In a quantized graph, both gathers would get the codes of x as their index.
-        ep = edge_program(TwoGathers())
-        (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
-        x_node.meta[QCOM_QUANT_ATTRS] = {QCOM_SCALE: 0.5}
-        with self.assertRaisesRegex(RuntimeError, "they read x, which is quantized"):
-            FuseConsecutiveCast()(ep.graph_module)
-
         # InsertRequantize adds a cast without a dtype, which is not cloned.
         ep = edge_program(LongFanOut(), dim_order=False)
         (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
@@ -4324,10 +4317,16 @@ class TestPasses(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
-                self.linear = torch.nn.Linear(8, 8)
+                self.weight = torch.nn.Parameter(torch.randn(8, 8))
+                self.bias = torch.nn.Parameter(torch.randn(8))
 
             def forward(self, x):
-                return self.linear(self.conv(x)), self.linear(self.conv(4 * x))
+                x, y = (
+                    torch.nn.functional.linear(self.conv(i), self.weight, self.bias)
+                    for i in (x, 4 * x)
+                )
+                # The sum still reads the parameter after convert_pt2e.
+                return x, y, self.bias.sum()
 
         sample_input = (torch.randn(1, 4, 8, 8),)
         quantizer = QnnQuantizer()

@@ -16,7 +16,13 @@ from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
 
 from .node_visitor import NodeVisitor, QNN_TENSOR_TYPE_MAP
 from .node_visitor_manager import register_node_visitor
-from .qnn_constants import OpCast, OpConvert, OpQuantize, QNN_OP_PACKAGE_NAME_QTI_AISW
+from .qnn_constants import (
+    OpCast,
+    OpConvert,
+    OpDequantize,
+    OpQuantize,
+    QNN_OP_PACKAGE_NAME_QTI_AISW,
+)
 
 
 @register_node_visitor
@@ -116,6 +122,12 @@ class To(NodeVisitor):
             and not input_node.meta.get(QCOM_QUANT_ATTRS)
             and not input_node.meta["val"].is_floating_point()
         )
+        # Cast to int32 copies the codes of an 8-bit tensor. HTP rejects a 16-bit one.
+        _, input_quant_configs = self.get_quant_encoding_conf(input_node, node)
+        quantized_to_int = (
+            node.meta["val"].dtype == torch.int32
+            and self.get_data_type(input_tensor, input_quant_configs) in self.sufixed_8
+        )
 
         # if the output / input dtype is int64, we should cast it to int32 first
         # since int32 is the only source that can be cast into int64
@@ -181,7 +193,7 @@ class To(NodeVisitor):
             nodes_to_wrappers,
         )
 
-        if int_to_quantized:
+        if int_to_quantized or quantized_to_int:
             float_tensor_wrapper = self.define_custom_tensor_wrapper(
                 node_name=node.name + "_float",
                 tensor_type=PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
@@ -193,17 +205,20 @@ class To(NodeVisitor):
                 is_fake_tensor=True,
                 nodes_to_wrappers=nodes_to_wrappers,
             )
-            cast_op = PyQnnManager.PyQnnOpWrapper(
-                f"{node.name}_float", QNN_OP_PACKAGE_NAME_QTI_AISW, OpCast.op_name
+            to_float, from_float = (
+                (OpCast, OpQuantize) if int_to_quantized else (OpDequantize, OpCast)
             )
-            cast_op.AddInputTensors(node_input_tensors)
-            cast_op.AddOutputTensors([float_tensor_wrapper])
-            quantize_op = PyQnnManager.PyQnnOpWrapper(
-                node.name, QNN_OP_PACKAGE_NAME_QTI_AISW, OpQuantize.op_name
+            to_float_op = PyQnnManager.PyQnnOpWrapper(
+                f"{node.name}_float", QNN_OP_PACKAGE_NAME_QTI_AISW, to_float.op_name
             )
-            quantize_op.AddInputTensors([float_tensor_wrapper])
-            quantize_op.AddOutputTensors([output_tensor_wrapper])
-            return ops + [cast_op, quantize_op]
+            to_float_op.AddInputTensors(node_input_tensors)
+            to_float_op.AddOutputTensors([float_tensor_wrapper])
+            from_float_op = PyQnnManager.PyQnnOpWrapper(
+                node.name, QNN_OP_PACKAGE_NAME_QTI_AISW, from_float.op_name
+            )
+            from_float_op.AddInputTensors([float_tensor_wrapper])
+            from_float_op.AddOutputTensors([output_tensor_wrapper])
+            return ops + [to_float_op, from_float_op]
 
         qnn_op = OpCast if self.is_cast_node(node) else OpConvert
         op = PyQnnManager.PyQnnOpWrapper(

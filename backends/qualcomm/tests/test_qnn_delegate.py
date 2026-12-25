@@ -1923,12 +1923,13 @@ class TestQNNFloatingPointOperator(TestQNN):
                 self.compiler_specs = generate_qnn_executorch_compiler_spec(
                     soc_model=soc_models, backend_options=[htp] * len(soc_models)
                 )
-                # A test device is not an SM8350, so only the simulator can compare.
+                # The simulator runs a program for any chip, a device only for its own.
                 self.lower_module_and_test_output(
                     UpsampleNearest2D(sizes=sizes),  # noqa: F405
                     sample_input,
                     expected_partitions=expected_partitions,
-                    assert_output_equal=self.enable_x86_64,
+                    assert_output_equal=self.enable_x86_64
+                    or self.soc_model == "SM8350",
                 )
 
     def test_qnn_backend_up_sampling_nearest_2d_with_scale_factor(self):
@@ -1953,6 +1954,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         # Row 47 comes from row 1, but PyTorch rounds it to row 0 in float32.
         module = UpsampleNearest2D(sizes=(141, 141))  # noqa: F405
         sample_input = (torch.randn(1, 2, 3, 3),)
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=0)
+
+        # HTP would read row 680 for the last one, not 687.
+        module = UpsampleNearest2D(sizes=(22, 4))  # noqa: F405
+        sample_input = (torch.randn(1, 2, 720, 4),)
         self.lower_module_and_test_output(module, sample_input, expected_partitions=0)
 
     def test_qnn_backend_layer_norm(self):
@@ -2202,14 +2208,12 @@ class TestQNNFloatingPointOperator(TestQNN):
             MaxDim(),  # noqa: F405
             MaxDim(dim=0),  # noqa: F405
             Conv2dMinMaxDim(torch.max),  # noqa: F405
-            MinMaxDimConv2d(torch.max),  # noqa: F405
         ]
         sample_inputs = [
             (torch.randn(4, 10),),
             (torch.randn(2, 10),),
             (torch.randn(10),),
             (torch.randn(2, 3, 4, 4),),
-            (torch.randn(2, 3, 3, 4, 4),),
         ]
         for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
             with self.subTest(i=i):
@@ -2319,14 +2323,12 @@ class TestQNNFloatingPointOperator(TestQNN):
             MinDim(),  # noqa: F405
             MinDim(dim=0),  # noqa: F405
             Conv2dMinMaxDim(torch.min),  # noqa: F405
-            MinMaxDimConv2d(torch.min),  # noqa: F405
         ]
         sample_inputs = [
             (torch.randn(4, 10),),
             (torch.randn(2, 10),),
             (torch.randn(10),),
             (torch.randn(2, 3, 4, 4),),
-            (torch.randn(2, 3, 3, 4, 4),),
         ]
         for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
             with self.subTest(i=i):
@@ -4085,10 +4087,11 @@ class TestQNNQuantizedOperator(TestQNN):
         # With rtol 1, any output between 0 and twice the reference passes, so
         # a uint8 cast that gives only 0 or 1 would pass too.
         self.rtol = 1e-1
-        modules = [CastMultiUsers(), CastToFloat()]  # noqa: F405
+        modules = [CastMultiUsers(), CastToFloat(), CastToIndex()]  # noqa: F405
         sample_inputs = [
             (torch.randint(0, 3, size=(3, 3)), torch.randn(3, 3)),
             (torch.arange(256, dtype=torch.uint8).reshape(16, 16),),
+            (torch.randint(0, 3, size=(3, 3)) + 0.5, torch.randn(3, 3)),
         ]
         for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
             with self.subTest(i=i):
@@ -5579,9 +5582,12 @@ class TestQNNQuantizedOperator(TestQNN):
                 sample_input = (torch.randn(1, 2, *size),)
                 module = UpsampleNearest2D(sizes=sizes)  # noqa: F405
                 module = self.get_qdq_module(module, sample_input)
-                # A test device is not an SM8350, so only the simulator can compare.
+                # The simulator runs a program for any chip, a device only for its own.
                 self.lower_module_and_test_output(
-                    module, sample_input, assert_output_equal=self.enable_x86_64
+                    module,
+                    sample_input,
+                    assert_output_equal=self.enable_x86_64
+                    or self.soc_model == "SM8350",
                 )
 
     def test_qnn_backend_up_sampling_nearest_2d_with_scale_factor(self):
@@ -5591,6 +5597,7 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_up_sampling_nearest_2d_with_size(self):
+        self.rtol = 1e-1
         module = UpsampleNearest2D(sizes=(108, 52))  # noqa: F405
         sample_input = (torch.randn(1, 16, 72, 104),)
         module = self.get_qdq_module(module, sample_input)

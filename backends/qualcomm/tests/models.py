@@ -392,6 +392,15 @@ class Cast(torch.nn.Module):
         return x.type(torch.IntTensor)
 
 
+class CastToIndex(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x, y):
+        index = x.to(torch.long)
+        return torch.gather(y, 1, index), torch.gather(-y, 1, index)
+
+
 class CastToLong(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -718,7 +727,7 @@ class Conv2dActivationUpsampleCat(torch.nn.Module):
     def forward(self, x, y):
         x = self.activation(self.conv(x))
         x = torch.nn.functional.interpolate(x, scale_factor=2)
-        return torch.cat((x, y), 1)
+        return torch.cat((x, y), 1), self.conv(x)
 
 
 class Conv2dArgmin(torch.nn.Module):

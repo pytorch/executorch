@@ -40,15 +40,20 @@ class ResizeBilinear(NodeVisitor):
         if len(node.all_input_nodes) > 1:
             return
 
-        # PyTorch rounds in float32, or steps by 1 / scale_factor. The index is the
-        # one of HTP, which is exact. LPAI also rounds, but in another way.
+        # PyTorch rounds in float32, or steps by 1 / scale_factor. HTP steps exactly, but
+        # can read earlier pixels if the whole part of the factor is 24, 32, 40 and so on.
+        # LPAI rounds in another way.
         _, (h, w) = self.get_dynamic_dimension(input_node.meta["val"].shape[2:])
         pixels = torch.arange(h * w, dtype=torch.float32).view(1, 1, h, w)
-        resized = node.target(pixels, *node.args[1:])
-        index = [torch.arange(o) * i // o for i, o in zip((h, w), resized.shape[2:])]
+        resized = node.target(pixels, *node.args[1:], **node.kwargs)
+        sizes = list(zip((h, w), resized.shape[2:]))
+        index = [
+            torch.arange(o) * (i if i < 24 * o or i // o % 8 else i - i % o) // o
+            for i, o in sizes
+        ]
         if not resized.equal(pixels[:, :, index[0]][..., index[1]]):
             warnings.warn(
-                "[QNN Delegate Op Builder]: QNN would read other pixels than PyTorch, fall back op",
+                f"[QNN Delegate Op Builder]: QNN can read other pixels than PyTorch for {node}, fall back op",
                 stacklevel=1,
             )
             return
@@ -73,9 +78,9 @@ class ResizeBilinear(NodeVisitor):
 
         is_htp = self.backend_type == QnnExecuTorchBackendType.kHtpBackend
         op_wrapper_list = []
-        _, input_configs = self.get_quant_encoding_conf(input_node, node)
+        _, in_configs = self.get_quant_encoding_conf(input_node, node)
         quant_encoding, quant_configs = self.get_quant_encoding_conf(node, node)
-        if is_htp and quant_configs and input_configs not in ({}, quant_configs):
+        if is_htp and in_configs and quant_configs and in_configs != quant_configs:
             # HTP can lose a change of the range in the resize, so a convert does it first.
             convert_tensor_wrapper = self.define_custom_tensor_wrapper(
                 node_name=node.name + "_convert",
@@ -114,13 +119,10 @@ class ResizeBilinear(NodeVisitor):
         resize_nearest_op.AddScalarParam(
             OpResizeNearestNeighbor.param_half_pixel_centers,
             PyQnnManager.Qnn_DataType_t.QNN_DATATYPE_BOOL_8,
-            # A whole factor keeps True: the pixels are the same, and False breaks 144 to
-            # 432 on SM8350 in fp16. LPAI rounds the position, GPU and DSP were not tested:
-            # they keep True (https://github.com/pytorch/executorch/issues/27224).
-            {
-                QCOM_DATA: not is_htp
-                or all(o % i == 0 for i, o in zip((h, w), resized.shape[2:]))
-            },
+            # True adds half a pixel, PyTorch does not. A whole factor keeps True: its pixels
+            # are the same, and False breaks 144 to 432 on SM8350 in fp16. LPAI, GPU and DSP
+            # keep it too (https://github.com/pytorch/executorch/issues/27224).
+            {QCOM_DATA: not is_htp or all(o % i == 0 for i, o in sizes)},
         )
 
         op_wrapper_list.append(resize_nearest_op)
