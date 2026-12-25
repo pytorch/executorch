@@ -19,10 +19,11 @@ import os
 import re
 
 import pytest
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 
 NEUTRON_TARGET_OPTION = "--neutron-target"
 NEUTRON_TARGET_ENV_VAR = "NEUTRON_TARGET"
-DEFAULT_NEUTRON_TARGET = "imxrt700"
+DEFAULT_NEUTRON_TARGET = DEFAULT_TARGET
 
 # Maps every supported target to the marker of its architecture. Several targets may share one
 # marker. Adding a target means adding one entry here. Adding a new architecture also requires its
