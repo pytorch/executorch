@@ -1,0 +1,58 @@
+Gate the NAX JIT sources on the toolchain, not the deployment target.
+
+With MLX_METAL_JIT the NAX kernels are embedded as source strings and compiled
+on device, and is_nax_available() already checks the OS (26.2+) and GPU at
+runtime. The build-time gate also requires CMAKE_OSX_DEPLOYMENT_TARGET >= 26.2,
+and it reads MLX_METAL_VERSION/MACOS_SDK_VERSION, which are only detected when
+CMAKE_SYSTEM_NAME is Darwin. An iOS build therefore always defines
+MLX_METAL_NO_NAX, so A19/M5-class GPUs never take the NAX kernels.
+
+Gate the JIT sources only on what generating them needs: the macOS SDK's Metal
+compiler (make_compiled_preamble.sh always uses it) supporting Metal 4 and SDK
+26.2. The precompiled (non-JIT) metallib keeps its existing gate.
+
+Upstream candidate; carried locally until MLX decouples the JIT NAX gate.
+diff --git a/mlx/backend/metal/CMakeLists.txt b/mlx/backend/metal/CMakeLists.txt
+index cccaad8..649812f 100644
+--- a/mlx/backend/metal/CMakeLists.txt
++++ b/mlx/backend/metal/CMakeLists.txt
+@@ -86,9 +86,24 @@ if(MLX_METAL_JIT)
+ 
+   make_jit_source(steel/attn/kernels/steel_attention)
+ 
+-  if(MLX_METAL_VERSION GREATER_EQUAL 400
+-     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
+-     AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)
++  # The NAX JIT sources are strings compiled on device, and is_nax_available()
++  # checks the OS and GPU at runtime. Gate them on the toolchain that generates
++  # them (make_compiled_preamble.sh always uses the macOS SDK), not on the target
++  # platform or its deployment floor. Probe at a 26.2 floor: under xcodebuild
++  # the inherited deployment target otherwise lowers the default Metal version.
++  execute_process(
++    COMMAND xcrun -sdk macosx --show-sdk-version
++    OUTPUT_VARIABLE MLX_JIT_SDK_VERSION
++    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
++  execute_process(
++    COMMAND
++      zsh "-c"
++      "echo \"__METAL_VERSION__\" | xcrun -sdk macosx metal -mmacosx-version-min=26.2 -E -x metal -P - | tail -1"
++    OUTPUT_VARIABLE MLX_JIT_METAL_VERSION
++    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
++
++  if(MLX_JIT_METAL_VERSION GREATER_EQUAL 400
++     AND MLX_JIT_SDK_VERSION VERSION_GREATER_EQUAL 26.2)
+ 
+     make_jit_source(
+       steel/gemm/gemm_nax kernels/steel/utils.h kernels/steel/gemm/nax.h
+@@ -109,9 +124,8 @@ if(MLX_METAL_JIT)
+ 
+   else()
+     message(
+-      WARNING "NAX kernels require Metal 4, macOS SDK >= 26.2, and "
+-              "MACOSX_DEPLOYMENT_TARGET >= 26.2 (SDK ${MACOS_SDK_VERSION}, "
+-              "CMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}). "
++      WARNING "NAX JIT kernels require Metal 4 and macOS SDK >= 26.2 "
++              "(SDK ${MLX_JIT_SDK_VERSION}, Metal ${MLX_JIT_METAL_VERSION}). "
+               "Building without NAX kernels.")
+     target_compile_definitions(mlx PRIVATE MLX_METAL_NO_NAX)
+   endif()
