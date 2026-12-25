@@ -88,7 +88,7 @@ auto channel_moments(
   return std::pair{mean + correction, variance};
 }
 
-// CTYPE_PARAM is the dtype of the parameters and statistics: CTYPE, or float
+// CTYPE_PARAM is the dtype of the parameters and running stats: CTYPE, or float
 // for a Half or BFloat16 input.
 template <typename CTYPE, typename CTYPE_PARAM>
 void batch_norm_no_training(
@@ -133,7 +133,8 @@ void batch_norm_no_training(
   }
 }
 
-template <typename CTYPE, typename CTYPE_PARAM>
+// CTYPE_STATS is the dtype of mean_out and invstd_out: CTYPE_PARAM or CTYPE.
+template <typename CTYPE, typename CTYPE_PARAM, typename CTYPE_STATS>
 void batch_norm_no_stats(
     const Tensor& in,
     const std::optional<Tensor>& weight,
@@ -147,8 +148,8 @@ void batch_norm_no_stats(
     Tensor& invstd_out) {
   const CTYPE* in_data = in.const_data_ptr<CTYPE>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-  CTYPE_PARAM* mean_data = mean_out.mutable_data_ptr<CTYPE_PARAM>();
-  CTYPE_PARAM* invstd_data = invstd_out.mutable_data_ptr<CTYPE_PARAM>();
+  CTYPE_STATS* mean_data = mean_out.mutable_data_ptr<CTYPE_STATS>();
+  CTYPE_STATS* invstd_data = invstd_out.mutable_data_ptr<CTYPE_STATS>();
 
   using COMPUTE_T =
       typename executorch::runtime::promote_types<CTYPE, CTYPE, true>::type;
@@ -412,13 +413,21 @@ std::tuple<Tensor&, Tensor&, Tensor&> _native_batch_norm_legit_no_stats_out(
 
   ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&] {
     if constexpr (c10::is_reduced_floating_point_v<CTYPE>) {
-      if (mean_out.scalar_type() == ScalarType::Float) {
-        batch_norm_no_stats<CTYPE, float>(
-            in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
+      const bool float_params = weight.has_value()
+          ? weight.value().scalar_type() == ScalarType::Float
+          : bias.has_value() && bias.value().scalar_type() == ScalarType::Float;
+      if (float_params) {
+        if (mean_out.scalar_type() == ScalarType::Float) {
+          batch_norm_no_stats<CTYPE, float, float>(
+              in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
+        } else {
+          batch_norm_no_stats<CTYPE, float, CTYPE>(
+              in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
+        }
         return;
       }
     }
-    batch_norm_no_stats<CTYPE, CTYPE>(
+    batch_norm_no_stats<CTYPE, CTYPE, CTYPE>(
         in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
   });
 

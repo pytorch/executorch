@@ -62,8 +62,11 @@ bool check_batch_norm_args(
     ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(running_var.value(), param_type));
   }
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(mean_out, param_type));
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(var_out, param_type));
+  // ATen returns the statistics in the parameter dtype, but exported programs
+  // give them the input dtype.
+  ET_LOG_AND_RETURN_IF_FALSE(
+      tensor_is_type(mean_out, param_type, in.scalar_type()));
+  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(mean_out, var_out));
 
   size_t C_dim = in.dim() >= 1 ? 1 : 0;
   // All parameter tensors must be of dim 1 and have length equal to the
