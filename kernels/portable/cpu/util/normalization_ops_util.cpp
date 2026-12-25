@@ -15,7 +15,9 @@
 namespace torch {
 namespace executor {
 
+using ScalarType = executorch::aten::ScalarType;
 using Tensor = executorch::aten::Tensor;
+using executorch::runtime::tensor_is_type;
 
 bool check_batch_norm_args(
     const Tensor& in,
@@ -28,24 +30,43 @@ bool check_batch_norm_args(
     Tensor& out,
     Tensor& mean_out,
     Tensor& var_out) {
-  // All tensors must be the same dtype
+  // All parameters and statistics must share a dtype. As in ATen, that is the
+  // input dtype, or Float for a Half or BFloat16 input.
+  ScalarType param_type = in.scalar_type();
+  for (const auto* param : {&weight, &bias, &running_mean, &running_var}) {
+    if (param->has_value()) {
+      param_type = param->value().scalar_type();
+      break;
+    }
+  }
+  const bool reduced_in = in.scalar_type() == ScalarType::Half ||
+      in.scalar_type() == ScalarType::BFloat16;
+  ET_CHECK_OR_RETURN_FALSE(
+      param_type == in.scalar_type() ||
+          (reduced_in && param_type == ScalarType::Float),
+      "Expected parameters to have type of %s%s, but found %s",
+      toString(in.scalar_type()),
+      reduced_in ? " or Float" : "",
+      toString(param_type));
   if (weight.has_value()) {
-    ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, weight.value()));
+    ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(weight.value(), param_type));
   }
   if (bias.has_value()) {
-    ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, bias.value()));
+    ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(bias.value(), param_type));
   }
   if (running_mean.has_value()) {
     ET_LOG_AND_RETURN_IF_FALSE(
-        tensors_have_same_dtype(in, running_mean.value()));
+        tensor_is_type(running_mean.value(), param_type));
   }
   if (running_var.has_value()) {
-    ET_LOG_AND_RETURN_IF_FALSE(
-        tensors_have_same_dtype(in, running_var.value()));
+    ET_LOG_AND_RETURN_IF_FALSE(tensor_is_type(running_var.value(), param_type));
   }
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
-  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, mean_out));
-  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, var_out));
+  // ATen returns the statistics in the parameter dtype, but exported programs
+  // give them the input dtype.
+  ET_LOG_AND_RETURN_IF_FALSE(
+      tensor_is_type(mean_out, param_type, in.scalar_type()));
+  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(mean_out, var_out));
 
   size_t C_dim = in.dim() >= 1 ? 1 : 0;
   // All parameter tensors must be of dim 1 and have length equal to the
