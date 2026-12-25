@@ -502,6 +502,12 @@ Error XNNWeightsCache::delete_packed_data(
   return Error::Ok;
 }
 
+// Name of a packing stored next to another one that has the same unpacked data
+// but a different seed, and that a runtime still uses.
+static std::string name_with_seed(const std::string& name, uint32_t seed) {
+  return name + "#" + std::to_string(seed);
+}
+
 size_t XNNWeightsCache::look_up(
     XNNWeightsCache* context,
     const xnn_weights_cache_look_up_key* cache_key) {
@@ -523,8 +529,12 @@ size_t XNNWeightsCache::look_up(
     }
   }
 
-  auto packed_weight_entry =
-      context->name_to_packed_data_metadata_.find(weight_bias_name);
+  auto packed_weight_entry = context->name_to_packed_data_metadata_.find(
+      name_with_seed(weight_bias_name, cache_key->seed));
+  if (packed_weight_entry == context->name_to_packed_data_metadata_.end()) {
+    packed_weight_entry =
+        context->name_to_packed_data_metadata_.find(weight_bias_name);
+  }
   if (packed_weight_entry == context->name_to_packed_data_metadata_.end()) {
     return SIZE_MAX;
   }
@@ -692,6 +702,15 @@ size_t XNNWeightsCache::look_up_or_insert(
       if (bias_entry != context->unpacked_data_to_name_.end()) {
         weight_bias_name.append(bias_entry->second);
       }
+    }
+    // look_up missed, so an entry with this name has another seed. Replacing it
+    // while a runtime uses it would make that runtime release this packing.
+    auto existing =
+        context->name_to_packed_data_metadata_.find(weight_bias_name);
+    if (existing != context->name_to_packed_data_metadata_.end() &&
+        (existing->second.ref_count > 0 ||
+         existing->second.in_current_runtime)) {
+      weight_bias_name = name_with_seed(weight_bias_name, cache_key->seed);
     }
     PackedDataMeta packed_data_metadata;
     packed_data_metadata.offset = next_offset;
