@@ -23,7 +23,12 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import (
     sweep,
 )
 from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm as small_m
-from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import nvfp4_act_qdq
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _w4a4_sm100_small,
+    nvfp4_act_qdq,
+    nvfp4_quantize_activation,
+)
+from executorch.backends.cuda.triton.kernels.nvfp4_tuning import is_sm100
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -45,7 +50,14 @@ def default_policy(monkeypatch):
 
 
 def native_fp4():
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 12
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and (
+            torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+            or torch.cuda.get_device_capability()[0] >= 12
+        )
+    )
 
 
 def weight(n, k, seed=0, scales=(0, 0x7F)):
@@ -165,6 +177,71 @@ def every_code_and_scale(k=4096):
     q = q.reshape(1, k // 2).repeat(126, 1)
     s = torch.arange(1, 127, device="cuda", dtype=torch.uint8)[:, None]
     return q, s.repeat(1, k // 16)
+
+
+@pytest.mark.parametrize("arch", [100, 103, 120])
+def test_w4a16_launch_ttir(arch):
+    """Trace the actual packed and standard launcher signatures offline."""
+    from torch._higher_order_ops import triton_kernel_wrap
+    from triton.backends.compiler import GPUTarget
+
+    class Driver:
+        def get_current_target(self):
+            return GPUTarget("cuda", arch, 32)
+
+    x = torch.empty(16, 1024, dtype=torch.bfloat16)
+    q = torch.empty(512, 512, dtype=torch.uint8)
+    s = torch.empty(512, 64, dtype=torch.uint8)
+    with (
+        mock.patch.object(small_m, "is_sm100", return_value=arch in (100, 103)),
+        mock.patch.object(small_m, "launch_nvfp4_kernel") as launch,
+    ):
+        small_m.launch_w4a16(16, x, q, s, torch.ones(1), False, 1)
+    kernel, _, args, _ = launch.call_args.args
+    kwargs = dict(zip(kernel.fn.arg_names, args), **launch.call_args.kwargs)
+    assert kwargs["PACKED"] == (arch in (100, 103))
+    with mock.patch.object(triton.runtime.driver, "_active", Driver()):
+        triton_kernel_wrap.generate_ttir(kernel, kwargs, {})
+        access = triton_kernel_wrap.identify_accessed_tensors(kernel, kwargs, {})
+        assert {item.name for item in access.read_writes.writes} == {"Y"}
+
+
+@pytest.mark.skipif(not is_sm100(), reason="SM100 or SM103 required")
+@pytest.mark.parametrize("m,bm,bk", [(16, 16, 256), (15, 32, 128)])
+@pytest.mark.parametrize("divide", [False, True])
+def test_w4a16_packed_pairs(m, bm, bk, divide):
+    """Match both LM head layouts bitwise before the split-K reduction."""
+    q, s = every_code_and_scale()
+    n, k = q.shape[0], q.shape[1] * 2
+    pts = torch.linspace(0.01, 1.2, n, device="cuda")
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(2, m, n, device="cuda")
+    for packed in (False, True):
+        small_m._w4a16_permute.fn[(triton.cdiv(n, 64), 2)](
+            x,
+            q,
+            s,
+            pts,
+            pts,
+            out,
+            m,
+            n,
+            k,
+            2,
+            bm,
+            64,
+            bk,
+            PERMUTE=True,
+            ROW_PTS=True,
+            DIV_PTS=divide,
+            PACKED=packed,
+            num_warps=4,
+            num_stages=3,
+        )
+        if not packed:
+            reference = out.clone()
+            out.fill_(float("nan"))
+    assert torch.equal(out.view(torch.int32), reference.view(torch.int32))
 
 
 @pytest.mark.parametrize("hip", [None, "6.2"])
@@ -339,7 +416,7 @@ def test_rows_serves_only_gpus_without_native_fp4():
     assert relative_error(y, reference(x, q, s, pts)) < 1e-2
 
 
-@pytest.mark.skipif(not native_fp4(), reason="SM120 required")
+@pytest.mark.skipif(not native_fp4(), reason="native FP4 required")
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("pts_kind", ["scalar", "row"])
 @pytest.mark.parametrize("m", [2, 8, 16])
@@ -357,6 +434,52 @@ def test_w4a4_matches_reference(m, pts_kind, static):
         # NVFP4 activations: quantization error dominates.
         assert relative_error(y, expected) < 0.2
         assert relative_error(y, nvfp4_reference(x, q, s, pts, act)) < 1e-2
+
+
+@pytest.mark.skipif(not is_sm100(), reason="SM100 or SM103 required")
+@pytest.mark.parametrize("m", [1, 7, 16])
+@pytest.mark.parametrize("split", [1, 4])
+@pytest.mark.parametrize("pts_kind", ["scalar", "row"])
+def test_sm100_w4a4_weight_major(m, split, pts_kind):
+    """Every partial against FP64 and, bit for bit, the 128-row tile, with an
+    incomplete last tile of N and of K. Split 4 ends each K512 tile early."""
+    n, k = 200, 1168
+    q, s = weight(n, k, scales=(0x30, 0x40))
+    pts = make_pts(pts_kind, n)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    a, sa, g = nvfp4_quantize_activation(x)
+    act, w = (
+        CudaNVFP4Tensor(*t, torch.ones(1, device="cuda")).dequantize(torch.float64)
+        for t in ((a, sa), (q, s))
+    )
+    step = triton.cdiv(k, 128 * split) * 128
+    expected = torch.stack(
+        [
+            act[:, i * step : (i + 1) * step] @ w[:, i * step : (i + 1) * step].T
+            for i in range(split)
+        ]
+    )
+    if split == 1:
+        expected = expected[0] * (g[:, None] * pts).double()
+
+    def run(config):
+        out = torch.full(expected.shape, torch.nan, device="cuda")
+        _w4a4_sm100_small.fn[(triton.cdiv(n, config.kwargs["BN"]), split)](
+            *(a, sa, g, q, s, pts, out, m, n, k, split),
+            ROW_PTS=pts_kind == "row",
+            **config.all_kwargs(),
+        )
+        return out
+
+    baseline, candidate = (
+        run(next(c for c in _w4a4_sm100_small.configs if c.kwargs == tile))
+        for tile in (
+            {"BM": 128, "BN": 128, "BK": 128, "GROUP_M": 1, "WEIGHT_MAJOR": False},
+            {"BM": 16, "BN": 128, "BK": 512, "GROUP_M": 1, "WEIGHT_MAJOR": True},
+        )
+    )
+    assert relative_error(candidate, expected) < 1e-6
+    assert torch.equal(candidate.view(torch.int32), baseline.view(torch.int32))
 
 
 @pytest.mark.skipif(native_fp4(), reason="needs a GPU without native FP4")

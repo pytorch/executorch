@@ -1158,6 +1158,26 @@ def define_common_targets(is_fbcode = False):
         test_rule = python_pytest,
     )
 
+    python_unittest_remote_gpu(
+        name = "test_residual_norm",
+        srcs = ["test_residual_norm.py"],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
+            "//executorch/backends/cuda:cuda_passes",
+            "//executorch/backends/cuda:nvfp4_tensor",
+            "//executorch/backends/cuda:quantize_op_dispatch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/runtime:runtime",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(platform = "gpu-remote-execution", subplatform = "A100"),
+        test_rule = python_pytest,
+    )
+
     python_pytest(
         name = "test_nvfp4_act_policy",
         srcs = ["test_nvfp4_act_policy.py"],
