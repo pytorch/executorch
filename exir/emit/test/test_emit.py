@@ -6,6 +6,7 @@
 
 # pyre-unsafe
 
+import itertools
 import math
 import tempfile
 import typing
@@ -3306,6 +3307,90 @@ class TestEmit(unittest.TestCase):
             self.assertEqual(
                 [t.stride() for t in exported.constants.values()], [stride]
             )
+
+    def test_constant_prop_pass_folds_attention_without_dropout(self) -> None:
+        class ConstantAttention(nn.Module):
+            def __init__(self, dropout_p, is_causal, heads):
+                super().__init__()
+                self.tokens = nn.Parameter(torch.randn(1, 4, 8))
+                self.dropout_p = dropout_p
+                self.is_causal = is_causal
+                self.heads = heads
+
+            def forward(self, x):
+                # Split into heads, as in multi-head attention.
+                t = self.tokens.view(1, 4, self.heads, -1).transpose(1, 2)
+                attention = nn.functional.scaled_dot_product_attention(
+                    t, t, t, dropout_p=self.dropout_p, is_causal=self.is_causal
+                )
+                # These views fail if folding makes the tensor in front of the
+                # transpose contiguous.
+                merged = (t + attention + x).transpose(1, 2).view(1, 4, 8)
+                batch = attention.expand(2, 3, 1, -1, -1, -1).transpose(0, 1)
+                batch = batch.view(6, *attention.shape)
+                # As a constant, this would be channels-last, which does not match x.
+                feature_map = attention.permute(0, 3, 2, 1)
+                feature_map = feature_map + x.view(feature_map.shape)
+                return attention, merged, batch, feature_map
+
+        aten = torch.ops.aten.scaled_dot_product_attention.default
+        edge = exir_ops.edge.aten.scaled_dot_product_attention.default
+        # torch.export leaves a dropout of 0 out of the call unless is_causal is set.
+        for dropout_p, (is_causal, heads), target in itertools.product(
+            (0.0, 0.5), ((False, 1), (True, 2)), (aten, edge)
+        ):
+            with self.subTest(dropout_p=dropout_p, heads=heads, target=target):
+                model = ConstantAttention(dropout_p, is_causal, heads)
+                x = torch.randn(1, heads, 4, 8 // heads)
+                ep = export(model, (x,), strict=True)
+                if target is edge:
+                    config = EdgeCompileConfig(preserve_ops=[aten])
+                    manager = to_edge(ep, compile_config=config)
+                    ep = manager.exported_program()
+                    ep = constant_prop_pass(ep, _skip_dim_order=False)
+                else:
+                    ep = constant_prop_pass(ep)
+                    manager = to_edge(ep)
+                remaining = ep.graph.find_nodes(op="call_function", target=target)
+                self.assertEqual(len(remaining), 1 if dropout_p else 0)
+                if not dropout_p:
+                    program = _load_for_executorch_from_buffer(
+                        manager.to_executorch().buffer
+                    )
+                    for actual, expected in zip(program.forward((x,)), model(x)):
+                        self.assertTrue(torch.allclose(actual, expected))
+
+    def test_constant_prop_pass_keeps_buffer_reads_of_attention(self) -> None:
+        class Decoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.query = nn.Parameter(torch.randn(1, 2, 4, 8))
+                self.register_buffer("cache", torch.zeros(1, 2, 4, 8))
+
+            def forward(self, x):
+                attention = nn.functional.scaled_dot_product_attention
+                text = attention(self.query, self.query, self.query)
+                read_by_attention = attention(self.query, self.cache, self.cache)
+                return x + read_by_attention, x + self.cache * text
+
+            def fill_cache(self, x):
+                self.cache.copy_(x)
+                return x + 1
+
+        model, x = Decoder(), torch.randn(1, 2, 4, 8)
+        # This program alone does not show that another method writes the cache.
+        programs = {"forward": constant_prop_pass(export(model, (x,), strict=True))}
+        with patch_forward(model, model.fill_cache):
+            programs["fill_cache"] = export(model, (x,), strict=True)
+        planning = MemoryPlanningPass(share_mutable_buffers=True)
+        config = ExecutorchBackendConfig(memory_planning_pass=planning)
+        buffer = to_edge(programs).to_executorch(config).buffer
+        runtime = Runtime.get().load_program(buffer)
+        forward, fill_cache = map(runtime.load_method, ("forward", "fill_cache"))
+        fill_cache.execute((x,))
+        model.fill_cache(x)
+        for actual, expected in zip(forward.execute((x,)), model(x)):
+            self.assertTrue(torch.allclose(actual, expected, atol=1e-5))
 
     def test_emit_user_constants_with_zero_stride(self) -> None:
         def zero_stride(value):

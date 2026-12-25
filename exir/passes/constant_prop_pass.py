@@ -62,8 +62,22 @@ _PRIMITIVE_TYPES = (
 )
 
 
+_ATTENTION_TARGETS = {
+    torch.ops.aten.scaled_dot_product_attention.default,
+    exir_ops.edge.aten.scaled_dot_product_attention.default,
+}
+
+
 def get_default_skip_targets_no_quant() -> set[EdgeOpOverload]:
     return _DEFAULT_SKIP_TARGETS_NO_QUANT
+
+
+def _is_attention_without_dropout(node: torch.fx.Node) -> bool:
+    return node.target in _ATTENTION_TARGETS and all(
+        arg == 0
+        for arg, schema_arg in _schema_paired_args(node, node.target._schema)
+        if schema_arg.name == "dropout_p"
+    )
 
 
 def is_const(
@@ -267,8 +281,14 @@ def get_propagated_const_tensor_dict(
         all_skip_targets = _DEFAULT_SKIP_TARGETS
 
     written_in_place = _nodes_written_in_place(exported_program.graph_module)
+    buffers = ConstantInputs.of(exported_program).buffers
+    # Attention without dropout, and everything that is computed from it.
+    after_attention = set()
 
     for node in exported_program.graph.nodes:
+        inputs = node.all_input_nodes
+        if _is_attention_without_dropout(node) or after_attention.intersection(inputs):
+            after_attention.add(node)
         if (
             node.op != "call_function"
             or node in written_in_place
@@ -276,8 +296,11 @@ def get_propagated_const_tensor_dict(
             or node.target in all_skip_targets
             # Ops with side effects (RNG draws, mutation) have to run at
             # runtime. `aten.rand` has no tensor inputs, so without this check
-            # it would be folded into a single frozen draw.
-            or node.is_impure()
+            # it would be folded into a single frozen draw. Attention is impure only
+            # because of its dropout option.
+            or (node.is_impure() and not _is_attention_without_dropout(node))
+            # Another method can write this buffer, so it is still read at runtime.
+            or (node in after_attention and any(arg.name in buffers for arg in inputs))
         ):
             continue
 
@@ -302,12 +325,26 @@ def get_propagated_const_tensor_dict(
             # Execute the `node.target` and create a new propagated constant tensor.
             prop_constant_tensor = node.target(*args_data, **kwargs_data)
 
+            # to_edge keeps a channels-last constant. At runtime, the same result is
+            # contiguous, unless the model converts it. A 1 x 1 map has this stride in both
+            # layouts, so it stays too.
+            if (
+                node in after_attention
+                and isinstance(prop_constant_tensor, torch.Tensor)
+                and prop_constant_tensor.dim() > 3
+                and prop_constant_tensor.stride(1) == 1
+            ):
+                continue
+
             # ExecuTorch doesn't support zero strides, so we need to ensure the tensor is contiguous
             # if it has any zero strides from broadcasting/expansion operations.
             # contiguous() is not enough: it keeps a zero stride on a size-1 dim.
-            if (
-                isinstance(prop_constant_tensor, torch.Tensor)
-                and 0 in prop_constant_tensor.stride()
+            # After attention, a contiguous result gets default strides, which to_edge needs.
+            # Other strides, even zero ones, stay until to_edge, because a later view can need them.
+            if isinstance(prop_constant_tensor, torch.Tensor) and (
+                prop_constant_tensor.is_contiguous()
+                if node in after_attention
+                else 0 in prop_constant_tensor.stride()
             ):
                 prop_constant_tensor = prop_constant_tensor.clone(
                     memory_format=torch.contiguous_format
@@ -513,6 +550,8 @@ def constant_prop_pass(
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
     as the parameters will not be shown up as `get_attr` but as `placeholder` to the graph.
+    Dropout layers and `torch.no_grad()` or `torch.autocast` blocks stop the folding. In eval mode,
+    `run_decompositions({})` before this pass removes them.
     A graph output that is a constant gets a clone in front of it: an Edge clone when
     exported_program.dialect is "EDGE", and torch.ops.aten.clone.default otherwise.
 
