@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import json
+import logging
 import time
 from typing import Any, Dict, List, Tuple
 
@@ -86,6 +87,10 @@ def create_pte_wrapper(
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(levelname)s %(asctime)s %(filename)s:%(lineno)s] %(message)s",
+    )
     parser = argparse.ArgumentParser(description="Run static attention Llama model")
 
     parser.add_argument(

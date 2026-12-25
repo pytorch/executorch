@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import logging
 from collections import defaultdict
 
 import sentencepiece as spm
@@ -57,6 +58,10 @@ class Tokenizer:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(levelname)s %(asctime)s %(filename)s:%(lineno)s] %(message)s",
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-m",
