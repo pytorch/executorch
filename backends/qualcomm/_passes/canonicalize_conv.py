@@ -189,13 +189,9 @@ class CanonicalizeConv(ExportPass):
                             filter_dequant_node.replace_input_with(
                                 filter_placeholder_node, get_attr_node
                             )
-                        elif filter_placeholder_node is filter_node:
+                        else:
                             node.replace_input_with(
                                 filter_placeholder_node, get_attr_node
-                            )
-                        else:
-                            raise RuntimeError(
-                                f"QNN needs a constant weight for {node.name}"
                             )
 
                 if is_1d_op:

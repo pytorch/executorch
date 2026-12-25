@@ -210,7 +210,6 @@ class LayoutTransform(ExportedProgramPassBase):
             exir_ops.edge.aten._log_softmax.default,
         }:
             # QNN only supports the last axis, and channel-last makes dim 1 the last.
-            # Any other dim runs on the CPU in both layouts.
             return node.args[1] not in (-1, node.meta["val"].dim() - 1)
         if node.target == exir_ops.edge.aten.prelu.default:
             # QNN applies a weight per channel to the last axis.
@@ -239,7 +238,7 @@ class LayoutTransform(ExportedProgramPassBase):
         if node.target not in self.layout_agnostic_ops:
             return False
         # An op that changes the number of dims, or broadcasts a tensor with fewer dims,
-        # only works in the PyTorch layout, unless that tensor has 1 element.
+        # needs the PyTorch layout, unless that tensor has 1 element and at most 1 dim.
         val = node.meta["val"]
         num_dims = (val[0] if isinstance(val, (tuple, list)) else val).dim()
         inputs = [arg.meta["val"] for arg in node.all_input_nodes]
@@ -362,6 +361,7 @@ class LayoutTransform(ExportedProgramPassBase):
                 self.traverse(node, exported_program)
             elif not self.is_channels_last(node):
                 # Only its weight needs channel-last, so the ops next to it do not change.
+                # Known gap: on a channels_last input, it is right only if width == channels.
                 self.mark_as_transformed(node)
                 if not self.is_edge_condition(node.args[0], exported_program):
                     self.insert_node(graph_module, node.args[0], revert_layout=False)
@@ -393,9 +393,9 @@ class LayoutTransform(ExportedProgramPassBase):
         graph_module = exported_program.graph_module
         graph = graph_module.graph
         output = graph.output_node()
-        # A channels-last output in a tuple is read in its dim order. In a list it stays
-        # NCHW, although its dim order says channels-last. The outputs are in a tuple if
-        # exir moved a state to the front, and in a program that is lowered as a whole.
+        # A channels-last output in a tuple is read in its dim order, if it reads the
+        # permute directly. In a list it stays NCHW. The outputs are in a tuple if exir
+        # moved a state to the front, and in a program that is lowered as a whole.
         self.keep_channels_last = isinstance(output.args[0], tuple)
         # ConstantFolding runs later. It makes a weight static, unless the weight
         # depends on an input or a state.
@@ -423,7 +423,7 @@ class LayoutTransform(ExportedProgramPassBase):
             for node in graph.nodes:
                 if hasattr(node, "meta"):
                     # Pop QCOM_AXIS_ORDER written by the to-edge LayoutTransform pass.
-                    # Without this, the main for-loop below would see is_transformed_node=True
+                    # Without this, annotate_sensitive_nodes would see is_transformed_node=True
                     # for every sensitive node (deepcopy carries the tag from to-edge) and
                     # skip them entirely, so no permute nodes would ever be inserted.
                     node.meta.pop(QCOM_AXIS_ORDER, "")

@@ -2903,6 +2903,11 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_stateful_conv2d(self):
+        module = StatefulConv2d()  # noqa: F405
+        sample_input = (torch.randn([1, 3, 8, 8]),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_stateful_conv2d_weight(self):
         module = StatefulConv2dWeight()  # noqa: F405
         sample_input = (torch.randn([1, 3, 8, 8]),)

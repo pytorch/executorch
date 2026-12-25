@@ -19,7 +19,7 @@ class FuseConsecutiveTranspose(ExportPass):
     overhead.
     A permute that reads another permute is rewritten in place to read the input of
     that one, which is removed when nothing else reads it. No node moves, since QNN
-    returns the outputs of a graph in the order of the ops that write them.
+    lists the outputs of a graph in the order in which their tensors are created.
     Example:
     Before:
     relu -> permute1 ─> permute2
