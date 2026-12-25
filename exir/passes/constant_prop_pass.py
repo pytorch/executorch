@@ -283,13 +283,13 @@ def get_propagated_const_tensor_dict(
     written_in_place = _nodes_written_in_place(exported_program.graph_module)
     buffers = ConstantInputs.of(exported_program).buffers
     # Attention without dropout, and everything that is computed from it.
-    after_attention = set()
+    from_attention = set()
 
     for node in exported_program.graph.nodes:
         input_nodes = node.all_input_nodes
         attention_without_dropout = _is_attention_without_dropout(node)
-        if attention_without_dropout or after_attention.intersection(input_nodes):
-            after_attention.add(node)
+        if attention_without_dropout or from_attention.intersection(input_nodes):
+            from_attention.add(node)
         if (
             node.op != "call_function"
             or node in written_in_place
@@ -301,7 +301,7 @@ def get_propagated_const_tensor_dict(
             # because of its dropout option.
             or (node.is_impure() and not attention_without_dropout)
             # Another method can write this buffer, so it is still read at runtime.
-            or (node in after_attention and any(n.name in buffers for n in input_nodes))
+            or (node in from_attention and any(n.name in buffers for n in input_nodes))
         ):
             continue
 
@@ -330,7 +330,7 @@ def get_propagated_const_tensor_dict(
             # contiguous, unless the model converts it. A 1 x 1 map has this stride in both
             # layouts, so it stays too.
             if (
-                node in after_attention
+                node in from_attention
                 and isinstance(prop_constant_tensor, torch.Tensor)
                 and prop_constant_tensor.dim() > 3
                 and prop_constant_tensor.stride(1) == 1
@@ -345,7 +345,7 @@ def get_propagated_const_tensor_dict(
             # to_edge removes them. Only contiguous results get default strides, which to_edge needs.
             if isinstance(prop_constant_tensor, torch.Tensor) and (
                 prop_constant_tensor.is_contiguous()
-                if node in after_attention
+                if node in from_attention
                 else 0 in prop_constant_tensor.stride()
             ):
                 prop_constant_tensor = prop_constant_tensor.clone(

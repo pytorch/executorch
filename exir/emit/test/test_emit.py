@@ -3348,11 +3348,18 @@ class TestEmit(unittest.TestCase):
                     manager = to_edge(ep, compile_config=config)
                     ep = manager.exported_program()
                     ep = constant_prop_pass(ep, _skip_dim_order=False)
+                    expand = exir_ops.edge.aten.expand_copy.default
                 else:
                     ep = constant_prop_pass(ep)
                     manager = to_edge(ep)
-                remaining = ep.graph.find_nodes(op="call_function", target=target)
-                self.assertEqual(len(remaining), 1 if dropout_p else 0)
+                    expand = torch.ops.aten.expand.default
+                targets = [node.target for node in ep.graph.nodes]
+                self.assertEqual(targets.count(target), 1 if dropout_p else 0)
+                # What is computed from the attention is folded with it.
+                self.assertEqual(targets.count(expand), 1 if dropout_p else 0)
+                if target is aten:
+                    # Before to_edge, the feature map is channels-last and stays.
+                    self.assertEqual(targets.count(torch.ops.aten.permute.default), 1)
                 if not dropout_p:
                     program = _load_for_executorch_from_buffer(
                         manager.to_executorch().buffer
