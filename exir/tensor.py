@@ -146,6 +146,8 @@ def placeholder_constant(tensor: torch.Tensor) -> torch.Tensor:
     constant placeholder: contiguous or channels-last, and not a view into a
     larger storage.
     """
+    # The storage of a lazy conj or neg view holds the original values.
+    tensor = tensor.resolve_conj().resolve_neg()
     if not (
         tensor.is_contiguous()
         or tensor.is_contiguous(memory_format=torch.channels_last)
@@ -250,6 +252,7 @@ class TensorSpec:
     @classmethod
     def from_tensor(cls, tensor: torch.Tensor, const: bool = False) -> TensorSpec:
         if const:
+            tensor = tensor.resolve_conj().resolve_neg()
             # for non-contigous tensors, convert to a contiguous one
             tensor = without_zero_strides(tensor.contiguous())
             # Weights cannot be views during emission or serialization
