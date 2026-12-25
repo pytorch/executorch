@@ -2,7 +2,9 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+import contextlib
 import os
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -219,3 +221,19 @@ def nvfp4_activation_oracle(x, w, static=None, decode=False):
         return (codes * g.double().reshape(-1, 1)) @ w.dequantize(torch.float64).T
     a = nvfp4_folded_activation_reference(x, static).double()
     return a @ w.dequantize(torch.bfloat16).double().T
+
+
+# ROCm reports the gfx architecture as the compute capability: 10.x for gfx10,
+# 12.x for gfx12.
+ROCM_CAPABILITIES = [(10, 0), (10, 3), (12, 0)]
+
+
+@contextlib.contextmanager
+def fake_gpu(capability, hip=None):
+    """A GPU of ``capability``, on a ROCm build when ``hip`` names its version."""
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "get_device_capability", return_value=capability),
+        mock.patch.object(torch.version, "hip", hip),
+    ):
+        yield

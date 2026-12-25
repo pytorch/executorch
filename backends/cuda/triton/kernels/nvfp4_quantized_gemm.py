@@ -20,8 +20,10 @@ from executorch.backends.cuda.autotune.launch_params import (
     InvalidLaunchParam,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
+    sm100_scaled_gemm,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
@@ -356,10 +358,10 @@ def _block_factor(s, pts, DIV_PTS: tl.constexpr):
 def _decode_pair(q, s, pts, NATIVE: tl.constexpr, DIV_PTS: tl.constexpr = False):
     """Byte of two E2M1 codes, its E4M3 scale byte and the global scale ->
     FP32 (low, high) x (scale x pts), or with ``DIV_PTS`` x (scale / gs) for
-    ``pts`` = gs (``_block_factor``): native conversion on SM120, FP16 bit
-    placement elsewhere. The two scales combine in FP32 before the E2M1
-    value, as ``CudaNVFP4Tensor.dequantize()`` and the vLLM/SGLang decoders
-    do; at ``pts = 1`` the products are exact."""
+    ``pts`` = gs (``_block_factor``): native conversion on SM100, SM103 and
+    SM120+, FP16 bit placement elsewhere. The two scales combine in FP32
+    before the E2M1 value, as ``CudaNVFP4Tensor.dequantize()`` and the
+    vLLM/SGLang decoders do; at ``pts = 1`` the products are exact."""
     if NATIVE:
         packed = tl.inline_asm_elementwise(
             "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
@@ -398,7 +400,7 @@ def _has_native_fp4_conversion():
     return (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 12
+        and (is_sm100() or torch.cuda.get_device_capability()[0] >= 12)
     )
 
 
@@ -715,6 +717,7 @@ def _w4a4(
     BK: tl.constexpr,
     GROUP_M: tl.constexpr,
     ROW_PTS: tl.constexpr = False,
+    WEIGHT_MAJOR: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -726,33 +729,57 @@ def _w4a4(
     n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
     kp = tl.arange(0, BK // 2)
     sp = tl.arange(0, BK // 16)
-    acc = tl.zeros((BM, BN), tl.float32)
-    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
+    if WEIGHT_MAJOR:
+        # As in _gate_up: 128 weight rows on tcgen05's fixed M dimension.
+        acc = tl.zeros((BN, BM), tl.float32)
+        # Split K where the K128 tiles do, so that no partial, and no output,
+        # rounds differently. Reads start on the 128-byte line below.
+        span: tl.constexpr = tl.cdiv(K, 128 * SPLIT_K) * 128
+        first = split * span
+        stop = tl.minimum(first + span, K)
+        start = first // 256 * 256
+        chunk: tl.constexpr = tl.cdiv(span + span % 256, BK)
+    else:
+        acc = tl.zeros((BM, BN), tl.float32)
+        chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
     for off in range(chunk):
-        block = split * chunk + off
-        k = block * (BK // 2) + kp
-        s = block * (BK // 16) + sp
+        if WEIGHT_MAJOR:
+            k = start // 2 + off * (BK // 2) + kp
+            s = start // 16 + off * (BK // 16) + sp
+            k_mask = (k >= first // 2) & (k < stop // 2)
+            s_mask = (s >= first // 16) & (s < stop // 16)
+        else:
+            block = split * chunk + off
+            k = block * (BK // 2) + kp
+            s = block * (BK // 16) + sp
+            k_mask = k < K // 2
+            s_mask = s < K // 16
         a = tl.load(
             A + m[:, None] * (K // 2) + k[None, :],
-            (m[:, None] < M) & (k[None, :] < K // 2),
+            (m[:, None] < M) & k_mask[None, :],
             0,
         )
         b = tl.load(
             B + n[None, :] * (K // 2) + k[:, None],
-            (n[None, :] < N) & (k[:, None] < K // 2),
+            (n[None, :] < N) & k_mask[:, None],
             0,
         )
         sa = tl.load(
             AS + m[:, None] * (K // 16) + s[None, :],
-            (m[:, None] < M) & (s[None, :] < K // 16),
+            (m[:, None] < M) & s_mask[None, :],
             0,
         ).to(tl.float8e4nv, bitcast=True)
         sb = tl.load(
             BS + n[:, None] * (K // 16) + s[None, :],
-            (n[:, None] < N) & (s[None, :] < K // 16),
+            (n[:, None] < N) & s_mask[None, :],
             0,
         ).to(tl.float8e4nv, bitcast=True)
-        acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc)
+        if WEIGHT_MAJOR:
+            acc = tl.dot_scaled(tl.trans(b), sb, "e2m1", tl.trans(a), sa, "e2m1", acc)
+        else:
+            acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc)
+    if WEIGHT_MAJOR:
+        acc = tl.trans(acc)
     g = tl.load(AG + m, m < M, 0)
     if ROW_PTS:
         pts = tl.load(PTS + n, n < N, 0)[None, :]
@@ -761,6 +788,23 @@ def _w4a4(
     value = acc if SPLIT_K > 1 else _global_scale(acc, g[:, None], pts)
     offsets, _ = _partial_offsets(split, m[:, None] * N + n[None, :], M, N)
     tl.store(C + offsets, value, (m[:, None] < M) & (n[None, :] < N))
+
+
+_w4a4_sm100 = sm100_scaled_gemm(_w4a4)
+_w4a4_sm100_small = sm100_scaled_gemm(_w4a4, weight_major=(512, 3))
+
+
+def _launch_w4a4_kernel(kernel, max_rows, *args, **constexprs):
+    """Launches ``_w4a4`` with ``kernel``'s tiles, or SM100's: by the bound
+    on M, since a tuned pick is looked up by the example M alone."""
+    if not is_sm100():
+        # PyTorch analyzes a kernel only with every argument passed.
+        constexprs["WEIGHT_MAJOR"] = False
+    elif max_rows is not None and max_rows <= 16:
+        kernel = _w4a4_sm100_small
+    else:
+        kernel = _w4a4_sm100
+    launch_nvfp4_kernel(kernel, *args, **constexprs)
 
 
 @triton.jit
@@ -832,8 +876,9 @@ def _launch_w4a4_impl(
     def grid(meta):
         return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
 
-    launch_nvfp4_kernel(
+    _launch_w4a4_kernel(
         _w4a4,
+        max_rows,
         grid,
         (a, sa, g, qdata, scale, pts, partial, m, n, k, split_k),
         7,
@@ -874,11 +919,11 @@ def nvfp4_nvfp4_gemm(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """NVFP4 activations x NVFP4 weights; the output is ``output_dtype`` or
-    ``x.dtype``. Native FP4 tensor cores on SM120+ (``e2m1 * e4m3`` products
-    exact, ``per_tensor_scale`` in the FP32 epilogue); elsewhere the same
-    quantizer's dequantized activations with the row global scale folded in,
-    ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits as a
-    fake-quantized reference computes them (``nvfp4_act_qdq(...,
+    ``x.dtype``. Native FP4 tensor cores on SM100, SM103 and SM120+
+    (``e2m1 * e4m3`` products exact, ``per_tensor_scale`` in the FP32 epilogue);
+    elsewhere the same quantizer's dequantized activations with the row global
+    scale folded in, ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits
+    as a fake-quantized reference computes them (``nvfp4_act_qdq(...,
     fold_global_scale=True)``), run the BF16-activation tile with
     ``dequantize()``'s weights (``global_scale``: decoded as ``e2m1 * (s /
     gs)``) and no further row scaling. ``global_scale`` is validated on both

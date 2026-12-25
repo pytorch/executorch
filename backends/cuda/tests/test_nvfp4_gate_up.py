@@ -302,6 +302,79 @@ def test_gated_linear_emulated_nvfp4_activations(m, monkeypatch):
     torch.testing.assert_close(gated(x, weight).float(), expected, rtol=0.03, atol=0.04)
 
 
+@pytest.mark.parametrize("arch", [100, 103, 120])
+def test_gate_up_launch_ttir(arch):
+    """Trace the actual launch kwargs offline, including explicit constexprs."""
+    from unittest.mock import patch
+
+    from torch._higher_order_ops import triton_kernel_wrap
+    from triton.backends.compiler import GPUTarget
+
+    class Driver:
+        def get_current_target(self):
+            return GPUTarget("cuda", arch, 32)
+
+    g = nvfp4_gated_gemm
+    x = torch.empty(16, 1024)
+    q = torch.empty(512, 512, dtype=torch.uint8)
+    s = torch.empty(512, 64, dtype=torch.uint8)
+    activation = (q[:16], s[:16], torch.empty(16))
+    with (
+        patch.object(g, "is_sm100", return_value=arch in (100, 103)),
+        patch.object(g, "_quantize_activation", return_value=activation),
+        patch.object(g, "launch_nvfp4_kernel") as launch,
+    ):
+        g._launch_w4a4_gate_up_impl(x, q, s, torch.ones(1), None, 16, split_k=1)
+    kernel, _, args, _ = launch.call_args.args
+    kwargs = dict(zip(kernel.fn.arg_names, args), **launch.call_args.kwargs)
+    with patch.object(triton.runtime.driver, "_active", Driver()):
+        triton_kernel_wrap.generate_ttir(kernel, kwargs, {})
+        access = triton_kernel_wrap.identify_accessed_tensors(kernel, kwargs, {})
+        assert {item.name for item in access.read_writes.writes} == {"C"}
+
+
+@pytest.mark.skipif(not nvfp4_gated_gemm.is_sm100(), reason="SM100 or SM103 required")
+@pytest.mark.parametrize("m", [7, 16])
+@pytest.mark.parametrize("split", [1, 2])
+@pytest.mark.parametrize("row_scales", [False, True])
+def test_sm100_gate_up_weight_major(m, split, row_scales):
+    """Check both the unsplit epilogue and each split-K partial bit for bit."""
+    k = 1024
+    w = CudaNVFP4Tensor.fuse_along_output(shards(k, device="cuda")[:2])
+    # Include several N tiles and an incomplete final gate/up tile.
+    q, scale = w.qdata.repeat(8, 1), w.scale.repeat(8, 1)
+    pts = (
+        w.per_tensor_scale.flatten().repeat(8)
+        if row_scales
+        else torch.tensor([0.25], device="cuda")
+    )
+    n = q.shape[0]
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    args = (*nvfp4_quantize_activation(x), q, scale, pts)
+    kernel = nvfp4_gated_gemm._gate_up_kernel(m, k, split)
+    # A cached winner at this example M must not reach a wider dynamic export.
+    for bound in (64, None):
+        large = nvfp4_gated_gemm._gate_up_kernel(bound, k, split)
+        assert large is not kernel
+        assert all(not c.kwargs["WEIGHT_MAJOR"] for c in large.configs)
+
+    def run(config):
+        shape = (split, m, n) if split > 1 else (m, n // 2)
+        out = torch.full(shape, torch.nan, device="cuda")
+        kernel.fn[(triton.cdiv(n, config.kwargs["BN"]), split)](
+            *args, out, m, n, k, split, ROW_PTS=row_scales, **config.all_kwargs()
+        )
+        assert torch.isfinite(out).all()
+        return out
+
+    tiles = [c for c in kernel.configs if c.kwargs["BN"] == 128]
+    baseline = next(c for c in tiles if not c.kwargs["WEIGHT_MAJOR"])
+    candidate = next(c for c in tiles if c.kwargs["WEIGHT_MAJOR"])
+    assert torch.equal(
+        run(candidate).view(torch.int32), run(baseline).view(torch.int32)
+    )
+
+
 @CUDA
 @NATIVE_FP4
 @pytest.mark.parametrize("wide", [False, True])

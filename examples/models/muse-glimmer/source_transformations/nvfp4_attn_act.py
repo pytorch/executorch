@@ -24,7 +24,8 @@ therefore takes the MXFP8 path for all its rows, and the prompt KV carries the
 MXFP8 activation and weight-conversion error.
 
 The marking does not look at the GPU; ``export_solo`` accepts ``mxfp8`` and
-``mxfp8_prefill`` only on an SM120 export GPU (native MXFP8 tensor cores).
+``mxfp8_prefill`` only on an export GPU with native MXFP8 tensor cores (SM100,
+SM103 or SM120+).
 """
 
 import torch.nn as nn
