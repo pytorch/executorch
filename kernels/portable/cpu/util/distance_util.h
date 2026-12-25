@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -47,6 +48,9 @@ void pdist(const Tensor& in, Tensor& out, double p) {
 template <typename CTYPE>
 struct L0 {
   static inline CTYPE map(const CTYPE& diff, const CTYPE&) {
+    if (native::utils::isnan_override(diff)) {
+      return diff;
+    }
     return diff == 0 ? 0 : 1;
   }
   static inline CTYPE reduce(const CTYPE& agg, const CTYPE& up) {
@@ -96,6 +100,8 @@ struct Lp {
   }
 };
 
+// As in eager on CPU, cdist ignores NaN in the infinity norm (Linf) while
+// pdist propagates it (LinfPropagateNan).
 template <typename CTYPE>
 struct Linf {
   static inline CTYPE map(const CTYPE& diff, const CTYPE&) {
@@ -103,6 +109,19 @@ struct Linf {
   }
   static inline CTYPE reduce(const CTYPE& agg, const CTYPE& up) {
     return std::max(agg, up);
+  }
+  static inline CTYPE finish(const CTYPE& agg, const CTYPE&) {
+    return agg;
+  }
+};
+
+template <typename CTYPE>
+struct LinfPropagateNan {
+  static inline CTYPE map(const CTYPE& diff, const CTYPE&) {
+    return diff;
+  }
+  static inline CTYPE reduce(const CTYPE& agg, const CTYPE& up) {
+    return native::utils::max_override(agg, up);
   }
   static inline CTYPE finish(const CTYPE& agg, const CTYPE&) {
     return agg;
@@ -118,7 +137,7 @@ void pdist(const Tensor& in, Tensor& out, double p) {
   } else if (p == 2.0) {
     pdist<CTYPE, L2<CTYPE>>(in, out, p);
   } else if (p == static_cast<double>(INFINITY)) {
-    pdist<CTYPE, Linf<CTYPE>>(in, out, p);
+    pdist<CTYPE, LinfPropagateNan<CTYPE>>(in, out, p);
   } else {
     pdist<CTYPE, Lp<CTYPE>>(in, out, p);
   }
