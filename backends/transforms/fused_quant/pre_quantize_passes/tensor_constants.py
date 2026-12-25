@@ -105,9 +105,9 @@ class _Folder(ConstantFolder):
     the placeholders.
 
     Unlike torch's, it folds constructors, and it leaves impure ops (mutation,
-    random draws) unfolded, as ``constant_prop_pass`` does. It does not keep the
-    dequantize ops torch's keeps, which only exist after quantization and need
-    torchao's ops registered to check.
+    random draws) unfolded. It does not keep the dequantize ops torch's keeps,
+    which only exist after quantization and need torchao's ops registered to
+    check.
     """
 
     def __init__(
@@ -175,8 +175,7 @@ def _erase_dead_code(graph_module: fx.GraphModule) -> None:
 
 def fold_constants(graph_module: fx.GraphModule) -> None:
     """Fold each subgraph computed only from constants into a new tensor
-    constant, as ``constant_prop_pass`` does on an ExportedProgram, then erase
-    the nodes and attributes nothing reads anymore.
+    constant, then erase the nodes and attributes nothing reads anymore.
 
     Parameters, buffers and tensor constants all count as constants, but a
     buffer the graph writes in place, such as a KV cache, does not. A value the
