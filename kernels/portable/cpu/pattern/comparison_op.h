@@ -71,6 +71,16 @@ Tensor& comparison_scalar_out(
   // Common Dtype
   ScalarType common_type = utils::promote_type_with_scalar(a.scalar_type(), b);
 
+  // Like ATen, compare with the scalar rounded to the common dtype.
+  Scalar rounded_b = b;
+  if (common_type == ScalarType::Half) {
+    rounded_b =
+        static_cast<double>(utils::scalar_to<executorch::aten::Half>(b));
+  } else if (common_type == ScalarType::BFloat16) {
+    rounded_b =
+        static_cast<double>(utils::scalar_to<executorch::aten::BFloat16>(b));
+  }
+
   // Check Dim Order
   ET_KERNEL_CHECK(
       ctx, tensors_have_same_dim_order(a, out), InvalidArgument, out);
@@ -83,7 +93,7 @@ Tensor& comparison_scalar_out(
   ScalarType compute_type = utils::get_compute_type(common_type);
 
   ET_SWITCH_REALB_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    const CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(b);
+    const CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(rounded_b);
     utils::apply_unitensor_elementwise_fn<
         CTYPE_COMPUTE,
         op_name,
