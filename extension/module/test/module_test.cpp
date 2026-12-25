@@ -243,6 +243,36 @@ TEST_F(ModuleTest, TestLoadNonExistentMethod) {
   EXPECT_TRUE(module.is_loaded());
 }
 
+TEST_F(ModuleTest, TestLoadMethodWithTooLargePlannedBufferFails) {
+#ifdef MODULE_TEST_SANITIZED
+  GTEST_SKIP() << "Sanitizers abort on an allocation this large";
+#else
+  Module original(model_path_);
+  const auto meta = original.method_meta("forward");
+  ASSERT_EQ(meta.error(), Error::Ok);
+  ASSERT_EQ(meta->num_memory_planned_buffers(), 1);
+  // The program stores planned sizes as int64 values after a reserved 0.
+  const int64_t sizes[] = {0, meta->memory_planned_buffer_size(0).get()};
+  const std::string stored(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+
+  std::ifstream source(model_path_, std::ios::binary | std::ios::ate);
+  ASSERT_TRUE(source);
+  std::string bytes(static_cast<size_t>(source.tellg()), '\0');
+  source.seekg(0);
+  ASSERT_TRUE(source.read(bytes.data(), bytes.size()));
+  const size_t offset = bytes.find(stored);
+  ASSERT_NE(offset, std::string::npos);
+  ASSERT_EQ(bytes.find(stored, offset + 1), std::string::npos);
+  const int64_t too_large = int64_t{1} << 62;
+  std::memcpy(&bytes[offset + sizeof(int64_t)], &too_large, sizeof(too_large));
+  const TempFile damaged(bytes);
+  Module module(damaged.path());
+
+  EXPECT_EQ(module.load_method("forward"), Error::MemoryAllocationFailed);
+  EXPECT_FALSE(module.is_method_loaded("forward"));
+#endif
+}
+
 TEST_F(ModuleTest, TestMethodMeta) {
   Module module(model_path_);
 
