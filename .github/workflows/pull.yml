@@ -1490,6 +1490,7 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/pull.yml') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/qualcomm') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/qualcomm') ||
+      contains(needs.changed-files.outputs.changed-files, 'kernels/quantized/') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build-qnn-sdk.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/build-qnn-direct-sdk.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-qnn-deps.sh') ||
@@ -1538,7 +1539,7 @@ jobs:
         # Last, because build.sh also replaces the adaptor the tests above use.
         # Rerunning it after the editable install must keep the quantized kernels.
         PYTHON_EXECUTABLE=python bash backends/qualcomm/scripts/build.sh --skip_linux_android --release --no_clean --job_number $(( $(nproc) - 1 ))
-        python -c "import executorch.kernels.quantized; from executorch.extension.pybindings import portable_lib; assert 'quantized_decomposed::quantize_per_tensor.out' in portable_lib._get_operator_names()"
+        python -c "import executorch.kernels.quantized; from executorch.extension.pybindings import portable_lib; assert 'quantized_decomposed::quantize_per_tensor.out' in portable_lib._get_operator_names(), 'build.sh left the Python runtime without quantized kernels'"
 
   test-qnn-delegate-linux:
     needs: [docker-image, changed-files]

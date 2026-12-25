@@ -51,8 +51,9 @@ if ($env:QNN_SDK_ROOT -and (Test-Path -Path $env:QNN_SDK_ROOT)) {
     New-Item -Path $qnnInstallDir -ItemType Directory -Force | Out-Null
     $qnnZip = Join-Path $env:TEMP "qnn_sdk.zip"
     Write-Host "Downloading QNN SDK v$qnnVersion ..."
-    $ProgressPreference = "SilentlyContinue"
-    # The server often closes a slow connection after 5 minutes. This helper continues the download.
+    # The server often closes a slow connection after 5 minutes. This helper continues the download,
+    # so remove a file that an earlier run left.
+    Remove-Item -Path $qnnZip -Force -ErrorAction SilentlyContinue
     python -c "import pathlib, sys; sys.path.insert(0, r'backends\qualcomm\scripts'); import download_qnn_sdk as d; sys.exit(not d._download_archive(sys.argv[1], pathlib.Path(sys.argv[2]), max_retries=10))" $qnnZipUrl $qnnZip
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Failed to download the QNN SDK from $qnnZipUrl."
