@@ -568,6 +568,15 @@ class NodeVisitor:
         if node_name is None:
             node_name = tensor_source_node.name
 
+        # A constant that ops in both layouts read needs one tensor for each layout.
+        if (
+            QCOM_AXIS_ORDER in target_build_node.meta
+            and is_parameter(tensor_source_node, self.edge_program)
+            and not is_mutable_buffer_input(tensor_source_node, self.edge_program)
+            and any(QCOM_AXIS_ORDER not in u.meta for u in tensor_source_node.users)
+        ):
+            wrapper_idx = -1 - wrapper_idx
+
         if cached := nodes_to_wrappers[node_name].get(wrapper_idx, None):
             return cached
 
@@ -641,7 +650,7 @@ class NodeVisitor:
             and c.is_floating_point()
             and QCOM_QUANT_ATTRS not in c_node.meta
             and not is_mutable_buffer_input(c_node, self.edge_program)
-            # A computed input has no value, and the partitioner has none at all.
+            # A computed input has no values.
             and not isinstance(c, torch._subclasses.fake_tensor.FakeTensor)
             and c.unique().numel() == 1
         ):

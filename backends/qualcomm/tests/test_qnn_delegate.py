@@ -609,6 +609,10 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn(2, 3),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_constant_in_both_layouts(self):
+        module = ConstantInBothLayouts()  # noqa: F405
+        self.lower_module_and_test_output(module, (torch.randn(1, 3, 3, 3),))
+
     def test_qnn_backend_constant_with_one_value(self):
         for op, value, rows, y_heads in (
             (torch.add, 1.0, 1025, 1),
@@ -1854,6 +1858,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(
             IndexTwoDims(), sample_input, expected_partitions=1  # noqa: F405
         )
+
+    def test_qnn_backend_index_with_argmax(self):
+        # HTP writes the argmax as int32, and the lookup on the CPU reads it.
+        sample_input = (torch.randn(3, 5, 4), torch.eye(3, 5))
+        self.lower_module_and_test_output(IndexWithArgmax(), sample_input)  # noqa: F405
 
     def test_qnn_backend_index_with_sum(self):
         # The int64 sum runs on the CPU and the lookup on the HTP. Table rows
@@ -4192,6 +4201,18 @@ class TestQNNQuantizedOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_constant_in_both_layouts(self):
+        self.rtol = 1e-1
+        sample_input = (torch.randn(1, 3, 3, 3),)
+        for quant_dtype in (QuantDtype.use_8a8w, QuantDtype.use_16a8w):
+            with self.subTest(quant_dtype=quant_dtype):
+                module = self.get_qdq_module(
+                    ConstantInBothLayouts(),  # noqa: F405
+                    sample_input,
+                    quant_dtype=quant_dtype,
+                )
                 self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_conv1d(self):

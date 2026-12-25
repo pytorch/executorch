@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import warnings
 from enum import IntEnum
 from typing import cast, Tuple
 
@@ -15,6 +16,7 @@ from executorch.backends.qualcomm.builders.utils import (
     is_mutable_buffer_input,
     is_parameter,
 )
+from executorch.backends.qualcomm.utils.constants import QCOM_FALLBACK_NODE
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -49,12 +51,13 @@ class CanonicalizeConv(ExportedProgramPassBase):
        Drop the dilation on kernel axes of size 1, where it does nothing
     2. Conv1d is not supported by QNN.
        Change it to input -> unsqueeze -> conv2d -> squeeze -> output
-    The convolutions that this pass rewrites need a constant weight.
+    A 1d convolution or a dilated ConvTranspose with a computed or an input weight
+    stays on the CPU.
     """
 
     def _dilate(self, tensor, dilation, zero_point):
         # e.g.
-        # for 3x3 kernel with dilation == (2, 3)
+        # for 3x3 kernel with dilation == (2, 3) and zero_point == 0
         #             1, 0, 0, 2, 0, 0, 3
         # 1, 2, 3     0, 0, 0, 0, 0, 0, 0
         # 4, 5, 6 --> 4, 0, 0, 5, 0, 0, 6
@@ -141,7 +144,11 @@ class CanonicalizeConv(ExportedProgramPassBase):
                 is_conv_transpose = node.args[ConvParamIdx.TRANSPOSED]
                 if is_conv_transpose and max(dilation) > 1:
                     kernel = node.args[ConvParamIdx.WEIGHT].meta["val"].shape[2:]
-                    dilation = [d if k > 1 else 1 for d, k in zip(dilation, kernel)]
+                    # 1 value counts for each axis. A size known at runtime is no int.
+                    dilation = [
+                        1 if isinstance(k, int) and k == 1 else d
+                        for d, k in zip(list(dilation) * len(kernel), kernel)
+                    ]
                     node.update_arg(ConvParamIdx.DILATION, dilation)
                 is_1d_op = len(stride) == 1
                 has_conv_transpose_dilation = is_conv_transpose and any(
@@ -156,20 +163,21 @@ class CanonicalizeConv(ExportedProgramPassBase):
                 filter_placeholder_node = (
                     filter_node.args[0] if filter_node.target in dq_ops else filter_node
                 )
-                if not is_parameter(
-                    filter_placeholder_node, exported_program
-                ) or is_mutable_buffer_input(filter_placeholder_node, exported_program):
-                    hint = (
-                        " If it is computed from constants, export again and run "
-                        "constant_prop_pass before quantization. If forward uses "
-                        "torch.no_grad(), call run_decompositions({}) first."
-                        if filter_placeholder_node.op == "call_function"
-                        else ""
-                    )
+                if is_mutable_buffer_input(filter_placeholder_node, exported_program):
                     raise RuntimeError(
-                        f"QNN needs a constant weight for {node.name}, but "
-                        f"'{filter_placeholder_node.name}' is not constant.{hint}"
+                        f"QNN needs a constant weight for {node.name}, but forward "
+                        f"changes '{filter_placeholder_node.name}'."
                     )
+                if not is_parameter(filter_placeholder_node, exported_program):
+                    warnings.warn(
+                        f"{node.name} stays on the CPU: its weight is not constant. If it "
+                        "is computed from constants, export again and run "
+                        "constant_prop_pass before quantization. If forward uses "
+                        "torch.no_grad(), call run_decompositions({}) first.",
+                        stacklevel=1,
+                    )
+                    node.meta[QCOM_FALLBACK_NODE] = True
+                    continue
                 filter_tensor = (
                     get_parameter(filter_placeholder_node, exported_program)
                     .contiguous()
@@ -185,11 +193,7 @@ class CanonicalizeConv(ExportedProgramPassBase):
                         else 0
                     )
                     filter_tensor = self._dilate(filter_tensor, dilation, zero_point)
-                    node.args = (
-                        *node.args[: ConvParamIdx.DILATION],
-                        [1] * len(dilation),
-                        *node.args[ConvParamIdx.TRANSPOSED :],
-                    )
+                    node.update_arg(ConvParamIdx.DILATION, [1] * len(dilation))
                 if is_1d_op:
                     filter_tensor = filter_tensor.unsqueeze(2)
 

@@ -695,6 +695,16 @@ class Conv1dSequential(torch.nn.Module):
 
 
 # small models
+class ConstantInBothLayouts(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3, padding=1)
+
+    def forward(self, x):
+        constant = torch.linspace(0, 2, 27).reshape(1, 3, 3, 3)
+        return self.conv(x) + constant, x + constant
+
+
 class Conv1dReluLogSoftmax(torch.nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -1796,6 +1806,15 @@ class IndexTwoDims(torch.nn.Module):
     def forward(self, x):
         rows = (x > 0.5).sum(-1, keepdim=True)
         return x[rows, torch.tensor([0, 2])]
+
+
+class IndexWithArgmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4)
+
+    def forward(self, x, y):
+        return self.linear(x)[torch.arange(3), y.argmax(-1)]
 
 
 class IndexWithSum(torch.nn.Module):

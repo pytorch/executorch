@@ -45,7 +45,8 @@ def _fill_value(dtype: torch.dtype):
 
 class DecomposeEmpty(ExportPass):
     """
-    Decompose empty.memory_format / empty_strided into full.default.
+    Decompose empty.memory_format / empty_like / empty_strided into full.default,
+    unless the size is dynamic.
 
     The values are uninitialized, so filling with zero is free. The rewrite is
     applied to every allocation, including a non-contiguous memory_format (e.g.
@@ -63,6 +64,7 @@ class DecomposeEmpty(ExportPass):
         super().__init__()
         self.targets = {
             torch.ops.aten.empty.memory_format,
+            torch.ops.aten.empty_like.default,
             torch.ops.aten.empty_strided.default,
             exir_ops.edge.aten.empty.memory_format,
             exir_ops.edge.aten.empty_strided.default,
@@ -75,6 +77,8 @@ class DecomposeEmpty(ExportPass):
                 empty_node = node
                 val = empty_node.meta["val"]
                 shape = list(val.shape)
+                if any(isinstance(size, torch.SymInt) for size in shape):
+                    continue
 
                 is_edge = isinstance(empty_node.target, EdgeOpOverload)
                 ops = _get_ops(is_edge)

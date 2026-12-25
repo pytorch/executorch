@@ -31,6 +31,7 @@ from executorch.backends.qualcomm.serialization.qc_schema_serialize import (
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_BYPASS_NODE,
     QCOM_FALLBACK_NODE,
+    QCOM_INDEX_CAST,
 )
 
 from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import (
@@ -206,6 +207,13 @@ class QnnOperatorSupport(OperatorSupportBase):
             logger.info(
                 f"[{self.phase}] {node.target.__name__} | Skipped, data-dependent shape"
             )
+            return False
+
+        # The added cast of a lookup on the CPU could be one more HTP graph.
+        if QCOM_INDEX_CAST in node.meta and not any(
+            self.is_node_supported(_, user) for user in node.users
+        ):
+            logger.info(f"[{self.phase}] {node.target.__name__} | Follows its lookup")
             return False
 
         htp_skip_reason = get_htp_skip_reason(

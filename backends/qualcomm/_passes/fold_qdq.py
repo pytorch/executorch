@@ -72,7 +72,9 @@ class FoldQDQ(ExportedProgramPassBase):
             for user_n in list(n.users.keys()):
                 user_n.replace_input_with(n, n.args[0])
             for n in to_be_removed:
-                graph_module.graph.erase_node(n)
+                # RemoveUnusedConstantsPass removes it with its signature entry.
+                if n.op != "placeholder":
+                    graph_module.graph.erase_node(n)
 
     def call(
         self, exported_program: torch.export.ExportedProgram

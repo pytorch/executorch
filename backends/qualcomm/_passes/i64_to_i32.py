@@ -13,7 +13,10 @@ from executorch.backends.qualcomm.builders.utils import (
     is_constant,
     is_graph_output,
 )
-from executorch.backends.qualcomm.utils.constants import QCOM_ORIG_DTYPE
+from executorch.backends.qualcomm.utils.constants import (
+    QCOM_INDEX_CAST,
+    QCOM_ORIG_DTYPE,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._subclasses.fake_tensor import FakeTensor
@@ -68,6 +71,8 @@ class I64toI32(ExportPass):
     def _index_to_int32(self, index, meta):
         if index is None or index.data.dtype != torch.int64:
             return index
+        meta = meta.copy()
+        meta[QCOM_INDEX_CAST] = True
         return super().call_operator(
             self.copy_op, (index,), {"dtype": torch.int32}, meta
         )

@@ -111,10 +111,8 @@ class GroupNormVisitor(NodeVisitor):
             OpGroupNorm.op_name,
         )
         op_wrapper_list = [group_norm_op]
-        # As of QNN 2.51, HTP normalizes a batch as one sample when the input has
-        # fewer than 4 dims. With 5, quantized values are wrong or the export fails.
-        # In fp16, HTP refuses 5 dims, so the op runs on the CPU. That stays, because
-        # some large inputs, such as (1, 3, 32, 512, 512), fail to export as 4 dims.
+        # As of QNN 2.51, HTP normalizes a batch as one sample with fewer than 4 dims.
+        # With 5, quantized values can be wrong. In fp16, 5 dims run on the CPU.
         if self.backend_type == QnnExecuTorchBackendType.kHtpBackend and (
             (input_tensor.dim() < 4 and input_tensor.shape[0] > 1)
             or (input_tensor.dim() > 4 and input_node.meta.get(QCOM_QUANT_ATTRS))
