@@ -232,6 +232,7 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         )
 
         self.assertFalse(options["max_autotune"])
+        self.assertTrue(options["max_autotune_gemm"])
 
     def test_invalid_max_autotune_compile_spec(self):
         with self.assertRaisesRegex(ValueError, "Invalid max_autotune"):
@@ -1004,6 +1005,18 @@ class TestCudaExport(unittest.TestCase):
         # Test export
         edge_program_manager = self._export_to_cuda_with_lower(module, inputs)
         self.assertIsNotNone(edge_program_manager, "Linear operation export failed")
+
+    def test_max_autotune_off(self):
+        """Matrix products and convolutions have no kernel but Inductor's templates."""
+        specs = static_routing_compile_specs()
+        specs.append(CompileSpec(key="max_autotune", value=b"OFF"))
+        for module, inputs in (
+            (torch.nn.Linear(128, 64), torch.randn(8, 128)),
+            (torch.nn.Linear(128, 64, bias=False), torch.randn(8, 128)),
+            (torch.nn.Conv2d(3, 8, 3), torch.randn(1, 3, 16, 16)),
+        ):
+            with self.subTest(module=module):
+                self._export_to_cuda_with_lower(module, (inputs,), specs)
 
     @unittest.skipUnless(
         _TORCH_CAN_OFFLOAD,
