@@ -202,8 +202,10 @@ def export_quantized_fixture(directory: Path):
             for op in operations
             if op["op_name"] == "QuantizedMatmulNode" and op["bits"] == 4
         }
-        # Includes four convolution projections and the selector projection.
-        assert len(quantized_weights) == 18
+        # Includes four convolution projections and the selector projection;
+        # layer 1 fuses Q4_K k/v (layer 0 keeps Q4_K k + Q6_K v separate) and
+        # both layers fuse gate/up, reducing 18 unfused 4-bit weights to 15.
+        assert len(quantized_weights) == 15
         assert any(
             op["op_name"] == "MetalKernelNode" and op["name"] == "gguf_q6k_matmul"
             for op in operations
