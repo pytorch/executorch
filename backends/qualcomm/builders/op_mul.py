@@ -36,27 +36,12 @@ class Mul(NodeVisitor):
         )
         mul_output_tensors = [output_tensor_wrapper]
 
-        mul_input_tensors = []
-        for index in range(2):
-            input_node = self.get_node(node.args[index])
-            input_tensor = self.get_tensor(input_node, node)
-            tensor_type = PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE
-
-            input_tensor_wrapper = self.define_tensor(
-                input_node,
-                node,
-                input_tensor,
-                tensor_type,
-                nodes_to_wrappers,
-            )
-            mul_input_tensors.append(input_tensor_wrapper)
-
         mul_op = PyQnnManager.PyQnnOpWrapper(
             node.name,
             QNN_OP_PACKAGE_NAME_QTI_AISW,
             OpElementWiseMultiply.op_name,
         )
-        mul_op.AddInputTensors(mul_input_tensors)
+        mul_op.AddInputTensors(self.define_add_or_mul_inputs(node, nodes_to_wrappers))
         mul_op.AddOutputTensors(mul_output_tensors)
 
         return mul_op

@@ -246,8 +246,6 @@ class ConstantFolding(ExportedProgramPassBase):
     ) -> ExportedProgramPassResult:
         graph_module = exported_program.graph_module
         node_to_tensor = self._get_const_placeholders(exported_program)
-        if len(node_to_tensor) == 0:
-            return ExportedProgramPassResult(exported_program, False)
         self._propagate(graph_module, node_to_tensor)
         self._materialize(graph_module, node_to_tensor)
         dead_code_elimination_pass(graph_module)

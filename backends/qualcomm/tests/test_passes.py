@@ -2312,6 +2312,69 @@ class TestPasses(unittest.TestCase):
                     scales = tensor.GetEncodings().data["scale"].tolist()
                     self.assertEqual([scale] if quant else [], scales)
 
+    def test_constant_with_one_value_changes_the_inputs_only_on_htp(self):
+        import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+
+        class WithConstant(torch.nn.Module):
+            def __init__(self, op, constant, writes_constant):
+                super().__init__()
+                self.op = op
+                self.writes_constant = writes_constant
+                self.register_buffer("constant", constant)
+
+            def forward(self, x):
+                y = self.op(x, self.constant)
+                if self.writes_constant:
+                    self.constant.mul_(2)
+                return y
+
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        add, mul = torch.add, torch.mul
+        x, c, one = [1, 2, 3, 4, 5], [1, 1, 3, 1, 5], [1, 1, 1, 1, 1]
+        row, rows = [1, 2, 1, 4, 5], [1, 2, 1025, 1, 1]
+        fp32, int32 = torch.float32, torch.int32
+        cases = {
+            "add": (add, x, c, fp32, htp, "", [x, one]),
+            "add with x of 1 row": (add, row, c, fp32, htp, "", [c, row]),
+            "mul": (mul, x, c, fp32, htp, "", [c, x]),
+            "mul with 1025 rows": (mul, rows, one, fp32, htp, "", [rows, one]),
+            "4 dims": (mul, x[1:], c[1:], fp32, htp, "", [x[1:], c[1:]]),
+            "GPU": (add, x, c, fp32, gpu, "", [x, c]),
+            "integers": (add, x, c, int32, htp, "", [x, c]),
+            "an input": (lambda x, _: x + x, x, c, fp32, htp, "", [x, x]),
+            "quantized": (add, x, c, fp32, htp, "quantized", [x, c]),
+            "written by the model": (add, x, c, fp32, htp, "written", [x, c]),
+            "2 values": (add, x, c, fp32, htp, "2 values", [x, c]),
+        }
+        for name, (op, x_dims, c_dims, dtype, backend, kind, dims) in cases.items():
+            with self.subTest(name):
+                constant = torch.ones(c_dims, dtype=dtype)
+                if kind == "2 values":
+                    constant[..., 0] = 2
+                module = WithConstant(op, constant, kind == "written")
+                sample_input = (torch.ones(x_dims, dtype=dtype),)
+                ep = torch.export.export(module, sample_input, strict=True)
+                ep = to_edge(ep).exported_program()
+                visitors = get_node_visitors(ep, backend_type=backend)
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                if kind == "quantized":
+                    node.args[1].meta[QCOM_QUANT_ATTRS] = {
+                        QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                        QCOM_SCALE: 0.25,
+                        QCOM_ZERO_POINT: 0,
+                        QCOM_QUANT_MIN: 0,
+                        QCOM_QUANT_MAX: 255,
+                        QCOM_DTYPE: torch.uint8,
+                    }
+                visitor = visitors[node.target.__name__]
+                op_wrapper = visitor.define_node(node, defaultdict(dict))
+                inputs = map(
+                    PyQnnManager.PyQnnTensorWrapper,
+                    op_wrapper.GetOpWrapper().GetInputTensors(),
+                )
+                self.assertEqual(dims, [list(tensor.GetDims()) for tensor in inputs])
+
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could
         # delegate it.

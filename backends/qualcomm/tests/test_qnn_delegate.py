@@ -609,6 +609,19 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn(2, 3),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_constant_with_one_value(self):
+        for op, value, rows, y_heads in (
+            (torch.add, 1.0, 1025, 1),
+            (torch.mul, 0.0, 1024, 1),
+            (torch.mul, 0.5, 1025, 8),
+        ):
+            with self.subTest(op=op.__name__, value=value):
+                module = FullReadTwice(op, value, (1, 1, rows, 4, 2))  # noqa: F405
+                x = torch.randn(1, 8, rows, 4, 2)
+                # The output for y gets its rows from the constant.
+                y = torch.randn(1, y_heads, 1, 4, 2)
+                self.lower_module_and_test_output(module, (x, y))
+
     def test_qnn_backend_conv1d(self):
         modules = [Conv1dSequential(), Conv1dSequential(bias=False)]  # noqa: F405
         sample_input = (torch.randn([1, 1, 3]),)
@@ -2636,8 +2649,10 @@ class TestQNNFloatingPointOperator(TestQNN):
 
     def test_qnn_backend_rotary_complex(self):
         module = RotaryComplex()  # noqa: F405
-        sample_input = (torch.randn(3, 3, 4),)
-        self.lower_module_and_test_output(module, sample_input)
+        # With 1 token, all values of the table are 1 or 0. A batch dim makes it 5-dim.
+        for shape in ((3, 3, 4), (1, 1, 3, 4)):
+            with self.subTest(shape=shape):
+                self.lower_module_and_test_output(module, (torch.randn(shape),))
 
     def test_qnn_backend_round(self):
         module = Round()  # noqa: F405
@@ -2753,6 +2768,9 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+        with self.subTest(msg="rank5"):
+            sample_input = tuple(tensor.unsqueeze(0) for tensor in sample_input)
+            self.lower_module_and_test_output(modules[0], sample_input)
 
     def test_qnn_backend_sigmoid(self):
         module = Sigmoid()  # noqa: F405

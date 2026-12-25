@@ -1551,6 +1551,18 @@ class FullLikeShapeOnly(torch.nn.Module):
         return (full, y * 2) if self.scale_y else full
 
 
+class FullReadTwice(torch.nn.Module):
+    def __init__(self, op, fill, shape):
+        super().__init__()
+        self.op = op
+        self.fill = fill
+        self.shape = shape
+
+    def forward(self, x, y):
+        full = torch.full(self.shape, self.fill)
+        return self.op(x, full), self.op(y, full)
+
+
 class Gather(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2705,8 +2717,8 @@ class RotaryComplex(torch.nn.Module):
         self.register_buffer("freqs", torch.polar(torch.ones_like(angle), angle))
 
     def forward(self, x):
-        tokens, heads, size = x.shape
-        x = torch.view_as_complex(x.reshape(tokens, heads, size // 2, 2))
+        *batch, tokens, heads, size = x.shape
+        x = torch.view_as_complex(x.reshape(*batch, tokens, heads, size // 2, 2))
         return torch.view_as_real(x * self.freqs[:tokens, None]).flatten(-2)
 
 
