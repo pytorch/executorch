@@ -354,6 +354,9 @@ def lift_constant_tensor_pass(ep):
         for state in (ep.state_dict, ep.constants)
         for fqn in state
     }
+    # FX renames a node that gets the name of an erased one, but the emitter
+    # looks a buffer up by the target of its placeholder.
+    reserved_names.update(ep.graph._graph_namespace._used_names)
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 

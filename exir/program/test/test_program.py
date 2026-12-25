@@ -31,10 +31,12 @@ from executorch.exir.error import ExportError, InternalError
 from executorch.exir.lowered_backend_module import get_lowered_submodules
 from executorch.exir.pass_base import ExportPass
 from executorch.exir.passes import MemoryPlanningPass
+from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from executorch.exir.program._program import (
     _transform,
     EdgeProgramManager,
     ExecutorchProgramManager,
+    lift_constant_tensor_pass,
     to_edge,
     to_edge_transform_and_lower,
 )
@@ -304,6 +306,26 @@ class TestProgramManagers(unittest.TestCase):
         ).exported_program()
         for node in ep.graph.nodes:
             self.assertNotEqual(node.op, "get_attr")
+
+    def test_lift_constant_tensor_pass_after_a_constant_was_erased(self):
+        class Add(torch.nn.Module):
+            def forward(self, x):
+                return x + 3
+
+        edge = to_edge(export(Add(), (torch.ones(1),), strict=True))
+        ep = constant_prop_pass(edge.exported_program())
+        folded = next(node for node in ep.graph.nodes if node.op == "placeholder")
+        self.assertEqual(folded.name, "_prop_tensor_constant0")
+
+        ep.graph_module.register_buffer("four", torch.tensor(4.0))
+        with ep.graph.inserting_after(folded):
+            four = ep.graph.get_attr("four")
+        four.meta = folded.meta.copy()
+        folded.replace_all_uses_with(four)
+        lift_constant_tensor_pass(ep)
+
+        plan = edge.to_executorch().executorch_program.execution_plan[0]
+        self.assertEqual(len(plan.inputs), 1)
 
     def test_while(self):
         class M(torch.nn.Module):
