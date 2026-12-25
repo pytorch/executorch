@@ -1736,7 +1736,8 @@ class ET_EXPERIMENTAL CudaBackend final
       const std::string& weights_blob_key) const {
     // Check if the required APIs are available
     if (!handle->get_num_constants || !handle->get_constant_name ||
-        !handle->get_constant_original_fqn || !handle->extract_constants_map ||
+        !handle->get_constant_original_fqn ||
+        !cuda::can_list_constants(*handle) ||
         !handle->update_user_managed_constant_buffer_pairs) {
       // Fall back to the legacy path
       return load_constants_legacy(handle, named_data_map, weights_blob_key);
@@ -1829,10 +1830,7 @@ class ET_EXPERIMENTAL CudaBackend final
 
       // Extract all constants from the freshly-loaded container.
       ET_CHECK_OK_OR_RETURN_ERROR(
-          handle->extract_constants_map(
-              handle->container_handle,
-              reinterpret_cast<AOTInductorConstantMapHandle>(&extracted_map),
-              /*use_inactive=*/false),
+          cuda::list_constants(*handle, extracted_map),
           "Failed to extract constants from '%s'",
           method_name.c_str());
 

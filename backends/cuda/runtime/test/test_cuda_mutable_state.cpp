@@ -51,11 +51,23 @@ Error fake_get_constant_original_fqn(
   return Error::Ok;
 }
 
-Error fake_extract_constants_map(
+Error fake_extract_constants_map_entries(
+    aoti::AOTInductorModelContainerHandle,
+    const aoti::AOTInductorConstantMapEntry**,
+    size_t* num_entries,
+    bool) {
+  *num_entries = 0;
+  return Error::Ok;
+}
+
+// A MinGW-built AOTI library fills the map with another C++ standard library's
+// layout, which corrupts the MSVC runtime's map.
+Error refuse_extract_constants_map(
     aoti::AOTInductorModelContainerHandle,
     aoti::AOTInductorConstantMapHandle,
     bool) {
-  return Error::Ok;
+  ADD_FAILURE() << "a std::unordered_map was passed to the AOTI library";
+  return Error::Internal;
 }
 
 Error fake_update_user_managed_pairs(
@@ -71,6 +83,7 @@ struct FakeContainer {
   std::vector<std::string> internal_names;
   std::vector<std::string> fqns;
   std::unordered_map<std::string, aoti::AtenTensorHandle> extracted;
+  std::vector<aoti::AOTInductorConstantMapEntry> entries;
   size_t update_calls = 0;
   size_t last_num_pairs = 0;
   std::string last_name;
@@ -108,14 +121,18 @@ Error fake_container_get_constant_original_fqn(
   return Error::Ok;
 }
 
-Error fake_container_extract_constants_map(
+Error fake_container_extract_constants_map_entries(
     aoti::AOTInductorModelContainerHandle container,
-    aoti::AOTInductorConstantMapHandle map_handle,
+    const aoti::AOTInductorConstantMapEntry** entries,
+    size_t* num_entries,
     bool) {
   auto* c = reinterpret_cast<FakeContainer*>(container);
-  auto* out = reinterpret_cast<
-      std::unordered_map<std::string, aoti::AtenTensorHandle>*>(map_handle);
-  *out = c->extracted;
+  c->entries.clear();
+  for (const auto& [fqn, tensor] : c->extracted) {
+    c->entries.push_back({fqn.c_str(), tensor});
+  }
+  *entries = c->entries.data();
+  *num_entries = c->entries.size();
   return Error::Ok;
 }
 
@@ -148,7 +165,8 @@ cu::CudaDelegateHandle fake_symbol_handle() {
   handle.get_num_constants = fake_get_num_constants;
   handle.get_constant_name = fake_get_constant_name;
   handle.get_constant_original_fqn = fake_get_constant_original_fqn;
-  handle.extract_constants_map = fake_extract_constants_map;
+  handle.extract_constants_map = refuse_extract_constants_map;
+  handle.extract_constants_map_entries = fake_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
       fake_update_user_managed_pairs;
   return handle;
@@ -161,7 +179,9 @@ cu::CudaDelegateHandle fake_container_handle(FakeContainer* container) {
   handle.get_num_constants = fake_container_get_num_constants;
   handle.get_constant_name = fake_container_get_constant_name;
   handle.get_constant_original_fqn = fake_container_get_constant_original_fqn;
-  handle.extract_constants_map = fake_container_extract_constants_map;
+  handle.extract_constants_map = refuse_extract_constants_map;
+  handle.extract_constants_map_entries =
+      fake_container_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
       fake_container_update_user_managed_pairs;
   return handle;
@@ -249,6 +269,19 @@ TEST(CudaMutableStateTest, ForgetHandleDropsAssociation) {
     cu::mutable_state_forget_handle(&handle);
     EXPECT_EQ(cu::mutable_state_rebind_for_execute(&handle), Error::Internal);
   });
+}
+
+TEST(CudaMutableStateTest, LibraryWithOnlyTheMapCallIsUnavailableOnWindows) {
+  cu::MutableStateContextOwner c;
+  cu::CudaDelegateHandle handle = fake_symbol_handle();
+  handle.extract_constants_map_entries = nullptr;
+
+  c.with_load_scope([&] { cu::mutable_state_note_handle(&handle); });
+#ifdef _WIN32
+  EXPECT_FALSE(c.available());
+#else
+  EXPECT_TRUE(c.available());
+#endif
 }
 
 TEST(CudaMutableStateTest, CreateSessionRejectsEmptyFqns) {
