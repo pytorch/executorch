@@ -53,6 +53,10 @@ class PatternNode:
         self.op_types = {}
 
 
+def _is_skipped(node: torch.fx.Node, op_types: set, op_names: set) -> bool:
+    return getattr(node.target, "__name__", None) in op_types or node.name in op_names
+
+
 def _reads_only_bool(node: torch.fx.Node) -> bool:
     """Whether OpenVINO would compute the node in bool. It promotes mixed tensor
     inputs, so maximum(bool, float) is computed in float and converts fine."""
@@ -163,8 +167,9 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         """
         Initializes the OpenvinoOperatorsSupport class.
 
-        :param op_types_to_skip: A set of operator types to skip during support checking.
-        :param op_names_to_skip: A set of operator names to skip during support checking.
+        :param op_types_to_skip: Set of edge op types to keep out of OpenVINO.
+        :param op_names_to_skip: Set of edge node names to keep out of OpenVINO.
+        :param enabled_ops_by_name: Set of edge node names to support, unless skipped.
         """
         if op_types_to_skip is None:
             op_types_to_skip = set()
@@ -180,10 +185,10 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
 
     def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
         """
-        Checks if a given node is supported by OpenVINO.
+        Checks if a given node is supported by OpenVINO. A getitem follows its source.
 
         :param node: The FX graph node representing an operation.
-        :return: True if the node is supported, otherwise False.
+        :return: True if the node is supported and not skipped, otherwise False.
         """
         # A getitem asks about its source, so each node is checked, and printed, once.
         if node not in self._supported:
@@ -206,6 +211,17 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             inputs = node.all_input_nodes
             return bool(inputs) and self.is_node_supported(submodules, inputs[0])
 
+        skips = self._op_types_to_skip, self._op_names_to_skip
+        # OpenVINO's quantize returns real values and its dequantize does nothing, so a
+        # dequantize op leaves with the skipped op whose codes it reads.
+        if _is_skipped(node, *skips) or (
+            "dequantize" in op_type and _is_skipped(node.all_input_nodes[0], *skips)
+        ):
+            print(
+                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
+            )
+            return False
+
         if node.name in self._enabled_ops_by_name:
             return True
 
@@ -220,12 +236,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             return True
         else:
             print("Op not supported: ", "torch.ops." + str(op_type))
-
-        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
-            print(
-                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
-            )
-            return False
 
         return False
 
@@ -242,13 +252,23 @@ class OpenvinoPartitioner(Partitioner):
         """
         Initializes the OpenvinoPartitioner class.
 
+        A skip splits the graph, so other results can change. Math on weights can move
+        from export to run time, where OpenVINO's CPU plugin saturates 8-bit math and
+        computes int64 in 32 bits. Many skips break a quantized or channels_last model,
+        which then fails or gives wrong values. Examples are a conv in a residual block,
+        a softmax, and the cast or reshape of an unpacked int4 weight. Skipping
+        quantize_per_channel can abort the program. Skip an op in ops_to_not_decompose
+        by type, not by name.
+
         :param compile_spec: A list of compile specifications for OpenVINO.
-        :param op_types_to_skip: A set of operator types to skip during partitioning.
-        :param op_names_to_skip: A set of operator names to skip during partitioning.
+        :param op_types_to_skip: Set of edge op types, such as {"aten.mul.Tensor"}, to
+            keep out of OpenVINO.
+        :param op_names_to_skip: Set of edge node names, as printed for a skipped type,
+            such as {"aten_mul_tensor"}. A getitem follows its source.
         """
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
-        self._op_types_to_skip = op_types_to_skip
-        self._op_names_to_skip = op_names_to_skip
+        self._op_types_to_skip = op_types_to_skip or set()
+        self._op_names_to_skip = op_names_to_skip or set()
 
     def ops_to_not_decompose(
         self,
@@ -268,11 +288,16 @@ class OpenvinoPartitioner(Partitioner):
             torch.ops.aten.upsample_nearest2d.vec,
             torch.ops.aten.stack.default,
         ]
-        return (ops_not_decompose, None)
+        # exir fails when an op that it keeps whole is not delegated.
+        skipped = self._op_types_to_skip
+        return ([op for op in ops_not_decompose if str(op) not in skipped], None)
 
     def check_pattern(
         self, node: torch.fx.Node, pattern: type[PatternNode], enabled_ops: list
     ) -> bool:
+        # OpenVINO takes the shift only in the whole pattern, so a skip ends the match.
+        if _is_skipped(node, self._op_types_to_skip, self._op_names_to_skip):
+            return False
         if node.op == "call_function":
             if ("call_function" + ":" + str(node.target.__name__)) in pattern.op_types:  # type: ignore[union-attr]
                 pt_input_nodes = node.all_input_nodes

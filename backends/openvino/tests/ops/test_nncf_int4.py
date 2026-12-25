@@ -45,8 +45,10 @@ class TestNncfInt4Weights(BaseOpenvinoOpTest):
                 return x @ (torch.bitwise_right_shift(self.w, 4).float() - 8).t()
 
         x = torch.randn(2, 4)
-        modules = {"a": Int4Weight(), "b": Shift()}
-        partitioner = OpenvinoPartitioner([CompileSpec("device", self.device.encode())])
+        modules = {"a": Int4Weight(), "b": Shift(), "c": Int4Weight()}
+        compile_spec = [CompileSpec("device", self.device.encode())]
+        partitioner = OpenvinoPartitioner(compile_spec)
+        skipping = OpenvinoPartitioner(compile_spec, {"aten.bitwise_and.Scalar"})
         partition = partitioner.partition
         lowered: list[tuple[bool, bool]] = []
 
@@ -59,7 +61,7 @@ class TestNncfInt4Weights(BaseOpenvinoOpTest):
         with mock.patch.object(partitioner, "partition", record):
             program = to_edge_transform_and_lower(
                 {name: torch.export.export(m, (x,)) for name, m in modules.items()},
-                partitioner=[partitioner],
+                partitioner={"a": [partitioner], "b": [partitioner], "c": [skipping]},
                 # The unpacking uses bitwise_right_shift, which is not a core ATen op.
                 compile_config=EdgeCompileConfig(_check_ir_validity=False),
             ).to_executorch()
@@ -68,8 +70,10 @@ class TestNncfInt4Weights(BaseOpenvinoOpTest):
         self.assertEqual(lowered, [(True, True), (False, True)])
         plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
         loaded = Runtime.get().load_program(program.buffer)
-        # Only "a" has the pattern, so only its shift goes to OpenVINO.
-        for name, cpu_ops in (("a", []), ("b", ["aten::bitwise_right_shift"])):
+        # OpenVINO takes a shift only in the whole pattern. "b" has only the shift, and
+        # "c" skips the bitwise_and of the pattern.
+        ops = ["aten::bitwise_and", "aten::bitwise_right_shift"]
+        for name, cpu_ops in (("a", []), ("b", ops[1:]), ("c", ops)):
             with self.subTest(method=name):
                 self.assertEqual([op.name for op in plans[name].operators], cpu_ops)
                 out = loaded.load_method(name).execute((x,))[0]
