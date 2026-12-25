@@ -52,6 +52,9 @@ struct MuseGlimmerBackendConfig {
   cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
       cache::kDefaultColumnCompactionDelay};
+  // CUDA: CudaExecutorConfig::max_growth_kv_columns. Zero leaves KV
+  // column growth uncapped.
+  int max_growth_kv_columns = 0;
   int native_cpu_threads = 0; // native: ggml CPU threads; 0 is ggml's default
   // ggml diagnostic: dequantize weight-only kernels' weights to F32.
   bool native_dequantize_weight_only_for_testing = false;

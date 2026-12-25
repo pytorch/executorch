@@ -620,7 +620,8 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
     int max_sessions,
     int max_context,
     int hidden_width,
-    int selector_top_k)
+    int selector_top_k,
+    int max_growth_kv_columns)
     : draft_cache_(std::move(draft_cache)),
       draft_install_(draft_cache_),
       target_(std::move(target)),
@@ -634,6 +635,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       max_context_(max_context),
       hidden_width_(hidden_width),
       selector_top_k_(selector_top_k),
+      max_growth_kv_columns_(max_growth_kv_columns),
       mask_(mask),
       row_bytes_(static_cast<std::size_t>(hidden_width) * 2),
       draft_hidden_(row_bytes_),
@@ -648,7 +650,11 @@ std::optional<int32_t> MuseGlimmerCudaDFlashExecutor::admit_target(
   return ::executorch::backends::cuda::admit_first_of_pair(
       target_->kv_metrics(),
       draft_kv_->metrics(),
-      [this](int limit) { target_->set_max_growth_kv_columns(limit); },
+      [this](int limit) {
+        target_->set_max_growth_kv_columns(
+            max_growth_kv_columns_ > 0 ? std::min(limit, max_growth_kv_columns_)
+                                       : limit);
+      },
       admit);
 }
 
@@ -768,6 +774,7 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   target_config.kv_storage = config.kv_storage;
   target_config.kv_quant_impl = config.kv_quant_impl;
   target_config.kv_column_compaction_delay = config.kv_column_compaction_delay;
+  target_config.max_growth_kv_columns = config.max_growth_kv_columns;
   for (int n = 1; n <= df::kOwnerLimit; ++n) {
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
@@ -983,7 +990,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           config.max_sessions,
           max_context,
           hidden_width,
-          static_cast<int>(top_k)));
+          static_cast<int>(top_k),
+          config.max_growth_kv_columns));
   executor->embeddings_ = std::move(embeddings);
   return MuseGlimmerBackend{std::move(executor), std::move(spec)};
 }

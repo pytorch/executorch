@@ -496,6 +496,42 @@ def test_kv_column_compaction_delay_requires_cuda(arguments, capsys):
     assert "requires --backend cuda" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("cap", [None, 0, 7])
+def test_cuda_launcher_forwards_explicit_max_growth_kv_columns(
+    arguments, tmp_path, cap
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    cuda_args = arguments + ["--backend", "cuda", "--data-path", str(data)]
+    if cap is not None:
+        cuda_args += ["--max-growth-kv-columns", str(cap)]
+    args = serve_batching._parse_args(cuda_args)
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags.get("--max_growth_kv_columns") == (None if cap is None else str(cap))
+
+
+@pytest.mark.parametrize("cap", [-1, 1 << 31])
+def test_cuda_launcher_rejects_invalid_max_growth_kv_columns(
+    arguments, tmp_path, cap, capsys
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(
+            arguments
+            + ["--backend", "cuda", "--data-path", str(data)]
+            + ["--max-growth-kv-columns", str(cap)]
+        )
+    assert error.value.code == 2
+    assert "must be nonnegative and below INT32_MAX" in capsys.readouterr().err
+
+
+def test_max_growth_kv_columns_requires_cuda(arguments, capsys):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--max-growth-kv-columns=7"])
+    assert "requires --backend cuda" in capsys.readouterr().err
+
+
 def test_cuda_launcher_forwards_dflash(arguments, tmp_path):
     data = tmp_path / "aoti_cuda_blob.ptd"
     data.touch()
