@@ -2284,6 +2284,21 @@ for _g1_op, (_g1_fn, _g1_gen) in UNARY_G1.items():
     register_op_test(_g1_op)(_unary_g1_factory(_g1_fn, _g1_gen))
 
 
+@register_op_test("hardsigmoid_extreme")
+def _hardsigmoid_extreme_suite() -> WebGPUTestSuite:
+    # +-inf saturates to 1 and 0; computing both arms and mixing them gives NaN.
+    return WebGPUTestSuite(
+        module_factory=lambda: UnaryModule(UNARY_G1["hardsigmoid"][0]),
+        cases=[
+            Case(
+                name="extreme_values",
+                inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                equal_nan=True,
+            ),
+        ],
+    )
+
+
 def _trig_large_factory(torch_fn):
     # sin / cos far outside [-pi, pi]: rotary-embedding angles up to ~1025 rad,
     # a +-1100 ramp, and +-inf / NaN.

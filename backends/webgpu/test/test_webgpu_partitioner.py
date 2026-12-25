@@ -62,6 +62,24 @@ class AddModule(torch.nn.Module):
         return a + b
 
 
+class HardsigmoidModule(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.hardsigmoid(x)
+
+
+class CondModule(torch.nn.Module):
+    """Runs `op` in one branch of a torch.cond."""
+
+    def __init__(self, op: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        super().__init__()
+        self.op = op
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(
+            x.sum() > 0, lambda x: self.op(x), lambda x: self.op(x + 1.0), (x,)
+        )
+
+
 class ConvReluModule(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -119,8 +137,8 @@ class ElementwiseModule(torch.nn.Module):
 
 # Modules that WebGPU delegates in fp32 and the Vulkan registry also advertises
 # in fp16: the function, an input shape, and the op WebGPU takes for an fp32
-# input. hardswish, upsample_nearest2d and pixel_shuffle are also kept whole by
-# the Vulkan partitioner.
+# input. hardsigmoid, hardswish, upsample_nearest2d and pixel_shuffle are also
+# kept whole by the Vulkan partitioner.
 _FP16_MODULES: Dict[
     str, Tuple[Callable[[torch.Tensor], torch.Tensor], Tuple[int, ...], object]
 ] = {
@@ -133,6 +151,11 @@ _FP16_MODULES: Dict[
     "cos": (torch.cos, (4, 8), exir_ops.edge.aten.cos.default),
     "exp": (torch.exp, (4, 8), exir_ops.edge.aten.exp.default),
     "gelu": (torch.nn.functional.gelu, (4, 8), exir_ops.edge.aten.gelu.default),
+    "hardsigmoid": (
+        torch.nn.functional.hardsigmoid,
+        (4, 8),
+        exir_ops.edge.aten.hardsigmoid.default,
+    ),
     "hardswish": (
         torch.nn.functional.hardswish,
         (4, 8),
@@ -335,6 +358,125 @@ class TestWebGPUPartitioner(unittest.TestCase):
             if node.op == "call_function"
         )
         self.assertEqual(webgpu_filter(node), vulkan_filter(node))
+
+    def test_hardsigmoid_stays_one_op_through_lowering(self) -> None:
+        # ops_to_not_decompose keeps hardsigmoid whole; decomposed, it becomes
+        # add/clamp/div and the backend's own kernel is never used.
+        exported_program = torch.export.export(
+            HardsigmoidModule(), (torch.linspace(-6.0, 6.0, 32).reshape(4, 8),)
+        )
+        partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+        for partitioner in partitioners:
+            with self.subTest(partitioner=type(partitioner).__name__):
+                graph_module = (
+                    to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    .exported_program()
+                    .graph_module
+                )
+                lowered = [
+                    module
+                    for _, module in graph_module.named_children()
+                    if hasattr(module, "original_module")
+                ]
+                self.assertEqual(len(lowered), 1)
+                delegated_ops = [
+                    node.target.__name__
+                    for node in lowered[0].original_module.graph.nodes
+                    if node.op == "call_function"
+                ]
+                self.assertEqual(delegated_ops, ["aten.hardsigmoid.default"])
+
+    def test_declined_preserved_op_is_decomposed(self) -> None:
+        # A preserved op the partitioner then declines is decomposed instead of
+        # kept whole, so the export does not fail on a node no backend takes.
+        exported_program = torch.export.export(
+            HardsigmoidModule(), (torch.linspace(-6.0, 6.0, 32).reshape(4, 8),)
+        )
+        hardsigmoid = exir_ops.edge.aten.hardsigmoid.default
+        partitioners: List[Partitioner] = [
+            VulkanPartitioner(operator_blocklist={hardsigmoid}),
+            WebGPUPartitioner(operator_allowlist=[exir_ops.edge.aten.add.Tensor]),
+        ]
+        for partitioner in partitioners:
+            with self.subTest(partitioner=type(partitioner).__name__):
+                graph_module = (
+                    to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    .exported_program()
+                    .graph_module
+                )
+                graphs = [graph_module.graph] + [
+                    module.original_module.graph
+                    for _, module in graph_module.named_children()
+                    if hasattr(module, "original_module")
+                ]
+                ops = [
+                    getattr(node.target, "__name__", str(node.target))
+                    for graph in graphs
+                    for node in graph.nodes
+                    if node.op == "call_function"
+                ]
+                self.assertNotIn("aten.hardsigmoid.default", ops)
+
+    def test_declined_op_without_decomposition_stays_on_cpu(self) -> None:
+        # upsample_nearest2d stays whole whatever the partitioner answers, so a
+        # declined one must not fail the check for leftover preserved ops.
+        upsample = exir_ops.edge.aten.upsample_nearest2d.vec
+        exported_program = torch.export.export(
+            ElementwiseModule(
+                lambda x: torch.nn.functional.interpolate(
+                    x, scale_factor=2.0, mode="nearest"
+                )
+            ),
+            (torch.randn(1, 4, 4, 4),),
+        )
+        partitioners: List[Partitioner] = [
+            VulkanPartitioner(operator_blocklist={upsample}),
+            WebGPUPartitioner(operator_blocklist=[upsample]),
+        ]
+        for partitioner in partitioners:
+            with self.subTest(partitioner=type(partitioner).__name__):
+                edge = to_edge_transform_and_lower(
+                    exported_program, partitioner=[partitioner]
+                )
+                targets = [node.target for node in edge.exported_program().graph.nodes]
+                self.assertIn(upsample, targets)
+
+    def test_preserved_op_in_cond_branch_is_decomposed(self) -> None:
+        # Only the top-level graph is partitioned, so a preserved op in a
+        # torch.cond branch must decompose, or the export fails on it.
+        # upsample_nearest2d has no decomposition: it stays, undelegated.
+        ops = {
+            "hardsigmoid": torch.nn.functional.hardsigmoid,
+            "hardswish": torch.nn.functional.hardswish,
+            "pixel_shuffle": lambda x: torch.nn.functional.pixel_shuffle(x, 2),
+            "upsample_nearest2d": lambda x: torch.nn.functional.interpolate(
+                x, scale_factor=2.0, mode="nearest"
+            ),
+        }
+        for name, op in ops.items():
+            exported_program = torch.export.export(
+                CondModule(op), (torch.randn(1, 4, 4, 4),)
+            )
+            partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+            for partitioner in partitioners:
+                with self.subTest(op=name, partitioner=type(partitioner).__name__):
+                    edge = to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    targets = [
+                        getattr(node.target, "__name__", str(node.target))
+                        for module in edge.exported_program().graph_module.modules()
+                        if isinstance(module, torch.fx.GraphModule)
+                        for node in module.graph.nodes
+                    ]
+                    self.assertEqual(
+                        any(name in target for target in targets),
+                        name == "upsample_nearest2d",
+                    )
 
     def test_webgpu_tester_defaults_to_webgpu_partitioner(self) -> None:
         self.assertIsInstance(Partition().partitioner, WebGPUPartitioner)

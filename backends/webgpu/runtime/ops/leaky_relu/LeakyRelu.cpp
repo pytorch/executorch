@@ -46,6 +46,11 @@ void leaky_relu_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       out_tensor.nbytes % sizeof(float) != 0) {
     throw std::runtime_error("leaky_relu: fp32-only / size mismatch");
   }
+  // leaky_relu.wgsl reads and writes array<f32>: any other dtype (int, or fp16,
+  // whose element pairs would be read as one f32) is refused, not misread.
+  if (!utils::is_fp32_tensor(in_tensor) || !utils::is_fp32_tensor(out_tensor)) {
+    throw std::runtime_error("leaky_relu: only float32 operands are supported");
+  }
   const uint32_t num_elements =
       utils::checked_u32(out_tensor.nbytes / sizeof(float), "leaky_relu");
 

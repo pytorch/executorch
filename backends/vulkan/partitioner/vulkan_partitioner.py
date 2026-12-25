@@ -49,6 +49,7 @@ from executorch.exir.backend.partitioner import (
 )
 from executorch.exir.backend.utils import tag_constant_data, tag_mutated_buffer
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
 
 from torch.export.exported_program import ExportedProgram
 
@@ -58,6 +59,11 @@ from torch.utils._pytree import tree_leaves
 
 # pyre-ignore
 ops_not_to_decompose = [
+    # Activation ops with native Vulkan shaders that PyTorch's default
+    # decomposition table would otherwise decompose into primitive ops.
+    # The decomposed paths produce NaN/Inf on some GPUs (e.g. PowerVR)
+    # due to constant tensor loading issues in the decomposed graph.
+    torch.ops.aten.hardsigmoid.default,
     torch.ops.aten.hardswish.default,
     torch.ops.aten.upsample_nearest2d.vec,
     torch.ops.aten.pixel_shuffle.default,
@@ -544,8 +550,33 @@ class VulkanPartitioner(Partitioner):
     def ops_to_not_decompose(
         self, ep: ExportedProgram
     ) -> Tuple[List[torch._ops.OpOverload], Optional[Callable[[torch.fx.Node], bool]]]:
+        # Keep an op whole only where this partitioner will take it. A node it
+        # declines (operator or module filters, limits, dtypes) is decomposed
+        # instead, so its pieces can run elsewhere; kept whole, it would reach
+        # no backend and fail the export. The same goes for control-flow
+        # submodules, e.g. a torch.cond branch: only the top-level graph is
+        # partitioned.
+        preserved = {op: aten_to_edge(op) for op in ops_not_to_decompose}
+        edge_ops = set(preserved.values())
+        supported = self.make_supported_operators(
+            constant_nodes=utils.get_constant_nodes(ep)
+        )
+
         def filter_fn(node: torch.fx.Node) -> bool:
-            return True
+            # The node holds the ATen op before decomposition, and the edge op
+            # when lowering checks what was left undelegated. The support checks
+            # key on the edge op.
+            target = node.target
+            edge_op = target if target in edge_ops else preserved.get(target)
+            if node.op != "call_function" or edge_op is None:
+                return True
+            if node.graph is not ep.graph_module.graph:
+                return False
+            node.target = edge_op
+            try:
+                return supported.is_node_supported({}, node)
+            finally:
+                node.target = target
 
         return (ops_not_to_decompose, filter_fn)
 
