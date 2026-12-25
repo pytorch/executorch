@@ -125,7 +125,7 @@ void gemm(
       c, &ldc_);
 #endif // ET_BUILD_FOR_APPLE
 #else
-  using acc_type = utils::compute_dtype<float>;
+  using acc_type = utils::compute_dtype<double>;
   gemm_impl(
       transa, transb,
       m, n, k,
