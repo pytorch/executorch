@@ -401,6 +401,10 @@ def test_w4a4_tiles_follow_the_row_bound(max_rows, sm100):
     else:
         assert kernel is kernels._w4a4_sm100
         assert not any(c.kwargs["WEIGHT_MAJOR"] for c in kernel.configs)
+    # Decode keeps its candidates; only wider steps add the BK 256, 3-stage tile.
+    prefill = [c for c in kernel.configs if c.kwargs["BK"] == 256 and c.num_stages == 3]
+    if sm100:
+        assert len(prefill) == (max_rows not in (1, 16))
     # PyTorch assumes that a kernel writes all its inputs unless the launch
     # and the config pass every argument, defaults included.
     names = kernel.fn.arg_names
@@ -410,14 +414,16 @@ def test_w4a4_tiles_follow_the_row_bound(max_rows, sm100):
 
 
 @pytest.mark.parametrize("capability", ROCM_CAPABILITIES)
-def test_rocm_keeps_the_generic_tiles(capability):
+@pytest.mark.parametrize("max_rows", [16, 4096, None])
+def test_rocm_keeps_the_generic_tiles(max_rows, capability):
     with fake_gpu(capability, hip="6.2"), mock.patch.object(
         kernels, "launch_nvfp4_kernel"
     ) as launch:
-        kernels._launch_w4a4_kernel(kernels._w4a4, 16, None, range(11), 7)
+        kernels._launch_w4a4_kernel(kernels._w4a4, max_rows, None, range(11), 7)
         assert launch.call_args.args[0] is kernels._w4a4
         assert (
-            nvfp4_gated_gemm._gate_up_kernel(16, 1024, 1) is nvfp4_gated_gemm._gate_up
+            nvfp4_gated_gemm._gate_up_kernel(max_rows, 1024, 1)
+            is nvfp4_gated_gemm._gate_up
         )
 
 
