@@ -464,3 +464,154 @@ TEST_F(OpScatterAddOutTest, SecondIndexOutOfBoundsDies) {
   ET_EXPECT_KERNEL_FAILURE(
       context_, op_scatter_add_out(self, 0, index, src, out));
 }
+
+TEST_F(OpScatterAddOutTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Channels last stores dim 1 innermost, so scatter along it as well as dim 3.
+  // The dim 3 index covers 2 of the 3 columns, so the rest comes from self.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make(
+          {2, 2, 2, 2}, {2, 2, 1, 0, 0, 0, 2, 1, 1, 1, 0, 2, 1, 2, 0, 0}),
+      tf_index.make({2, 2, 2, 3}, {1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1,
+                                   0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 1})};
+  const Tensor srcs[2] = {
+      tf_data.make(
+          {2, 2, 2, 2},
+          {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65}),
+      tf_data.make(
+          {2, 2, 2, 3}, {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+                         62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  1,   103, 56, 56, 5,  115, 7,  8,  9,   67, 67,
+                         12, 130, 14,  75, 16, 78, 18,  81, 83, 150, 22, 23}),
+      tf_data.make({2, 2, 2, 3}, {0,   58, 112, 56, 4,   60, 112, 58,
+                                  8,   68, 124, 72, 142, 76, 84,  86,
+                                  154, 17, 18,  88, 84,  86, 22,  163})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 16; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool src_cl = layout & 4;
+      const bool out_cl = layout & 8;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_add_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          src_cl ? tf_data.channels_last_like(srcs[i]) : srcs[i],
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpScatterAddOutTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  // A tensor without strides is read and written through its dim order:
+  // here a channels-last input into a default-dim-order output, both without
+  // strides, and a strided input into a channels-last output without strides.
+  TensorImpl::SizesType sizes[4] = {2, 2, 2, 3};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  Tensor input = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 2}, {2, 2, 1, 0, 0, 0, 2, 1, 1, 1, 0, 2, 1, 2, 0, 0});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 2},
+      {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,   103, 56, 56, 5,  115, 7,  8,  9,   67, 67,
+                     12, 130, 14,  75, 16, 78, 18,  81, 83, 150, 22, 23});
+
+  Tensor cl_input = tf_data.channels_last_like(input);
+  std::vector<float> in_data(
+      cl_input.const_data_ptr<float>(), cl_input.const_data_ptr<float>() + 24);
+  TensorImpl in_impl(
+      ScalarType::Float, 4, sizes, in_data.data(), channels_last);
+  std::vector<float> out_data(24);
+  TensorImpl out_impl(ScalarType::Float, 4, sizes, out_data.data());
+  Tensor in_without_strides(&in_impl);
+  Tensor out_without_strides(&out_impl);
+  op_scatter_add_out(in_without_strides, 3, index, src, out_without_strides);
+  EXPECT_EQ(
+      out_data,
+      std::vector<float>(
+          expected.const_data_ptr<float>(),
+          expected.const_data_ptr<float>() + 24));
+
+  std::vector<float> cl_out_data(24);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, sizes, cl_out_data.data(), channels_last);
+  Tensor cl_out_without_strides(&cl_out_impl);
+  op_scatter_add_out(input, 3, index, src, cl_out_without_strides);
+  Tensor cl_expected = tf_data.channels_last_like(expected);
+  EXPECT_EQ(
+      cl_out_data,
+      std::vector<float>(
+          cl_expected.const_data_ptr<float>(),
+          cl_expected.const_data_ptr<float>() + 24));
+}
+#endif
+
+TEST_F(OpScatterAddOutTest, ChannelsLastWithSmallerIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 3}, {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+                     62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73});
+  // Each index is smaller than self and src in dims other than the one it
+  // scatters along, so going through index skips over elements of both. The
+  // last one adds two elements of src to the same element of out.
+  const int64_t dims[3] = {3, 1, 3};
+  const Tensor indices[3] = {
+      tf_index.make({1, 2, 1, 2}, {2, 1, 0, 1}),
+      tf_index.make({2, 1, 2, 2}, {0, 0, 1, 0, 0, 0, 1, 1}),
+      tf_index.make({1, 2, 1, 2}, {0, 0, 2, 2})};
+  const Tensor expected[3] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  52, 52, 3,  4,  5,  62, 64, 8,  9,  10, 11,
+                         12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {50, 52, 2,  3,  58, 5,  6,  7,  8,  62, 10, 11,
+                         74, 76, 14, 15, 16, 17, 18, 19, 20, 86, 88, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {101, 1,  2,  3,  4,  5,  6,  7,  121, 9,  10, 11,
+                         12,  13, 14, 15, 16, 17, 18, 19, 20,  21, 22, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 3; ++i) {
+    for (int layout = 0; layout < 16; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool src_cl = layout & 4;
+      const bool out_cl = layout & 8;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_add_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          src_cl ? tf_data.channels_last_like(src) : src,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}

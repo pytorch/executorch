@@ -7,9 +7,9 @@
  */
 
 #include <c10/util/irange.h>
+#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/index_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
-#include <cstring>
 
 namespace torch {
 namespace executor {
@@ -17,40 +17,6 @@ namespace native {
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
-
-namespace {
-
-template <typename CTYPE>
-void scatter_add_helper(
-    const CTYPE* src_data,
-    const int64_t* index_data,
-    CTYPE* out_data,
-    const Tensor& src,
-    const Tensor& index,
-    Tensor& out,
-    int64_t dim) {
-  // Must start as zeros: a 0-dim index has no coordinate and uses src[0].
-  size_t ix_coord[kTensorDimensionLimit] = {};
-  for (const auto ix : c10::irange(index.numel())) {
-    indexToCoordinate(index, ix, ix_coord);
-
-    size_t src_ix = coordinateToIndex(src, ix_coord);
-
-    size_t out_coord[kTensorDimensionLimit];
-    for (const auto i : c10::irange(out.dim())) {
-      if (i == dim) {
-        out_coord[i] = index_data[ix];
-      } else {
-        out_coord[i] = ix_coord[i];
-      }
-    }
-    size_t out_ix = coordinateToIndex(out, out_coord);
-
-    out_data[out_ix] += src_data[src_ix];
-  }
-}
-
-} // namespace
 
 Tensor& scatter_add_out(
     KernelRuntimeContext& ctx,
@@ -65,12 +31,6 @@ Tensor& scatter_add_out(
       InvalidArgument,
       out);
 
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(self, src, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensor_is_default_dim_order(index), InvalidArgument, out);
-
   if (dim < 0) {
     dim += nonzero_dim(self);
   }
@@ -78,18 +38,42 @@ Tensor& scatter_add_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, self.sizes()) == Error::Ok, InvalidArgument, out);
 
+  // Visit the elements of index in the default dim order. Each offset follows
+  // the element at the same coordinate: in index, in src, and in out with dim
+  // left at zero, which is where the value read from index goes. A 0-dim
+  // index has the one element, which uses src[0].
+  ssize_t index_steps[kTensorDimensionLimit];
+  ssize_t src_steps[kTensorDimensionLimit];
+  ssize_t out_steps[kTensorDimensionLimit];
+  memoize_index_walk_steps(index, index, -1, index_steps);
+  memoize_index_walk_steps(src, index, -1, src_steps);
+  const ssize_t out_dim_stride =
+      memoize_index_walk_steps(out, index, dim, out_steps);
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
+  size_t coordinate[kTensorDimensionLimit] = {};
+
   ScalarType self_type = self.scalar_type();
 
   ET_SWITCH_REALHBBF16_TYPES(self_type, ctx, "scatter_add.out", CTYPE, [&]() {
-    const CTYPE* self_data = self.const_data_ptr<CTYPE>();
-    const int64_t* index_data = index.const_data_ptr<int64_t>();
     const CTYPE* src_data = src.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    memcpy(out_data, self_data, self.nbytes());
+    copy_across_dim_orders(self, out);
 
-    scatter_add_helper<CTYPE>(
-        src_data, index_data, out_data, src, index, out, dim);
+    ssize_t index_offset = 0;
+    ssize_t src_offset = 0;
+    ssize_t out_offset = 0;
+    for ([[maybe_unused]] const auto ix : c10::irange(index.numel())) {
+      out_data[out_offset + index_data[index_offset] * out_dim_stride] +=
+          src_data[src_offset];
+
+      const ssize_t d = incrementCoordinate(index.sizes(), coordinate);
+      if (d >= 0) {
+        index_offset += index_steps[d];
+        src_offset += src_steps[d];
+        out_offset += out_steps[d];
+      }
+    }
   });
 
   return out;

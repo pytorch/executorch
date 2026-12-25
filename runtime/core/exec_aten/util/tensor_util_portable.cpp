@@ -137,6 +137,35 @@ bool tensors_have_same_dim_order(
 
 namespace internal {
 
+void get_strides_without_tensor_strides(
+    const torch::executor::Tensor& tensor,
+    size_t strides[kTensorDimensionLimit]) {
+  executorch::aten::StridesType dim_order_strides[kTensorDimensionLimit];
+  if (get_strides(tensor, dim_order_strides) == Error::Ok) {
+    for (const auto d : c10::irange(tensor.dim())) {
+      strides[d] = static_cast<size_t>(dim_order_strides[d]);
+    }
+    return;
+  }
+  size_t stride = 1;
+  for (auto d = tensor.dim() - 1; d >= 0; --d) {
+    strides[d] = stride;
+    stride *= static_cast<size_t>(tensor.size(d));
+  }
+}
+
+size_t coordinate_to_index_without_tensor_strides(
+    const torch::executor::Tensor& tensor,
+    const size_t* coordinate) {
+  size_t strides[kTensorDimensionLimit];
+  get_strides_without_tensor_strides(tensor, strides);
+  size_t index = 0;
+  for (const auto d : c10::irange(tensor.dim())) {
+    index += coordinate[d] * strides[d];
+  }
+  return index;
+}
+
 Error share_tensor_data(
     const torch::executor::Tensor& t_dst,
     const torch::executor::Tensor& t_src) {

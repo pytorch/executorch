@@ -977,22 +977,47 @@ inline size_t getTrailingDims(
   return dims;
 }
 
+#ifndef USE_ATEN_LIB
+namespace internal {
 /**
- * Given a N-dimensional tensor coordinate, return a linear index that can be
- * used to access the corresponding element in the tensor's data buffer.
+ * Writes the strides, in elements, of a tensor that has none: those of its dim
+ * order, or the row-major ones when its dim order is invalid, as these were
+ * computed before strides were read.
+ */
+void get_strides_without_tensor_strides(
+    const executorch::aten::Tensor& tensor,
+    size_t strides[kTensorDimensionLimit]);
+
+/// coordinateToIndex for a tensor that has no strides.
+size_t coordinate_to_index_without_tensor_strides(
+    const executorch::aten::Tensor& tensor,
+    const size_t* coordinate);
+} // namespace internal
+#endif
+
+/**
+ * Given a N-dimensional tensor coordinate, return the offset of that element
+ * in the tensor's data buffer, computed from the strides of the tensor, or
+ * from the strides of its dim order when it has none.
  *
  * @param[in] tensor The tensor that will be indexed
  * @param[in] coordinate A n-dimensional array representing the coordinate to
  * index. It is assumed that the array has kTensorDimensionLimit elements.
- * @param[out] index The linear index to element at the specified coordinate
- * in the tensor.
+ * @returns The offset, in elements, of the element at the coordinate.
  */
 inline size_t coordinateToIndex(
     const executorch::aten::Tensor& tensor,
     const size_t* const coordinate) {
+  const auto strides = tensor.strides();
   size_t index = 0;
+#ifndef USE_ATEN_LIB
+  if (strides.empty() && tensor.dim() > 0) {
+    return internal::coordinate_to_index_without_tensor_strides(
+        tensor, coordinate);
+  }
+#endif
   for (const auto d : c10::irange(tensor.dim())) {
-    index += coordinate[d] * getTrailingDims(tensor, d);
+    index += coordinate[d] * static_cast<size_t>(strides[d]);
   }
   return index;
 }
@@ -1000,23 +1025,28 @@ inline size_t coordinateToIndex(
 /**
  * Produce a memoized array for use with repeated calls to
  * coordinateToIndexWithTrailingDimsMemo, which will be faster than
- * repeated calls to coordinateToIndex.
+ * repeated calls to coordinateToIndex. The memo holds the strides of the
+ * tensor, in elements, or the strides of its dim order when it has none.
  */
 inline void memoizeTrailingDims(
     const executorch::aten::Tensor& tensor,
     size_t trailing_dims_memo[kTensorDimensionLimit]) {
-  const auto tensorDim = tensor.dim();
-  size_t dims = 1;
-  for (int ii = tensorDim - 1; ii >= 0; --ii) {
-    trailing_dims_memo[ii] = dims;
-    dims *= static_cast<size_t>(tensor.size(ii));
+  const auto strides = tensor.strides();
+#ifndef USE_ATEN_LIB
+  if (strides.empty() && tensor.dim() > 0) {
+    internal::get_strides_without_tensor_strides(tensor, trailing_dims_memo);
+    return;
+  }
+#endif
+  for (const auto d : c10::irange(tensor.dim())) {
+    trailing_dims_memo[d] = static_cast<size_t>(strides[d]);
   }
 }
 
 /**
  * Like coordinateToIndex, but faster for repeated calls with the same
  * tensor. trailing_dims_memo must be produced by a call to
- * memoizeTrailingDims.
+ * memoizeTrailingDims, so it holds the strides of the tensor.
  */
 inline size_t coordinateToIndexWithTrailingDimsMemo(
     const executorch::aten::Tensor& tensor,
@@ -1030,8 +1060,9 @@ inline size_t coordinateToIndexWithTrailingDimsMemo(
 }
 
 /**
- * Given the linear index return the N-dimensional tensor coordinate. This is
- * the inverse operation of coordinateToIndex.
+ * Given the linear index return the N-dimensional tensor coordinate. The index
+ * counts elements in the default dim order, so this is the inverse of
+ * coordinateToIndex only for a tensor stored in the default dim order.
  *
  * @param[in] tensor The tensor that will be indexed
  * @param[in] index The linear index to element at the specified coordinate in
@@ -1051,6 +1082,75 @@ inline void indexToCoordinate(
     coordinate[dim] = index % dim_size;
     index /= dim_size;
   }
+}
+
+/**
+ * Moves `coordinate` to the next element of a tensor with the given sizes, in
+ * the default dim order, where the last dim changes fastest. Visiting every
+ * element this way, from a coordinate of all zeros, avoids the divisions of
+ * one indexToCoordinate call per element.
+ *
+ * Not inlined, so that a loop that calls it once per element stays small in
+ * every dtype that the loop is instantiated for.
+ *
+ * @param[in] sizes The size of each dim of the tensor.
+ * @param[in,out] coordinate The coordinate to move, which has one entry per
+ * dim and must be within `sizes`.
+ * @returns The dim that was incremented, every dim after it having gone back
+ * to zero, or -1 if the coordinate was that of the last element, which leaves
+ * it at all zeros.
+ */
+ET_NOINLINE inline ssize_t incrementCoordinate(
+    executorch::aten::ArrayRef<executorch::aten::SizesType> sizes,
+    size_t* coordinate) {
+  for (auto d = static_cast<ssize_t>(sizes.size()) - 1; d >= 0; --d) {
+    if (++coordinate[d] < static_cast<size_t>(sizes[d])) {
+      return d;
+    }
+    coordinate[d] = 0;
+  }
+  return -1;
+}
+
+/**
+ * For following the offset of an element in a buffer while its coordinate is
+ * moved by incrementCoordinate, which takes an addition per element where
+ * coordinateToIndex takes a multiplication per dim. Writes to steps[d] how far
+ * the offset moves when incrementCoordinate returns d: the stride of dim d,
+ * less the distance that every later dim had covered before it went back to
+ * zero.
+ *
+ * @param[in] sizes The size of each dim that the coordinate ranges over.
+ * @param[in] strides The stride of each of those dims in the buffer, in
+ * elements. A stride may be zero, for a dim that does not move the offset, or
+ * negative, for a dim that is walked backwards.
+ * @param[out] steps The step of each dim.
+ */
+inline void memoizeOffsetSteps(
+    executorch::aten::ArrayRef<executorch::aten::SizesType> sizes,
+    const ssize_t* strides,
+    ssize_t* steps) {
+  ssize_t later_dims = 0;
+  for (auto d = static_cast<ssize_t>(sizes.size()) - 1; d >= 0; --d) {
+    steps[d] = strides[d] - later_dims;
+    later_dims += strides[d] * (static_cast<ssize_t>(sizes[d]) - 1);
+  }
+}
+
+/**
+ * memoizeOffsetSteps for the elements of `tensor` in its own data buffer, with
+ * the strides that coordinateToIndex uses.
+ */
+inline void memoizeOffsetSteps(
+    const executorch::aten::Tensor& tensor,
+    ssize_t steps[kTensorDimensionLimit]) {
+  size_t strides[kTensorDimensionLimit];
+  memoizeTrailingDims(tensor, strides);
+  ssize_t signed_strides[kTensorDimensionLimit];
+  for (const auto d : c10::irange(tensor.dim())) {
+    signed_strides[d] = static_cast<ssize_t>(strides[d]);
+  }
+  memoizeOffsetSteps(tensor.sizes(), signed_strides, steps);
 }
 
 namespace internal {
@@ -1618,7 +1718,9 @@ using ::executorch::ET_RUNTIME_NAMESPACE::extract_scalar_tensor;
 using ::executorch::ET_RUNTIME_NAMESPACE::get_dim_order;
 using ::executorch::ET_RUNTIME_NAMESPACE::getLeadingDims;
 using ::executorch::ET_RUNTIME_NAMESPACE::getTrailingDims;
+using ::executorch::ET_RUNTIME_NAMESPACE::incrementCoordinate;
 using ::executorch::ET_RUNTIME_NAMESPACE::indexToCoordinate;
+using ::executorch::ET_RUNTIME_NAMESPACE::memoizeOffsetSteps;
 using ::executorch::ET_RUNTIME_NAMESPACE::nonempty_size;
 using ::executorch::ET_RUNTIME_NAMESPACE::nonzero_dim;
 using ::executorch::ET_RUNTIME_NAMESPACE::resize;
