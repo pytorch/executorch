@@ -215,8 +215,12 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         expected = dict(default, **{key: 0.0}) if _TORCH_CAN_OFFLOAD else default
         self.assertEqual(low_memory, expected)
 
-    def test_linux_x86_host_code_targets_a_portable_cpu(self):
+    def test_x86_host_code_targets_a_portable_cpu(self):
         march = torch._inductor.config.cpp
+        windows = [
+            CompileSpec(key="platform", value=b"windows"),
+            CompileSpec(key="shim_library_path", value=b"/shims"),
+        ]
         with mock.patch("os.uname") as uname, mock.patch.object(march, "march", None):
             uname.return_value.machine = "x86_64"
             options = CudaBackend.get_aoti_compile_options([])
@@ -225,6 +229,8 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
                 self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
             uname.return_value.machine = "aarch64"
             self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+            options = CudaBackend.get_aoti_compile_options(windows)
+            self.assertEqual(options["cpp.march"], "x86-64-v3")
 
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(

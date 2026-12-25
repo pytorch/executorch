@@ -2157,15 +2157,14 @@ class CudaBackend(AotiBackend, BackendDetails):
             assert (
                 shim_library_path is None
             ), "shim_library_path should not be set for Linux"
-            # Inductor builds the host code with -march=native by default, which
-            # ties the program to the exporting CPU's instruction set (e.g.
-            # AVX-512). Target a baseline x86-64 CPU unless TORCHINDUCTOR_CPP_MARCH
-            # picks one.
-            if (
-                os.uname().machine == "x86_64"
-                and getattr(torch._inductor.config.cpp, "march", "") is None
-            ):
-                options["cpp.march"] = PORTABLE_X86_64_MARCH
+        # Inductor builds the host code with -march=native by default, which
+        # ties the program to the exporting CPU's instruction set (e.g.
+        # AVX-512). Target a baseline x86-64 CPU unless TORCHINDUCTOR_CPP_MARCH
+        # picks one. Programs for Windows are always x86-64.
+        if (platform == "windows" or os.uname().machine == "x86_64") and getattr(
+            torch._inductor.config.cpp, "march", ""
+        ) is None:
+            options["cpp.march"] = PORTABLE_X86_64_MARCH
         return options
 
     @classmethod
