@@ -88,7 +88,7 @@ else()
   )
   list(JOIN _default_ops "," _default_ops)
   gen_selected_ops(
-    LIB_NAME espressif_ops_lib OPS_SCHEMA_YAML "${_esp_yaml}" ROOT_OPS
+    LIB_NAME espressif_ops_lib OPS_SCHEMA_YAML "${_esp_yaml}" SELECT_OPS_LIST
     "${_default_ops}"
   )
 endif()
