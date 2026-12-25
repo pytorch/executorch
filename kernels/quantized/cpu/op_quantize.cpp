@@ -243,6 +243,8 @@ void quantize_arm(
   // ARMv7: Use magic float rounding
   const int32x4_t voffset =
       vdupq_n_s32(static_cast<int32_t>(zero_point) - 0x4B400000);
+  const int16x8_t vquant_min = vdupq_n_s16(static_cast<int16_t>(quant_min));
+  const int16x8_t vquant_max = vdupq_n_s16(static_cast<int16_t>(quant_max));
   const float32x4_t vmagic_float = vdupq_n_f32(12582912.0f);
   const float32x4_t vmagic_float_maximum = vdupq_n_f32(4194304.0f);
 
@@ -272,8 +274,12 @@ void quantize_arm(
     const int32x4_t vraw4567 = vaddq_s32(
         voffset, vreinterpretq_s32_f32(vaddq_f32(vmagic_float, vscaled4567)));
 
-    const int16x8_t vraw01234567 =
+    int16x8_t vraw01234567 =
         vcombine_s16(vqmovn_s32(vraw0123), vqmovn_s32(vraw4567));
+
+    // Clamp to quant_min/quant_max
+    vraw01234567 = vmaxq_s16(vraw01234567, vquant_min);
+    vraw01234567 = vminq_s16(vraw01234567, vquant_max);
 
     // Convert to T (int8/uint8) with saturation using type-specific operation
     const auto vout01234567 = Traits::narrow_and_saturate(vraw01234567);
