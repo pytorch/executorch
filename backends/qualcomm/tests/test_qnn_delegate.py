@@ -2157,9 +2157,24 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_dim(self):
-        module = MaxDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
-        self.lower_module_and_test_output(module, sample_input)
+        torch.manual_seed(8)
+        modules = [
+            MaxDim(),  # noqa: F405
+            MaxDim(),  # noqa: F405
+            MaxDim(dim=0),  # noqa: F405
+            Conv2dMinMaxDim(torch.max),  # noqa: F405
+            MinMaxDimConv2d(torch.max),  # noqa: F405
+        ]
+        sample_inputs = [
+            (torch.randn(4, 10),),
+            (torch.randn(2, 10),),
+            (torch.randn(10),),
+            (torch.randn(2, 3, 4, 4),),
+            (torch.randn(2, 3, 3, 4, 4),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_pool2d(self):
         modules = [
@@ -2259,9 +2274,24 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_min_dim(self):
-        module = MinDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
-        self.lower_module_and_test_output(module, sample_input)
+        torch.manual_seed(8)
+        modules = [
+            MinDim(),  # noqa: F405
+            MinDim(),  # noqa: F405
+            MinDim(dim=0),  # noqa: F405
+            Conv2dMinMaxDim(torch.min),  # noqa: F405
+            MinMaxDimConv2d(torch.min),  # noqa: F405
+        ]
+        sample_inputs = [
+            (torch.randn(4, 10),),
+            (torch.randn(2, 10),),
+            (torch.randn(10),),
+            (torch.randn(2, 3, 4, 4),),
+            (torch.randn(2, 3, 3, 4, 4),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_narrow(self):
         module = Narrow()  # noqa: F405
@@ -5783,10 +5813,25 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_dim(self):
-        module = MaxDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
-        module = self.get_qdq_module(module, sample_input)
-        self.lower_module_and_test_output(module, sample_input)
+        torch.manual_seed(8)
+        # The default rtol of 1 would pass a max of zero.
+        self.rtol = 1e-1
+        modules = [
+            MaxDim(),  # noqa: F405
+            MaxDim(),  # noqa: F405
+            Conv2dMinMaxDim(torch.max),  # noqa: F405
+            MinMaxDimConv2d(torch.max),  # noqa: F405
+        ]
+        sample_inputs = [
+            (torch.randn(4, 10),),
+            (torch.randn(2, 10),),
+            (torch.randn(2, 3, 4, 4),),
+            (torch.randn(2, 3, 3, 4, 4),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_pool2d(self):
         modules = [
@@ -5897,10 +5942,25 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_min_dim(self):
-        module = MinDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
-        module = self.get_qdq_module(module, sample_input)
-        self.lower_module_and_test_output(module, sample_input)
+        torch.manual_seed(8)
+        # The default rtol of 1 would pass a min of zero.
+        self.rtol = 1e-1
+        modules = [
+            MinDim(),  # noqa: F405
+            MinDim(),  # noqa: F405
+            Conv2dMinMaxDim(torch.min),  # noqa: F405
+            MinMaxDimConv2d(torch.min),  # noqa: F405
+        ]
+        sample_inputs = [
+            (torch.randn(4, 10),),
+            (torch.randn(2, 10),),
+            (torch.randn(2, 3, 4, 4),),
+            (torch.randn(2, 3, 3, 4, 4),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_narrow(self):
         module = Narrow()  # noqa: F405

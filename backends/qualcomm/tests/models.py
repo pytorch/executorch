@@ -847,6 +847,17 @@ class Conv2dMaxPool2d(torch.nn.Module):
         return self.pool(self.conv(x))
 
 
+class Conv2dMinMaxDim(torch.nn.Module):
+    def __init__(self, min_or_max):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 4, 3)
+        self.min_or_max = min_or_max
+
+    def forward(self, x):
+        values, indices = self.min_or_max(self.conv(x), dim=1, keepdim=True)
+        return values, indices
+
+
 class Conv2dReLU(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2164,11 +2175,12 @@ class MaskedSoftmax(torch.nn.Module):
 
 
 class MaxDim(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, dim=1):
         super().__init__()
+        self.dim = dim
 
     def forward(self, logits):
-        max_logits, max_indices = torch.max(logits, dim=1)
+        max_logits, max_indices = torch.max(logits, dim=self.dim)
         return max_logits, max_indices
 
 
@@ -2181,12 +2193,24 @@ class Maximum(torch.nn.Module):
 
 
 class MinDim(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, dim=1):
         super().__init__()
+        self.dim = dim
 
     def forward(self, logits):
-        min_logits, min_indices = torch.min(logits, dim=1)
+        min_logits, min_indices = torch.min(logits, dim=self.dim)
         return min_logits, min_indices
+
+
+class MinMaxDimConv2d(torch.nn.Module):
+    def __init__(self, min_or_max):
+        super().__init__()
+        self.min_or_max = min_or_max
+        self.conv = torch.nn.Conv2d(3, 4, 3)
+
+    def forward(self, x):
+        values, _ = self.min_or_max(x, dim=1)
+        return self.conv(values)
 
 
 class Minimum(torch.nn.Module):
