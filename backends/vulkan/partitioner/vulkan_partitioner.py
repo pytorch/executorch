@@ -122,6 +122,9 @@ class VulkanSupportedOperators(OperatorSupportBase):
             nodes = {
                 node for node in match.all_nodes if isinstance(node, torch.fx.Node)
             }
+            # Nodes with an unsupported dtype stay on the CPU, so the rest cannot fuse.
+            if not all(utils.io_dtypes_are_supported(node) for node in nodes):
+                continue
             self.fusable_nodes.update(nodes)
             inputs = {arg for node in nodes for arg in node.all_input_nodes}
             if self.unsupported_dtypes and any(
@@ -298,6 +301,11 @@ class VulkanSupportedOperators(OperatorSupportBase):
         # Check if tensor node dtype is supported by vulkan
         if utils.is_tensor_node(node) and not utils.io_dtypes_are_supported(node):
             self.log_skip(node, "dtype not supported")
+            return False
+
+        # The runtime can hold at most 8 dims (see kTensorDimLimit)
+        if any((utils.ndim_of(arg) or 0) > 8 for arg in [node, *node.all_input_nodes]):
+            self.log_skip(node, "tensor has more than 8 dims")
             return False
 
         if self.unsupported_dtypes and any(

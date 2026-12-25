@@ -597,6 +597,35 @@ class TestVulkanDynamic(unittest.TestCase):
         edge = self._lower(model, inputs[0], ({2: Dim("s", min=2, max=16)},))
         self._run(edge, model, inputs)
 
+    def test_conv2d_lists_with_one_value(self):
+        class Conv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.valid = torch.nn.Conv2d(4, 4, 3, padding="valid")
+                self.weight = torch.nn.Parameter(torch.randn(4, 4, 3, 3))
+
+            def forward(self, x):
+                y = F.relu(self.valid(x))
+                y = F.conv2d(y, self.weight, stride=[2], padding=[1], dilation=[2])
+                return F.conv_transpose2d(
+                    y, self.weight, stride=[2], padding=[1], output_padding=[1]
+                )
+
+        torch.manual_seed(0)
+        model = Conv()
+        inputs = [(torch.randn(1, 4, s, 15),) for s in (15, 9, 21)]
+        edge = self._lower(model, inputs[0], ({2: Dim("s", min=7, max=32)},))
+        self._run(edge, model, inputs)
+
+    def test_grouped_conv_transpose2d_falls_back(self):
+        torch.manual_seed(0)
+        conv = torch.nn.ConvTranspose2d(4, 4, 3, groups=2)
+        inputs = [(torch.randn(1, 4, 5, 6),)]
+        for model in (conv, torch.nn.Sequential(conv, torch.nn.ReLU())):
+            with self.subTest(model=model):
+                edge = self._lower(model, inputs[0], fully_delegated=False)
+                self._run(edge, model, inputs)
+
     def test_nan_scalars_fall_back(self):
         class NanScalar(torch.nn.Module):
             def __init__(self, kind):
@@ -1086,6 +1115,42 @@ class TestVulkanDynamic(unittest.TestCase):
                         else:
                             self.assertEqual(len(graphs), 0)
                         self._run(edge, model, [(x,)], atol=0, rtol=0)
+
+    def test_index_tensor(self):
+        class Index(torch.nn.Module):
+            def forward(self, x, index):
+                return x[index]
+
+        for dtype in (torch.float32, torch.int32, torch.int64):
+            for shape in ((13,), (13, 5)):
+                for storage in (VkStorageType.TEXTURE_3D, VkStorageType.BUFFER):
+                    with self.subTest(dtype=dtype, shape=shape, storage=storage):
+                        model = Index()
+                        x = torch.arange(math.prod(shape), dtype=dtype).view(shape) - 7
+                        inputs = [(x, torch.tensor([12, 0, -6, 7, -13]))]
+                        edge = self._lower(model, inputs[0], storage=storage)
+                        self._run(edge, model, inputs, atol=0, rtol=0)
+
+    def test_more_than_8_dims_fall_back(self):
+        class View(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1).view(1, 1, 1, 1, 1, 1, 1, 3, 7)
+
+        model = View()
+        inputs = [(torch.randn(3, 7),)]
+        edge = self._lower(model, inputs[0], fully_delegated=False)
+        self.assertEqual(
+            [
+                node.target
+                for node in edge.exported_program().graph.nodes
+                if node.op == "call_function" and node.target != operator.getitem
+            ],
+            [
+                torch.ops.higher_order.executorch_call_delegate,
+                exir_ops.edge.aten.view_copy.default,
+            ],
+        )
+        self._run(edge, model, inputs, atol=0, rtol=0)
 
     def test_unsupported_reduction_dims_fall_back(self):
         class Reduce(torch.nn.Module):

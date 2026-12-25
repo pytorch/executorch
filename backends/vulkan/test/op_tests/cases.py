@@ -2608,7 +2608,8 @@ def get_index_tensor_inputs():
         "utils::kChannelsPacked",
     ]
     test_suite.storage_types = ["utils::kBuffer", "utils::kTexture3D"]
-    test_suite.dtypes = ["at::kFloat"]
+    test_suite.dtypes = ["at::kFloat", "at::kInt"]
+    test_suite.data_gen = "make_seq_tensor"
     test_suite.arg_dtype["indices"] = "at::kInt"
     test_suite.arg_data_gen_fn["indices"] = "make_casted_randint_tensor"
     return test_suite

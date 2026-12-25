@@ -202,6 +202,13 @@ class VulkanBackend(BackendDetails):
                     "without a mask or is_causal=False with a contiguous 2D mask "
                     "matching the query dtype"
                 )
+            if utils.node_has_target(node, "aten::convolution"):
+                # 1 value means all spatial dims, such as the [0] of padding="valid"
+                num_dims = node.meta["val"].ndim - 2
+                node.args = tuple(
+                    arg * num_dims if isinstance(arg, list) and len(arg) == 1 else arg
+                    for arg in node.args
+                )
 
         # First, apply passes that fuse/remove operators to consolidate the graph
         # structure but still preserve an "ATen-compliant" graph structure (i.e. all
