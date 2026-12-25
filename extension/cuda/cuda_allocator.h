@@ -109,8 +109,15 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    *
    * @param free Frees `ptr` instead of deallocate_stream_ordered(), for
    *     memory that did not come from allocate_async(). Runs after the device
-   *     wait. It cannot report a failure, so memory it fails to free is not
-   *     queued again.
+   *     wait, on the waiting thread, with the device current, in relaxed
+   *     capture mode, and while the wait holds a lock for the device. It has
+   *     to finish its free before it returns, since nothing waits for it
+   *     afterwards. It must not call cudaDeviceSynchronize() or use the legacy
+   *     default stream, which ends a capture another thread began after the
+   *     wait, though cudaFree is allowed in relaxed mode. It must not call
+   *     synchronize_device() for the device, directly or through an allocation
+   *     here that runs out of memory. It cannot report a failure, so memory it
+   *     fails to free is not queued again.
    */
   static void deallocate_after_device_wait(
       void* ptr,
@@ -119,8 +126,10 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
 
   /**
    * Waits for all work on a device, then frees the memory passed to
-   * deallocate_after_device_wait() for it before the wait started, and waits
-   * for those frees. Memory stays queued if the wait fails or if its free
+   * deallocate_after_device_wait() for it before the wait started: pool memory
+   * on deallocation_stream_for_device(), then waiting for it, and other memory
+   * with cudaFree. A capture another thread began on a blocking stream after
+   * the device wait stays intact. Memory stays queued if the wait or its free
    * fails, and the last error is cleared. A sticky error, such as a fault in a
    * kernel, still fails later CUDA calls.
    *
@@ -140,10 +149,9 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
 #endif // !EXECUTORCH_USE_HIP
 
   /**
-   * Whether a device supports the stream-ordered allocator (memory pools).
-   * Data-center GPUs in TCC mode on Windows do not; there cudaMallocAsync and
-   * CUDA graph memory are unavailable, and allocations fall back to cudaMalloc.
-   * Always true on ROCm.
+   * Whether this allocator uses memory pools on a device; if not, it falls back
+   * to cudaMalloc and CUDA graphs are off. A first call can make the device's
+   * deallocation stream, and a failure lasts. Always true on ROCm.
    *
    * @param index Device to query, or a negative value for the current one.
    */
@@ -217,6 +225,22 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    * @param index Device to query, or a negative value for the current one.
    */
   static cudaMemPool_t pool_for_device(
+      executorch::runtime::etensor::DeviceIndex index);
+
+  /**
+   * The blocking stream that synchronize_device() frees queued memory on, made
+   * when the allocator first checks the device for memory pools, usually at
+   * its first allocation, and kept until the process exits. It runs after work
+   * on the legacy default stream but does not wait for other blocking streams.
+   * Callers may only free this allocator's memory on it and wait for it. They
+   * must not capture on it, queue other work on it, or destroy it. Returns
+   * nullptr if the device cannot be determined or selected or the stream cannot
+   * be made. A later call tries again. A device without memory pools never
+   * makes it, and a failed first check keeps memory_pools_supported() false.
+   *
+   * @param index The device, or a negative value for the current one.
+   */
+  static cudaStream_t deallocation_stream_for_device(
       executorch::runtime::etensor::DeviceIndex index);
 #endif // !EXECUTORCH_USE_HIP
 

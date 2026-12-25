@@ -711,8 +711,9 @@ class ET_EXPERIMENTAL CudaBackend final
       } else {
         ET_LOG(
             Info,
-            "CUDA graph requested for method '%s' but this device has no "
-            "memory pools; running without a CUDA graph",
+            "CUDA graph requested for method '%s' but the CUDA allocator "
+            "does not use memory pools on this device; running without a "
+            "CUDA graph",
             method_name.c_str());
       }
     }
@@ -841,8 +842,8 @@ class ET_EXPERIMENTAL CudaBackend final
         capture == cudaStreamCaptureStatusNone ||
             CudaAllocator::memory_pools_supported(handle->run_device),
         NotSupported,
-        "Method '%s' cannot run inside a CUDA graph capture: CUDA device %d "
-        "has no memory pools",
+        "Method '%s' cannot run inside a CUDA graph capture: the CUDA "
+        "allocator does not use memory pools on CUDA device %d",
         handle->method_name.c_str(),
         handle->run_device);
     ET_CHECK_OR_RETURN_ERROR(
