@@ -66,6 +66,9 @@ def is_dynamic_qdq(node: torch.fx.Node) -> bool:
     node_input_args = node.args
     if is_affine_qdq(node):
         node_input_args = extract_qdq_affine_op_args_for_decomposed_ops(node)
+        if node_input_args[0] is None:
+            # Only int8 affine nodes have decomposed args.
+            return False
 
     scale = node_input_args[1]
     zp = node_input_args[2]

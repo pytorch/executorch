@@ -1,16 +1,43 @@
 import unittest
 
 import torch
+from executorch.backends.xnnpack.operators.quant_params import QuantParams
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
     XNNPACKQuantizer,
 )
+from executorch.backends.xnnpack.test.tester import Tester
 from executorch.backends.xnnpack.utils.utils import get_param_tensor
 from executorch.exir import to_edge_transform_and_lower
 from torch.export import export
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+from torchao.quantization.quant_primitives import _dequantize_affine, _quantize_affine
+
+# Buck preloads the quantized kernels instead of shipping this module.
+try:
+    import executorch.extension.pybindings.portable_lib  # noqa[F401]
+    import executorch.kernels.quantized  # noqa[F401]
+except ImportError:
+    pass
+
+
+class QuantizedMaxPool2d(torch.nn.Module):
+    def __init__(self, zero_point, dtype, output_dtype=None):
+        super().__init__()
+        self.input_qparams = (0.03, zero_point, dtype)
+        self.output_qparams = (0.03, zero_point, output_dtype or dtype)
+
+    def quantize_dequantize(self, x, scale, zero_point, dtype):
+        ops = torch.ops.quantized_decomposed
+        info = torch.iinfo(dtype)
+        qparams = (scale, zero_point, info.min, info.max, dtype)
+        return ops.dequantize_per_tensor(ops.quantize_per_tensor(x, *qparams), *qparams)
+
+    def forward(self, x):
+        x = torch.max_pool2d(self.quantize_dequantize(x, *self.input_qparams), 2)
+        return self.quantize_dequantize(x, *self.output_qparams)
 
 
 class TestCheckQuantParams(unittest.TestCase):
@@ -105,3 +132,50 @@ class TestCheckQuantParams(unittest.TestCase):
                 f"Found invalid zeropoint {invalid_zp} "
                 "in zero point tensor at index: (0,)",
             )
+
+    def test_only_int8_activations_are_delegated(self):
+        inputs = (torch.linspace(-3, 3, 64).reshape(1, 1, 8, 8),)
+        for dtype, output_dtype, zero_point, delegates in (
+            (torch.int8, torch.int8, -8, 1),
+            (torch.uint8, torch.uint8, 120, 0),
+            (torch.uint8, torch.uint8, 128, 0),
+            (torch.int16, torch.int16, 0, 0),
+            (torch.int32, torch.int32, 0, 0),
+            # Only the int8 quantize and dequantize after the op are delegated.
+            (torch.int32, torch.int8, 0, 1),
+        ):
+            with self.subTest(
+                dtype=dtype, output_dtype=output_dtype, zero_point=zero_point
+            ):
+                (
+                    Tester(QuantizedMaxPool2d(zero_point, dtype, output_dtype), inputs)
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .check_count(
+                        {"torch.ops.higher_order.executorch_call_delegate": delegates}
+                    )
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs()
+                )
+
+    def test_uint8_affine_nodes_are_not_delegated(self):
+        class QuantizedReLU(torch.nn.Module):
+            def forward(self, x):
+                qparams = ([4], torch.ones(1), torch.zeros(1).int(), torch.uint8)
+                for op in (torch.nn.Identity(), torch.relu):
+                    x = _dequantize_affine(_quantize_affine(op(x), *qparams), *qparams)
+                return x
+
+        program = to_edge_transform_and_lower(
+            export(QuantizedReLU(), (torch.randn(4),)),
+            partitioner=[XnnpackPartitioner()],
+        )
+        targets = [n.target for n in program.exported_program().graph.nodes]
+        self.assertNotIn(torch.ops.higher_order.executorch_call_delegate, targets)
+
+    def test_from_q_dq_node_rejects_uint8(self):
+        ep = export(QuantizedMaxPool2d(120, torch.uint8), (torch.randn(1, 1, 8, 8),))
+        node = next(n for n in ep.graph.nodes if n.op == "call_function")
+        with self.assertRaisesRegex(RuntimeError, "unsigned quantization"):
+            QuantParams.from_q_dq_node(node, ep)
