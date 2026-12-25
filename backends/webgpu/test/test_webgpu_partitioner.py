@@ -263,6 +263,12 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 "skip_bool_tensors", [item.key for item in spec.compile_specs]
             )
 
+    def test_rejects_force_fp16(self) -> None:
+        with self.assertRaisesRegex(ValueError, "force_fp16"):
+            WebGPUPartitioner({"force_fp16": True})
+        partitioner = WebGPUPartitioner({"force_fp16": False})
+        self.assertGreater(len(self._partition(partitioner).partition_tags), 0)
+
     def test_forwards_operator_blocklist(self) -> None:
         operator_blocklist = [exir_ops.edge.aten.add.Tensor]
         expected_blocklist = operator_blocklist.copy()
