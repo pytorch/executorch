@@ -912,8 +912,8 @@ class ConstantFolding:
             quantizer=quantizer,
         )
         before = [n.name for n in edge_ep.graph.nodes]
-        gm = _passes.ConstantFolding(edge_ep)(edge_ep.graph_module).graph_module
-        after = [n.name for n in gm.graph.nodes]
+        edge_ep = _passes.ConstantFolding()(edge_ep).exported_program
+        after = [n.name for n in edge_ep.graph.nodes]
         assert (
             before == after
         ), f"ConstantFolding is not idempotent:\nbefore={before}\nafter ={after}"

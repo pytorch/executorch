@@ -14,7 +14,7 @@ from executorch.backends.qualcomm.builders.utils import (
     is_parameter,
 )
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
 from executorch.exir.passes.constant_prop_pass import _PRIMITIVE_TYPES
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
@@ -29,7 +29,7 @@ _EDGE_QDQ_TARGETS = set(_QUANT_PRIMITIVES) | {
 }
 
 
-class ConstantFolding(ExportPass):
+class ConstantFolding(ExportedProgramPassBase):
     """
     executorch/exir/passes/const_prop_pass.py runs at to_executorch stage, and it won't
     work if we run the pass at edge stage. This pass is to address the issue.
@@ -45,13 +45,8 @@ class ConstantFolding(ExportPass):
 
     _TENSOR_CONSTANT_PREFIX = "_prop_tensor_constant_"
 
-    def __init__(self, edge_program: torch.export.ExportedProgram):
-        super().__init__()
-        # Run decomposition is required so graph_signature stores information about mutable buffer.
-        self.decomposed_aten_program = edge_program.run_decompositions({})
-
     def _get_const_placeholders(
-        self, graph_module: torch.fx.GraphModule
+        self, exported_program: torch.export.ExportedProgram
     ) -> dict[torch.fx.Node, torch.Tensor]:
         """
         Find all constant_tensor and store it in a dict {node : tensor}
@@ -59,15 +54,15 @@ class ConstantFolding(ExportPass):
         """
 
         node_to_tensor = {}
-        for node in graph_module.graph.nodes:
+        for node in exported_program.graph.nodes:
             if node.op != "placeholder":
                 continue
             # Don't fold mutable buffer
-            if is_mutable_buffer_input(node, self.decomposed_aten_program):
+            if is_mutable_buffer_input(node, exported_program):
                 continue
-            if not is_parameter(node, self.decomposed_aten_program):
+            if not is_parameter(node, exported_program):
                 continue
-            node_to_tensor[node] = get_parameter(node, self.decomposed_aten_program)
+            node_to_tensor[node] = get_parameter(node, exported_program)
         return node_to_tensor
 
     def _propagate(  # noqa: C901
@@ -246,12 +241,15 @@ class ConstantFolding(ExportPass):
 
             self._materialize_as_buffer(graph_module, node, tensor)
 
-    def call(self, graph_module: torch.fx.GraphModule):
-        node_to_tensor = self._get_const_placeholders(graph_module)
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        graph_module = exported_program.graph_module
+        node_to_tensor = self._get_const_placeholders(exported_program)
         if len(node_to_tensor) == 0:
-            return PassResult(graph_module, False)
+            return ExportedProgramPassResult(exported_program, False)
         self._propagate(graph_module, node_to_tensor)
         self._materialize(graph_module, node_to_tensor)
         dead_code_elimination_pass(graph_module)
         graph_module.recompile()
-        return PassResult(graph_module, True)
+        return ExportedProgramPassResult(exported_program, True)
