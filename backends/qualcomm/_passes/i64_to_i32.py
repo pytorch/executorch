@@ -65,7 +65,32 @@ class I64toI32(ExportPass):
     def _is_tensor_of_dtype(self, node_val, dtype: torch.dtype) -> bool:
         return isinstance(node_val, FakeTensor) and node_val.dtype == dtype
 
+    def _index_to_int32(self, index, meta):
+        if index is None or index.data.dtype != torch.int64:
+            return index
+        return super().call_operator(
+            self.copy_op, (index,), {"dtype": torch.int32}, meta
+        )
+
     def call_operator(self, op, args, kwargs, meta):
+        # QNN index builders declare the index as int32, so an int64 index
+        # made on the CPU would be read as int32 and pick wrong rows.
+        if op == exir_ops.edge.aten.index.Tensor:
+            # A lookup with 2 or more indices runs on the CPU, where int64 is right.
+            if len(args[1]) - args[1].count(None) == 1:
+                args = (args[0], [self._index_to_int32(i, meta) for i in args[1]])
+        elif op == exir_ops.edge.aten.index_select.default:
+            args = (*args[:2], self._index_to_int32(args[2], meta))
+        elif op == exir_ops.edge.aten.masked_scatter.default:
+            self_dtype, source_dtype = args[0].data.dtype, args[2].data.dtype
+            # masked_scatter needs self and source to share a dtype. Widen the
+            # int32 arg: narrowing the int64 one would cut sums past int32.
+            if {self_dtype, source_dtype} == {torch.int32, torch.int64}:
+                arg_index = 0 if self_dtype == torch.int32 else 2
+                cast = super().call_operator(
+                    self.copy_op, (args[arg_index],), {"dtype": torch.int64}, meta
+                )
+                args = (*args[:arg_index], cast, *args[arg_index + 1 :])
         if op in self.I64_OPS and self._is_tensor_of_dtype(meta["val"], torch.int64):
             res = super().call_operator(op, args, kwargs, meta)
             return super().call_operator(

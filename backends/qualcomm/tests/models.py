@@ -1780,6 +1780,25 @@ class IndexSelect(torch.nn.Module):
         return torch.index_select(x, self.dim, indices)
 
 
+class IndexTwoDims(torch.nn.Module):
+    def forward(self, x):
+        rows = (x > 0.5).sum(-1, keepdim=True)
+        return x[rows, torch.tensor([0, 2])]
+
+
+class IndexWithSum(torch.nn.Module):
+    def __init__(self, select):
+        super().__init__()
+        self.select = select
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x):
+        count = (x > 0.5).sum(-1)
+        if self.select:
+            return torch.index_select(self.rows, 0, count)
+        return self.rows[count]
+
+
 class InstanceNorm2d(torch.nn.Module):
     def __init__(self, n_features, affine=True):
         super().__init__()
@@ -2150,6 +2169,27 @@ class MaskedFill(torch.nn.Module):
         return attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(
             attn_mask == 0, float(0.0)
         )
+
+
+class MaskedScatterWithSum(torch.nn.Module):
+    def __init__(self, sum_as_self):
+        super().__init__()
+        self.sum_as_self = sum_as_self
+
+    def forward(self, x, ids):
+        count = (x > 0.5).sum(-1)
+        if self.sum_as_self:
+            return count.masked_scatter(ids[:, 0] > 3, ids[:, 1])
+        return ids[:, 1].masked_scatter(ids[:, 0] > 3, count)
+
+
+class MaskedScatterWithSumAsIndex(MaskedScatterWithSum):
+    def __init__(self, sum_as_self):
+        super().__init__(sum_as_self)
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x, ids):
+        return self.rows[super().forward(x, ids)]
 
 
 class MaskedSoftmax(torch.nn.Module):

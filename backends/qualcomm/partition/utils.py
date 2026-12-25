@@ -293,6 +293,8 @@ def get_htp_skip_reason(
       GroupNorm with a batch of 2048 or more or with more than 1024 channels
       per group. Some of the latter are right in the first run of a process
       and wrong in a later one. Fp16 has neither problem.
+    - I64toI32 casts the index of gather to int64. HTP does not take this cast
+      above 4 dims, so it would read the int64 index as int32.
     """
     if is_htp and node.target in constant_operator and node.meta["val"].dim() > 5:
         return "more than 5 dims"
@@ -317,6 +319,13 @@ def get_htp_skip_reason(
             return "quantized GroupNorm with a batch of 2048 or more"
         if channels // node.args[6] > 1024:
             return "quantized GroupNorm with more than 1024 channels per group"
+    if (
+        is_htp
+        and node.target == exir_ops.edge.aten.gather.default
+        and node.meta["val"].dim() > 4
+        and not is_parameter(node.args[2], edge_program)
+    ):
+        return "gather with an int64 index of more than 4 dims"
     return None
 
 
