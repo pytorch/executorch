@@ -7,7 +7,9 @@
 import inspect
 import itertools
 import logging
-from typing import List, Optional, Type, Union
+from typing import Callable, List, Optional, Tuple, Type, Union
+
+import torch
 
 from executorch.backends.xnnpack.partition.config import ALL_PARTITIONER_CONFIGS
 from executorch.backends.xnnpack.partition.config.xnnpack_config import (
@@ -95,6 +97,19 @@ class XnnpackPartitioner(ConfigerationBasedPartitioner):
             )
 
         return super().partition(exported_program)
+
+    def ops_to_not_decompose(
+        self, ep: ExportedProgram
+    ) -> Tuple[List[torch._ops.OpOverload], Optional[Callable[[torch.fx.Node], bool]]]:
+        do_not_decomp, base_filter_fn = super().ops_to_not_decompose(ep)
+        do_not_decomp.append(torch.ops.aten.floor_divide.default)
+
+        def filter_fn(node: torch.fx.Node) -> bool:
+            if node.target == torch.ops.aten.floor_divide.default:
+                return True
+            return base_filter_fn(node)
+
+        return (do_not_decomp, filter_fn)
 
     def generate_partitions(self, ep: ExportedProgram) -> List[Partition]:
         """
