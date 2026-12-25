@@ -336,18 +336,27 @@ def _supported(P: MLXProgramBuilder, node: Node) -> bool:
     return True
 
 
-@REGISTRY.register(target=torch.ops.mlx.packed_8da4w_linear.default)
-def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
-    (n, packed_k), (_, groups) = _validated_weight_shapes(P, node)
-    slots = P.args(node)
-    out = P.make_or_get_slot(node)
-    leading = emit_shape(P, node.args[0], slots[0], end_dim=-1)
+def _lower_with_input(
+    P: MLXProgramBuilder,
+    x_slot: Slot,
+    x_node: Node,
+    code_node: Node,
+    scale_node: Node,
+    offset_node: Node,
+    scale_slot: Slot,
+    offset_slot: Slot,
+    out: Slot,
+) -> Slot:
+    codes_meta = code_node.meta["val"]
+    scale_meta = scale_node.meta["val"]
+    n, packed_k = codes_meta.shape
+    groups = scale_meta.shape[1]
+    leading = emit_shape(P, x_node, x_slot, end_dim=-1)
     rows = emit_product(P, leading)
     k = 2 * packed_k
     group_size = k // groups
     lit = IntOrVid.from_literal
 
-    code_node, scale_node, offset_node = node.args[1:]
     code_key, codes = P.get_placeholder_target_and_tensor(code_node)
     scale_key, scale = P.get_placeholder_target_and_tensor(scale_node)
     offset_key, offset = P.get_placeholder_target_and_tensor(offset_node)
@@ -358,7 +367,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
 
     def int8_prefill():
         scales, offsets = _group_major_coefficients(
-            P, slots[2:], (scale_key, offset_key)
+            P, (scale_slot, offset_slot), (scale_key, offset_key)
         )
         blocks = emit_ceil_div(P, rows, 64)
         padded = emit_product(P, [blocks, lit(64)])
@@ -370,7 +379,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             "quantize_per_token_int8",
             shaders.QUANTIZE_PER_TOKEN_INT8,
             shaders.ACTIVATION_HEADER,
-            {"x": slots[0]},
+            {"x": x_slot},
             {
                 "row_scale": (row_scale, torch.float32, [padded]),
                 "a": (a, torch.int8, [padded, lit(k)]),
@@ -392,7 +401,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 "codes": packed_words,
                 "scales": scales,
                 "offsets": offsets,
-                "x": slots[0],
+                "x": x_slot,
             },
             {"out": (out, torch.bfloat16, [*leading, lit(n)])},
             [lit(128 * (n // 64)), blocks],
@@ -408,7 +417,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
             "activation_codes_fp16",
             shaders.ACTIVATION_CODES_FP16,
             shaders.ACTIVATION_HEADER,
-            {"x": slots[0]},
+            {"x": x_slot},
             {
                 "q": (x, torch.float16, [*batch_shape, lit(k)]),
                 "s": (token_scale, torch.float32, [*batch_shape, lit(1)]),
@@ -431,8 +440,8 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
                 {
                     "x": x,
                     "codes": packed_words,
-                    "scales": slots[2],
-                    "offsets": slots[3],
+                    "scales": scale_slot,
+                    "offsets": offset_slot,
                     "s": token_scale,
                 },
                 {"out": (out, torch.bfloat16, [*leading, lit(n)])},
@@ -460,8 +469,8 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         x, restore = activation_codes_fp16(leading, divisor or 1)
         alpha, bias, mlx_group = _mlx_affine_coefficients(
             P,
-            slots[2],
-            slots[3],
+            scale_slot,
+            offset_slot,
             group_size,
             divisor is not None,
         )
@@ -503,10 +512,28 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
         nonempty,
         lambda: P.emit(
             ReshapeNode(
-                x=P.slot_to_tid(slots[0]),
+                x=P.slot_to_tid(x_slot),
                 out=P.slot_to_tid(out),
                 shape=[*leading, lit(n)],
             )
         ),
     )
     return out
+
+
+@REGISTRY.register(target=torch.ops.mlx.packed_8da4w_linear.default)
+def _lower(P: MLXProgramBuilder, node: Node) -> Slot:
+    _validated_weight_shapes(P, node)
+    slots = P.args(node)
+    out = P.make_or_get_slot(node)
+    return _lower_with_input(
+        P,
+        slots[0],
+        node.args[0],
+        node.args[1],
+        node.args[2],
+        node.args[3],
+        slots[2],
+        slots[3],
+        out,
+    )
