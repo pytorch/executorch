@@ -65,6 +65,7 @@ from executorch.exir.passes.debug_handle_generator_pass import (
 from executorch.exir.passes.fold_redundant_qdq_pass import (
     FoldRedundantDequantizeQuantizePass,
 )
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.exir.passes.insert_write_back_for_buffers_pass import (
     insert_write_back_for_buffers_pass,
 )
@@ -2487,6 +2488,54 @@ class TestPasses(unittest.TestCase):
         self.assertTrue(readers)
         for user in readers:
             self.assertLess(node_order[user], node_order[copy])
+
+    def test_mutable_buffers_write_back_of_another_buffer(self) -> None:
+        def delay_line(a, b, x):
+            a.copy_(b)
+            b.copy_(x)
+
+        def swap(a, b, x):
+            old_a = a.clone()
+            a.copy_(b)
+            b.copy_(old_a)
+
+        def reset(a, b, x):
+            a.copy_(b)
+
+        def copy_after_put(a, b, x):
+            a.copy_(b.index_put((torch.tensor([0]),), x[:1]))
+            b.copy_(x)
+
+        class TwoBuffers(torch.nn.Module):
+            def __init__(self, update, names):
+                super().__init__()
+                self.update = update
+                for i, name in enumerate(names):
+                    self.register_buffer(name, torch.full((2,), i + 1.0))
+
+            def forward(self, x):
+                y = self.a + 10 * self.b + x
+                self.update(self.a, self.b, x)
+                return y
+
+        # The copies are inserted in the order the buffers are registered in.
+        for update, names in itertools.product(
+            (delay_line, swap, reset, copy_after_put), ("ab", "ba")
+        ):
+            with self.subTest(update=update.__name__, names=names):
+                model = TwoBuffers(update, names)
+                program = to_edge(
+                    export(model, (torch.ones(2),), strict=False)
+                ).to_executorch(
+                    ExecutorchBackendConfig(
+                        passes=[InitializedMutableBufferPass(["b_"])],
+                        run_reinplace_pass=True,
+                    )
+                )
+                runtime = _load_for_executorch_from_buffer(program.buffer)
+                for i in range(3):
+                    x = torch.full((2,), 3.0 + i)
+                    self.assertTrue(torch.equal(runtime.forward((x,))[0], model(x)))
 
     def test_mutable_buffers_write_back_no_inputs(self) -> None:
         class NoInputModule(torch.nn.Module):
