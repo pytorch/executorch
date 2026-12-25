@@ -39,9 +39,6 @@ using AOTIProxyExecutorHandle = void*;
 struct AtenTensorOpaque;
 using AtenTensorHandle = AtenTensorOpaque*;
 
-struct AOTInductorConstantMap;
-using AOTInductorConstantMapHandle = AOTInductorConstantMap*;
-
 struct AOTInductorConstantMapEntry {
   const char* name;
   AtenTensorHandle handle;
@@ -106,14 +103,6 @@ using AOTInductorModelContainerGetConstantOriginalFQNFunc =
         size_t idx,
         const char** original_fqn);
 
-// Extracts the constants map from the container (active or inactive buffer).
-// constant_map_handle should point to a
-// std::unordered_map<std::string, AtenTensorHandle>.
-using AOTInductorModelContainerExtractConstantsMapFunc = AOTIRuntimeError (*)(
-    AOTInductorModelContainerHandle container_handle,
-    AOTInductorConstantMapHandle constant_map_handle,
-    bool use_inactive);
-
 // Updates the container's constants with user-managed tensor handles.
 // DLL-boundary safe — uses a flat C array instead of std::unordered_map.
 using AOTInductorModelContainerUpdateUserManagedConstantBufferPairsFunc =
@@ -145,7 +134,6 @@ struct AOTIDelegateHandle {
   AOTInductorModelContainerGetNumConstantsFunc get_num_constants;
   AOTInductorModelContainerGetConstantNameFunc get_constant_name;
   AOTInductorModelContainerGetConstantOriginalFQNFunc get_constant_original_fqn;
-  AOTInductorModelContainerExtractConstantsMapFunc extract_constants_map;
   AOTInductorModelContainerUpdateUserManagedConstantBufferPairsFunc
       update_user_managed_constant_buffer_pairs;
 };
