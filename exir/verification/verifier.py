@@ -72,6 +72,26 @@ def _check_sym_max_min_args_are_ints(gm: GraphModule) -> None:
                     )
 
 
+def _check_sym_and_or_args_are_bools(gm: GraphModule) -> None:
+    # The executorch_prim sym_and and sym_or kernels only take bools.
+    for module in gm.modules():
+        if not isinstance(module, GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if node.op != "call_function" or node.target not in (
+                operator.and_,
+                operator.or_,
+            ):
+                continue
+            for arg in node.args:
+                val = arg.meta.get("val") if isinstance(arg, torch.fx.Node) else arg
+                if not isinstance(val, (bool, torch.SymBool)):
+                    raise SpecViolationError(
+                        f"{node.target.__name__} only supports bool arguments, but "
+                        f"{node.name} has {val!r}"
+                    )
+
+
 def _check_valid_dim_order_ops(op, use_dim_order) -> None:
     if use_dim_order:
         if op in DimOrderOpsMap:
@@ -344,6 +364,7 @@ def EXIREdgeDialectVerifier(  # noqa: C901
                 return
             _check_tensors_are_contiguous(gm)
             _check_sym_max_min_args_are_ints(gm)
+            _check_sym_and_or_args_are_bools(gm)
             _check_tensor_args_matching_op_allowed_dtype(gm)
 
         def is_valid(self, gm: GraphModule) -> bool:
