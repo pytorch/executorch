@@ -27,6 +27,9 @@ $else:
 
 layout(push_constant) uniform restrict Block {
   ivec4 qmat2_sizes;
+  // Number of rows (N) in the source weight tensor. Cannot be derived from
+  // qmat2_sizes, whose x is the texel-padded row width of the packed tensor.
+  int in_numrows;
 };
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
@@ -123,7 +126,6 @@ void main() {
   int in_int8_col = in_col >> 1;
   int in_row = out_col;
 
-  int in_numrows = qmat2_sizes.x << 1;
   int in_numcols = qmat2_sizes.y;
   int in_num_int8_cols = qmat2_sizes.y >> 1;
 
