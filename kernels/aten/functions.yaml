@@ -4,6 +4,8 @@
 
 - op: _adaptive_avg_pool2d.out
 
+- op: _adaptive_avg_pool3d.out
+
 - op: _cdist_forward.out
 
 - op: _conj_physical.out
