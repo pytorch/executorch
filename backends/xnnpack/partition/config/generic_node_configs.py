@@ -24,8 +24,8 @@ from executorch.backends.xnnpack.utils.utils import (
     is_dtype_cast,
     is_foldable_broadcast_operand,
     is_param_node,
-    normalize_mean_dims,
     normalize_pool2d_args,
+    normalize_reduction_dims,
     why_not_x2_nearest_upsample,
 )
 from executorch.exir.backend.canonical_partitioners.config_partitioner import (
@@ -835,31 +835,41 @@ class ToCopyConfig(ToDimOrderCopyConfig):
         return [ConfigPrecisionType.FP32]
 
 
-class MeanDimConfig(GenericNodePartitionerConfig):
-    target_name = "mean.dim"
-
+class ReduceDimConfig(GenericNodePartitionerConfig):
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
-        """
-        Mean Dim lowers to Global Average Pooling when it averages a 4D tensor
-        that is not bf16 across the innermost dimensions with keepdim=True, and
-        to a static mean reduction otherwise, computed in fp32 for bf16.
-        """
         if not self.check_common_constraints(node, ep):
             return False
 
-        # Neither lowering can encode an explicit dtype override.
+        # The XNNPACK nodes used for mean and sum cannot encode a dtype override.
         if node.kwargs.get("dtype") is not None:
-            why(node, reason="mean.dim does not support dtype")
+            why(node, reason=f"{self.target_name} does not support dtype")
             return False
 
         input_node = get_input_node(node, 0)
         try:
-            normalize_mean_dims(node.args[1], input_node.meta["val"].dim())
+            normalize_reduction_dims(node.args[1], input_node.meta["val"].dim())
         except ValueError as error:
-            why(node, reason=f"mean.dim has invalid dims: {error}")
+            why(node, reason=f"{self.target_name} has invalid dims: {error}")
             return False
 
         return True
+
+
+class SumDimConfig(ReduceDimConfig):
+    target_name = "sum.dim_IntList"
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32]
+
+
+class MeanDimConfig(ReduceDimConfig):
+    """
+    Mean Dim lowers to Global Average Pooling when it averages a 4D tensor
+    that is not bf16 across the innermost dimensions with keepdim=True, and
+    to a static mean reduction otherwise, computed in fp32 for bf16.
+    """
+
+    target_name = "mean.dim"
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]

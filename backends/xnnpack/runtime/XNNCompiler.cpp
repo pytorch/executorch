@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -401,7 +402,16 @@ Error defineTensor(
   if (qtensor_value == nullptr) {
     // FP32 tensor
     if (!isQuantizedDataType(dq_datatype)) {
-      // Define non-quantied tensor
+      uint32_t flags = tensor_value->flags();
+      // Older XNNPACK headers keep this flag private. Sum delegation works
+      // with those versions. Setting the flag tells XNNPACK this input's shape
+      // is fixed, so it can fuse eligible cat -> mul -> sum chains.
+#ifdef XNN_VALUE_FLAG_SHAPE_IS_STATIC
+      if ((flags & XNN_VALUE_FLAG_EXTERNAL_INPUT) &&
+          tensor_value->has_static_shape()) {
+        flags |= XNN_VALUE_FLAG_SHAPE_IS_STATIC;
+      }
+#endif
       status = xnn_define_tensor_value(
           /*subgraph=*/subgraph_ptr,
           /*datatype=*/getDataType(tensor_value->datatype()),
@@ -409,7 +419,7 @@ Error defineTensor(
           /*dims=*/dims_data.data(),
           /*data=*/buffer_ptr,
           /*external_id=*/tensor_value->external_id(),
-          /*flags=*/tensor_value->flags(),
+          /*flags=*/flags,
           /*id_out=*/&id);
     } else if (dq_datatype != xnn_datatype::xnn_datatype_invalid) {
       ET_CHECK_OR_RETURN_ERROR(
@@ -829,9 +839,8 @@ const fb_xnnpack::XNNTensorValue* getSerializedTensorValue(
 }
 
 /*
-Defines an internal fp32 value with the shape of a serialized value, for an op
-that XNNPACK computes only in fp32 on bf16 data. The caller converts between
-the two values with convertIfDistinct(), so the delegate boundary stays bf16.
+Define an internal fp32 value with the shape of a serialized value.
+The caller uses convertIfDistinct() to preserve the serialized dtype.
 */
 Error defineFp32ValueLike(
     xnn_subgraph_t subgraph_ptr,
@@ -855,7 +864,7 @@ Error defineFp32ValueLike(
   ET_CHECK_OR_RETURN_ERROR(
       status == xnn_status_success,
       Internal,
-      "Failed to define an fp32 value for bf16 node %i: %s",
+      "Failed to define an fp32 value for node %i: %s",
       node->debug_handle(),
       xnn_status_to_string(status));
   return Error::Ok;
@@ -874,7 +883,7 @@ Error convertIfDistinct(
   ET_CHECK_OR_RETURN_ERROR(
       status == xnn_status_success,
       Internal,
-      "Failed to convert a value of bf16 node %i: %s",
+      "Failed to convert a value of node %i: %s",
       node->debug_handle(),
       xnn_status_to_string(status));
   return Error::Ok;
@@ -2139,14 +2148,20 @@ Error defineGenericReduceNode(
       reduce_input,
       node,
       &reduce_source));
-  uint32_t reduce_result = XNN_INVALID_VALUE_ID;
-  ET_CHECK_OK_OR_RETURN_ERROR(defineFp32ValueForBf16(
-      subgraph_ptr,
-      graph,
-      graph_node->output_id(),
-      reduce_output,
-      node,
-      &reduce_result));
+  // XNNPACK's widen_fp16_accumulators can avoid intermediate overflow by
+  // keeping a sum in fp32 through a subsequent multiply or divide. PyTorch
+  // rounds the sum to fp16 before scaling, so the two results can differ.
+  // For now, insert an explicit fp32-to-fp16 conversion after every fp16
+  // sum to prevent this widening and match PyTorch's rounding behavior.
+  uint32_t reduce_result = reduce_output;
+  const auto* output = getSerializedTensorValue(graph, graph_node->output_id());
+  if (output != nullptr &&
+      (output->datatype() == DataType::xnn_datatype_bf16 ||
+       (op_type == xnn_reduce_sum &&
+        output->datatype() == DataType::xnn_datatype_fp16))) {
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        defineFp32ValueLike(subgraph_ptr, output, node, &reduce_result));
+  }
 
   ET_CHECK_OK_OR_RETURN_ERROR(
       convertIfDistinct(subgraph_ptr, reduce_input, reduce_source, node));
@@ -2231,6 +2246,7 @@ _DEFINE_BINARY_NODE_NO_PARAMS(Maximum, xnn_binary_maximum)
 // Reduce Ops
 _DEFINE_REDUCE_NODE(StaticMean, xnn_reduce_mean)
 _DEFINE_REDUCE_NODE(StaticMax, xnn_reduce_max)
+_DEFINE_REDUCE_NODE(StaticSum, xnn_reduce_sum)
 
 DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
   switch (nodeType) {
@@ -2279,6 +2295,7 @@ DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
     _DEFINE(GlobalAvgPooling2d)
     _DEFINE(StaticMean)
     _DEFINE(StaticMax)
+    _DEFINE(StaticSum)
     _DEFINE(StaticReshape)
     _DEFINE(DepthToSpace2d)
     _DEFINE(ArgMaxPooling2d)
@@ -2314,7 +2331,7 @@ another node also reads (a bias reused by a subtract, for example).
 std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
   using fb_xnnpack::XNodeUnion;
   static_assert(
-      XNodeUnion::MAX == XNodeUnion::XNNStaticMax,
+      XNodeUnion::MAX == XNodeUnion::XNNStaticSum,
       "Handle the new XNodeUnion member in the switch below");
   std::unordered_set<uint32_t> packed_ids;
   std::vector<uint32_t> read_ids;
@@ -2476,6 +2493,9 @@ std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
           continue;
         case XNodeUnion::XNNStaticMax:
           unary(node->xnode_union_as_XNNStaticMax());
+          continue;
+        case XNodeUnion::XNNStaticSum:
+          unary(node->xnode_union_as_XNNStaticSum());
           continue;
         case XNodeUnion::XNNConcatenate2:
           concat(node->xnode_union_as_XNNConcatenate2());

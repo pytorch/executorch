@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -43,6 +44,7 @@ from executorch.backends.xnnpack.utils.utils import (
 from executorch.backends.xnnpack.utils.xnnpack_constants import (
     UINT64_MAX,
     XNN_INVALID_VALUE_ID,
+    XNN_VALUE_FLAG_EXTERNAL_INPUT,
 )
 from executorch.exir._serialize._named_data_store import NamedDataStore
 from torch.export import ExportedProgram
@@ -495,6 +497,11 @@ class NodeVisitor:
             constant_buffer_idx=buffer_idx,
             flags=flag,
             id_out=id_out,
+            # Check whether the original shape is fixed across runs.
+            has_static_shape=bool(flag & XNN_VALUE_FLAG_EXTERNAL_INPUT)
+            and dtype == XNNDatatype.xnn_datatype_fp32
+            and tensor.meta["val"].ndim > 0
+            and all(isinstance(dim, int) for dim in tensor.meta["val"].shape),
         )
 
         # Override the quant params axis since we have
