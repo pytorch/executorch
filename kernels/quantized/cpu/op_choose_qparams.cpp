@@ -30,9 +30,9 @@ namespace {
 constexpr float SMALL_SCALE_THRESHOLD = 6.1e-5f;
 
 /**
- * Asserts that the parameters are valid.
+ * Returns whether the parameters are valid.
  */
-void check_quantize_per_tensor_args(
+bool check_quantize_per_tensor_args(
     const Tensor& input,
     int64_t qmin,
     int64_t qmax,
@@ -41,57 +41,101 @@ void check_quantize_per_tensor_args(
     Tensor& zero_point_out,
     bool is_per_token = false) {
   (void)dtype;
-  ET_CHECK_MSG(
+  ET_CHECK_OR_RETURN_FALSE(
       qmin < qmax,
       "qmin should be less than qmax, but received min: %" PRId64
       ", max %" PRId64,
       qmin,
       qmax);
-  ET_CHECK_MSG(
-      input.scalar_type() == ScalarType::Float,
-      "Expected input to be Float tensor received: %" PRId8,
+  ET_CHECK_OR_RETURN_FALSE(
+      input.scalar_type() == ScalarType::Float ||
+          input.scalar_type() == ScalarType::Half ||
+          input.scalar_type() == ScalarType::BFloat16,
+      "Expected input to be Float, Half or BFloat16 tensor received: %" PRId8,
       static_cast<int8_t>(input.scalar_type()));
-  ET_CHECK_MSG(
+  ET_CHECK_OR_RETURN_FALSE(
       scale_out.scalar_type() == ScalarType::Double,
       "Expected scale to be Double tensor received: %" PRId8,
       static_cast<int8_t>(scale_out.scalar_type()));
-  ET_CHECK_MSG(
+  ET_CHECK_OR_RETURN_FALSE(
       zero_point_out.scalar_type() == ScalarType::Long,
       "Expected scale to be Long tensor received: %" PRId8,
       static_cast<int8_t>(zero_point_out.scalar_type()));
 
   if (is_per_token) {
+    ET_CHECK_OR_RETURN_FALSE(
+        input.size(input.dim() - 1) > 0, "Expected tokens to be non-empty");
     for (auto i = 0; i < input.dim() - 1; i++) {
-      ET_CHECK_MSG(
+      ET_CHECK_OR_RETURN_FALSE(
           scale_out.size(i) == input.size(i),
           "Exepcted scale to have the same number of elements at dimentions %d got %zd",
           i,
           scale_out.size(i));
-      ET_CHECK_MSG(
+      ET_CHECK_OR_RETURN_FALSE(
           zero_point_out.size(i) == input.size(i),
           "Exepcted zero pont to have the same number of elements at dimentions %d got %zd",
           i,
           zero_point_out.size(i));
     }
-    ET_CHECK_MSG(
+    ET_CHECK_OR_RETURN_FALSE(
         scale_out.size(input.dim() - 1) == 1,
         "Exepcted scale to have only one element at dimentions %zd but got %zd",
         input.dim() - 1,
         scale_out.size(input.dim() - 1));
-    ET_CHECK_MSG(
+    ET_CHECK_OR_RETURN_FALSE(
         zero_point_out.size(input.dim() - 1) == 1,
         "Exepcted zero point to have only one element at dimentions %zd but got %zd",
         input.dim() - 1,
         zero_point_out.size(input.dim() - 1));
   } else {
-    ET_CHECK_MSG(
+    ET_CHECK_OR_RETURN_FALSE(
+        input.numel() > 0, "Expected input to be non-empty");
+    ET_CHECK_OR_RETURN_FALSE(
         scale_out.numel() == 1,
         "Exepcted scale to only have one element received: %zd",
         ssize_t(scale_out.numel()));
-    ET_CHECK_MSG(
+    ET_CHECK_OR_RETURN_FALSE(
         zero_point_out.numel() == 1,
         "Exepcted zero_point to only have one element received: %zd",
         ssize_t(zero_point_out.numel()));
+  }
+  return true;
+}
+
+template <typename CTYPE>
+void minmax(const CTYPE* x, size_t size, float* min, float* max) {
+  *min = static_cast<float>(x[0]);
+  *max = *min;
+  for (size_t i = 1; i < size; ++i) {
+    *min = std::min(*min, static_cast<float>(x[i]));
+    *max = std::max(*max, static_cast<float>(x[i]));
+  }
+}
+
+/**
+ * Finds the minimum and the maximum of `size` input values from `offset` on.
+ */
+void input_minmax(
+    const Tensor& input,
+    size_t offset,
+    size_t size,
+    float* min,
+    float* max) {
+  if (input.scalar_type() == ScalarType::Half) {
+    minmax(
+        input.const_data_ptr<executorch::aten::Half>() + offset,
+        size,
+        min,
+        max);
+  } else if (input.scalar_type() == ScalarType::BFloat16) {
+    minmax(
+        input.const_data_ptr<executorch::aten::BFloat16>() + offset,
+        size,
+        min,
+        max);
+  } else {
+    torch::executor::vec_minmaxf(
+        input.const_data_ptr<float>() + offset, size, min, max);
   }
 }
 
@@ -118,7 +162,11 @@ void calculate_scale_and_zero_point(
   if (float(scale) == 0.0f || std::isinf(1.0f / float(scale))) {
     scale = 0.1;
   }
-  ET_CHECK_MSG(scale > 0, "quantization scale should be > 0");
+  // The scale is NaN when the first value is NaN. The callers report it.
+  if (!(scale > 0)) {
+    zero_point = 0;
+    return;
+  }
 
   // Cut off small scale
   if (scale < static_cast<double>(SMALL_SCALE_THRESHOLD)) {
@@ -172,33 +220,33 @@ void calculate_scale_and_zero_point(
   return;
 }
 
-void choose_qparams(
+bool choose_qparams(
     const Tensor& input,
     int32_t qmin,
     int32_t qmax,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  const float* x_fp32 = input.const_data_ptr<float>();
   // Compute x_min, x_max and q_params (scale, zero_point)
   float min;
   float max;
-  torch::executor::vec_minmaxf(x_fp32, input.numel(), &min, &max);
+  input_minmax(input, 0, input.numel(), &min, &max);
 
   double scale;
   int32_t zero_point;
   calculate_scale_and_zero_point(min, max, qmin, qmax, scale, zero_point);
+  ET_CHECK_OR_RETURN_FALSE(scale > 0, "quantization scale should be > 0");
 
   scale_out.mutable_data_ptr<double>()[0] = scale;
   zero_point_out.mutable_data_ptr<int64_t>()[0] = zero_point;
+  return true;
 }
 
-void choose_qparams_per_token(
+bool choose_qparams_per_token(
     const Tensor& input,
     int32_t qmin,
     int32_t qmax,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  const float* x_fp32 = input.const_data_ptr<float>();
   // Compute x_min, x_max and q_params (scale, zero_point)
   auto num_tokens = 1;
   for (auto i = 0; i < input.dim() - 1; i++) {
@@ -217,11 +265,9 @@ void choose_qparams_per_token(
     ::executorch::extension::parallel_for(
         0, num_tokens, 1, [&](const int64_t begin, const int64_t end) {
           for (int64_t i = begin; i < end; i++) {
-            const float* token_data = x_fp32 + i * token_dim_size;
             float min;
             float max;
-            torch::executor::vec_minmaxf(
-                token_data, token_dim_size, &min, &max);
+            input_minmax(input, i * token_dim_size, token_dim_size, &min, &max);
             double scale;
             int32_t zero_point;
             calculate_scale_and_zero_point(
@@ -234,19 +280,26 @@ void choose_qparams_per_token(
     for (auto i = 0; i < num_tokens; i++) {
       float min;
       float max;
-      torch::executor::vec_minmaxf(x_fp32, token_dim_size, &min, &max);
+      input_minmax(input, i * token_dim_size, token_dim_size, &min, &max);
       double scale;
       int32_t zero_point;
       calculate_scale_and_zero_point(min, max, qmin, qmax, scale, zero_point);
       scale_out.mutable_data_ptr<double>()[i] = scale;
       zero_point_out.mutable_data_ptr<int64_t>()[i] = zero_point;
-      x_fp32 += token_dim_size;
     }
   }
+
+  for (auto i = 0; i < num_tokens; i++) {
+    ET_CHECK_OR_RETURN_FALSE(
+        scale_out.const_data_ptr<double>()[i] > 0,
+        "quantization scale should be > 0");
+  }
+  return true;
 }
 } // namespace
 
 std::tuple<Tensor&, Tensor&> choose_qparams_tensor_out(
+    KernelRuntimeContext& context,
     const Tensor& input,
     int64_t quant_min,
     int64_t quant_max,
@@ -254,15 +307,22 @@ std::tuple<Tensor&, Tensor&> choose_qparams_tensor_out(
     ScalarType dtype,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  check_quantize_per_tensor_args(
-      input, quant_min, quant_max, dtype, scale_out, zero_point_out);
-
-  choose_qparams(input, quant_min, quant_max, scale_out, zero_point_out);
-  return {scale_out, zero_point_out};
+  std::tuple<Tensor&, Tensor&> ret(scale_out, zero_point_out);
+  ET_KERNEL_CHECK(
+      context,
+      check_quantize_per_tensor_args(
+          input, quant_min, quant_max, dtype, scale_out, zero_point_out),
+      InvalidArgument,
+      ret);
+  ET_KERNEL_CHECK(
+      context,
+      choose_qparams(input, quant_min, quant_max, scale_out, zero_point_out),
+      InvalidArgument,
+      ret);
+  return ret;
 }
 
-::std::tuple<Tensor&, Tensor&> choose_qparams_tensor_out(
-    KernelRuntimeContext& context,
+std::tuple<Tensor&, Tensor&> choose_qparams_tensor_out(
     const Tensor& input,
     int64_t quant_min,
     int64_t quant_max,
@@ -270,20 +330,32 @@ std::tuple<Tensor&, Tensor&> choose_qparams_tensor_out(
     ScalarType dtype,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  // TODO(larryliu): Add a context arg to the real op function and remove this
-  // wrapper
-  (void)context;
-  return choose_qparams_tensor_out(
-      input, quant_min, quant_max, eps, dtype, scale_out, zero_point_out);
+  KernelRuntimeContext context;
+  auto res = choose_qparams_tensor_out(
+      context,
+      input,
+      quant_min,
+      quant_max,
+      eps,
+      dtype,
+      scale_out,
+      zero_point_out);
+  ET_CHECK(context.failure_state() == Error::Ok);
+  return res;
 }
 
 std::tuple<Tensor&, Tensor&> choose_qparams_per_token_asymmetric_out(
+    KernelRuntimeContext& context,
     const Tensor& input,
     ScalarType dtype,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  ET_CHECK_MSG(
+  std::tuple<Tensor&, Tensor&> ret(scale_out, zero_point_out);
+  ET_KERNEL_CHECK_MSG(
+      context,
       input.dim() >= 1,
+      InvalidArgument,
+      ret,
       "choose_qparams_per_token: input must have rank >= 1, got %zd",
       input.dim());
   int64_t quant_min = -128;
@@ -294,39 +366,51 @@ std::tuple<Tensor&, Tensor&> choose_qparams_per_token_asymmetric_out(
   }
   output_sizes[input.dim() - 1] = 1;
   size_t output_dim = input.dim();
-  torch::executor::Error err =
-      resize_tensor(scale_out, {output_sizes, output_dim});
-  ET_CHECK_MSG(
-      err == torch::executor::Error::Ok,
+  ET_KERNEL_CHECK_MSG(
+      context,
+      resize_tensor(scale_out, {output_sizes, output_dim}) == Error::Ok,
+      InvalidArgument,
+      ret,
       "Failed to resize scale_out Tensor in choose_qparams");
-  err = resize_tensor(zero_point_out, {output_sizes, output_dim});
-  ET_CHECK_MSG(
-      err == torch::executor::Error::Ok,
+  ET_KERNEL_CHECK_MSG(
+      context,
+      resize_tensor(zero_point_out, {output_sizes, output_dim}) == Error::Ok,
+      InvalidArgument,
+      ret,
       "Failed to resize zero_point_out Tensor in choose_qparams");
 
-  check_quantize_per_tensor_args(
-      input,
-      quant_min,
-      quant_max,
-      dtype,
-      scale_out,
-      zero_point_out,
-      true /* is_per_token*/);
+  ET_KERNEL_CHECK(
+      context,
+      check_quantize_per_tensor_args(
+          input,
+          quant_min,
+          quant_max,
+          dtype,
+          scale_out,
+          zero_point_out,
+          true /* is_per_token*/),
+      InvalidArgument,
+      ret);
 
-  choose_qparams_per_token(
-      input, quant_min, quant_max, scale_out, zero_point_out);
-  return {scale_out, zero_point_out};
+  ET_KERNEL_CHECK(
+      context,
+      choose_qparams_per_token(
+          input, quant_min, quant_max, scale_out, zero_point_out),
+      InvalidArgument,
+      ret);
+  return ret;
 }
 
-::std::tuple<Tensor&, Tensor&> choose_qparams_per_token_asymmetric_out(
-    RuntimeContext& context,
+std::tuple<Tensor&, Tensor&> choose_qparams_per_token_asymmetric_out(
     const Tensor& input,
     ScalarType dtype,
     Tensor& scale_out,
     Tensor& zero_point_out) {
-  (void)context;
-  return choose_qparams_per_token_asymmetric_out(
-      input, dtype, scale_out, zero_point_out);
+  KernelRuntimeContext context;
+  auto res = choose_qparams_per_token_asymmetric_out(
+      context, input, dtype, scale_out, zero_point_out);
+  ET_CHECK(context.failure_state() == Error::Ok);
+  return res;
 }
 
 } // namespace native

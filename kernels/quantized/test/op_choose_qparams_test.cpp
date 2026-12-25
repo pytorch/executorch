@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/quantized/NativeFunctions.h> // Declares the operator
+#include <executorch/kernels/test/TestUtil.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
@@ -277,4 +278,137 @@ TEST(OpChooseQparamsPerTokenAsymmetricTensorOutTest, ScalarInputDies) {
       choose_qparams_per_token_asymmetric_out(
           input, ScalarType::Float, scale_out, zero_point_out),
       "must have rank");
+}
+
+class OpChooseQparamsTest : public OperatorTest {
+ protected:
+  template <ScalarType DTYPE>
+  void test_reduced_precision_input(int32_t num_tokens) {
+    TensorFactory<DTYPE> tf;
+    TensorFactory<ScalarType::Float> tf_float;
+    TensorFactory<ScalarType::Double> tf_double;
+    TensorFactory<ScalarType::Long> tf_long;
+
+    // Half and BFloat16 represent these values exactly.
+    std::vector<float> values;
+    for (int32_t i = 0; i < num_tokens; ++i) {
+      for (const float value : {0.5f, -1.0f, 2.0f, 1.5f, -0.25f}) {
+        values.push_back(value * static_cast<float>(1 + i % 4));
+      }
+    }
+    Tensor input = tf.make({num_tokens, 5}, {values.begin(), values.end()});
+    Tensor float_input = tf_float.make({num_tokens, 5}, values);
+
+    Tensor scale = tf_double.zeros({1});
+    Tensor zero_point = tf_long.zeros({1});
+    Tensor expected_scale = tf_double.zeros({1});
+    Tensor expected_zero_point = tf_long.zeros({1});
+    choose_qparams_tensor_out(
+        context_, input, -128, 127, 0.0, ScalarType::Char, scale, zero_point);
+    choose_qparams_tensor_out(
+        context_,
+        float_input,
+        -128,
+        127,
+        0.0,
+        ScalarType::Char,
+        expected_scale,
+        expected_zero_point);
+    EXPECT_TENSOR_EQ(scale, expected_scale);
+    EXPECT_TENSOR_EQ(zero_point, expected_zero_point);
+
+    Tensor scales = tf_double.zeros({num_tokens, 1});
+    Tensor zero_points = tf_long.zeros({num_tokens, 1});
+    Tensor expected_scales = tf_double.zeros({num_tokens, 1});
+    Tensor expected_zero_points = tf_long.zeros({num_tokens, 1});
+    choose_qparams_per_token_asymmetric_out(
+        context_, input, ScalarType::Char, scales, zero_points);
+    choose_qparams_per_token_asymmetric_out(
+        context_,
+        float_input,
+        ScalarType::Char,
+        expected_scales,
+        expected_zero_points);
+    EXPECT_TENSOR_EQ(scales, expected_scales);
+    EXPECT_TENSOR_EQ(zero_points, expected_zero_points);
+  }
+};
+
+TEST_F(OpChooseQparamsTest, HalfAndBFloat16Input) {
+  // 128 tokens take the parallel path.
+  for (const int32_t num_tokens : {2, 128}) {
+    test_reduced_precision_input<ScalarType::Half>(num_tokens);
+    test_reduced_precision_input<ScalarType::BFloat16>(num_tokens);
+  }
+}
+
+TEST_F(OpChooseQparamsTest, LeadingNaNFails) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input =
+      tf_float.make({4}, {std::numeric_limits<float>::quiet_NaN(), 1, -2, 3});
+  Tensor scale = tf_double.zeros({1});
+  Tensor zero_point = tf_long.zeros({1});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      choose_qparams_tensor_out(
+          context_,
+          input,
+          -128,
+          127,
+          0.0,
+          ScalarType::Char,
+          scale,
+          zero_point));
+}
+
+TEST_F(OpChooseQparamsTest, PerTokenLeadingNaNFails) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  // 4 values take the serial path and 512 the parallel one.
+  for (const int32_t token_size : {2, 256}) {
+    std::vector<float> values(2 * token_size, 1.0f);
+    values[token_size] = std::numeric_limits<float>::quiet_NaN();
+    Tensor input = tf_float.make({2, token_size}, values);
+    Tensor scale = tf_double.zeros({2, 1});
+    Tensor zero_point = tf_long.zeros({2, 1});
+
+    ::executorch::runtime::KernelRuntimeContext context;
+    choose_qparams_per_token_asymmetric_out(
+        context, input, ScalarType::Char, scale, zero_point);
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+  }
+}
+
+TEST_F(OpChooseQparamsTest, EmptyInputFails) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf_float.zeros({2, 0});
+  Tensor scale = tf_double.zeros({1});
+  Tensor zero_point = tf_long.zeros({1});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      choose_qparams_tensor_out(
+          context_,
+          input,
+          -128,
+          127,
+          0.0,
+          ScalarType::Char,
+          scale,
+          zero_point));
+
+  Tensor scales = tf_double.zeros({2, 1});
+  Tensor zero_points = tf_long.zeros({2, 1});
+  ::executorch::runtime::KernelRuntimeContext context;
+  choose_qparams_per_token_asymmetric_out(
+      context, input, ScalarType::Char, scales, zero_points);
+  EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
 }
