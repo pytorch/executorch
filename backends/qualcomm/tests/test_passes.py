@@ -20,6 +20,7 @@ from executorch.backends.qualcomm._passes import (
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
     FoldQDQ,
+    FuseConsecutiveCast,
     I64toI32,
     InsertIOQDQ,
     InsertReshapeForReduceOps,
@@ -1288,6 +1289,144 @@ class TestPasses(unittest.TestCase):
         ref_values, ref_indices = MaxMethod()(x)
         self.assertTrue(torch.equal(values, ref_values))
         self.assertTrue(torch.equal(indices, ref_indices))
+
+    def test_fuse_consecutive_cast_fan_out(self):
+        class HalfFanOut(torch.nn.Module):
+            def forward(self, x):
+                h = x.half()
+                a, b = h.float(), h.float()
+                # The pass follows the first user of a cast, so a.half() is before -a.
+                return a.half(), -a, b.half(), -b
+
+        class LongFanOut(torch.nn.Module):
+            def forward(self, x):
+                i = x.long()
+                return i, -i, i.abs()
+
+        class IntFanOut(torch.nn.Module):
+            def forward(self, x):
+                y = x.int()
+                return -y, y.float()
+
+        class TwoGathers(torch.nn.Module):
+            def forward(self, x):
+                i = x.long()
+                table = torch.arange(2050.0)
+                return table.gather(0, i), (-table).gather(0, i)
+
+        class BoolGathers(torch.nn.Module):
+            def forward(self, x):
+                k = x.bool().int()
+                return -k, *TwoGathers()(k)
+
+        class FloatGathers(torch.nn.Module):
+            def forward(self, x):
+                y = x.int()
+                return y.float(), *TwoGathers()(y)
+
+        class LongGathers(torch.nn.Module):
+            def forward(self, x):
+                i = x.long()
+                y = i.int()
+                return i.float(), *TwoGathers()(y)
+
+        # 2049.0 and 0.99999 change in fp16.
+        x = torch.tensor([0.5, 3.25, 2049.0, 0.99999])
+
+        def edge_program(module, dim_order=True):
+            config = EdgeCompileConfig(
+                _check_ir_validity=False, _skip_dim_order=not dim_order
+            )
+            edge = to_edge(torch.export.export(module, (x,)), compile_config=config)
+            # QNN runs I64toI32 first. With dim order, it puts an int32 cast after i.
+            edge = edge.transform([I64toI32(edge.exported_program())])
+            return edge.exported_program()
+
+        for module, dim_order, users_of_x, num_casts in (
+            # folds a.half() and b.half() onto x
+            (HalfFanOut(), True, 4, 6),
+            # i, and an int32 cast for each op that reads it
+            (LongFanOut(), False, 3, 3),
+            # y.float() still reads y
+            (IntFanOut(), True, 1, 2),
+            # folds 1 of the 2 index casts onto x
+            (TwoGathers(), True, 2, 3),
+        ):
+            with self.subTest(module=type(module).__name__, dim_order=dim_order):
+                ep = edge_program(module, dim_order)
+                fuse_cast = FuseConsecutiveCast()
+                fuse_cast(ep.graph_module)
+                self.assertTrue(all(map(torch.equal, ep.module()(x), module(x))))
+                (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
+                self.assertEqual(len(x_node.users), users_of_x)
+                casts = [n for n in ep.graph.nodes if n.target in fuse_cast.op_map]
+                for n in casts:
+                    self.assertEqual(n.meta["val"].dtype, n.kwargs["dtype"])
+                self.assertEqual(len(casts), num_casts)
+                # Casts that share one meta dict overwrite each other's QNN tensor
+                # name and dtype.
+                self.assertEqual(len({id(n.meta) for n in casts}), num_casts)
+
+        # One cast feeds both index casts. Another dtype is above it (x.bool()) or next
+        # to it (y.float(), i.float()), so dropping a cast gives wrong values.
+        for module, dim_order, line, dtype, dtype_line in (
+            (BoolGathers(), True, "i = x.long()", "bool", "k = x.bool().int()"),
+            (FloatGathers(), True, "i = x.long()", "float32", "return y.float()"),
+            # the pass replaces i with 2 int32 casts, which stay connected
+            (LongGathers(), False, "y = i.int()", "float32", "return i.float()"),
+        ):
+            with self.subTest(module=type(module).__name__, dim_order=dim_order):
+                with self.assertRaises(RuntimeError) as error:
+                    FuseConsecutiveCast()(edge_program(module, dim_order).graph_module)
+                message = str(error.exception)
+                self.assertIn(f"dtypes ['torch.{dtype}', 'torch.int32']", message)
+                self.assertIn(f"\n    {line}", message)
+                _, _, dtype_cast = message.partition(f" has torch.{dtype}:")
+                self.assertIn(f"\n    {dtype_line}", dtype_cast)
+
+        # InsertRequantize adds a cast without a dtype, which is not cloned.
+        ep = edge_program(LongFanOut(), dim_order=False)
+        (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
+        with ep.graph.inserting_after(x_node):
+            convert = ep.graph.call_function(
+                exir_ops.edge.aten._to_copy.default, (x_node,)
+            )
+        convert.meta["val"] = x_node.meta["val"]
+        x_node.replace_all_uses_with(convert, lambda user: user is not convert)
+        with self.assertRaisesRegex(
+            RuntimeError, r"feeds several casts(.|\n)*i = x\.long\(\)"
+        ):
+            FuseConsecutiveCast()(ep.graph_module)
+
+    def test_fuse_consecutive_cast_dumps_in_three_partitions(self):
+        class FanOuts(torch.nn.Module):
+            def forward(self, x):
+                table = torch.arange(2.0)
+                for _ in range(3):
+                    h, i = x.half(), x.long()
+                    a, b = h.float(), h.float()
+                    x = a.half() - a + b.half() - b
+                    x = x + table.gather(0, i) * table.gather(0, i)
+                    # fmod stays on the CPU, so each round gets its own partition.
+                    x = torch.fmod(x, 2.0)
+                return x
+
+        try:
+            # Fails if a new cast gets the name of a cast in another partition.
+            edge = to_edge_transform_and_lower_to_qnn(
+                FanOuts(),
+                (torch.rand(4),),
+                generate_qnn_executorch_compiler_spec(
+                    soc_model=QcomChipset.SM8650,
+                    backend_options=generate_htp_compiler_spec(use_fp16=True),
+                    dump_intermediate_outputs=True,
+                ),
+            )
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        partitions = get_lowered_backend_modules(edge.exported_program().graph_module)
+        self.assertEqual(len(partitions), 3)
 
     def test_insert_reshape_for_argmax(self):
         class ArgmaxModule(torch.nn.Module):
