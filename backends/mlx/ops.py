@@ -6045,9 +6045,12 @@ def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.topk - top-k elements along an axis.
 
-    Decomposes into: partition → slice → sort → reverse (for values)
-                     argpartition → slice → gather → argsort → reverse → reorder (for indices)
+    Decomposes into:
+      - values only: partition → slice → sort → reverse
+      - indices (or both): argpartition → slice → gather → argsort → reverse → reorder
 
+    When both values and indices are used, values are gathered from the single
+    argpartition's sorted order instead of emitting a second partition.
     The reverse is skipped for largest=False, which returns ascending order.
     """
     args = P.args(n)
@@ -6119,20 +6122,6 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             )
         )
 
-    if 0 in used:
-        # partition → slice k → sort ascending → reverse to descending
-        slice_tmp = emit_partition_and_slice(PartitionNode)
-        sort_tmp = P.make_tmp_slot()[1] if largest else values_slot
-        P.emit(
-            SortNode(
-                x=P.slot_to_tid(slice_tmp),
-                out=P.slot_to_tid(sort_tmp),
-                axis=dim,
-            )
-        )
-        if largest:
-            emit_reverse(sort_tmp, values_slot)
-
     if 1 in used:
         # argpartition → slice k → gather values → argsort → reverse → reorder
         idx_slice_tmp = emit_partition_and_slice(ArgPartitionNode)
@@ -6159,6 +6148,17 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             _, rev_order_tmp = P.make_tmp_slot()
             emit_reverse(order_tmp, rev_order_tmp)
             order_tmp = rev_order_tmp
+        if 0 in used:
+            # Reuse the single argpartition + gather instead of running a
+            # second full-width PartitionNode over `x`.
+            P.emit(
+                TakeAlongAxisNode(
+                    x=P.slot_to_tid(gathered_tmp),
+                    indices=P.slot_to_tid(order_tmp),
+                    out=P.slot_to_tid(values_slot),
+                    axis=dim,
+                )
+            )
         # Apply the sorted order to indices
         _, positions = P.make_tmp_slot()
         P.emit(
@@ -6170,6 +6170,19 @@ def _topk_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             )
         )
         _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
+    elif 0 in used:
+        # Values only: partition → slice k → sort ascending → reverse to descending
+        slice_tmp = emit_partition_and_slice(PartitionNode)
+        sort_tmp = P.make_tmp_slot()[1] if largest else values_slot
+        P.emit(
+            SortNode(
+                x=P.slot_to_tid(slice_tmp),
+                out=P.slot_to_tid(sort_tmp),
+                axis=dim,
+            )
+        )
+        if largest:
+            emit_reverse(sort_tmp, values_slot)
 
     return output_slots
 
