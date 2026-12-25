@@ -801,7 +801,7 @@ def _w4a4(
     tl.store(C + offsets, value, (m[:, None] < M) & (n[None, :] < N))
 
 
-_w4a4_sm100 = sm100_scaled_gemm(_w4a4)
+_w4a4_sm100 = sm100_scaled_gemm(_w4a4, prefill=True)
 _w4a4_sm100_small = sm100_scaled_gemm(_w4a4, weight_major=(512, 3))
 
 

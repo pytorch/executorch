@@ -148,7 +148,7 @@ def _gate_up(
         )
 
 
-_gate_up_sm100 = sm100_scaled_gemm(_gate_up)
+_gate_up_sm100 = sm100_scaled_gemm(_gate_up, prefill=True)
 _gate_up_sm100_small = sm100_scaled_gemm(_gate_up, weight_major=(256, 2))
 
 

@@ -417,6 +417,13 @@ def _mxfp8_gemm(
 
 
 _mxfp8_gemm_sm100 = sm100_scaled_gemm(_mxfp8_gemm)
+# A dynamic M runs the tile tuned at its example size, the widest step. Up to
+# this many rows that tile leaves SMs idle, and one with half the columns is
+# faster on every Muse Glimmer projection.
+_SM100_SHORT_ROWS = 256
+_mxfp8_gemm_sm100_short = triton.autotune(
+    configs=[_native_config(128, 64, 128, 1, 4, 3)], key=[]
+)(_mxfp8_gemm.fn)
 
 
 @triton.jit
@@ -462,30 +469,31 @@ def _launch_native_impl(
         else out
     )
     gs = global_scale is not None
+    args = (a, sa, qdata, scale, pts, global_scale if gs else pts, partial)
+    args += (m, n, k, split_k)
+    flags = {
+        "ROW_PTS": pts.numel() != 1,
+        "GS": gs,
+        "ROW_GS": gs and global_scale.numel() != 1,
+    }
 
-    def grid(meta):
-        return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
+    def grid(enabled):
+        return lambda meta: (
+            enabled * triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]),
+            split_k,
+        )
 
+    short = 0
+    if is_sm100() and isinstance(m, torch.SymInt):
+        # 1 up to _SM100_SHORT_ROWS, else 0: an empty grid launches nothing.
+        short = torch.sym_min(1, _SM100_SHORT_ROWS // m)
+        wrap_triton(_mxfp8_gemm_sm100_short)[grid(short)](*args, **flags)
     launch_nvfp4_kernel(
         _mxfp8_gemm_sm100 if is_sm100() else _mxfp8_gemm,
-        grid,
-        (
-            a,
-            sa,
-            qdata,
-            scale,
-            pts,
-            global_scale if gs else pts,
-            partial,
-            m,
-            n,
-            k,
-            split_k,
-        ),
+        grid(1 - short),
+        args,
         7,
-        ROW_PTS=pts.numel() != 1,
-        GS=gs,
-        ROW_GS=gs and global_scale.numel() != 1,
+        **flags,
     )
     if split_k > 1 and not _QUEUING_ONLY.get():
         wrap_triton(_reduce_native_partials)[(triton.cdiv(m * n, 256),)](

@@ -18,6 +18,7 @@ import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from executorch.backends.cuda.nvfp4_tensor import (
     ACT_DTYPES,
     CudaNVFP4Tensor,
@@ -30,9 +31,15 @@ from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
     nvfp4_gated_linear,
     nvfp4_policy,
 )
-from executorch.backends.cuda.tests.nvfp4_test_utils import shards
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    dynamic_rows,
+    fake_gpu,
+    ROCM_CAPABILITIES,
+    shards,
+)
 from executorch.backends.cuda.triton.kernels import nvfp4_mxfp8 as MX
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 CUDA = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -345,14 +352,18 @@ def compile_offline(fn, arch, signature, constants, **options):
 @pytest.mark.parametrize("arch", [100, 103])
 def test_sm100_block_scaled_mma(arch):
     from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
+        _gate_up_sm100,
         _gate_up_sm100_small,
     )
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _w4a4_sm100,
         _w4a4_sm100_small,
     )
 
-    for kernel in (_w4a4_sm100_small, _gate_up_sm100_small, MX._mxfp8_gemm_sm100):
-        mx = kernel is MX._mxfp8_gemm_sm100
+    mxfp8 = (MX._mxfp8_gemm_sm100, MX._mxfp8_gemm_sm100_short)
+    fp4 = (_w4a4_sm100, _w4a4_sm100_small, _gate_up_sm100, _gate_up_sm100_small)
+    for kernel in (*fp4, *mxfp8):
+        mx = kernel in mxfp8
         signature = {
             **dict.fromkeys(("A", "AS", "B", "BS"), "*u8"),
             "PTS": "*fp32",
@@ -376,6 +387,76 @@ def test_sm100_block_scaled_mma(arch):
                 "mxf8f6f4.block_scale.block32" if mx else "mxf4nvf4.block_scale.block16"
             )
             assert "tcgen05.mma.cta_group::1.kind::" + kind in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("split_k", [1, 4])
+@pytest.mark.parametrize(
+    "capability,hip,sm100",
+    [
+        ((9, 0), None, False),
+        ((10, 0), None, True),
+        ((10, 3), None, True),
+        ((12, 0), None, False),
+        *((capability, "6.2", False) for capability in ROCM_CAPABILITIES),
+    ],
+)
+def test_dynamic_rows_launch_one_tile(capability, hip, sm100, split_k, monkeypatch):
+    """A dynamic M launches two tiles on SM100 and SM103, of which one has an
+    empty grid at any M, and one everywhere else."""
+    launches = []
+
+    class Kernel:
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            return lambda *args, **flags: launches.append((self.kernel, grid))
+
+    monkeypatch.setattr(MX, "_check_split", lambda *args, **kwargs: None)
+    monkeypatch.setattr(MX, "wrap_triton", Kernel)
+    monkeypatch.setattr(
+        MX,
+        "launch_nvfp4_kernel",
+        lambda kernel, grid, *args, **flags: launches.append((kernel, grid)),
+    )
+    mode = FakeTensorMode(shape_env=ShapeEnv())
+    x = dynamic_rows(mode, torch.empty((4096, 4096), dtype=torch.bfloat16), 4096)
+    weight = [
+        mode.from_tensor(tensor, static_shapes=True)
+        for tensor in (
+            torch.empty((6656, 2048), dtype=torch.uint8),
+            torch.empty((6656, 256), dtype=torch.uint8),
+            torch.ones(1),
+            torch.ones(1),
+        )
+    ]
+    with fake_gpu(capability, hip), mode:
+        MX._launch_native_impl(
+            x, *weight, 4096, split_k=split_k, output_dtype=torch.bfloat16
+        )
+    short, tuned = MX._mxfp8_gemm_sm100_short, MX._mxfp8_gemm_sm100
+    expected = [short, tuned] if sm100 else [MX._mxfp8_gemm]
+    launches = [
+        (kernel, grid)
+        for kernel, grid in launches
+        if kernel in (short, tuned, MX._mxfp8_gemm)
+    ]
+    assert [kernel for kernel, _ in launches] == expected
+    symbol = x.shape[0].node.expr
+    for rows in (1, 128, 129, 256, 257, 834, 4096):
+        programs = []
+        for kernel, grid in launches:
+            columns = 64 if kernel is short else 128
+            count, splits = grid({"BM": 128, "BN": columns})
+            assert splits == split_k
+            programs.append(int(count.node.expr.subs(symbol, rows)))
+        blocks = triton.cdiv(rows, 128)
+        if not sm100:
+            assert programs == [blocks * 52]
+        elif rows <= 256:
+            assert programs == [blocks * 104, 0]
+        else:
+            assert programs == [0, blocks * 52]
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA Triton required")
@@ -618,7 +699,7 @@ def test_aoti_runs_and_matches_eager(gated):
     ep = torch.export.export(
         module,
         (x,),
-        dynamic_shapes=({0: torch.export.Dim("m", min=1, max=256)},),
+        dynamic_shapes=({0: torch.export.Dim("m", min=1, max=512)},),
         strict=True,
     )
     from executorch.backends.cuda.cuda_backend import (
@@ -641,7 +722,7 @@ def test_aoti_runs_and_matches_eager(gated):
             # Running the program is skipped in fbcode.
             return
         compiled = torch._inductor.aoti_load_package(path)
-        for rows in (1, 5, 48, 200):
+        for rows in (1, 5, 48, 200, 256, 257, 400):
             value = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
             assert_matches_eager(compiled(value), module(value))
 
@@ -663,7 +744,7 @@ def test_pte_runs_and_matches_eager(gated):
         torch.export.export(
             module,
             (x,),
-            dynamic_shapes=({0: torch.export.Dim("m", min=1, max=256)},),
+            dynamic_shapes=({0: torch.export.Dim("m", min=1, max=512)},),
             strict=True,
         ),
         partitioner=[
@@ -687,7 +768,7 @@ def test_pte_runs_and_matches_eager(gated):
             .load_program(str(path), data_path=str(data))
             .load_method("forward")
         )
-        for rows in (1, 5, 48, 200):
+        for rows in (1, 5, 48, 200, 256, 257, 400):
             value = torch.randn(rows, 256, dtype=torch.bfloat16)
             actual = method.execute([value])[0].cpu()
             assert_matches_eager(actual, module(value.cuda()).cpu())
