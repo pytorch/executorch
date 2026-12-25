@@ -296,7 +296,7 @@ def _install_as_needed_links(active):
             and not torch._inductor.config.aot_inductor.link_libtorch
             and torch._inductor.config.aot_inductor.cross_target_platform is None
         ):
-            ldflags = [*ldflags, "Wl,--as-needed"]
+            ldflags = [*ldflags, "Wl,--as-needed", "Wl,-z,noexecstack"]
         return (definitions, include_dirs, cflags, ldflags, *rest)
 
     cpp_builder.get_cpp_torch_device_options = device_options
@@ -380,10 +380,16 @@ def _link_libraries_as_needed() -> typing.ContextManager[None]:
     there can be needed without being referenced, because its static
     initializers register something.
 
-    Only threads inside this context get the flag.
+    ``-z noexecstack`` marks the program's stack as not executable. Inductor
+    embeds the kernels through generated assembly that does not say so, and the
+    linker then asks for an executable stack, which glibc 2.41 and newer refuse
+    to load.
 
-    TODO: remove once the pinned PyTorch has the same flag in Inductor
-    (https://github.com/pytorch/pytorch/pull/202902).
+    Only threads inside this context get the flags.
+
+    TODO: remove once the pinned PyTorch has both in Inductor
+    (https://github.com/pytorch/pytorch/pull/202902 and
+    https://github.com/pytorch/pytorch/pull/202887).
     """
     return _AS_NEEDED_LINKS.scope()
 

@@ -6,6 +6,7 @@
 
 import contextlib
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -985,6 +986,21 @@ class TestCudaExport(unittest.TestCase):
         self.assertIn("(N % BLOCK_N == 0 and K > 1)", code)
         self.assertNotIn("(N >= BLOCK_N and K > 1)", code)
         self.assertIn(hint, compiled_code(4, 8))
+
+    def test_program_needs_no_executable_stack(self):
+        """glibc 2.41 and newer refuse to load a library that asks for one."""
+        edge_program_manager = self._export_to_cuda_with_lower(
+            torch.nn.Linear(128, 64), (torch.randn(8, 128),)
+        )
+        program = edge_program_manager.to_executorch().buffer
+        elf = program[program.index(b"\x7fELF") :]
+        (table,) = struct.unpack_from("<Q", elf, 32)
+        size, count = struct.unpack_from("<HH", elf, 54)
+        segments = dict(
+            struct.unpack_from("<II", elf, table + i * size) for i in range(count)
+        )
+        pt_gnu_stack, pf_x = 0x6474E551, 1
+        self.assertFalse(segments[pt_gnu_stack] & pf_x)
 
     def test_linear(self):
         """Test CUDA export for linear layer."""
