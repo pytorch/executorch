@@ -191,6 +191,7 @@ class TestTopK(unittest.TestCase):
             [inf, -nan, 3, 2, 2, -0.0, 0.0, -1, -2, -3, 4, 5, -inf],
             [nan, inf, -5, 0.0, -0.0, 1, -nan, 1, -1, 7, -inf, 6, -2],
             [-0.0, 0.0] * 6 + [0.0],
+            [nan, -nan] * 6 + [nan],
         ]
         ints = [
             [big, big + 1, 2**31 - 1, 3, 2, 2, 0, -1, 1 - big, -big, -(2**31), 1, 5],
@@ -206,7 +207,9 @@ class TestTopK(unittest.TestCase):
             (torch.tensor(ints).clamp(-(2**15), 2**15 - 1).to(torch.int16), (2, 13)),
             # As float32, all values of 1 sign would be equal in these.
             (torch.tensor(floats).double() * 1e300, (2, 13)),
-            (torch.tensor(ints).sign() * 2**62 - torch.tensor(ints), (2, 13)),
+            # Row 1 has the smallest and the largest int64. In row 2, the low bits have
+            # another order than the values.
+            (torch.tensor(ints) ^ torch.tensor([[2**63 - 1], [2**61]]), (2, 13)),
             # Triton 3.8 cannot sort for the best 1 of 2.
             (torch.arange(2.0).expand(2, -1), (1, 2)),
             # 3 searches of 4096 keys, 22 searches and 1 sort of 1024 keys.
@@ -221,7 +224,7 @@ class TestTopK(unittest.TestCase):
             flags = (True,) if x.dtype == torch.float32 else (True, False)
             for largest, is_sorted, k in itertools.product((True, False), flags, ks):
                 args = {"k": k, "largest": largest, "sorted": is_sorted}
-                with self.subTest(dtype=x.dtype, **args):
+                with self.subTest(dtype=x.dtype, n=x.shape[1], **args):
                     vals, idx = triton_topk(x, **args)
                     order = torch.argsort(x.cpu(), descending=largest, stable=True)
                     self.assertTrue(torch.equal(idx.cpu(), order[:, :k]))
@@ -238,9 +241,10 @@ class TestTopK(unittest.TestCase):
         x[-1] = x[-1].flip(0)
         for k, is_sorted in ((64, True), (1, False)):
             with self.subTest(k=k, sorted=is_sorted):
-                _, idx = triton_topk(x, k, sorted=is_sorted)
-                self.assertEqual(idx[0].tolist(), list(range(4095, 4095 - k, -1)))
-                self.assertEqual(idx[-1].tolist(), list(range(k)))
+                vals, idx = triton_topk(x, k, sorted=is_sorted)
+                best = list(range(4095, 4095 - k, -1))
+                self.assertEqual(vals[[0, -1]].tolist(), [best, best])
+                self.assertEqual(idx[[0, -1]].tolist(), [best, list(range(k))])
 
     def test_empty_dimension(self):
         """N=0 with k=0 returns empty tensors (matches torch.topk)."""
@@ -249,42 +253,6 @@ class TestTopK(unittest.TestCase):
         ref_vals, ref_idx = torch.topk(x, 0, dim=-1)
         self.assertEqual(vals.shape, ref_vals.shape)
         self.assertEqual(idx.shape, ref_idx.shape)
-
-    def test_nan_handling(self):
-        """NaN treated as larger than all finite values (matches torch.topk)."""
-        cases = [
-            ("all_nan_largest", [float("nan")] * 3, 2, True),
-            ("mixed_largest", [1.0, float("nan"), 3.0, float("nan"), 2.0], 3, True),
-            ("mixed_smallest", [1.0, float("nan"), 3.0, float("nan"), 2.0], 3, False),
-            (
-                "mixed_smallest_all",
-                [1.0, float("nan"), 3.0, float("nan"), 2.0],
-                5,
-                False,
-            ),
-        ]
-        for desc, data, k, largest in cases:
-            with self.subTest(desc=desc):
-                x = torch.tensor([data], dtype=torch.float32, device="cuda")
-                tv, ti = triton_topk(x, k, largest=largest)
-                rv, ri = torch.topk(x, k, largest=largest)
-
-                # NaN count must match
-                self.assertEqual(
-                    tv.isnan().sum().item(),
-                    rv.isnan().sum().item(),
-                    f"{desc}: NaN count mismatch",
-                )
-                # Finite values and indices must match
-                tv_finite = tv[~tv.isnan()]
-                rv_finite = rv[~rv.isnan()]
-                if tv_finite.numel() > 0:
-                    v_diff = (tv_finite - rv_finite).abs().max().item()
-                    self.assertLess(v_diff, 1e-3, f"{desc}: value diff {v_diff}")
-                    self.assertTrue(
-                        torch.equal(ti[~tv.isnan()], ri[~rv.isnan()]),
-                        f"{desc}: finite indices mismatch",
-                    )
 
     def test_3d_non_last_dim(self):
         """Topk on non-last dimension of 3D tensor."""

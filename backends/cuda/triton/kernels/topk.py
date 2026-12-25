@@ -10,9 +10,9 @@ Triton Top-K Kernel for ExecuTorch CUDA Backend.
 Replaces aten.topk with a Triton implementation so the op is compiled
 directly into the AOTInductor .so (no C++ fallback shim needed).
 
-One program loads each row into a single thread block. Sorted output uses
-K searches or a sort. Unsorted float32 output uses the CUDA radix cutoff
-and preserves ATen's gather order.
+One program loads each row into a single thread block. Unsorted float32
+output uses the CUDA radix cutoff and preserves ATen's gather order. All other
+output is sorted, with K searches or a sort.
 """
 
 import torch
@@ -70,31 +70,32 @@ def _topk_kernel(
         order = (bits ^ (sign & LAST)) - sign
         order = tl.where(vals != vals, LAST, order)
     order = ~order if LARGEST else order
-    padding: tl.constexpr = 2**63 - 1
-    # Not for 64-bit types. The keys of a row differ, and the smallest is the best.
-    keys = tl.where(valid, (order.to(tl.int64) << 32) | lanes, padding)
 
     slots = tl.arange(0, TOP_BLOCK)
     if WIDE:
         # No room for the index in a key: find each value, then its first free lane.
-        best = tl.full([TOP_BLOCK], 0, tl.int64)
+        index = tl.full([TOP_BLOCK], 0, tl.int64)
         free = tl.where(valid, lanes, BLOCK)
         for slot in range(0, K):
-            key = tl.min(tl.where(free < BLOCK, order, LAST), axis=0)
-            lane = tl.min(tl.where(order == key, free, BLOCK), axis=0)
-            best = tl.where(slots == slot, lane, best)
+            best = tl.min(tl.where(free < BLOCK, order, LAST), axis=0)
+            lane = tl.min(tl.where(order == best, free, BLOCK), axis=0)
+            index = tl.where(slots == slot, lane, index)
             free = tl.where(free == lane, BLOCK, free)
-    # For a small K and many rows, K searches take less time than 1 sort (measured on an
-    # A100). Triton 3.8 cannot compile tl.topk for 1 key.
-    elif K == 1 or 2 * K * K < BLOCK:
-        key = tl.min(keys, axis=0)
-        best = tl.full([TOP_BLOCK], key, tl.int64)
-        for slot in range(1, K):
-            key = tl.min(tl.where(keys > key, keys, padding), axis=0)
-            best = tl.where(slots == slot, key, best)
     else:
-        best = tl.topk(keys, TOP_BLOCK, descending=False)
-    index = best & 0xFFFFFFFF
+        padding: tl.constexpr = 2**63 - 1
+        # The keys of a row differ, and the smallest is the best.
+        keys = tl.where(valid, (order.to(tl.int64) << 32) | lanes, padding)
+        # With many rows, K searches are faster than a sort when K is small for the row
+        # width (measured on an A100). Triton 3.8 cannot compile tl.topk for K = 1.
+        if K == 1 or 2 * K * K < BLOCK:
+            key = tl.min(keys, axis=0)
+            best = tl.full([TOP_BLOCK], key, tl.int64)
+            for slot in range(1, K):
+                key = tl.min(tl.where(keys > key, keys, padding), axis=0)
+                best = tl.where(slots == slot, key, best)
+        else:
+            best = tl.topk(keys, TOP_BLOCK, descending=False)
+        index = best & 0xFFFFFFFF
     # A key has the order of a value, not its bits (-0, NaN).
     top = tl.load(X + row * N + index, mask=slots < K)
     tl.store(OUT_V + row * K + slots, top, mask=slots < K)
@@ -219,28 +220,19 @@ def topk(
     BLOCK = _next_power_of_2(N)
 
     grid = (num_rows,)
+    kernel = _topk_kernel
     if not sorted and self.dtype == torch.float32:
-        wrap_triton(_unsorted_f32_topk_kernel)[grid](
-            x_flat,
-            values,
-            indices,
-            N=N,
-            K=k,
-            BLOCK=BLOCK,
-            TOP_BLOCK=_next_power_of_2(k),
-            LARGEST=largest,
-        )
-    else:
-        wrap_triton(_topk_kernel)[grid](
-            x_flat,
-            values,
-            indices,
-            N=N,
-            K=k,
-            BLOCK=BLOCK,
-            TOP_BLOCK=_next_power_of_2(k),
-            LARGEST=largest,
-        )
+        kernel = _unsorted_f32_topk_kernel
+    wrap_triton(kernel)[grid](
+        x_flat,
+        values,
+        indices,
+        N=N,
+        K=k,
+        BLOCK=BLOCK,
+        TOP_BLOCK=_next_power_of_2(k),
+        LARGEST=largest,
+    )
 
     # Reshape back to original batch shape with k replacing dim size
     out_shape = list(orig_shape)
@@ -276,16 +268,17 @@ def _topk_abstract(
 
 
 def plan(node: Node) -> ReplacementPlan:
-    """The replacement pass's preflight for ``topk``: the Triton kernel for
-    rows of at most ``MAX_TOPK_WIDTH`` elements."""
-    input_shape = node.args[0].meta["val"].shape
-    dim = node.args[2] if len(node.args) > 2 else -1
-    N, k = input_shape[dim], node.args[1]
+    """The replacement pass's preflight for ``topk``: the Triton kernel, for a fixed
+    ``k`` along a dimension of a fixed size, at most ``MAX_TOPK_WIDTH``. Nothing else
+    can run the op, so any other call stops the export."""
+    # A loaded Edge program has dim as a keyword.
+    dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", -1)
+    N = node.args[0].meta["val"].shape[dim]
+    k = node.args[1] if len(node.args) > 1 else node.kwargs["k"]
     k = k.meta["val"] if isinstance(k, Node) else k
     reason = None
     if not (is_concrete_int(N) and is_concrete_int(k)):
-        # The kernel is compiled for 1 row width and 1 k.
-        reason = f"row width {N} and k {k} must both be fixed numbers"
+        reason = f"size {N} of dimension {dim} and k {k} must both be fixed numbers"
     elif N > MAX_TOPK_WIDTH:
         reason = f"N={N} > {MAX_TOPK_WIDTH}"
     return ReplacementPlan(
