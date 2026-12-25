@@ -163,3 +163,16 @@ class TestMaxDim(unittest.TestCase):
     def test_fp16_max_dim_no_indices(self):
         inputs = (torch.randn(16, 3, 12, 12).to(torch.float16),)
         self._test_max_dim_no_indicies(inputs)
+
+    def test_int8_max_dim_not_partitioned(self):
+        inputs = (torch.arange(-96, 96, dtype=torch.int8).reshape(1, 3, 8, 8),)
+        (
+            Tester(self.MaxNoIndices(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+            .check_count({"executorch_exir_dialects_edge__ops_aten_max_dim": 2})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
