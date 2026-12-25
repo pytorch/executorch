@@ -1365,17 +1365,22 @@ class _Emitter(torch.fx.Interpreter):
             debug_handle_list = []
             # Use the lowered_module to fetch the original graph and its debug
             # handles.
-            for node in lowered_module.original_module.graph.nodes:
+            graph = lowered_module.original_module.graph
+            outputs = graph.output_node().args[0]
+            if not isinstance(outputs, (list, tuple)):
+                outputs = [outputs]
+            # The Inspector pairs the delegate outputs with the last handles of this
+            # list, so the output nodes go last, in output order.
+            inner_nodes = [node for node in graph.nodes if node not in outputs]
+            for node in [*inner_nodes, *outputs]:
                 if (
-                    node.op == "call_function"
+                    isinstance(node, torch.fx.Node)
+                    and node.op == "call_function"
                     and node.meta.get("debug_handle") is not None
                 ):
                     debug_handle_list.append(node.meta.get("debug_handle"))
-            output_node = lowered_module.original_module.graph.output_node()
-            outputs = output_node.args[0]
-            num_outputs = len(outputs) if isinstance(outputs, (list, tuple)) else 1
             self.debug_handle_map[emitter_id] = debug_handle_list
-            self.instruction_id_to_num_outs_map[emitter_id] = num_outputs
+            self.instruction_id_to_num_outs_map[emitter_id] = len(outputs)
             # Debug handle for this node is the emitter_id which is essentially the index of the
             # instruction in the chain.
             self.node.meta["debug_handle"] = emitter_id
