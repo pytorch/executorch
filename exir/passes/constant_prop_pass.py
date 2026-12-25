@@ -286,8 +286,9 @@ def get_propagated_const_tensor_dict(
     after_attention = set()
 
     for node in exported_program.graph.nodes:
-        inputs = node.all_input_nodes
-        if _is_attention_without_dropout(node) or after_attention.intersection(inputs):
+        input_nodes = node.all_input_nodes
+        attention_without_dropout = _is_attention_without_dropout(node)
+        if attention_without_dropout or after_attention.intersection(input_nodes):
             after_attention.add(node)
         if (
             node.op != "call_function"
@@ -298,9 +299,9 @@ def get_propagated_const_tensor_dict(
             # runtime. `aten.rand` has no tensor inputs, so without this check
             # it would be folded into a single frozen draw. Attention is impure only
             # because of its dropout option.
-            or (node.is_impure() and not _is_attention_without_dropout(node))
+            or (node.is_impure() and not attention_without_dropout)
             # Another method can write this buffer, so it is still read at runtime.
-            or (node in after_attention and any(arg.name in buffers for arg in inputs))
+            or (node in after_attention and any(n.name in buffers for n in input_nodes))
         ):
             continue
 
@@ -339,8 +340,9 @@ def get_propagated_const_tensor_dict(
             # ExecuTorch doesn't support zero strides, so we need to ensure the tensor is contiguous
             # if it has any zero strides from broadcasting/expansion operations.
             # contiguous() is not enough: it keeps a zero stride on a size-1 dim.
-            # After attention, a contiguous result gets default strides, which to_edge needs.
-            # Other strides, even zero ones, stay until to_edge, because a later view can need them.
+            # This clone also makes a channels-last result with a zero stride contiguous. After
+            # attention, such a result is not folded, so zero strides can stay for a later view, and
+            # to_edge removes them. Only contiguous results get default strides, which to_edge needs.
             if isinstance(prop_constant_tensor, torch.Tensor) and (
                 prop_constant_tensor.is_contiguous()
                 if node in after_attention
@@ -550,8 +552,12 @@ def constant_prop_pass(
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
     as the parameters will not be shown up as `get_attr` but as `placeholder` to the graph.
-    Dropout layers and `torch.no_grad()` or `torch.autocast` blocks stop the folding. In eval mode,
-    `run_decompositions({})` before this pass removes them.
+    `scaled_dot_product_attention` without dropout is folded, and so is what is computed from it.
+    The attention, or an operator computed from it, stays at runtime if it reads a buffer directly,
+    or if its result has 4 or more dims and `stride(1) == 1` (channels-last).
+    Dropout layers and `torch.no_grad()` or `torch.autocast` blocks stop the folding.
+    `run_decompositions({})` before this pass removes these blocks. In eval mode, it also removes
+    the dropout layers.
     A graph output that is a constant gets a clone in front of it: an Edge clone when
     exported_program.dialect is "EDGE", and torch.ops.aten.clone.default otherwise.
 

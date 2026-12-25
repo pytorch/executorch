@@ -3380,6 +3380,11 @@ class TestEmit(unittest.TestCase):
         model, x = Decoder(), torch.randn(1, 2, 4, 8)
         # This program alone does not show that another method writes the cache.
         programs = {"forward": constant_prop_pass(export(model, (x,), strict=True))}
+        # Only the attention that reads the cache is left.
+        target = torch.ops.aten.scaled_dot_product_attention.default
+        graph = programs["forward"].graph
+        remaining = graph.find_nodes(op="call_function", target=target)
+        self.assertEqual(len(remaining), 1)
         with patch_forward(model, model.fill_cache):
             programs["fill_cache"] = export(model, (x,), strict=True)
         planning = MemoryPlanningPass(share_mutable_buffers=True)

@@ -105,7 +105,7 @@ class _Folder(ConstantFolder):
     the placeholders.
 
     Unlike torch's, it folds constructors, and it leaves impure ops (mutation,
-    random draws) unfolded, as ``constant_prop_pass`` does. It does not keep the
+    random draws) unfolded. It does not keep the
     dequantize ops torch's keeps, which only exist after quantization and need
     torchao's ops registered to check.
     """
