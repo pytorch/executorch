@@ -656,6 +656,11 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_conv2d_permuted_output(self):
+        module = Conv2dPermutedOutput()  # noqa: F405
+        sample_input = (torch.randn([1, 3, 8, 8]),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_conv3d_sequential(self):
         modules = [Conv3dSequential(), Conv3dSequential(bias=False)]  # noqa: F405
         sample_input = (torch.randn([2, 1, 10, 32, 32]),)

@@ -847,6 +847,20 @@ class Conv2dMaxPool2d(torch.nn.Module):
         return self.pool(self.conv(x))
 
 
+class Conv2dPermutedOutput(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3)
+
+    def forward(self, x):
+        y = self.conv(x)
+        return (
+            torch.relu(y),
+            y.permute(0, 3, 2, 1).permute(0, 2, 3, 1),
+            y.permute(0, 2, 3, 1)[..., 1:],
+        )
+
+
 class Conv2dReadTwice(torch.nn.Module):
     def __init__(self):
         super().__init__()

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import math
 from collections import defaultdict
 from typing import Dict, final, List
 
@@ -55,10 +56,11 @@ def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
     device. Catching it here costs one pass over the wrappers and reports the
     offending tensor names instead of a register dump.
     """
-    qnn_inputs, qnn_outputs = set(), set()
+    qnn_inputs, qnn_outputs = set(), {}
     for wrappers in nodes_to_wrappers.values():
         for wrapper in wrappers.values():
-            name = PyQnnManager.PyQnnTensorWrapper(wrapper).GetName()
+            tensor = PyQnnManager.PyQnnTensorWrapper(wrapper)
+            name = tensor.GetName()
             # Mutable buffers are threaded through separately and never consume a
             # delegate argument; the runtime skips them by the same marker.
             if "mutbuf_" in name:
@@ -66,12 +68,21 @@ def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
             if name.startswith("input_"):
                 qnn_inputs.add(name)
             elif name.startswith("output_"):
-                qnn_outputs.add(name)
+                qnn_outputs[name] = tensor
 
     signature = edge_program.graph_signature
     num_inputs = len(signature.user_inputs)
     num_outputs = len(signature.user_outputs)
     if len(qnn_inputs) == num_inputs and len(qnn_outputs) == num_outputs:
+        # QNN lists the outputs in the order of the ops that write them.
+        outputs = edge_program.graph.output_node().args[0][-num_outputs:]
+        for node, (name, tensor) in zip(outputs, qnn_outputs.items()):
+            if math.prod(tensor.GetDims()) != node.meta["val"].numel():
+                raise RuntimeError(
+                    f"QNN writes {name} into the output {node.name}, which has another "
+                    "size. If you lower a whole program, return its outputs in the order "
+                    "of the ops that write them."
+                )
         return
 
     raise RuntimeError(
