@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import itertools
 import os
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from executorch.exir import (
     to_edge_transform_and_lower,
 )
 from executorch.exir.passes import MemoryPlanningPass
-from torch.export import export
+from torch.export import Dim, export
 
 EXECUTORCH_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "../../.."))
 RUNNER_PATH = os.environ.get(
@@ -55,7 +56,8 @@ TEST_CONFIGS = [
 
 
 class TopKModel(nn.Module):
-    """Linear projection followed by topk."""
+    """Linear projection, then 2 topk calls. The kernel searches for the best 1 of 8
+    values and sorts for the best 4, so the exported program needs both ways."""
 
     def __init__(self, dim_in=8, k=2, topk_dim=-1, largest=True):
         super().__init__()
@@ -65,7 +67,7 @@ class TopKModel(nn.Module):
         self.largest = largest
 
     def forward(self, x):
-        x = self.linear(x)
+        x = self.linear(x) * (x < torch.topk(x, 1).values)
         values, indices = torch.topk(x, self.k, dim=self.topk_dim, largest=self.largest)
         return values, indices
 
@@ -87,17 +89,18 @@ def _load_output(path, shape, dtype):
 
 
 def export_topk(output_dir):
-    """Export a TopKModel (rows=4, cols=8, k=2, largest=True) to .pte + .ptd."""
+    """Export a TopKModel (up to 16 rows, cols=8, k=4, largest=True) to .pte + .ptd."""
     torch.manual_seed(42)
     model = (
-        TopKModel(dim_in=8, k=2, largest=True)
+        TopKModel(dim_in=8, k=4, largest=True)
         .to(device="cuda", dtype=torch.bfloat16)
         .eval()
     )
     inputs = _make_inputs(42, 4, 8)
+    rows = Dim("rows", max=16)
 
     with torch.no_grad():
-        ep = export(model, inputs, strict=True)
+        ep = export(model, inputs, dynamic_shapes=({0: rows},), strict=True)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -127,13 +130,14 @@ def export_topk(output_dir):
     return pte_path, model
 
 
-def _run_cpp_runner(runner_path, pte_path, ptd_path, input_files, output_base):
+def _run_cpp_runner(runner_path, pte_path, ptd_path, input_files, output_base, rows):
     """Run executor_runner and return subprocess result."""
     cmd = [
         runner_path,
         f"--model_path={pte_path}",
         f"--data_path={ptd_path}",
         f"--inputs={','.join(input_files)}",
+        f"--input_shapes={rows}x8",
         f"--output_file={output_base}",
     ]
     env = None
@@ -179,6 +183,69 @@ class TestTopK(unittest.TestCase):
                     f"{desc}: indices mismatch",
                 )
 
+    def test_sorted_order(self):
+        """The first k of a stable sort: NaN above infinity, and the smallest index
+        first among equal values, for a small k and for the whole row."""
+        inf, nan, big = float("inf"), float("nan"), 2**24
+        floats = [
+            [inf, -nan, 3, 2, 2, -0.0, 0.0, -1, -2, -3, 4, 5, -inf],
+            [nan, inf, -5, 0.0, -0.0, 1, -nan, 1, -1, 7, -inf, 6, -2],
+            [-0.0, 0.0] * 6 + [0.0],
+            [nan, -nan] * 6 + [nan],
+        ]
+        ints = [
+            [big, big + 1, 2**31 - 1, 3, 2, 2, 0, -1, 1 - big, -big, -(2**31), 1, 5],
+            [-(2**31), 5, -big, 1 - big, 0, 2**31 - 1, big + 1, big, 9, 8, 7, 6, 5],
+        ]
+        cases = (
+            (torch.tensor(floats), (2, 13)),
+            (torch.tensor(floats).bfloat16(), (2, 13)),
+            (torch.tensor(floats).half(), (2, 13)),
+            (torch.tensor(ints, dtype=torch.int32), (2, 13)),
+            (torch.tensor(ints).clamp(-128, 127).to(torch.int8), (2, 13)),
+            (torch.tensor(ints).clamp(0, 255).to(torch.uint8), (2, 13)),
+            (torch.tensor(ints).clamp(-(2**15), 2**15 - 1).to(torch.int16), (2, 13)),
+            # As float32, all values of 1 sign would be equal in these.
+            (torch.tensor(floats).double() * 1e300, (2, 13)),
+            # Row 1 has the smallest and the largest int64. In row 2, the low bits have
+            # another order than the values.
+            (torch.tensor(ints) ^ torch.tensor([[2**63 - 1], [2**61]]), (2, 13)),
+            # Triton 3.8 cannot sort for the best 1 of 2.
+            (torch.arange(2.0).expand(2, -1), (1, 2)),
+            # 3 searches of 4096 keys, 22 searches and 1 sort of 1024 keys.
+            (torch.arange(-4096.0, 4096).view(2, -1).abs(), (1, 3)),
+            (torch.arange(-1024.0, 1024).view(2, -1).abs(), (22, 300)),
+        )
+        for rows, ks in cases:
+            # Many rows, so that a store past the best k changes the next row. A slice,
+            # because the kernel reads rows without a gap between them.
+            x = rows.repeat(32, 2).cuda()[:, : rows.shape[1]]
+            # sorted=False only changes float32, which has its own kernel for it.
+            flags = (True,) if x.dtype == torch.float32 else (True, False)
+            for largest, is_sorted, k in itertools.product((True, False), flags, ks):
+                args = {"k": k, "largest": largest, "sorted": is_sorted}
+                with self.subTest(dtype=x.dtype, n=x.shape[1], **args):
+                    vals, idx = triton_topk(x, **args)
+                    order = torch.argsort(x.cpu(), descending=largest, stable=True)
+                    self.assertTrue(torch.equal(idx.cpu(), order[:, :k]))
+                    # As bytes: NaN is not equal to itself, and 0 is equal to -0.
+                    ref = x.gather(1, idx).view(torch.uint8)
+                    self.assertTrue(torch.equal(vals.view(torch.uint8), ref))
+
+    def test_rows_past_32_bit_offsets(self):
+        """The last row starts 2**31 values into the input. k = 64 sorts 4096 keys."""
+        torch.cuda.empty_cache()
+        if torch.cuda.mem_get_info()[0] < 10 * 2**30:
+            self.skipTest("needs 10 GiB of free device memory")
+        x = torch.arange(4096.0, device="cuda").repeat(2**19 + 1, 1)
+        x[-1] = x[-1].flip(0)
+        for k, is_sorted in ((64, True), (1, False)):
+            with self.subTest(k=k, sorted=is_sorted):
+                vals, idx = triton_topk(x, k, sorted=is_sorted)
+                best = list(range(4095, 4095 - k, -1))
+                self.assertEqual(vals[[0, -1]].tolist(), [best, best])
+                self.assertEqual(idx[[0, -1]].tolist(), [best, list(range(k))])
+
     def test_empty_dimension(self):
         """N=0 with k=0 returns empty tensors (matches torch.topk)."""
         x = torch.empty(4, 0, dtype=torch.bfloat16, device="cuda")
@@ -186,42 +253,6 @@ class TestTopK(unittest.TestCase):
         ref_vals, ref_idx = torch.topk(x, 0, dim=-1)
         self.assertEqual(vals.shape, ref_vals.shape)
         self.assertEqual(idx.shape, ref_idx.shape)
-
-    def test_nan_handling(self):
-        """NaN treated as larger than all finite values (matches torch.topk)."""
-        cases = [
-            ("all_nan_largest", [float("nan")] * 3, 2, True),
-            ("mixed_largest", [1.0, float("nan"), 3.0, float("nan"), 2.0], 3, True),
-            ("mixed_smallest", [1.0, float("nan"), 3.0, float("nan"), 2.0], 3, False),
-            (
-                "mixed_smallest_all",
-                [1.0, float("nan"), 3.0, float("nan"), 2.0],
-                5,
-                False,
-            ),
-        ]
-        for desc, data, k, largest in cases:
-            with self.subTest(desc=desc):
-                x = torch.tensor([data], dtype=torch.float32, device="cuda")
-                tv, ti = triton_topk(x, k, largest=largest)
-                rv, ri = torch.topk(x, k, largest=largest)
-
-                # NaN count must match
-                self.assertEqual(
-                    tv.isnan().sum().item(),
-                    rv.isnan().sum().item(),
-                    f"{desc}: NaN count mismatch",
-                )
-                # Finite values and indices must match
-                tv_finite = tv[~tv.isnan()]
-                rv_finite = rv[~rv.isnan()]
-                if tv_finite.numel() > 0:
-                    v_diff = (tv_finite - rv_finite).abs().max().item()
-                    self.assertLess(v_diff, 1e-3, f"{desc}: value diff {v_diff}")
-                    self.assertTrue(
-                        torch.equal(ti[~tv.isnan()], ri[~rv.isnan()]),
-                        f"{desc}: finite indices mismatch",
-                    )
 
     def test_3d_non_last_dim(self):
         """Topk on non-last dimension of 3D tensor."""
@@ -249,21 +280,24 @@ class TestTopK(unittest.TestCase):
             "Build with: cmake --build cmake-out --target executor_runner",
         )
 
-        # Exported model: rows=4, cols=8, k=2, largest=True
-        rows, cols, k = 4, 8, 2
-        e2e_seeds = [0, 7, 42, 99, 123, 2024]
+        # Exported model: up to 16 rows, cols=8, k=4, largest=True
+        max_rows, cols, k = 16, 8, 4
+        # The CPU makes the inputs, so they are the same for every GPU. The seeds avoid
+        # equal values among the best 4 of a row: torch.topk gives those in any order.
+        e2e_runs = [(0, 16), (7, 1), (42, 2), (99, 9), (123, 15), (2024, 4)]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             export_dir = os.path.join(tmpdir, "export")
             pte_path, model = export_topk(export_dir)
             ptd_path = os.path.join(export_dir, "aoti_cuda_blob.ptd")
 
-            for seed in e2e_seeds:
-                with self.subTest(seed=seed):
-                    inputs = _make_inputs(seed, rows, cols)
+            for seed, rows in e2e_runs:
+                with self.subTest(seed=seed, rows=rows):
+                    # Files of the largest size: the runner uses only the first rows.
+                    inputs = _make_inputs(seed, max_rows, cols, device="cpu")
 
                     with torch.no_grad():
-                        ref_vals, ref_idx = model(*inputs)
+                        ref_vals, ref_idx = model(inputs[0][:rows].cuda())
 
                     run_dir = os.path.join(tmpdir, f"run_seed{seed}")
                     os.makedirs(run_dir)
@@ -276,7 +310,7 @@ class TestTopK(unittest.TestCase):
 
                     output_base = os.path.join(run_dir, "output")
                     result = _run_cpp_runner(
-                        RUNNER_PATH, pte_path, ptd_path, input_files, output_base
+                        RUNNER_PATH, pte_path, ptd_path, input_files, output_base, rows
                     )
                     failure = (
                         f"seed={seed} executor_runner failed:\n"

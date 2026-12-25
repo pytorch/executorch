@@ -296,7 +296,7 @@ class TopkPlanTest(unittest.TestCase):
             )
             with self.subTest(n=n):
                 plan = plan_topk(node)
-                self.assertEqual(len(plan.legal()), 2 if replaced else 1)
+                self.assertEqual(len(plan.legal()), int(replaced))
                 if replaced:
                     candidate = plan.candidate(plan.static_choice)
                     self.assertIs(candidate.kernel, torch.ops.triton.topk)
@@ -305,3 +305,40 @@ class TopkPlanTest(unittest.TestCase):
                     )
                 else:
                     self.assertIn("N=4097 > 4096", plan.candidates[1].reason)
+
+    def test_width_and_k_must_be_fixed(self):
+        """The kernel is compiled for one k and one size of the dimension. No other
+        implementation can run the call, so the export stops with this reason."""
+        from executorch.backends.cuda.triton.kernels.topk import plan as plan_topk
+        from torch.export import Dim, export
+
+        class Model(torch.nn.Module):
+            def __init__(self, call):
+                super().__init__()
+                self.call = call
+
+            def forward(self, x, y):
+                return self.call(x, y)
+
+        topk, size = torch.topk, Dim("size", min=1, max=16)
+        for name, call, shapes, runs in (
+            ("rows", lambda x, y: topk(x, 1), ({0: size}, None), True),
+            ("width", lambda x, y: topk(x, 1), ({1: size}, None), False),
+            # PyTorch assumes that a dynamic size is at least 2, so this k looks fixed.
+            ("k", lambda x, y: topk(x, min(2, y.shape[0])), (None, {0: size}), False),
+            # A symbol with the value 16, because of the sum.
+            ("width=16", lambda x, y: (topk(x, 1), x + y), ({1: Dim.AUTO}, None), True),
+            ("rows, dim=0", lambda x, y: topk(x, 1, dim=0), ({0: size}, None), False),
+        ):
+            inputs = torch.ones(9, 16), torch.ones(16)
+            program = export(Model(call), inputs, dynamic_shapes=shapes)
+            (node,) = program.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.topk.default
+            )
+            with self.subTest(dynamic=name):
+                plan = plan_topk(node)
+                self.assertEqual(bool(plan.legal()), runs)
+                self.assertEqual("must both be fixed" in plan.describe(), not runs)
+        # Both can be keywords. In a loaded Edge program, dim is one.
+        node.args, node.kwargs = (node.args[0],), {"k": 1, "dim": 0}
+        self.assertIn("of dimension 0 and k 1 must both", plan_topk(node).describe())
