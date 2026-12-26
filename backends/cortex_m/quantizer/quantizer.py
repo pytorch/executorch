@@ -102,7 +102,10 @@ class CortexMQuantizer(ComposableQuantizer):
             PatternQuantizer(
                 INT8_PER_CHANNEL_CONFIG,
                 node_finder=NodeTargetNodeFinder(list(conv_targets)),
-                pattern_matcher=self.pattern_matcher,
+                pattern_matcher=PatternMatcher(
+                    {key: support_dict[key] for key in conv_patterns},
+                    support_dict_name=support_dict_name,
+                ),
             ),
             PatternQuantizer(
                 per_tensor_config,

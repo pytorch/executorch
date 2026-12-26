@@ -490,6 +490,69 @@ class CortexMStandaloneHardswish(torch.nn.Module):
         return torch.nn.functional.hardswish(x)
 
 
+class CortexMAddHardsigmoid(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_add_Tensor": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardsigmoid_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 4,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 4,
+    }
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 2,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+    ops_after_absent = ["executorch_exir_dialects_edge__ops_aten_hardsigmoid_default"]
+
+    def forward(self, x, y):
+        return torch.nn.functional.hardsigmoid(x + y)
+
+
+class CortexMFusedAddHardsigmoid(CortexMAddHardsigmoid):
+    ops_after_transforms = {
+        **CortexMAddHardsigmoid.ops_after_transforms,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 0,
+    }
+
+
+class CortexMSubHardsigmoid(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_sub_Tensor": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardsigmoid_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 4,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 4,
+    }
+    ops_after_transforms = CortexMAddHardsigmoid.ops_after_transforms
+    ops_after_absent = CortexMAddHardsigmoid.ops_after_absent
+
+    def forward(self, x, y):
+        return torch.nn.functional.hardsigmoid(x - y)
+
+
+class CortexMMaxPool2DHardsigmoid(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_max_pool2d_with_indices_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardsigmoid_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 3,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 3,
+    }
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_max_pool2d_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+    ops_after_absent = ["executorch_exir_dialects_edge__ops_aten_hardsigmoid_default"]
+
+    def __init__(self):
+        super().__init__()
+        self.pool = torch.nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+    def forward(self, x):
+        return torch.nn.functional.hardsigmoid(self.pool(x))
+
+
 class CortexMAddHardswish(torch.nn.Module):
     ops_before_transforms = {
         "executorch_exir_dialects_edge__ops_aten_add_Tensor": 1,
@@ -656,7 +719,7 @@ def add_hardswish_inputs() -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
-def maxpool_hardswish_inputs() -> tuple[torch.Tensor]:
+def maxpool_activation_inputs() -> tuple[torch.Tensor]:
     return (ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),)
 
 
@@ -731,9 +794,7 @@ test_cases = {
     ),
     "conv2d_hardtanh_wide": McuTestCase(
         model=CortexMConv2DHardtanh(min_val=-5.0, max_val=5.0),
-        example_inputs=(
-            ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),
-        ),
+        example_inputs=maxpool_activation_inputs,
     ),
     "conv2d_hardtanh_inplace": McuTestCase(
         model=CortexMConv2DHardtanhInplace(min_val=-10.0, max_val=10.0),
@@ -791,6 +852,23 @@ test_cases = {
         model=CortexMStandaloneHardswish(),
         example_inputs=(ramp_tensor(-5, 5, (2, 3, 4, 5)),),
     ),
+    "fused_add_hardsigmoid": McuTestCase(
+        model=CortexMFusedAddHardsigmoid(),
+        example_inputs=(ramp_tensor(-2, 2, (32,)), ramp_tensor(-1, 1, (32,))),
+    ),
+    # Negative-only sums and differences force the fused zero point above 127.
+    "add_hardsigmoid": McuTestCase(
+        model=CortexMAddHardsigmoid(),
+        example_inputs=(ramp_tensor(-2, -0.3, (32,)), ramp_tensor(-2, -0.3, (32,))),
+    ),
+    "sub_hardsigmoid": McuTestCase(
+        model=CortexMSubHardsigmoid(),
+        example_inputs=(ramp_tensor(-2, -0.3, (32,)), ramp_tensor(2, 0.3, (32,))),
+    ),
+    "maxpool_hardsigmoid": McuTestCase(
+        model=CortexMMaxPool2DHardsigmoid(),
+        example_inputs=maxpool_activation_inputs,
+    ),
     "add_hardswish": McuTestCase(
         model=CortexMAddHardswish(),
         example_inputs=add_hardswish_inputs,
@@ -801,25 +879,19 @@ test_cases = {
     ),
     "maxpool_relu": McuTestCase(
         model=CortexMMaxPool2DReLU(),
-        example_inputs=(
-            ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),
-        ),
+        example_inputs=maxpool_activation_inputs,
     ),
     "maxpool_hardtanh": McuTestCase(
         model=CortexMMaxPool2DHardtanh(),
-        example_inputs=(
-            ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),
-        ),
+        example_inputs=maxpool_activation_inputs,
     ),
     "maxpool_clamp": McuTestCase(
         model=CortexMMaxPool2DClamp(),
-        example_inputs=(
-            ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),
-        ),
+        example_inputs=maxpool_activation_inputs,
     ),
     "maxpool_hardswish": McuTestCase(
         model=CortexMMaxPool2DHardswish(),
-        example_inputs=maxpool_hardswish_inputs,
+        example_inputs=maxpool_activation_inputs,
     ),
 }
 
