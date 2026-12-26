@@ -145,6 +145,7 @@ def test_orphan_after_valid_call_invalidates_whole_turn():
         f" to=commentary{_MESSAGE}",
         f" to=unknown{_MESSAGE}",
         f" to=get_weather{_MESSAGE}Example: ",
+        f" to=get_weather{_MESSAGE}Example:\n",
     ],
 )
 def test_orphan_outside_declared_tool_body_start_remains_literal(prefix):
@@ -152,6 +153,24 @@ def test_orphan_outside_declared_tool_body_start_remains_literal(prefix):
     result = _parse(raw)
     assert result.normal_text == raw
     assert not result.calls
+
+
+@pytest.mark.parametrize("recipient", ["self", "user", "commentary"])
+def test_reserved_channel_is_not_a_tool_even_if_a_tool_has_that_name(recipient):
+    text = f" to={recipient}{_MESSAGE}{_ORPHAN_TAIL}"
+    assert _parse(text, {recipient: {}}).normal_text == text
+
+
+def test_wrapper_cannot_close_at_start_of_another_tool_message():
+    before = _atem("add", [("a", "1"), ("b", "2")]).removesuffix(
+        "</atem:function_calls>"
+    )
+    text = (
+        f" to=add{_MESSAGE}{before}{_EOM}{_START}assistant"
+        f" to=add{_MESSAGE}</atem:function_calls>"
+    )
+    with pytest.raises(ToolOutputError, match="opener in tool message"):
+        _parse(text)
 
 
 def test_fenced_recipient_header_does_not_start_an_orphan_body():
@@ -169,12 +188,12 @@ def test_private_opener_does_not_complete_a_later_tool_body():
 
 
 @pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
-def test_orphan_check_does_not_reclassify_cutoff_output(cutoff):
+def test_cutoff_cannot_explain_a_missing_tool_message_opener(cutoff):
     text = f" to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
-    parsed = AtemToolCallDetector().detect_and_parse(
-        text, {"get_weather": ToolSchema({})}, **cutoff
-    )
-    assert not parsed.calls and parsed.normal_text == text
+    with pytest.raises(ToolOutputError):
+        AtemToolCallDetector().detect_and_parse(
+            text, {"get_weather": ToolSchema({})}, **cutoff
+        )
 
 
 def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message():

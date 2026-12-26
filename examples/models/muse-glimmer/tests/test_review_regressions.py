@@ -207,7 +207,8 @@ def test_closed_malformed_bare_invocation_is_not_hidden_by_cutoff(stream):
     ],
     ids=["parameter-tail", "lone-close"],
 )
-def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan):
+@pytest.mark.parametrize("cutoff", ["stop", "length", "matched-stop", "legacy-stop"])
+def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan, cutoff):
     header = " to=edit.edit<|message|>"
     raw = header + orphan
     if mixed:
@@ -218,9 +219,16 @@ def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan):
             + raw
         )
     client, serving = client_for(raw)
-    serving._runtime._outputs[0]["gen_ids"] = [41, 42]
+    output = serving._runtime._outputs[0]
+    output["gen_ids"] = [41, 42]
     body = request({"properties": {"q": {"type": "string"}}}, stream)
     body["session_id"] = "orphan"
+    if cutoff == "length":
+        output["finish_reason"] = "length"
+    elif cutoff in ("matched-stop", "legacy-stop"):
+        body["stop"] = "STOP"
+        if cutoff == "matched-stop":
+            output["matched_stop"] = "STOP"
     response = client.post("/v1/chat/completions", json=body)
 
     if stream:

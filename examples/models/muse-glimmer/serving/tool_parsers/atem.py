@@ -21,10 +21,10 @@ from executorch.examples.llm_server.python.tool_parsers.types import (
 )
 
 from ..framing import (
-    CONTROLS,
     _masked_text,
     FenceTracker,
     recipient_headers,
+    RESERVED_RECIPIENTS,
     wire_tool_name,
 )
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
@@ -40,8 +40,7 @@ _PARAMETER_END_RE = re.compile(
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
 _ORPHAN_BODY_RE = re.compile(
-    rf"({re.escape(CONTROLS[1])})\s*"
-    r"(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>)"
+    r"<\|message\|>(?=\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>))"
 )
 
 
@@ -136,20 +135,19 @@ class _Syntax:
 
 
 def _reject_orphan_bodies(text, parameters, tools):
-    # An orphan has no block opener. Only inspect recipients when a message
-    # delimiter is immediately followed by a parameter or a closing tag.
-    starts = {match.end(1) for match in _ORPHAN_BODY_RE.finditer(text)}
+    # Each tool message needs its own opener. A length or stop cutoff can
+    # remove the end of an invocation, but not its beginning.
+    starts = {match.end() for match in _ORPHAN_BODY_RE.finditer(text)}
     if not starts:
         return
-    recipients = {
-        header.group(1)
+    declared = (
+        set(tools) | {wire_tool_name(name) for name in tools}
+    ) - RESERVED_RECIPIENTS
+    if any(
+        header.end() in starts and header.group(1) in declared
         for header in recipient_headers(text, parameters)
-        if header.end() in starts
-    } - {"self", "user", "commentary"}
-    if recipients and any(
-        name in recipients or wire_tool_name(name) in recipients for name in tools
     ):
-        raise ToolOutputError("Missing ATEM invocation opener")
+        raise ToolOutputError("Missing ATEM invocation opener in tool message")
 
 
 def _tool_blocks(text, syntax=None):
@@ -190,9 +188,7 @@ def _tool_blocks(text, syntax=None):
         adjacent = header is not None and not header_text
         if (
             fences.in_fence
-            or (
-                header is not None and header.group(1) in ("self", "user", "commentary")
-            )
+            or (header is not None and header.group(1) in RESERVED_RECIPIENTS)
             or (not adjacent and line_text)
         ):
             # An ineligible wrapper owns its children, including bare invokes,
@@ -250,8 +246,7 @@ class AtemToolCallDetector:
         syntax = _Syntax(text)
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
-        complete = finish_reason != "length" and not truncated
-        if complete and tools:
+        if tools:
             _reject_orphan_bodies(text, syntax.parameters, tools)
         try:
             for start, end, header in _tool_blocks(text, syntax):
@@ -274,7 +269,7 @@ class AtemToolCallDetector:
                     self._parse_calls(text, start, end, selected, tools, budget=budget)
                 )
         except IncompleteToolOutputError:
-            if complete:
+            if finish_reason != "length" and not truncated:
                 raise
             calls = []
             incomplete = True
