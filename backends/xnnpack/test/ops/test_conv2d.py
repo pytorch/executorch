@@ -181,9 +181,9 @@ class Conv2dPermute(torch.nn.Module):
 
 
 class Conv3d(torch.nn.Module):
-    def __init__(self, stride):
+    def __init__(self, stride, padding):
         super().__init__()
-        self.conv = torch.nn.Conv3d(2, 2, (2, 2, 2), stride=stride)
+        self.conv = torch.nn.Conv3d(2, 2, (2, 2, 2), stride=stride, padding=padding)
 
     def forward(self, x):
         return self.conv(x)
@@ -592,9 +592,9 @@ class TestConv2d(unittest.TestCase):
         )
 
     def test_fp32_conv3d_single_element_stride_doesnt_partition(self) -> None:
-        # XNNPACK has no conv3d support, and a length-1 stride must not make a 3d
-        # conv look 1d or 2d to the partitioner.
-        m = Conv3d(stride=(2,))
+        # XNNPACK takes no 3d conv with depth padding, and a length-1 stride must not
+        # make it look 1d or 2d to the partitioner.
+        m = Conv3d(stride=(2,), padding=(1, 0, 0))
         (
             Tester(m, m.get_inputs())
             .export()
@@ -604,7 +604,7 @@ class TestConv2d(unittest.TestCase):
         )
 
     def test_qs8_quantizer_skips_conv3d(self) -> None:
-        # XNNPACK has no conv3d support, so its quantizer leaves 3d convs in float,
+        # XNNPACK takes 3d convs only in float, so its quantizer leaves them in float,
         # with or without a fused relu. The same model in 2d gets its activations
         # and weights quantized. The weights are quantized ahead of time, so only
         # their dequantize nodes remain.
