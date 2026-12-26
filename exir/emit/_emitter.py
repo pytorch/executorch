@@ -217,7 +217,7 @@ _Argument: TypeAlias = Union[
 ]
 
 _DelegateDebugIdentifierMap: TypeAlias = Union[
-    Dict[int, Tuple[int]], Dict[str, Tuple[int]]
+    Dict[int, Tuple[int, ...]], Dict[str, Tuple[int, ...]]
 ]
 
 

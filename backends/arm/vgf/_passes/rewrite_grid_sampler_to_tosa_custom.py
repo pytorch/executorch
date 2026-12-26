@@ -9,7 +9,10 @@ from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
-from executorch.backends.arm._passes.arm_pass_utils import create_node
+from executorch.backends.arm._passes.arm_pass_utils import (
+    copy_helper_metadata,
+    create_node,
+)
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     get_input_qparams,
     get_output_qparams,
@@ -163,6 +166,7 @@ def _permute_to_nhwc(
         op_target=exir_ops.edge.aten.permute_copy.default,
         args=(tensor, list(NHWC_ORDER)),
         from_node=from_node,
+        is_helper=True,
     )
     _set_fake_tensor_meta(
         nhwc_tensor,
@@ -287,6 +291,7 @@ class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
             args=(input_tensor, [0, 0, 0, 0, 0, 1], 0),
             from_node=input_tensor,
             inherit_qparams=True,
+            is_helper=True,
         )
         pad_qparams = input_qparams
         if pad_qparams is None:
@@ -329,8 +334,9 @@ class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
             op_target=exir_ops.edge.aten.slice_copy.Tensor,
             args=(output, 1, 0, 3, 1),
             from_node=original_node,
+            inherit_qparams=True,
+            is_helper=True,
         )
-        sliced_output.meta = dict(original_node.meta)
         _set_fake_tensor_meta(
             sliced_output,
             exir_ops.edge.aten.slice_copy.Tensor(output_val, 1, 0, 3, 1),
@@ -338,6 +344,7 @@ class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
         return sliced_output
 
     def call(self, graph_module):
+        """Lower grid sampling to a TOSA CUSTOM operator for VGF."""
         modified = False
         for node in graph_module.graph.nodes:
             if (
@@ -452,7 +459,7 @@ class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
                     implementation_attrs,
                 )[0]
                 _set_fake_tensor_meta(custom_node, [custom_output])
-                getitem_node.meta = dict(node.meta)
+                getitem_node.meta = copy_helper_metadata(node)
                 _set_fake_tensor_meta(getitem_node, custom_output)
 
             with graph_module.graph.inserting_after(getitem_node):
@@ -461,8 +468,9 @@ class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
                     op_target=exir_ops.edge.aten.permute_copy.default,
                     args=(getitem_node, list(NHWC_INVERSE_ORDER)),
                     from_node=node,
+                    inherit_qparams=True,
+                    is_helper=True,
                 )
-                output.meta = dict(node.meta)
                 _set_fake_tensor_meta(
                     output,
                     exir_ops.edge.aten.permute_copy.default(

@@ -6,6 +6,7 @@
 from typing import Any, Set, Type
 
 from executorch.backends.arm._passes import ArmOpTargetedPass
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -101,6 +102,7 @@ def _try_fuse_concat(node: Node) -> bool:
     if not qparams_are_uniform:
         return False
 
+    merge_source_handles(node, *fused_nodes)
     node.args = (new_inputs, *node.args[1:])
     if qparams is not None:
         node.meta["input_qparams"] = {0: qparams}

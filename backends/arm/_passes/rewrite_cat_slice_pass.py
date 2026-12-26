@@ -8,6 +8,7 @@ from typing import Any, cast, Set, Type
 import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -239,6 +240,24 @@ def _can_fuse_slice(node: Node, source: Node) -> bool:
     return bool(_overlapping_inputs(inputs, dim, *slice_range, rank))
 
 
+def _merge_replacement_handles(
+    source: Node, node: Node, replacement: Node, inputs: list[Node]
+) -> None:
+    if replacement not in inputs or (
+        replacement.op == "call_function"
+        and len(replacement.users) == 1
+        and len(source.users) == 1
+    ):
+        merge_source_handles(replacement, source, node)
+        return
+
+    # A whole-input slice can disappear without a replacement op. Keep its
+    # origins on this path, off shared producers and partition inputs.
+    for consumer in node.users:
+        if consumer.op == "call_function":
+            merge_source_handles(consumer, source, node)
+
+
 def _try_rewrite_cat_slices(source: Node) -> bool:
     if not _is_cat(source) or not source.users:
         return False
@@ -299,6 +318,7 @@ def _try_rewrite_cat_slices(source: Node) -> bool:
                 )
             if input_qparams is not None:
                 replacement.meta["input_qparams"] = {0: input_qparams}
+        _merge_replacement_handles(source, node, replacement, inputs)
         node.replace_all_uses_with(replacement)
 
     return True

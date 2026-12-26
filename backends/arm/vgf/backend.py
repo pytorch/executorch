@@ -38,6 +38,7 @@ from executorch.backends.arm.common.debug import (
     preprocess_arm_multimethod,
     TosaDebugArtifact,
 )
+from executorch.backends.arm.common.source_handles import annotate_partition
 from executorch.backends.arm.tosa.backend import (
     arm_get_first_delegation_tag,
     TOSABackend,
@@ -52,6 +53,7 @@ from executorch.backends.arm.vgf._passes import (
 )
 
 from executorch.backends.arm.vgf.compile_spec import VgfCompileSpec
+from executorch.backends.arm.vgf.debug_handle_map import read_vgf_debug_handle_map
 from executorch.backends.arm.vgf.model_converter import (
     model_converter_env,
     require_model_converter_executable,
@@ -281,7 +283,7 @@ class VgfBackend(BackendDetails):
 
         """
         compile_flags = list(compile_spec.compiler_flags)
-        if compile_spec.emit_debug_info and "--emit-debug-info" not in compile_flags:
+        if compile_spec.debug_info_enabled and "--emit-debug-info" not in compile_flags:
             compile_flags.append("--emit-debug-info")
         artifact_path = compile_spec._get_intermediate_path()
         # Pass on the TOSA flatbuffer to the vgf compiler.
@@ -454,6 +456,9 @@ class VgfBackend(BackendDetails):
             # ('All backend implementation are final...'), so use composition instead.
             # preprocess returns the serialized TOSA flatbuffer in .processed_bytes,
             # which can be passed on to next compilation step.
+            seeded = compile_spec.debug_info_enabled and annotate_partition(
+                edge_program.graph_module
+            )
             tosa_preprocess = TOSABackend._preprocess(edge_program, tosa_compile_spec)
             _validate_vgf_custom_domains(edge_program)
 
@@ -465,7 +470,26 @@ class VgfBackend(BackendDetails):
         finally:
             _restore_registered_pass_insertions(insertions_snapshot)
 
-        return PreprocessResult(processed_bytes=binary)
+        debug_handle_map = None
+        if seeded:
+            # Only decoding is optional. Converter and lowering errors must propagate.
+            try:
+                debug_handle_map = read_vgf_debug_handle_map(binary) or None
+            except Exception as exc:
+                # The optional native SDK can raise binding-specific exceptions.
+                logger.warning(
+                    "Could not read VGF provenance for %s: %s", tag_name, exc
+                )
+            else:
+                if debug_handle_map is None:
+                    logger.warning(
+                        "No VGF provenance for %s despite seeded Edge handles. "
+                        "Check Model Converter debug records.",
+                        tag_name,
+                    )
+        return PreprocessResult(
+            processed_bytes=binary, debug_handle_map=debug_handle_map
+        )
 
 
 _SAFE_VGF_TAG_NAME_RE = re.compile(r"[A-Za-z0-9_.-]*")

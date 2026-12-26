@@ -133,6 +133,7 @@ def define_arm_tests():
         "misc/test_vgf_check_env.py",
         "misc/test_vulkan_validation_layer.py",
         "misc/test_vgf_backend.py",
+        "misc/test_vgf_provenance.py",
         "misc/test_vgf_quantization_quality.py",
         "misc/test_vgf_quantization_assessment.py",
         "misc/test_vgf_quantization_sensitivity.py",
@@ -202,6 +203,8 @@ def define_arm_tests():
                 "//executorch/devtools/etdump:schema_flatcc",
                 "//executorch/devtools/etdump:serialize",
             ] if test_name == "etdump_to_chrome_trace" else []) + ([
+                "//executorch/devtools/etrecord:etrecord",
+            ] if test_name == "vgf_provenance" else []) + ([
                 "//executorch/backends/arm/tosa:emitter",
             ] if test_name == "tosa_emitter" else []) + ([
                 "//executorch/backends/arm/tosa/dialect:lib",

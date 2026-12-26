@@ -14,9 +14,9 @@ from executorch.backends.arm._passes import (
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
 )
-
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.specification import (
@@ -1944,6 +1944,8 @@ def test_up_pass_fuses_equivalent_output_permutations_before_fan_out() -> None:
     first_permute.meta["val"] = torch.empty((1, 3, 4, 2))
     second_permute = graph.call_function(PERMUTE, args=(relu, [0, 2, 3, 1]))
     second_permute.meta["val"] = torch.empty((1, 3, 4, 2))
+    first_permute.meta[SOURCE_HANDLES] = (3,)
+    second_permute.meta[SOURCE_HANDLES] = (8,)
     add = graph.call_function(ADD, args=(first_permute, second_permute))
     add.meta["val"] = torch.empty((1, 3, 4, 2))
     graph.output(add)
@@ -1958,6 +1960,10 @@ def test_up_pass_fuses_equivalent_output_permutations_before_fan_out() -> None:
     ]
 
     assert targets.count(PERMUTE) == 1
+    (permute,) = result.graph_module.graph.find_nodes(
+        op="call_function", target=PERMUTE
+    )
+    assert permute.meta[SOURCE_HANDLES] == (3, 8)
     assert targets.index(PERMUTE) < targets.index(RELU) < targets.index(ADD)
 
 

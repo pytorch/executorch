@@ -16,6 +16,7 @@ from executorch.backends.arm._passes import (
 )
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
 from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
@@ -184,10 +185,15 @@ def test_fuse_duplicate_users_tosa_FP(module: ModuleWithOps):
 def test_fuse_duplicate_users_preserves_graph_order_for_representative():
     graph_module = _graph_with_users_not_in_node_order()
     assert _add_node_names(graph_module) == ["add_tensor_1", "add_tensor"]
+    first, second = _nodes_with_target(graph_module, torch.ops.aten.add.Tensor)
+    first.meta[SOURCE_HANDLES] = (3, 5)
+    second.meta[SOURCE_HANDLES] = (2, 5)
 
     result = FuseDuplicateUsersPass()(graph_module)
 
     result.graph_module.graph.lint()
+    (survivor,) = _nodes_with_target(result.graph_module, torch.ops.aten.add.Tensor)
+    assert survivor.meta[SOURCE_HANDLES] == (2, 3, 5)
     assert result.modified
     assert len(_add_node_names(result.graph_module)) == 1
 
