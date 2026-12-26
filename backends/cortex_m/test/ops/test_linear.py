@@ -4,8 +4,9 @@
 # LICENSE file in the root directory of this source tree.
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import executorch.backends.cortex_m.ops.operators  # noqa: F401
 import pytest
 import torch
 import torch.nn.functional as F
@@ -13,8 +14,11 @@ from executorch.backends.arm.test.common import parametrize
 from executorch.backends.cortex_m.library import cmsis_nn
 from executorch.backends.cortex_m.quantizer.quantization_configs import (
     CortexMQuantizationConfig,
+    INT4_PER_TENSOR_CONFIG,
+    INT4_WEIGHT_PER_TENSOR_QSPEC,
     INT8_ACTIVATION_PER_TENSOR_QSPEC,
     INT8_PER_CHANNEL_CONFIG,
+    INT8_PER_TENSOR_CONFIG,
     INT8_WEIGHT_PER_CHANNEL_TRANSPOSE_QSPEC,
 )
 from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
@@ -24,7 +28,7 @@ from executorch.backends.cortex_m.test.tester import (
     McuTestCase,
     ramp_tensor,
 )
-from executorch.backends.cortex_m.utils import requantize_cmsis
+from executorch.backends.cortex_m.utils import pack_int4, requantize_cmsis, unpack_int4
 from executorch.backends.test.harness.stages import Quantize, StageType
 from executorch.backends.transforms.utils import get_param_tensor
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -407,7 +411,7 @@ per_channel_linear_test_cases = {
 }
 
 
-def _lower_linear_per_channel(test_case, target_config, config=INT8_PER_CHANNEL_CONFIG):
+def _lower_linear(test_case, target_config, config=INT8_PER_CHANNEL_CONFIG):
     tester = CortexMTester(
         test_case.model, test_case.example_inputs, target_config=target_config
     )
@@ -422,7 +426,7 @@ def _lower_linear_per_channel(test_case, target_config, config=INT8_PER_CHANNEL_
 @parametrize("test_case", per_channel_linear_test_cases)
 @pytest.mark.parametrize("cpu", [CortexM.M55, CortexM.M4, CortexM.M0PLUS])
 def test_dialect_linear_per_channel(test_case, cpu):
-    tester = _lower_linear_per_channel(test_case, CortexMTargetConfig(cpu=cpu))
+    tester = _lower_linear(test_case, CortexMTargetConfig(cpu=cpu))
     tester.run_method_and_compare_outputs(inputs=test_case.example_inputs, qtol=1)
 
     program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
@@ -446,7 +450,7 @@ def test_dialect_linear_per_channel(test_case, cpu):
 
 @parametrize("test_case", per_channel_linear_test_cases)
 def test_implementation_linear_per_channel(test_case, cortex_m_target):
-    tester = _lower_linear_per_channel(test_case, cortex_m_target)
+    tester = _lower_linear(test_case, cortex_m_target)
     tester.to_executorch().serialize()
     tester.run_method_and_compare_outputs(inputs=test_case.example_inputs, qtol=1)
 
@@ -466,7 +470,7 @@ def test_dialect_linear_per_channel_single_output_feature(cortex_m_target):
         model=CortexMLinearPerChannel(16, 1, bias=True),
         example_inputs=(ramp_tensor(-1, 1, (2, 16)),),
     )
-    tester = _lower_linear_per_channel(case, cortex_m_target)
+    tester = _lower_linear(case, cortex_m_target)
     tester.run_method_and_compare_outputs(inputs=case.example_inputs, qtol=1)
     [linear] = _linear_nodes(tester)
     assert linear.target == exir_ops.edge.cortex_m.quantized_linear.default
@@ -482,7 +486,7 @@ def test_dialect_linear_rejects_per_channel_weights_off_axis_0(cortex_m_target):
         None,
     )
     case = per_channel_linear_test_cases["linear_no_bias"]
-    tester = _lower_linear_per_channel(case, cortex_m_target, axis_1_config)
+    tester = _lower_linear(case, cortex_m_target, axis_1_config)
     tester.run_method_and_compare_outputs(inputs=case.example_inputs, qtol=1)
     [linear] = _linear_nodes(tester)
     assert linear.target == exir_ops.edge.cortex_m.quantized_linear.default
@@ -497,9 +501,177 @@ def test_dialect_linear_per_channel_keeps_fused_relu(cortex_m_target):
         ),
         example_inputs=(ramp_tensor(-2, 2, (2, 24)),),
     )
-    tester = _lower_linear_per_channel(case, cortex_m_target)
+    tester = _lower_linear(case, cortex_m_target)
     tester.run_method_and_compare_outputs(inputs=case.example_inputs, qtol=1)
     program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
     targets = [str(n.target) for n in program.graph.nodes if n.op == "call_function"]
     assert any("quantized_linear_per_channel" in t for t in targets)
     assert not any("relu" in t for t in targets)
+
+
+class _W4Linear(torch.nn.Module):
+    def __init__(self, in_features, out_features, bias):
+        super().__init__()
+        self.linear = torch.nn.Linear(in_features, out_features, bias=bias)
+        with torch.no_grad():
+            self.linear.weight.copy_(
+                torch.linspace(
+                    -1.0,
+                    1.0,
+                    steps=in_features * out_features,
+                ).reshape(out_features, in_features)
+            )
+            if bias:
+                self.linear.bias.copy_(torch.linspace(-0.2, 0.2, out_features))
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+def test_pack_int4_signed_nibbles():
+    weights = torch.tensor([-8, 7, -1, 0, 1], dtype=torch.int8)
+    packed = pack_int4(weights)
+    assert packed.dtype == torch.int8
+    assert packed.numel() == 3
+    torch.testing.assert_close(unpack_int4(packed, weights.shape), weights)
+    assert packed.view(torch.uint8)[-1].item() >> 4 == 0
+
+
+def test_pack_int4_encodes_boundaries_and_rejects_out_of_range():
+    values = torch.tensor([-8, 7, -1, 0, 7], dtype=torch.int8)
+    packed = pack_int4(values)
+    assert packed.view(torch.uint8).tolist() == [0x78, 0x0F, 0x07]
+    torch.testing.assert_close(unpack_int4(packed, values.shape), values)
+    with pytest.raises(ValueError, match=r"\[-8, 7\]"):
+        pack_int4(torch.tensor([-9, 0], dtype=torch.int8))
+    with pytest.raises(ValueError, match=r"\[-8, 7\]"):
+        pack_int4(torch.tensor([0, 8], dtype=torch.int8))
+    with pytest.raises(ValueError, match="expected 3 packed bytes"):
+        unpack_int4(packed[:2], (1, 5))
+    invalid_padding = packed.clone()
+    invalid_padding.view(torch.uint8)[-1] |= 0x10
+    with pytest.raises(ValueError, match="unused high nibble must be zero"):
+        unpack_int4(invalid_padding, (1, 5))
+    with pytest.raises(ValueError, match="exactly two signed int4 values"):
+        torch.ops.cortex_m.quantized_linear_s4.default(
+            torch.zeros((1, 5), dtype=torch.int8),
+            packed[:2],
+            None,
+            [1, 5],
+            0,
+            0,
+            1 << 30,
+            0,
+            127,
+            -128,
+        )
+
+
+def test_quantized_linear_s4_reference_with_offsets_and_saturation():
+    input = torch.tensor([[-8, -4, 0, 4, 8], [4, 0, -4, -8, 0]], dtype=torch.int8)
+    weights = torch.tensor([[-8, 7, -1, 0, 1], [1, -3, 5, 2, -8]], dtype=torch.int8)
+    bias = torch.tensor([2, -4], dtype=torch.int32)
+    output = torch.ops.cortex_m.quantized_linear_s4.default(
+        input,
+        pack_int4(weights),
+        bias,
+        list(weights.shape),
+        2,
+        3,
+        1 << 30,
+        0,
+        9,
+        -9,
+    )
+
+    expected = torch.empty((2, 2), dtype=torch.int8)
+    for batch in range(input.shape[0]):
+        for channel in range(weights.shape[0]):
+            accumulator = int(bias[channel])
+            for feature in range(input.shape[1]):
+                accumulator += (int(input[batch, feature]) + 2) * int(
+                    weights[channel, feature]
+                )
+            assert accumulator % 2 == 0
+            expected[batch, channel] = max(-9, min(9, accumulator // 2 + 3))
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize(
+    "in_features,out_features,batches,bias",
+    [
+        (4, 3, 1, False),
+        (5, 5, 2, True),
+        (37, 13, 2, True),
+        (61, 37, 2, True),
+        (64, 64, 2, True),
+        (128, 128, 2, True),
+        (256, 128, 2, True),
+        (512, 256, 2, True),
+    ],
+)
+def test_dialect_linear_a8w4(in_features, out_features, batches, bias, cortex_m_target):
+    model = _W4Linear(in_features, out_features, bias).eval()
+    example_inputs = (
+        torch.linspace(-0.5, 0.5, batches * in_features).reshape(batches, in_features),
+    )
+    case = McuTestCase(model=model, example_inputs=example_inputs)
+    tester = _lower_linear(case, cortex_m_target, INT4_PER_TENSOR_CONFIG)
+    tester.run_method_and_compare_outputs(inputs=example_inputs, qtol=1)
+
+    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    [linear] = _linear_nodes(tester)
+    assert linear.target == exir_ops.edge.cortex_m.quantized_linear_s4.default
+    assert list(linear.args[3]) == [out_features, in_features]
+    packed = get_param_tensor(program, linear.args[1])
+    assert packed is not None
+    assert packed.dim() == 1
+    assert packed.numel() == (in_features * out_features + 1) // 2
+    assert unpack_int4(packed, (out_features, in_features)).min() >= -8
+    assert unpack_int4(packed, (out_features, in_features)).max() <= 7
+    constants = (*program.state_dict.values(), *program.constants.values())
+    assert (
+        sum(
+            isinstance(value, torch.Tensor) and value.dtype == torch.int8
+            for value in constants
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        replace(
+            INT4_PER_TENSOR_CONFIG,
+            weight=replace(INT4_WEIGHT_PER_TENSOR_QSPEC, quant_min=-16, quant_max=15),
+            label="int5_per_tensor",
+        ),
+        INT8_PER_TENSOR_CONFIG,
+    ],
+    ids=["int5", "int8"],
+)
+def test_dialect_linear_a8w4_falls_back_when_weights_need_more_than_4_bits(
+    cortex_m_target,
+    config,
+):
+    model = _W4Linear(5, 3, bias=True).eval()
+    example_inputs = (torch.linspace(-0.5, 0.5, 10).reshape(2, 5),)
+    case = McuTestCase(model=model, example_inputs=example_inputs)
+    tester = _lower_linear(case, cortex_m_target, config)
+    [linear] = _linear_nodes(tester)
+    assert linear.target == exir_ops.edge.cortex_m.quantized_linear.default
+
+
+# On MVE, 5 inputs only reach the kernel's predicated tail. 37 adds its 32-wide
+# loop, and 89 its 16-wide step too. Odd widths misalign the second batch row.
+@pytest.mark.parametrize("in_features,out_features", [(5, 5), (37, 13), (89, 21)])
+def test_implementation_linear_a8w4(in_features, out_features, cortex_m_target):
+    model = _W4Linear(in_features, out_features, bias=True).eval()
+    example_inputs = (
+        torch.linspace(-0.5, 0.5, 2 * in_features).reshape(2, in_features),
+    )
+    case = McuTestCase(model=model, example_inputs=example_inputs)
+    tester = _lower_linear(case, cortex_m_target, INT4_PER_TENSOR_CONFIG)
+    tester.to_executorch().serialize()
+    tester.run_method_and_compare_outputs(inputs=example_inputs, qtol=1)
