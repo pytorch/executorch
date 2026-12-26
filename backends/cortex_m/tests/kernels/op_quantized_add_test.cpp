@@ -8,7 +8,6 @@
 #include <executorch/backends/cortex_m/ops/NativeFunctions.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
-#include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -74,19 +73,13 @@ TEST(QuantizedAddOutTest, ChannelBroadcastRequiresBroadcastOutputShape) {
   EXPECT_EQ(
       add(zero_channel_operand, zero_channels, zero_channels_output),
       Error::Ok);
-  ET_EXPECT_DEATH(
-      (void)add(input, channels, short_output),
-      "Output must have the same sizes as the broadcast result");
-  ET_EXPECT_DEATH(
-      (void)add(channels, input, short_output),
-      "Output must have the same sizes as the broadcast result");
-  ET_EXPECT_DEATH(
-      (void)add(input, channels, wrong_shape),
-      "Output must have the same sizes as the broadcast result");
-  ET_EXPECT_DEATH(
-      (void)add(input, channels, oversized_output),
-      "Output must have the same sizes as the broadcast result");
-  ET_EXPECT_DEATH(
-      (void)add(zero_batch, channels, wrong_zero_shape),
-      "Output must have the same sizes as the broadcast result");
+  Tensor contiguous = factory.zeros({1, 4, 2, 2});
+  EXPECT_EQ(add(input, channels, contiguous), Error::InvalidArgument);
+  EXPECT_EQ(add(channels, contiguous, output), Error::InvalidArgument);
+  EXPECT_EQ(add(input, channels, short_output), Error::InvalidArgument);
+  EXPECT_EQ(add(channels, input, short_output), Error::InvalidArgument);
+  EXPECT_EQ(add(input, channels, wrong_shape), Error::InvalidArgument);
+  EXPECT_EQ(add(input, channels, oversized_output), Error::InvalidArgument);
+  EXPECT_EQ(
+      add(zero_batch, channels, wrong_zero_shape), Error::InvalidArgument);
 }

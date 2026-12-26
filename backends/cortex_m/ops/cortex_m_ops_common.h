@@ -169,6 +169,51 @@ inline bool is_channel_broadcast(const Tensor& tensor1, const Tensor& tensor2) {
   return tensor1_channels_only || tensor2_channels_only;
 }
 
+inline bool validate_channel_broadcast_output(
+    KernelRuntimeContext& context,
+    const char* op_name,
+    const Tensor& input1,
+    const Tensor& input2,
+    const Tensor& output) {
+  Tensor::SizesType expected_sizes[executorch::runtime::kTensorDimensionLimit];
+  size_t expected_dim = 0;
+  if (torch::executor::get_broadcast_target_size(
+          input1,
+          input2,
+          expected_sizes,
+          executorch::runtime::kTensorDimensionLimit,
+          &expected_dim) != Error::Ok) {
+    ET_LOG(Error, "%s: inputs must be broadcastable", op_name);
+    context.fail(Error::InvalidArgument);
+    return false;
+  }
+
+  if (output.sizes() !=
+      executorch::aten::ArrayRef<Tensor::SizesType>(
+          expected_sizes, expected_dim)) {
+    ET_LOG(
+        Error,
+        "%s: output shape must match the broadcast result for channel "
+        "broadcasting",
+        op_name);
+    context.fail(Error::InvalidArgument);
+    return false;
+  }
+
+  if (output.numel() != 0 &&
+      (!is_channels_last_tensor(input1) || !is_channels_last_tensor(input2) ||
+       !is_channels_last_tensor(output))) {
+    ET_LOG(
+        Error,
+        "%s: channel broadcasting requires channels-last tensors",
+        op_name);
+    context.fail(Error::InvalidArgument);
+    return false;
+  }
+
+  return true;
+}
+
 inline bool check_int32_within_range(
     KernelRuntimeContext& context,
     const char* op_name,
