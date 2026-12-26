@@ -22,6 +22,7 @@ from executorch.backends.qualcomm.builders.utils import (
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
 from executorch.backends.qualcomm.serialization.qc_schema import (
     HtpArch,
+    QcomChipset,
     QnnExecuTorchBackendType,
     QnnExecuTorchHtpPrecision,
 )
@@ -31,6 +32,7 @@ from executorch.backends.qualcomm.serialization.qc_schema_serialize import (
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_BYPASS_NODE,
     QCOM_FALLBACK_NODE,
+    QCOM_QUANT_ATTRS,
 )
 
 from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import (
@@ -50,6 +52,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.tracer import _default_decomposition_table
 from torch.export.exported_program import ExportedProgram
 from torch.export.graph_signature import InputKind
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.passes.infra.partitioner import Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
 from torch.utils import _pytree as pytree
@@ -119,7 +122,7 @@ class QnnOperatorSupport(OperatorSupportBase):
             and htp_options.precision == QnnExecuTorchHtpPrecision.kHtpFp16
         )
         self.nodes_to_wrappers = defaultdict(dict)
-        target_socs = (
+        self.target_socs = (
             [
                 target.soc_info.soc_model
                 for target in python_options.target_options.targets
@@ -129,10 +132,31 @@ class QnnOperatorSupport(OperatorSupportBase):
         )
         self.qnn_managers = [
             get_current_qnn_manager(compiler_specs, soc_model)
-            for soc_model in target_socs
+            for soc_model in self.target_socs
         ]
 
     def _passes_backend_capability_checks(self, node: torch.fx.Node) -> bool:
+        # TODO: https://github.com/pytorch/executorch/issues/27297, seen on the x86
+        # simulator of QNN SDK 2.51. SA8295 and SA8540, also V68, are right. Remove this
+        # once SM8350 is right in fp16 for a factor that is not whole.
+        resize = exir_ops.edge.aten.upsample_nearest2d
+        if (
+            self.backend_type == QnnExecuTorchBackendType.kHtpBackend
+            and QcomChipset.SM8350 in self.target_socs
+            and node.target in (resize.default, resize.vec)
+            and QCOM_QUANT_ATTRS not in node.meta
+            and not all(
+                statically_known_true(size % input_size == 0)
+                for size, input_size in zip(
+                    node.meta["val"].shape[2:], node.args[0].meta["val"].shape[2:]
+                )
+            )
+        ):
+            logger.warning(
+                f"[{self.phase}] {node.target.__name__} | Skipped: SM8350 can read wrong rows or fail to compile this resize in fp16"
+            )
+            return False
+
         # Scoped to HTP: other backends reusing this checker have no htp_arch.
         if (
             self.backend_type != QnnExecuTorchBackendType.kHtpBackend

@@ -7,9 +7,12 @@
 
 import torch
 
+from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
+
+from .utils import copy_meta
 
 
 class FuseConsecutiveCast(ExportPass):
@@ -17,7 +20,8 @@ class FuseConsecutiveCast(ExportPass):
     This pass fuses consecutive cast into one or none to reduce runtime
     overhead.
     To simplify the fuse logic, we ensure each cast node's output has at most 1 cast node
-    by cloning cast.
+    by cloning cast. If that is not possible and the connected casts have different
+    dtypes or read a quantized tensor, it raises an error.
     Example:
     Before clone cast:
     relu -> cast1 ─> cast2
@@ -42,6 +46,8 @@ class FuseConsecutiveCast(ExportPass):
     ) -> torch.fx.GraphModule:
         # replace all i64 cast nodes with i32 version
         graph = graph_module.graph
+        # connected casts share 1 dict, with the first cast of each dtype
+        dtypes = {}
         for n in graph_module.graph.nodes:
             if n.target in self.op_map and n.meta["val"].dtype == torch.int64:
                 users = list(n.users)
@@ -56,12 +62,36 @@ class FuseConsecutiveCast(ExportPass):
                             exir_ops.edge.aten._to_copy.default,
                             n.args,
                             kwargs={"dtype": torch.int32},
+                            # the default name can repeat a name in another partition
+                            name=f"{n.name}_int32",
                         )
-                        cast_node.meta = n.meta
+                        cast_node.meta = copy_meta(n.meta)
                         cast_node.meta["val"] = cast_node.meta["val"].to(torch.int32)
+                        dtypes[cast_node] = dtypes.setdefault(n, {})
                         user.replace_input_with(n, cast_node)
 
         graph.eliminate_dead_code()
+
+        casts = [n for n in graph.nodes if n.target in self.op_map]
+        for n in casts:
+            dtypes[n] = dtypes.get(n.args[0], dtypes.get(n, {}))
+            dtypes[n].setdefault(n.meta["val"].dtype, n)
+        for n in casts:
+            fan_out = sum(user in dtypes for user in n.users)
+            # cloning only moves the fan-out to the cast that n reads, and it does not
+            # clone a convert node
+            fork = fan_out > 1 and (n.args[0] in dtypes or not n.kwargs.get("dtype"))
+            source = next(iter(dtypes[n].values())).args[0]
+            if fork and (len(dtypes[n]) > 1 or source.meta.get(QCOM_QUANT_ATTRS)):
+                lines = [
+                    f"\n{c} ({c.meta['val'].dtype}) {c.meta.get('stack_trace', '')}"
+                    for c in dict.fromkeys((n, *dtypes[n].values()))
+                ]
+                raise RuntimeError(
+                    f"{n} feeds several casts. The casts connected to it have different "
+                    "dtypes or read a quantized tensor, so this pass and the backend can "
+                    f"change the values:{''.join(lines)}"
+                )
 
         # clone nodes for future fusion
         for n in graph_module.graph.nodes:
@@ -72,12 +102,13 @@ class FuseConsecutiveCast(ExportPass):
                     for i in range(1, len(users)):
                         with graph.inserting_after(n):
                             clone_cast_node = graph.create_node(
-                                "call_function",
-                                exir_ops.edge.aten._to_copy.default,
+                                n.op,
+                                n.target,
                                 n.args,
                                 kwargs=n.kwargs,
+                                name=f"{n.name}_clone",
                             )
-                            clone_cast_node.meta = n.meta
+                            clone_cast_node.meta = copy_meta(n.meta)
                             users[i].replace_input_with(n, clone_cast_node)
 
     def _traverse(self, node):
@@ -88,9 +119,6 @@ class FuseConsecutiveCast(ExportPass):
         self.visited.add(node)
         next_users = [n for n in list(node.users) if n.target in self.op_map]
 
-        assert (
-            len(next_users) <= 1
-        ), "Each cast node should have at most 1 cast output node after _clone_cast"
         if not next_users:
             return
         else:

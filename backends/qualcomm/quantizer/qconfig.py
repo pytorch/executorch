@@ -49,6 +49,14 @@ class QuantizationConfig:
 _INT32_BIAS_MAX = 2**31 - 2**8
 
 
+class _BiasQuantizationSpec(DerivedQuantizationSpec):
+    @property
+    def scale(self):
+        # prepare_pt2e gives the readers of a node one observer if their specs have the
+        # same scale, but a bias follows the input of its own conv or linear.
+        return self.derived_from
+
+
 def _derived_bias_quant_spec(node: Node) -> DerivedQuantizationSpec:
     def _derive_bias_qparams_fn(
         obs_or_fqs: List,
@@ -103,7 +111,7 @@ def _derived_bias_quant_spec(node: Node) -> DerivedQuantizationSpec:
     assert isinstance(input_act, Node)
     weight = node.args[1]
     assert isinstance(weight, Node)
-    return DerivedQuantizationSpec(
+    return _BiasQuantizationSpec(
         derived_from=[(input_act, node), (weight, node)],
         derive_qparams_fn=_derive_bias_qparams_fn,
         dtype=torch.int32,
