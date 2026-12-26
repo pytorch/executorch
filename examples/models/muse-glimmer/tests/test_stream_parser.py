@@ -20,6 +20,7 @@ from executorch.examples.models.muse_glimmer.serving.serve import (  # noqa: E40
 )
 from executorch.examples.models.muse_glimmer.serving.stream_parser import (  # noqa: E402
     MuseGlimmerStreamParser,
+    MuseGlimmerToolReasoningParser,
 )
 
 
@@ -84,6 +85,65 @@ def test_bare_atem_mentions_do_not_hold_subsequent_prose(marker):
     assert list(parser.finish()) == []
 
 
+def test_disputed_preamble_masks_a_header_inside_an_open_invocation():
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, end = CONTROLS[1], CONTROLS[4]
+    opening = '<atem:invoke name="f">\n```'
+    value = f'<atem:parameter name="q"> to=self{message}example</atem:parameter>'
+    closing = "</atem:invoke>`"
+    # The tick after the parameter rules out a fence. The header inside the
+    # parameter is literal; it must not make the preceding control literal too.
+    trace = opening + end + value + closing
+    expected = opening + value + closing
+    assert _extract_muse_glimmer_reasoning(trace) == (None, expected)
+    _check_chunks(trace, ("", expected))
+
+
+@pytest.mark.parametrize("prefilled", range(8))
+def test_visible_ranges_across_protected_terminator_in_preamble(prefilled):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    parameter = '<atem:invoke name="f"><atem:parameter name="q">'
+    update = MuseGlimmerStreamParser.visible_ranges(
+        "to=user" + message + parameter + "🧭" + eom[:prefilled]
+    )
+    raw = eom[prefilled:] + " \t"
+    spans, frontier = update(raw)
+    assert frontier == 0  # The whole remaining suffix could still disappear at EOF.
+    raw += "値"
+    live, frontier = update(raw)
+    assert live is spans
+    assert (live, frontier) == ([(0, len(raw))], len(raw))
+
+
+def test_parameter_follower_lookahead_never_retracts_the_frontier():
+    update = MuseGlimmerStreamParser.visible_ranges('<atem:invoke name="f">')
+    raw = '<atem:parameter name="q">text</atem:parameter>\n<atem:para'
+    spans, end = update(raw)
+    assert (spans, end) == ([(0, len(raw))], len(raw))
+    spans, next_end = update(raw + "meter")
+    assert next_end >= end
+    assert spans[0][0] == 0 and spans[0][1] >= end
+
+
+def test_visible_ranges_interrupted_literal_header_commits_only_the_name():
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, channel = CONTROLS[1:3]
+    update = MuseGlimmerStreamParser.visible_ranges("to=user" + message)
+    name = "example: to=δοκιμή; to=long.name"
+    partial = message[:2]
+    spans, frontier = update(name + partial)
+    assert frontier == len(name)
+    assert spans == [(0, len(name))]
+    raw = name + channel + "終"
+    spans, frontier = update(raw)
+    assert frontier == len(raw)
+    assert spans == [(0, len(name)), (len(raw) - 1, len(raw))]
+
+
 def test_long_valid_tag_names_and_unclosed_parameters_have_linear_holds():
     import subprocess
     import sys
@@ -104,10 +164,6 @@ for trace in [
 
 def test_tool_reasoning_is_a_safe_prefix_without_assuming_eof_at_atem():
     from itertools import product
-
-    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
-        MuseGlimmerToolReasoningParser,
-    )
 
     for prefix, suffix in product(
         ["Think. ", "\n```", " to=", "\n~~~", "<|eom|>\n```"],
@@ -186,6 +242,138 @@ def test_intentional_framing_differences(trace, streamed, buffered):
     _check_chunks(trace, streamed)
 
 
+@pytest.mark.parametrize("prefix,in_header_chunk", [("", 0), ("<|end|>", 3)])
+def test_tool_recipient_gap_does_not_rescan_whitespace(
+    monkeypatch, prefix, in_header_chunk
+):
+    parser = MuseGlimmerToolReasoningParser()
+    marker = parser._marker
+    checked = 0
+
+    class CountingMarker:
+        def search(self, text, start, *, partial):
+            nonlocal checked
+            checked += len(text) - start
+            return marker.search(text, start, partial=partial)
+
+    monkeypatch.setattr(parser, "_marker", CountingMarker())
+    header = " to=user<|message|>"
+    gap = " \t\n\x1f" * 16
+    assert not list(parser.feed(prefix + header + gap[:in_header_chunk]))
+    for char in gap[in_header_chunk:]:
+        assert not list(parser.feed(char))
+    assert list(parser.feed("body")) == [DeltaMessage(content="body")]
+    assert checked <= 3 * len(prefix + header + gap + "body")
+
+
+@pytest.mark.parametrize(
+    "parser_type", [MuseGlimmerToolReasoningParser, MuseGlimmerStreamParser]
+)
+def test_empty_feed_is_noop_during_header_hold(parser_type):
+    parser = parser_type()
+    assert not list(parser.feed("to=unfinished"))
+    held = parser._held.copy()
+    for _ in range(8):
+        assert not list(parser.feed(""))
+    assert parser._held == held
+    assert list(parser.finish()) == [DeltaMessage(content="to=unfinished")]
+
+
+@pytest.mark.parametrize("sep", ["\x1c", "\x1d", "\x1e", "\x1f"])
+@pytest.mark.parametrize("signature", ["<atem:", "</atem:"])
+def test_python_whitespace_keeps_tool_header_adjacent(sep, signature):
+    # Removing an adjacent header and call can still complete the initial to=.
+    # Python treats these separators as whitespace; regex's bare \\s does not.
+    trace = f"to=<|start|>assistant{sep}to=f<|message|>\n{sep}{signature}"
+    for parts in ([trace], list(trace)):
+        parser = MuseGlimmerToolReasoningParser()
+        assert not [d for part in parts for d in parser.feed(part)]
+        assert not list(parser.finish())
+
+
+def test_whitespace_after_partial_atem_signature_releases_reasoning():
+    parser = MuseGlimmerToolReasoningParser()
+    assert not list(parser.feed("to=self<|message|> \n"))
+    assert not list(parser.feed("<a"))
+    assert not list(parser.feed(""))
+    assert list(parser.feed(" ")) == [DeltaMessage(reasoning_content=" \n<a")]
+    assert list(parser.finish()) == [DeltaMessage(reasoning_content=" ")]
+
+
+@pytest.mark.parametrize("recipient", ["user", "self"])
+@pytest.mark.parametrize("suffix", ["", "next"])
+def test_body_whitespace_is_held_in_chunks_until_output(recipient, suffix):
+    parser = MuseGlimmerStreamParser()
+    deltas = list(parser.feed(f"to={recipient}<|message|>body"))
+    held = parser._space
+    gap = " \t\n\x1c" * 8
+    controls = ["", "<|eom|>", "<|eot|>", "<|end|>", "<|eom|>"]
+    for control in controls:
+        assert not list(parser.feed(control))
+        for char in gap:
+            assert not list(parser.feed(char))
+    # Repeated controls update the framing boundary, not the old whitespace.
+    # Each fragment remains bounded even when the total pending space grows.
+    assert parser._space is held
+    assert max(map(len, held)) <= 2
+    deltas.extend(parser.feed(suffix))
+    deltas.extend(parser.finish())
+    if suffix:
+        trailing = gap * len(controls) + suffix
+    else:
+        trailing = gap * (len(controls) - 1) if recipient == "self" else ""
+    pieces = (d.reasoning_content if recipient == "self" else d.content for d in deltas)
+    assert "".join(piece or "" for piece in pieces) == "body" + trailing
+
+
+def test_non_terminating_control_keeps_post_terminator_reasoning_whitespace():
+    trace = " to=self<|message|>Plan A<|eom|>   <|end|>   "
+    expected = ("Plan A" + " " * 6, "")
+    assert _extract_muse_glimmer_reasoning(trace) == expected
+    _check_chunks(trace, expected)
+
+
+@pytest.mark.parametrize("field", ["to=", "to=tools.lookup constrain="])
+def test_unfinished_identifier_has_linear_prefix_checks(monkeypatch, field):
+    from executorch.examples.models.muse_glimmer.serving import stream_parser
+
+    checked = 0
+    header_prefix = stream_parser._header_prefix
+
+    def count_prefix(text, pos):
+        nonlocal checked
+        checked += len(text) - pos
+        return header_prefix(text, pos)
+
+    monkeypatch.setattr(stream_parser, "_header_prefix", count_prefix)
+    parser = MuseGlimmerStreamParser()
+    assert list(parser.feed(" to=user<|message|>x " + field)) == [
+        DeltaMessage(content="x")
+    ]
+    name = "Assistant_Name-42" * 32
+    for char in name:
+        assert list(parser.feed(char)) == []
+    # Count characters presented to the prefix recognizer, not wall time.
+    assert checked <= 32 * len(name)
+    assert "".join(d.content or "" for d in parser.finish()) == " " + field + name
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "to=3d-Tool.v2_4 constrain=9-json<|message|>answer",
+        "<|start|>assistant\nto=tools.lookup<|message|>answer",
+        "to=tools.",
+        "to=tools..lookup<|message|>literal",
+        "to=tools.é<|message|>literal",
+        "to=tools.lookup constrain=js.on<|message|>literal",
+    ],
+)
+def test_recipient_continuations_at_every_split(suffix):
+    trace = " to=self<|message|>Plan A<|eom|>" + suffix
+    _check_chunks(trace, _extract_muse_glimmer_reasoning(trace))
+
+
 def test_immediate_emission_and_truncated_framing():
     parser = MuseGlimmerStreamParser()
     assert list(parser.feed(" to=se")) == []
@@ -219,10 +407,6 @@ def test_immediate_emission_and_truncated_framing():
 
 
 def test_tool_reasoning_stream_never_interprets_parameter_headers():
-    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
-        MuseGlimmerToolReasoningParser,
-    )
-
     raw = (
         " to=self<|message|>Thinking.<|eom|><|start|>assistant to=f<|message|>"
         '<atem:function_calls><atem:invoke name="f"><atem:parameter name="value">'
@@ -242,6 +426,12 @@ def test_tool_reasoning_stream_never_interprets_parameter_headers():
     "raw,expected",
     [
         ("```\n to=self<|message|>x\n```", ("", "```\n to=self<|message|>x\n```")),
+        (" to=user<|message|>```py\nprint(1)<|eom|> \n", ("", "```py\nprint(1)")),
+        (" to=self<|message|>~~~\nplan<|eot|>", ("~~~\nplan", "")),
+        (
+            " to=user<|message|>```\nexample<|eom|> \n```<|eot|>",
+            ("", "```\nexample<|eom|> \n```"),
+        ),
         (
             " to=self<|message|>t<|eom|><|end|><|start|>assistant to=user<|message|>42",
             ("t<|start|>assistant to=user<|message|>42", ""),

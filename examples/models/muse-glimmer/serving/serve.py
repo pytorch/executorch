@@ -365,6 +365,17 @@ class MuseGlimmerServingChat(ServingChat):
             return _muse_glimmer_visible_spans(text)
         return super()._visible_spans(text)
 
+    def _incremental_visible_spans(self, preamble):
+        if (
+            self._reasoning_extractor is not _extract_muse_glimmer_reasoning
+            or self._visible_spans
+            != MuseGlimmerServingChat._visible_spans.__get__(self)
+        ):
+            return None
+        from .stream_parser import MuseGlimmerStreamParser
+
+        return MuseGlimmerStreamParser.visible_ranges(preamble)
+
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
         # resulting bodies again would reinterpret a quoted header at offset 0.
