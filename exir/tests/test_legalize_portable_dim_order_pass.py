@@ -14,8 +14,15 @@ from executorch.exir.passes import LegalizePortableDimOrderPass
 from executorch.extension.pybindings.portable_lib import (  # @manual
     _load_for_executorch_from_buffer,
 )
+from torch._higher_order_ops.map import map as torch_map
 from torch.export import Dim, export
+from torch.library import Library
 from torch.testing import FileCheck
+
+
+_test_lib = Library("test_legalize_dim_order", "DEF")
+_test_lib.define("add(Tensor x, Tensor y) -> Tensor", tags=torch.Tag.pointwise)
+_test_lib.impl("add", torch.add, "CompositeExplicitAutograd")
 
 
 class MeanIssueReproModule(torch.nn.Module):
@@ -60,6 +67,15 @@ class ClonePoolModule(torch.nn.Module):
 class AvgPool3dModule(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.avg_pool3d(x, 2)
+
+
+class WrapperModule(torch.nn.Module):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, *args):
+        return self.fn(*args)
 
 
 class CloneCopyModule(torch.nn.Module):
@@ -251,6 +267,36 @@ class TestLegalizePortableDimOrderPass(unittest.TestCase):
                     torch.tensor(7.0),
                 ),
                 ({i: Dim.DYNAMIC for i in range(4)}, None),
+            ),
+            # Convolutions are not elementwise. Their kernels take mixed dim orders.
+            (
+                "conv",
+                torch.nn.Conv2d(3, 4, 1),
+                (torch.randn(2, 3, 4, 6).to(memory_format=torch.channels_last),),
+            ),
+            # nonzero writes rows, but the program describes its result as column-major.
+            (
+                "nonzero",
+                WrapperModule(lambda x: x.nonzero().unsqueeze(0)),
+                (torch.randn(2, 3),),
+            ),
+            # as_strided reads the memory of a tensor, which a copy would change.
+            (
+                "as_strided",
+                WrapperModule(lambda x: x.unsqueeze(1).as_strided((2, 3), (1, 3))),
+                (torch.randn(2, 3, 4, 6).to(memory_format=torch.channels_last),),
+            ),
+            # With control flow, flip gets no copies. Its result is wrong, as before.
+            (
+                "map",
+                WrapperModule(lambda x: [torch_map(torch.sin, x), x.flip(1)]),
+                (torch.randn(2, 3, 4, 6).to(memory_format=torch.channels_last),),
+            ),
+            # The kernel refuses its dim order, (0, 3, 2, 1), but a delegate may need it.
+            (
+                "index_with_another_dim_order",
+                WrapperModule(lambda x: x[:, :, torch.tensor([1, 0])]),
+                (torch.randn(2, 3, 4, 6).to(memory_format=torch.channels_last),),
             ),
         )
 
@@ -511,15 +557,21 @@ class TestLegalizePortableDimOrderPass(unittest.TestCase):
                 CloneCopyModule(),
                 (channels_last, torch.tensor(7.0)),
             ),
+            (
+                "maximum",
+                WrapperModule(lambda x, y: torch.maximum(-x, y)),
+                (channels_last, torch.randn(2, 3, 4, 6)),
+            ),
         )
         config = ExecutorchBackendConfig(
             extract_delegate_segments=False,
-            # Lets the clone reuse the memory of its input, and makes the copy
-            # an in-place copy_.
+            # Lets the clone and maximum reuse the memory of their input, and
+            # makes the copy an in-place copy_.
             reinplace_extra_ops=frozenset(
                 {
                     exir_ops.edge.dim_order_ops._clone_dim_order.default,
                     exir_ops.edge.aten.copy.default,
+                    exir_ops.edge.aten.maximum.default,
                 }
             ),
         )
@@ -534,3 +586,92 @@ class TestLegalizePortableDimOrderPass(unittest.TestCase):
                     executorch_module.run_method("forward", sample_input)[0],
                     module(*sample_input),
                 )
+
+    def test_elementwise_ops_with_mixed_dim_orders(self) -> None:
+        # flip is not elementwise, but its result is copied back in the same way.
+        module = WrapperModule(lambda x, y: [1.0 - x, y + x, x.flip(1)])
+        cases = {
+            # The sum of a channel map and a spatial map is contiguous.
+            "channel_and_spatial_map": (
+                torch.randn(2, 3, 1, 1).to(memory_format=torch.channels_last),
+                torch.randn(2, 1, 4, 6).to(memory_format=torch.channels_last),
+            ),
+            # The kernels accept channels last tensors with 4 and 5 dims together.
+            "five_dims_channels_last": (
+                torch.randn(1, 3, 4, 6).to(memory_format=torch.channels_last),
+                torch.randn(5, 1, 3, 4, 6).to(memory_format=torch.channels_last_3d),
+            ),
+        }
+        for name, sample_input in cases.items():
+            with self.subTest(name=name):
+                _, executorch_prog = self._build_executorch_program(
+                    module, sample_input
+                )
+                executorch_module = _load_for_executorch_from_buffer(
+                    executorch_prog.buffer
+                )
+                torch.testing.assert_close(
+                    executorch_module.run_method("forward", sample_input),
+                    module(*sample_input),
+                    check_stride=True,
+                )
+
+    def test_elementwise_ops_that_keep_their_inputs(self) -> None:
+        custom_op = torch.ops.test_legalize_dim_order.add.default
+        cases = {
+            # Its kernel may need different dim orders.
+            "custom_op": lambda add: setattr(add, "target", custom_op),
+            # It has to write its own input.
+            "in_place_op": lambda add: setattr(
+                add, "target", exir_ops.edge.aten.add_.Tensor
+            ),
+            # A pass of the config can add such a node, like QuantFusionPass.
+            "node_without_val": lambda add: add.meta.pop("val"),
+        }
+        y = torch.randn(1, 3, 4, 6)
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                edge = self._build_edge(
+                    WrapperModule(torch.add),
+                    (y.to(memory_format=torch.channels_last), y),
+                )
+                graph_module = edge.exported_program().graph_module
+                (add,) = self._find_call_function_nodes(graph_module, "aten.add")
+                change(add)
+                result = LegalizePortableDimOrderPass()(graph_module)
+                FileCheck().check_not("_to_dim_order_copy").run(
+                    result.graph_module.code
+                )
+
+    def test_ops_that_need_contiguous_inputs(self) -> None:
+        cases = {
+            # The pool uses as_strided, but only for one pixel.
+            "adaptive_avg_pool2d_after_flip": lambda x, y: (
+                torch.nn.functional.adaptive_avg_pool2d(x.flip(1), 1)
+            ),
+            # A slice of all channels becomes alias_copy.
+            "alias": lambda x, y: x[:, :3],
+            "cat": lambda x, y: torch.cat([x, y]),
+            "gather": lambda x, y: x.gather(1, (y > 0).long()),
+            "index": lambda x, y: y[x > 0],
+            "index_put": lambda x, y: y.index_put((x > 0,), torch.tensor(7.0)),
+            # The pool output is contiguous already, and softmax needs that.
+            "index_put_after_pool": lambda x, y: (
+                torch.nn.functional.avg_pool2d(x, 1)
+                .index_put((torch.tensor([1, 0]),), x)
+                .softmax(1)
+            ),
+            "masked_scatter": lambda x, y: y.masked_scatter(y > 0, x),
+            "narrow_copy": lambda x, y: torch.narrow_copy(x, 1, 0, 2),
+            "permute": lambda x, y: x.permute(0, 2, 3, 1),
+            "scatter_src": lambda x, y: y.scatter(1, y.argsort(1), x),
+            "scatter_value": lambda x, y: x.scatter(1, (y > 0).long(), y.sum().item()),
+            "select": lambda x, y: x[:, 0],
+            "slice": lambda x, y: x[:, :, 1:3],
+            "unsqueeze": lambda x, y: x.unsqueeze(1),
+        }
+        x = torch.randn(2, 3, 4, 6).to(memory_format=torch.channels_last)
+        y = torch.randn(2, 3, 4, 6)
+        for name, function in cases.items():
+            with self.subTest(name=name):
+                self._assert_runtime_matches_eager(WrapperModule(function), (x, y))

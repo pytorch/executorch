@@ -491,6 +491,11 @@ Tensor& quantize_per_channel_out(
 
   check_quantize_per_tensor_args(input, quant_min, quant_max, dtype, out);
 
+  // The size of a block can be 0 for an empty input.
+  if (input.numel() == 0) {
+    return out;
+  }
+
   const double* scale_data = scale.const_data_ptr<double>();
   const int64_t* zero_point_data = zero_point.const_data_ptr<int64_t>();
 
@@ -500,6 +505,12 @@ Tensor& quantize_per_channel_out(
     axis_block_size *= input.size(i);
   }
   const int64_t axis_size = input.size(axis);
+  // In any dim order, it is the stride. A contiguous tensor may come without
+  // strides, and the stride of a single channel can be any number.
+  if (axis_size > 1 && !input.strides().empty()) {
+    axis_block_size = input.strides()[axis];
+    ET_CHECK_MSG(axis_block_size > 0, "The stride of the axis is not positive");
+  }
 
   // Try ARM NEON optimized path for float->int8/uint8 quantization
 #if defined(__aarch64__) || defined(__ARM_NEON__)

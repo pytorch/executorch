@@ -106,6 +106,10 @@ Tensor& _to_dim_order_copy_out(
       out);
 
   Optional<MemoryFormat> memory_format = get_memory_format(dim_order);
+  if (out.sizes() != self.sizes()) {
+    // at::_to_copy_outf would resize out to a contiguous tensor.
+    out.resize_(self.sizes(), memory_format);
+  }
   at::_to_copy_outf(self, non_blocking, memory_format, out);
 
   return out;
