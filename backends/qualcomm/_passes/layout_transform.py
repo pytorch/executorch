@@ -210,6 +210,7 @@ class LayoutTransform(ExportedProgramPassBase):
             exir_ops.edge.aten._log_softmax.default,
         }:
             # QNN only supports the last axis, and channel-last makes dim 1 the last.
+            # Any other dim runs on the CPU in both layouts.
             return node.args[1] not in (-1, node.meta["val"].dim() - 1)
         if node.target == exir_ops.edge.aten.prelu.default:
             # QNN applies a weight per channel to the last axis.
@@ -263,8 +264,7 @@ class LayoutTransform(ExportedProgramPassBase):
                     and not isinstance(node.meta["val"], (tuple, list))
                     and len(node.meta["val"].shape) == 0
                 ),
-                # A mutable buffer keeps the PyTorch layout between runs, so a read of it
-                # needs a permute.
+                # A mutable buffer keeps the PyTorch layout, so a read needs a permute.
                 is_static_parameter(node, exported_program),
             ]
         ):
@@ -274,8 +274,7 @@ class LayoutTransform(ExportedProgramPassBase):
 
     def insert_node(self, graph_module, node, revert_layout: bool) -> None:
         tensor = node.meta["val"]
-        # Both layouts are the same with 1 or 2 dims, and a bias that is a state has to
-        # stay a direct input of its convolution.
+        # Below 3 dims nothing moves. A state as bias has to stay a direct input.
         if not self.insert_permute or tensor.dim() < 3:
             return
 
@@ -354,14 +353,15 @@ class LayoutTransform(ExportedProgramPassBase):
     ) -> None:
         graph_module = exported_program.graph_module
         for node in sensitive_nodes:
+            # A PReLU next to a convolution was marked together with it.
             if self.is_transformed_node(node):
                 continue
             if node.target != exir_ops.edge.aten.prelu.default:
                 self.mark_as_transformed(node)
                 self.traverse(node, exported_program)
+            # Known gap: a channels_last PReLU is right only if width == channels.
             elif not self.is_channels_last(node):
                 # Only its weight needs channel-last, so the ops next to it do not change.
-                # Known gap: on a channels_last input, it is right only if width == channels.
                 self.mark_as_transformed(node)
                 if not self.is_edge_condition(node.args[0], exported_program):
                     self.insert_node(graph_module, node.args[0], revert_layout=False)
@@ -394,11 +394,10 @@ class LayoutTransform(ExportedProgramPassBase):
         graph = graph_module.graph
         output = graph.output_node()
         # A channels-last output in a tuple is read in its dim order, if it reads the
-        # permute directly. In a list it stays NCHW. The outputs are in a tuple if exir
-        # moved a state to the front, and in a program that is lowered as a whole.
+        # permute directly. Known gap: in a list, it stays NCHW. The outputs are in a
+        # tuple if exir moved a state to the front, or lowers the program as a whole.
         self.keep_channels_last = isinstance(output.args[0], tuple)
-        # ConstantFolding runs later. It makes a weight static, unless the weight
-        # depends on an input or a state.
+        # After the to-edge run, ConstantFolding makes a weight of stored constants static.
         runtime_inputs = get_runtime_inputs(exported_program)
         self.runtime_nodes = set()
         for node in graph.nodes:

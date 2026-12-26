@@ -2910,8 +2910,9 @@ class TestQNNFloatingPointOperator(TestQNN):
 
     def test_qnn_backend_stateful_conv2d_weight(self):
         module = StatefulConv2dWeight()  # noqa: F405
-        sample_input = (torch.randn([1, 3, 8, 8]),)
-        # The conv builders need a static weight, so only the adds are delegated
+        # QNN takes the convolution, because the width equals the channels. Its weight
+        # has to be static, so only the adds are delegated.
+        sample_input = (torch.randn([1, 3, 3, 3]),)
         self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
 
     def test_qnn_backend_stft(self):

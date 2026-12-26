@@ -53,7 +53,8 @@ def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
     reconciles that walk with the number of arguments ExecuTorch actually passes,
     so a graph that publishes extra I/O reads past the end of the argument list on
     device. Catching it here costs one pass over the wrappers and reports the
-    offending tensor names instead of a register dump.
+    offending tensor names instead of a register dump. Outputs in another order
+    would be swapped on device without an error, so their order is checked too.
     """
     qnn_inputs, qnn_outputs = set(), {}
     for wrappers in nodes_to_wrappers.values():

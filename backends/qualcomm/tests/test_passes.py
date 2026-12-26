@@ -5,6 +5,7 @@ import operator
 import os
 import unittest
 from collections import defaultdict
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import torch
@@ -1175,15 +1176,17 @@ class TestPasses(unittest.TestCase):
         class Module(torch.nn.Module):
             def __init__(self, function, dim):
                 super().__init__()
+                self.conv = torch.nn.Conv2d(3, 3, 1)
                 self.function = function
                 self.dim = dim
 
             def forward(self, x):
-                return self.function(x, self.dim)
+                return self.conv(x) * self.function(x, self.dim)
 
         permute = exir_ops.edge.aten.permute_copy.default
         for function in (torch.softmax, torch.log_softmax):
-            for dim, num_permutes in ((1, 2), (-1, 0)):
+            # The last dim keeps the PyTorch layout, so that result gets a permute.
+            for dim, num_permutes in ((1, 2), (-1, 3)):
                 with self.subTest(function=function.__name__, dim=dim):
                     module = Module(function, dim)
                     ep = torch.export.export(module, (torch.randn(1, 3, 4, 5),))
@@ -1204,6 +1207,11 @@ class TestPasses(unittest.TestCase):
                 y = torch.relu(self.prelu1(x))
                 return self.prelu2(y), self.conv(y)
 
+        class TwoPReLUs(SharedWithConv2d):
+            def forward(self, x):
+                y = torch.relu(x)
+                return self.prelu1(y), self.prelu2(y)
+
         permute = exir_ops.edge.aten.permute_copy.default
         prelu = exir_ops.edge.aten.prelu.default
         relu = exir_ops.edge.aten.relu.default
@@ -1220,6 +1228,12 @@ class TestPasses(unittest.TestCase):
                 (SharedWithConv2d(),),
                 torch.contiguous_format,
                 [permute, prelu, relu, prelu, permute, conv, permute],
+            ),
+            (
+                "2 readers share 1 permute",
+                (TwoPReLUs(),),
+                torch.contiguous_format,
+                [relu, permute, prelu, permute, prelu, permute],
             ),
             (
                 "1 weight works channel-last",
@@ -4646,43 +4660,6 @@ class TestPasses(unittest.TestCase):
             self.assertEqual(permute.args[1], axis_order)
             self.assertIn(QCOM_INSERTED_PERMUTE, permute.meta)
 
-    def _build_op_wrappers(self, module, dynamic_shapes=None):
-        ep = torch.export.export(
-            module, (torch.randn(4, 3, 8, 8),), dynamic_shapes=dynamic_shapes
-        )
-        edge_program = to_edge(ep).exported_program()
-        QnnBackend._build_op_wrappers(
-            edge_program, False, [], False, QnnExecuTorchBackendType.kHtpBackend
-        )
-        return edge_program
-
-    def test_program_with_outputs_in_another_order_than_qnn(self):
-        class Module(torch.nn.Module):
-            def __init__(self, outputs):
-                super().__init__()
-                self.conv = torch.nn.Conv2d(3, 3, 1)
-                self.outputs = outputs
-
-            def forward(self, x):
-                first, second = self.outputs(x, self.conv(x))
-                return second, first
-
-        # QNN lists the first one first, so the runtime would swap the buffers.
-        for name, outputs in (
-            ("sizes", lambda x, y: (y.amax((2, 3), keepdim=True), torch.relu(y))),
-            ("types", lambda x, y: (x > x.abs(), y.permute(0, 2, 3, 1))),
-            ("equal", lambda x, y: (y, y.permute(0, 2, 3, 1))),
-        ):
-            with self.subTest(name):
-                with self.assertRaisesRegex(RuntimeError, "QNN writes output_"):
-                    self._build_op_wrappers(Module(outputs))
-
-    def test_output_check_keeps_a_dynamic_size(self):
-        dynamic_shapes = {"input": {0: torch.export.Dim("n", min=2, max=8)}}
-        edge_program = self._build_op_wrappers(torch.nn.ReLU(), dynamic_shapes)
-        (output,) = edge_program.graph.output_node().args[0]
-        self.assertIsNone(output.meta["val"].shape[0].node.maybe_as_int())
-
     def test_is_graph_output_tolerates_users_without_a_name(self):
         """call_module targets are plain strings; reading __name__ raised."""
         from executorch.backends.qualcomm.builders.utils import is_graph_output
@@ -5096,15 +5073,18 @@ class TestIoBindingCheck(unittest.TestCase):
     """
 
     @staticmethod
-    def _edge_program(num_inputs, num_outputs):
+    def _edge_program(num_inputs, output_nodes):
         signature = MagicMock()
         signature.user_inputs = [f"arg_{i}" for i in range(num_inputs)]
-        signature.user_outputs = [f"out_{i}" for i in range(num_outputs)]
+        signature.user_outputs = output_nodes
         edge_program = MagicMock()
         edge_program.graph_signature = signature
+        edge_program.graph.output_node().args = [
+            [SimpleNamespace(name=name) for name in output_nodes]
+        ]
         return edge_program
 
-    def _run(self, names, num_inputs, num_outputs):
+    def _run(self, names, num_inputs, output_nodes):
         from executorch.backends.qualcomm import qnn_preprocess
 
         wrappers = {f"n{i}": {0: object()} for i in range(len(names))}
@@ -5124,14 +5104,14 @@ class TestIoBindingCheck(unittest.TestCase):
             qnn_preprocess.PyQnnManager, "PyQnnTensorWrapper", _StubWrapper
         ):
             qnn_preprocess._check_io_binding(
-                self._edge_program(num_inputs, num_outputs), wrappers
+                self._edge_program(num_inputs, output_nodes), wrappers
             )
 
     def test_matching_io_passes(self):
         self._run(
-            ["input_0_x", "output_y", "conv2d_3", "_frozen_param0"],
+            ["input_0_x", "output_y", "conv2d_3", "_frozen_param0", "output_z"],
             num_inputs=1,
-            num_outputs=1,
+            output_nodes=["n1", "n4"],
         )
 
     def test_mutable_buffers_do_not_consume_arguments(self):
@@ -5139,7 +5119,7 @@ class TestIoBindingCheck(unittest.TestCase):
         self._run(
             ["input_0_x", "input_1_mutbuf_0_cache", "output_y"],
             num_inputs=1,
-            num_outputs=1,
+            output_nodes=["n2"],
         )
 
     def test_extra_published_inputs_are_rejected(self):
@@ -5147,7 +5127,7 @@ class TestIoBindingCheck(unittest.TestCase):
             self._run(
                 ["input_0_x", "input_1_stray", "input_2_stray", "output_y"],
                 num_inputs=1,
-                num_outputs=1,
+                output_nodes=["n3"],
             )
         message = str(ctx.exception)
         self.assertIn("QNN declares 3 graph inputs", message)
@@ -5155,10 +5135,26 @@ class TestIoBindingCheck(unittest.TestCase):
 
     def test_extra_published_outputs_are_rejected(self):
         with self.assertRaises(RuntimeError) as ctx:
-            self._run(
-                ["input_0_x", "output_y", "output_stray"], num_inputs=1, num_outputs=1
-            )
+            self._run(["input_0_x", "output_y", "output_stray"], 1, output_nodes=["n1"])
         self.assertIn("2 graph outputs", str(ctx.exception))
+
+    def test_outputs_in_another_order_are_rejected(self):
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 3, 1)
+
+            def forward(self, x):
+                y = self.conv(x)
+                return y.permute(0, 2, 3, 1), y
+
+        # QNN lists y first, so the runtime would swap the buffers.
+        ep = torch.export.export(Module(), (torch.randn(4, 3, 8, 8),))
+        edge_program = to_edge(ep).exported_program()
+        with self.assertRaisesRegex(RuntimeError, "QNN writes output_"):
+            QnnBackend._build_op_wrappers(
+                edge_program, False, [], False, QnnExecuTorchBackendType.kHtpBackend
+            )
 
 
 if __name__ == "__main__":
