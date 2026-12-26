@@ -8,6 +8,7 @@
 import copy
 import unittest
 from itertools import product
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,7 @@ from executorch.exir.passes.spec_prop_pass import SpecPropPass
 from executorch.extension.pybindings.portable_lib import (  # @manual
     _load_for_executorch_from_buffer,
 )
+from torch.fx.passes.infra.pass_base import PassResult
 
 
 class TestModel1(nn.Module):
@@ -68,6 +70,15 @@ class TestRemoveViewCopy(unittest.TestCase):
         NormalizeViewCopyBasePass()(graph_module)
         ReplaceViewCopyWithViewPass()(graph_module)
         return graph_module
+
+    def _check_in_place_program(self, model: nn.Module, *calls, **config) -> None:
+        program = to_edge(
+            torch.export.export(model, calls[0], strict=True)
+        ).to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True, **config))
+        runtime = _load_for_executorch_from_buffer(program.buffer)
+        for inputs in calls:
+            actual = tuple(runtime.run_method("forward", inputs))
+            torch.testing.assert_close(actual, tuple(model(*inputs)))
 
     def test_flatten_layout_runtime(self) -> None:
         class Flatten(nn.Module):
@@ -413,6 +424,113 @@ class TestRemoveViewCopy(unittest.TestCase):
         self.assertIs(
             graph_module.graph.output_node().meta["spec"][0], view_node.meta["spec"]
         )
+
+    def test_every_order_of_views_and_writes(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, rows):
+                first = product([0], range(2), range(2))
+                second = product(range(2), range(3), range(3))
+                outputs = []
+                for steps in product(first, second):
+                    tensors = [torch.relu(x)]
+                    for base, written, read in steps:
+                        tensors.append(tensors[base].view(4, 3))
+                        values = x if read == written else tensors[read]
+                        tensors[written] = tensors[written].index_put((rows,), values)
+                    outputs.append(tensors[written])
+                return [output + 1 for output in outputs]
+
+        inputs = (torch.rand(4, 3), torch.tensor([1, 2, 3, 0]))
+        self._check_in_place_program(TestModel(), inputs)
+
+    def test_view_behind_a_removed_clone(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, values):
+                y = torch.relu(x)
+                view = y.view(3, 4)
+                old = view.clone()
+                new = view.index_put((torch.tensor([1]),), values)
+                last = y.index_put((torch.tensor([3]),), values[:, :3])
+                # After both writes, y still has the first 6 old values. view does not.
+                return new + 1, last + 1, old.view(2, 6)[0] + 1
+
+        def remove_clones(graph_module):
+            clone = ops.edge.dim_order_ops._clone_dim_order.default
+            for node in graph_module.graph.find_nodes(op="call_function", target=clone):
+                node.replace_all_uses_with(node.args[0])
+            return PassResult(graph_module, True)
+
+        inputs = (torch.rand(4, 3), torch.full((1, 4), 100.0))
+        self._check_in_place_program(TestModel(), inputs, passes=[remove_clones])
+
+    def test_written_view_of_a_buffer(self) -> None:
+        class TestModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("table", torch.arange(12.0))
+
+            def forward(self, row, values):
+                return (self.table.view(4, 3).index_put((row,), values),)
+
+        # The first call must not change what the second call reads.
+        calls = [(torch.tensor([row]), torch.full((1, 3), 100.0)) for row in (1, 2)]
+        self._check_in_place_program(TestModel(), *calls)
+
+    def test_ops_that_write_over_their_input(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, rows, values):
+                y = torch.relu(x).view(4, 3)
+                changed = y.index_put((rows,), values)
+                z = torch.sigmoid(x)
+                # The second view could write over the first one, but not over z.
+                view = z.view(4, 3).view(4, 3)
+                total = z + z.view(1, 12)
+                softmax = torch.softmax(view, -1) + 1
+                return changed + 1, torch.softmax(y, -1) + 1, softmax, total, z + 1
+
+        inputs = (torch.rand(12), torch.tensor([1]), torch.full((1, 3), 100.0))
+        aten = ops.edge.aten
+        self._check_in_place_program(
+            TestModel(),
+            inputs,
+            reinplace_extra_ops=frozenset(
+                {aten._softmax.default, aten.view_copy.default}
+            ),
+        )
+
+    def test_direct_base_of_a_view_stays_a_copy(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x):
+                return torch.relu(x).view(3, 4).view(12) + 1
+
+        ep = to_edge(
+            torch.export.export(TestModel(), (torch.rand(4, 3),), strict=True)
+        ).exported_program()
+        graph_module = SpecPropPass()(ep.graph_module).graph_module
+        ReplaceViewCopyWithViewPass()(graph_module)
+        targets = [node.target for node in graph_module.graph.nodes]
+        self.assertEqual(targets.count(memory.view), 1)
+
+    def test_reads_graph_nodes_a_fixed_number_of_times(self) -> None:
+        def count_reads(num_views: int) -> int:
+            class TestModel(nn.Module):
+                def forward(self, x):
+                    for _ in range(num_views):
+                        x = (x + 1).view(x.shape[1], x.shape[0])
+                    return x + 1
+
+            ep = to_edge(
+                torch.export.export(TestModel(), (torch.rand(4, 3),), strict=True)
+            ).exported_program()
+            graph_module = SpecPropPass()(ep.graph_module).graph_module
+            reads = []
+            nodes = torch.fx.Graph.nodes.fget
+            counted = property(lambda graph: reads.append(graph) or nodes(graph))
+            with patch.object(torch.fx.Graph, "nodes", counted):
+                ReplaceViewCopyWithViewPass()(graph_module)
+            return len(reads)
+
+        self.assertEqual(count_reads(2), count_reads(8))
 
     def test_base_mutation_after_last_view_read_allows_replacement(self) -> None:
         class TestModel(nn.Module):

@@ -1319,7 +1319,13 @@ class _Emitter(torch.fx.Interpreter):
         is_memory_planned = is_memory_planned or (
             spec.const and spec.storage is not None
         )
-        if is_static and is_memory_planned:
+        # An input of a subgraph can be outside the memory that is planned for it there.
+        base = cast(Tensor, cast(_AbstractValue, args[0]).tensor)
+        if (
+            is_static
+            and is_memory_planned
+            and (spec.const or base.allocation_info == self._get_allocation_info(spec))
+        ):
             return self._emit_spec(spec)
 
         self_arg = self._emit_argument(args[0], torch.TensorType)  # pyre-ignore[6]
@@ -1343,6 +1349,12 @@ class _Emitter(torch.fx.Interpreter):
             )
         )
         self.chain.instructions.append(kernel)
+        if self.emitter_state.emit_stacktrace:
+            traces = self.chain.stacktrace or []
+            # It is too short after a delegate call or control flow, which have no trace.
+            if len(traces) == len(self.chain.instructions) - 1:
+                traces.append(_stacktrace_to_framelist(self.node.meta["stack_trace"]))
+                self.chain.stacktrace = traces
         return out_arg
 
     def _add_debug_handle(

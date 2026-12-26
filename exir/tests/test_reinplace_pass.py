@@ -246,6 +246,25 @@ class TestReinplacePass(unittest.TestCase):
         self.assertIs(inplace[0].kwargs["accumulate"], True)
         self.assertEqual(len(_find_nodes(ep, "index_put", excludes="index_put_")), 0)
 
+    def test_op_that_reads_its_input_twice(self) -> None:
+        class TestModel(torch.nn.Module):
+            def forward(self, x, rows):
+                y = x + 1
+                y = y + y
+                columns = 2 - rows
+                return y.index_put((rows,), y), columns.index_put((columns,), rows)
+
+        inputs = (torch.rand(3, 2), torch.tensor([1, 0, 2]))
+        ep = to_edge(export(TestModel(), inputs, strict=True)).exported_program()
+        node = _find_nodes(ep, "index_put")[0]
+        # Export makes this argument positional. Exercise the keyword form too.
+        node.args, node.kwargs = node.args[:2], {"values": node.args[2]}
+
+        reinplace_pass(ep, DEFAULT_INPLACEABLE_OPS | {edge_ops.edge.aten.add.Tensor})
+        # y + y reads each value before it writes it. index_put does not.
+        self.assertEqual(len(_find_nodes(ep, "add_.Tensor")), 1)
+        self.assertEqual(len(_find_nodes(ep, "index_put_")), 0)
+
     def test_cant_reinplace(self) -> None:
         """Test that index_put on a mutable buffer that is viewed later is not safe."""
 

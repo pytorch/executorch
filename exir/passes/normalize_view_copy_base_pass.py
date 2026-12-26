@@ -7,10 +7,12 @@
 # pyre-strict
 
 import logging
+from typing import Dict
 
 import torch
 
 from executorch.exir.dialects._ops import ops
+from executorch.exir.passes.replace_view_copy_with_view_pass import _mutated_inputs
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
 
@@ -23,9 +25,9 @@ def _is_view_copy(node: torch.fx.Node) -> bool:
 
 class NormalizeViewCopyBasePass(PassBase):
     """
-    Point each view_copy to the first upstream non-view.
-
-    After this pass, the base of each view_copy is not a view_copy.
+    Point each view_copy to the first upstream non-view. If something wrote into that
+    tensor after an earlier view_copy of it, but not into the earlier view_copy, stop
+    at the earlier view_copy.
 
     When combined with dead-code elimination, this pass removes redundant
     view_copy nodes.
@@ -36,27 +38,26 @@ class NormalizeViewCopyBasePass(PassBase):
         for module in graph_module.modules():
             if not isinstance(module, torch.fx.GraphModule):
                 continue
+            last_write: Dict[torch.fx.Node, torch.fx.Node] = {}
             for node in module.graph.nodes:
                 if _is_view_copy(node):
+                    # ReplaceViewCopyWithViewPass decides if it shares the memory of base.
+                    node.meta.pop("_share_alloc_with_arg_idx", None)
+                    node.meta.pop("_shared_alloc_offset", None)
                     base, size = node.args
                     if _is_view_copy(base):
-                        # Point base to bases's base and update node's args
-                        # Base's base will not be a view_copy because we iterate
+                        # Base already has its final base because we iterate
                         # through the graph in topological order, replacing as we go.
-                        base = base.args[0]
-                        node.args = (base, size)
-                        n_updated += 1
+                        source = base.args[0]
+                        # If reinplace_pass wrote into base, this view read a copy of base
+                        # that a pass removed. source can still have that value.
+                        if base in last_write or last_write.get(source, base) <= base:
+                            node.args = (source, size)
+                            n_updated += 1
+                for written in _mutated_inputs(node):
+                    last_write[written] = node
 
             module.recompile()
 
         logging.debug(f"Updated the base on {n_updated} view_copy nodes.")
         return PassResult(graph_module, n_updated > 0)
-
-    def ensures(self, graph_module: torch.fx.GraphModule) -> None:
-        for module in graph_module.modules():
-            if not isinstance(module, torch.fx.GraphModule):
-                continue
-            for node in module.graph.nodes:
-                if _is_view_copy(node):
-                    base, size = node.args
-                    assert not _is_view_copy(base)
