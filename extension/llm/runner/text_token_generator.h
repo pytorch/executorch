@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <executorch/extension/llm/runner/stats.h>
@@ -134,6 +135,15 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
   }
 
+  /**
+   * The last token of the last successful generate() call. It was sampled but
+   * not run through the model, so it is not in the KV cache. Never set without
+   * a KV cache.
+   */
+  std::optional<uint64_t> last_token() const {
+    return last_token_;
+  }
+
  private:
   template <typename Token>
   ::executorch::runtime::Result<int64_t> generate_impl(
@@ -243,6 +253,9 @@ class ET_EXPERIMENTAL TextTokenGenerator {
         break;
       }
     }
+    if (use_kv_cache_) {
+      last_token_ = cur_token;
+    }
     return pos - start_pos;
   }
 
@@ -257,6 +270,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   std::unique_ptr<std::unordered_set<uint64_t>> eos_ids_;
   bool use_kv_cache_;
   bool ignore_eos_ = false;
+  std::optional<uint64_t> last_token_;
 
   std::vector<std::shared_ptr<LogitProcessor>> logit_processors_;
 

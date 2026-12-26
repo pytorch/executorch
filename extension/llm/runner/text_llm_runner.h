@@ -92,6 +92,10 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
    * tokens to generate is reached or eos token is generated, then returns
    * generated text and perf stats through callbacks.
    *
+   * Without a reset() in between, the prompt continues the conversation. The
+   * last token of the previous reply, such as its end-of-turn token, is
+   * prefilled in front of the prompt, unless the prompt already starts with it.
+   *
    * @param prompt The input text to generate from
    * @param config Configuration parameters for text generation (e.g.,
    * max_new_tokens, temperature)
@@ -167,6 +171,13 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
  private:
   friend struct RunnerFactoryTestAccess;
 
+  // Puts pending_token_ in front of tokens, unless they already start with it.
+  void add_pending_token(std::vector<uint64_t>& tokens) const;
+
+  // Prefills tokens at pos_ and drops pending_token_ once it is in the cache.
+  ::executorch::runtime::Result<uint64_t> prefill_tokens(
+      std::vector<uint64_t>& tokens);
+
   // Components
   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;
   std::unordered_map<std::string, int64_t> metadata_;
@@ -192,6 +203,10 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
   // temperature.
   // Deprecated, we should rely on the temperature in GenerationConfig instead.
   float temperature_ = -1.0f;
+
+  // Last token of the previous reply. It is not in the KV cache yet, so the
+  // next prefill starts with it.
+  std::optional<uint64_t> pending_token_;
 
   // Token predicted by the last prefill() call, consumed by generate("").
   std::optional<uint64_t> prefill_next_token_;

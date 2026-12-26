@@ -758,12 +758,14 @@ TEST_F(RunnerTest, MultiTurnWithSeqLenRespectsPos) {
   GenerationConfig config1;
   config1.max_new_tokens = 5; // prefill generates 1, loop generates 4
   config1.echo = false;
+  config1.temperature = 0.0f; // the last token is 3, not 1 like the prompt
   Error err1 = runner.generate("first turn", config1);
   EXPECT_EQ(err1, Error::Ok);
 
-  // Second turn with seq_len=20: pos_ is now 7, prompt adds 3 more → pos_=10
-  // Correct max_new_tokens = min(20, 128) - 10 = 10
-  // Bug would give: min(20, 128-7) - 3 = 17
+  // Second turn with seq_len=20: pos_ is now 7, the last token of the first
+  // reply and the prompt add 4 more → pos_=11
+  // Correct max_new_tokens = min(20, 128) - 11 = 9
+  // Bug would give: min(20, 128-7) - 4 = 16
   GenerationConfig config2;
   config2.seq_len = 20;
   config2.echo = false;
@@ -775,8 +777,195 @@ TEST_F(RunnerTest, MultiTurnWithSeqLenRespectsPos) {
       });
 
   EXPECT_EQ(err2, Error::Ok);
-  // With correct pos_ accounting: min(20, 128) - 10 = 10 new tokens
-  EXPECT_EQ(counter.getCount(), 10);
+  // With correct pos_ accounting: min(20, 128) - 11 = 9 new tokens
+  EXPECT_EQ(counter.getCount(), 9);
+}
+
+// Runs a TextLLMRunner with a real prefiller and token generator on a decoder
+// that records the token at each cache position. Each character is a token. The
+// decoder predicts the character after the last one, and 'd' is EOS, so the
+// reply to "1a" is "bcd".
+class MultiTurnRunnerTest : public RunnerTest {
+ protected:
+  std::unique_ptr<TextLLMRunner> createRunner(
+      int64_t max_context_len = 128,
+      int64_t max_seq_len = 128,
+      bool use_kv_cache = true) {
+    auto tokenizer = createMockTokenizer();
+    ON_CALL(*tokenizer, encode)
+        .WillByDefault([](const std::string& prompt, int8_t, int8_t) {
+          return ::tokenizers::Result<std::vector<uint64_t>>(
+              std::vector<uint64_t>(prompt.begin(), prompt.end()));
+        });
+
+    auto decoder = createMockTextDecoderRunner();
+    ON_CALL(*decoder, step)
+        .WillByDefault(
+            [this, use_kv_cache](
+                executorch::extension::TensorPtr& tokens,
+                int64_t pos) -> Result<executorch::aten::Tensor> {
+              if (pos == fail_at_pos_) {
+                return Error::Internal;
+              }
+              EXPECT_LE(pos, static_cast<int64_t>(cache_.size()));
+              cache_.resize(use_kv_cache ? pos : 0);
+              const auto* data = tokens->const_data_ptr<int64_t>();
+              cache_.append(data, data + tokens->numel());
+              std::vector<float> logits(128, 0.0f);
+              logits[cache_.back() + 1] = 1.0f;
+              return tf.make({1, 128}, logits);
+            });
+
+    auto stats = std::make_unique<Stats>();
+    auto prefiller = std::make_unique<TextPrefiller>(
+        decoder.get(),
+        use_kv_cache,
+        /*enable_parallel_prefill=*/true,
+        max_seq_len);
+    auto generator = std::make_unique<TextTokenGenerator>(
+        tokenizer.get(),
+        decoder.get(),
+        use_kv_cache,
+        std::make_unique<std::unordered_set<uint64_t>>(
+            std::unordered_set<uint64_t>{'d'}),
+        stats.get());
+    auto module = std::make_unique<MockModule>();
+    auto io_manager =
+        std::make_unique<executorch::extension::llm::IOManager>(*module);
+    return std::make_unique<TextLLMRunner>(
+        std::unordered_map<std::string, int64_t>{
+            {"get_max_seq_len", max_seq_len},
+            {"get_max_context_len", max_context_len}},
+        std::move(tokenizer),
+        std::move(module),
+        std::move(decoder),
+        std::move(prefiller),
+        std::move(io_manager),
+        std::move(generator),
+        std::move(stats));
+  }
+
+  Error generate(
+      TextLLMRunner& runner,
+      const std::string& prompt,
+      int32_t max_new_tokens,
+      std::function<void(const std::string&)> token_callback = {}) {
+    GenerationConfig config;
+    config.echo = false;
+    config.max_new_tokens = max_new_tokens;
+    config.temperature = 0.0f;
+    return runner.generate(
+        prompt, config, std::move(token_callback), [this](const Stats& stats) {
+          num_prompt_tokens_ = stats.num_prompt_tokens;
+        });
+  }
+
+  std::string cache_;
+  int64_t fail_at_pos_ = -1;
+  int64_t num_prompt_tokens_ = 0;
+};
+
+TEST_F(MultiTurnRunnerTest, NextPromptFollowsEosOfPreviousReply) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  EXPECT_EQ(cache_, "1abc");
+  EXPECT_EQ(num_prompt_tokens_, 2);
+  ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2a");
+  EXPECT_EQ(num_prompt_tokens_, 3);
+}
+
+TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithLastTokenIsUnchanged) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  ASSERT_EQ(generate(*runner, "d2a", 10), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2abc");
+  EXPECT_EQ(num_prompt_tokens_, 3);
+  ASSERT_TRUE(runner->prefill("d").ok());
+  ASSERT_TRUE(runner->prefill("d3").ok());
+  EXPECT_EQ(cache_, "1abcd2abcdd3");
+}
+
+TEST_F(MultiTurnRunnerTest, NextPromptFollowsReplyOfOneToken) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 1), Error::Ok);
+  ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
+  ASSERT_EQ(generate(*runner, "3a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1ab2ab3a");
+}
+
+TEST_F(MultiTurnRunnerTest, NextPromptFollowsStoppedReply) {
+  auto runner = createRunner();
+  int num_tokens = 0;
+  auto stop_at_second_token = [&](const std::string&) {
+    if (++num_tokens == 2) {
+      runner->stop();
+    }
+  };
+  ASSERT_EQ(generate(*runner, "1a", 10, stop_at_second_token), Error::Ok);
+  EXPECT_EQ(num_tokens, 2);
+  ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abc2a");
+}
+
+TEST_F(MultiTurnRunnerTest, PrefillFollowsLastTokenOfPreviousReply) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  EXPECT_EQ(runner->prefill("").error(), Error::InvalidArgument);
+  ASSERT_TRUE(runner->prefill("2").ok());
+  ASSERT_TRUE(runner->prefill("a").ok());
+  ASSERT_EQ(generate(*runner, "", 2), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2ab");
+  ASSERT_EQ(generate(*runner, "3", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2abc3");
+}
+
+TEST_F(MultiTurnRunnerTest, ResetDropsLastTokenOfPreviousReply) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  runner->reset();
+  ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "2a");
+}
+
+TEST_F(MultiTurnRunnerTest, ContextLimitCountsLastTokenOfPreviousReply) {
+  auto runner = createRunner(/*max_context_len=*/8, /*max_seq_len=*/8);
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  EXPECT_EQ(generate(*runner, "22a", 1), Error::InvalidArgument);
+  ASSERT_EQ(generate(*runner, "2a", 10), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2a");
+}
+
+TEST_F(MultiTurnRunnerTest, FailedPrefillKeepsOnlyUnprocessedToken) {
+  auto runner = createRunner(/*max_context_len=*/128, /*max_seq_len=*/2);
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  fail_at_pos_ = 4; // The first chunk, "d2".
+  EXPECT_EQ(generate(*runner, "22a", 1), Error::Internal);
+  fail_at_pos_ = 6; // The second chunk, "2a".
+  EXPECT_EQ(generate(*runner, "22a", 1), Error::Internal);
+  fail_at_pos_ = -1;
+  ASSERT_EQ(generate(*runner, "3", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd23");
+}
+
+TEST_F(MultiTurnRunnerTest, FailedReplyLeavesNoToken) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
+  fail_at_pos_ = 7; // The first decode step after "1abcd2a".
+  EXPECT_EQ(generate(*runner, "2a", 10), Error::Internal);
+  fail_at_pos_ = -1;
+  // The prompt is prefilled before this is rejected.
+  EXPECT_EQ(generate(*runner, "3", 0), Error::InvalidArgument);
+  ASSERT_EQ(generate(*runner, "4", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abcd2a34");
+}
+
+TEST_F(MultiTurnRunnerTest, NoKvCacheKeepsPromptUnchanged) {
+  auto runner = createRunner(
+      /*max_context_len=*/128, /*max_seq_len=*/128, /*use_kv_cache=*/false);
+  ASSERT_EQ(generate(*runner, "1a", 1), Error::Ok);
+  ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "2a");
 }
 
 // Verify that a LogitProcessor injected into TextTokenGenerator actually
