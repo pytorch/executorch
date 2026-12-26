@@ -68,6 +68,7 @@ from executorch.backends.arm.util._factory import (
 )
 from executorch.backends.arm.vgf import VgfCompileSpec
 
+from executorch.backends.test import zephyr_bundleio
 from executorch.backends.test.harness.error_statistics import ErrorStatistics
 from executorch.backends.test.harness.stages import Stage, StageType
 
@@ -86,6 +87,7 @@ from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.lowered_backend_module import LoweredBackendModule
 from executorch.exir.pass_base import ExportPass
 from executorch.exir.pass_manager import PassType
+from executorch.exir.passes import MemoryPlanningPass
 
 from executorch.exir.program._program import (
     _copy_module,
@@ -506,6 +508,14 @@ class ArmTester(tester.Tester):
         # Allow custom ExecuTorch stage subclass
         if to_executorch_stage is None:
             to_executorch_stage = ToExecutorch()
+            if isinstance(
+                self.compile_spec, EthosUCompileSpec
+            ) and zephyr_bundleio.supports_target(self.compile_spec.target):
+                # BundleIO owns the input buffers. Avoid reserving them again
+                # in the board's activation arena.
+                to_executorch_stage.config.memory_planning_pass = MemoryPlanningPass(
+                    alloc_graph_input=False
+                )
         return super().to_executorch(to_executorch_stage)
 
     @no_type_check
@@ -522,6 +532,11 @@ class ArmTester(tester.Tester):
                 module=self.original_module,
                 use_portable_ops=self.use_portable_ops,
                 timeout=self.timeout,
+                zephyr_target=(
+                    self.compile_spec.target
+                    if isinstance(self.compile_spec, EthosUCompileSpec)
+                    else None
+                ),
             )
         return super().serialize(serialize_stage)
 

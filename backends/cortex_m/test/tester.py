@@ -10,7 +10,7 @@ from typing import Any, cast, Optional
 
 import torch
 from executorch.backends.arm.test.common import get_u55_compile_spec
-from executorch.backends.arm.test.tester.arm_tester import Serialize
+from executorch.backends.arm.test.tester.serialize import Serialize
 from executorch.backends.cortex_m.edge_compile_config import (
     cortex_m_edge_compile_config,
 )
@@ -82,7 +82,8 @@ class CortexMSerialize(Serialize):
         timeout: int = 120,
     ):
         target_config = target_config or CortexMTargetConfig(cpu=CortexM.M55)
-        compile_spec = get_u55_compile_spec()
+        # The legacy runner uses the Corstone-300 FVP.
+        compile_spec = get_u55_compile_spec(macs=128)
         # Select the runner built for this target (build_test_runner.sh writes
         # one runner per target into a target-suffixed directory).
         super().__init__(
@@ -90,6 +91,7 @@ class CortexMSerialize(Serialize):
             None,
             timeout=timeout,
             build_dir_suffix=f"_{target_config.target_string}",
+            zephyr_target=target_config.target_string,
         )
 
 
@@ -191,7 +193,7 @@ class CortexMTester(TesterBase):
         compare_outputs: bool = True,
     ):
         """
-        Test the optimized op implementation in simulation
+        Test the optimized op implementation on the selected target.
         """
 
         if calibration_samples is None and not use_explicit_layout:

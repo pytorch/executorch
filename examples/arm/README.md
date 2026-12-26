@@ -113,6 +113,10 @@ For Cortex-M testing, use a Cortex-M target and bundled I/O:
 
 ## Example Contents
 
+To run existing Arm operator/model or backend flow pytest cases through the
+Zephyr BundleIO sample, see [pytest on Zephyr](../../backends/test/ZEPHYR.md).
+The sample manages firmware setup and swaps models without rebuilding it.
+
 ### Notebook examples
 
 - [ethos_u_minimal_example.ipynb](ethos_u_minimal_example.ipynb) - Minimal

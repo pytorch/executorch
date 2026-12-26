@@ -31,7 +31,7 @@ README_PATH="${README_PATH:-}"
 HELLO_README_PATH="zephyr/samples/hello-executorch/README.md"
 MV2_README_PATH="zephyr/samples/mv2-ethosu/README.md"
 DEFAULT_MV2_TARGET_LIST="ethos-u55,ethos-u85"
-ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-zephyr_dev_root}"
+ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-out/zephyr/workspaces/upstream}"
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
@@ -132,7 +132,8 @@ run_zephyr_readme() {
 if [[ -n "${README_PATH}" ]]; then
     run_zephyr_readme "${README_PATH}" "${TARGET_LIST}"
 else
-    .ci/scripts/test_zephyr.sh --setup-only --zephyr-dev-root "${ZEPHYR_DEV_ROOT}"
+    .ci/scripts/test_zephyr.sh --setup-only --zephyr-dev-root "${ZEPHYR_DEV_ROOT}" \
+        --zephyr-samples-readme-path "${MV2_README_PATH}"
     run_zephyr_readme "${HELLO_README_PATH}" "${TARGET_LIST}" "--skip-zephyr-setup"
     run_zephyr_readme "${MV2_README_PATH}" "${DEFAULT_MV2_TARGET_LIST}" "--skip-zephyr-setup"
 fi
