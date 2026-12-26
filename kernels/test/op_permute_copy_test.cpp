@@ -16,6 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <numeric>
+
 using namespace ::testing;
 using executorch::aten::ArrayRef;
 using executorch::aten::IntArrayRef;
@@ -474,4 +478,111 @@ TEST_F(OpPermuteCopyTest, DynamicShapeUnbound) {
       {1, 1, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_UNBOUND);
   op_permute_copy_out(x, perm_aref, out);
   EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST_F(OpPermuteCopyTest, EveryPermutationMovesEachElementToItsPlace) {
+  TensorFactory<ScalarType::Int> tf;
+  // Sizes with a 1 and with repeated values, so that dimensions get dropped and
+  // merged in every way a permutation allows.
+  const std::vector<std::vector<int32_t>> shapes = {
+      {2, 3, 4, 5}, {3, 1, 2, 3}, {1, 2, 1, 4}, {2, 2, 2, 2}, {7, 1, 1, 1}};
+  for (const auto& sizes : shapes) {
+    std::vector<int32_t> data(
+        static_cast<size_t>(sizes[0]) * sizes[1] * sizes[2] * sizes[3]);
+    std::iota(data.begin(), data.end(), 0);
+    const Tensor in = tf.make(sizes, data);
+    const std::vector<int32_t> strides = {
+        sizes[1] * sizes[2] * sizes[3], sizes[2] * sizes[3], sizes[3], 1};
+
+    std::vector<int64_t> dims = {0, 1, 2, 3};
+    do {
+      std::vector<int32_t> out_sizes;
+      out_sizes.reserve(dims.size());
+      for (const int64_t d : dims) {
+        out_sizes.push_back(sizes[d]);
+      }
+      std::vector<int32_t> expected;
+      for (int32_t a = 0; a < out_sizes[0]; ++a) {
+        for (int32_t b = 0; b < out_sizes[1]; ++b) {
+          for (int32_t c = 0; c < out_sizes[2]; ++c) {
+            for (int32_t d = 0; d < out_sizes[3]; ++d) {
+              expected.push_back(
+                  a * strides[dims[0]] + b * strides[dims[1]] +
+                  c * strides[dims[2]] + d * strides[dims[3]]);
+            }
+          }
+        }
+      }
+      Tensor out = tf.zeros(out_sizes);
+      op_permute_copy_out(in, ArrayRef<int64_t>(dims.data(), dims.size()), out);
+      EXPECT_TENSOR_EQ(out, tf.make(out_sizes, expected));
+    } while (std::next_permutation(dims.begin(), dims.end()));
+  }
+}
+
+TEST_F(OpPermuteCopyTest, NegativeDimsCountFromTheEnd) {
+  TensorFactory<ScalarType::Byte> tf;
+  const Tensor in = tf.make({2, 2, 3}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+  const std::vector<int64_t> dims = {-1, 0, -2};
+  Tensor out = tf.zeros({3, 2, 2});
+  op_permute_copy_out(in, ArrayRef<int64_t>(dims.data(), dims.size()), out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make({3, 2, 2}, {0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11}));
+}
+
+TEST_F(OpPermuteCopyTest, EmptyTensorStaysEmpty) {
+  TensorFactory<ScalarType::Float> tf;
+  const Tensor in = tf.make({2, 0, 3}, {});
+  const std::vector<int64_t> dims = {2, 1, 0};
+  Tensor out = tf.zeros({3, 0, 2});
+  op_permute_copy_out(in, ArrayRef<int64_t>(dims.data(), dims.size()), out);
+  EXPECT_TENSOR_EQ(out, tf.make({3, 0, 2}, {}));
+}
+
+TEST_F(OpPermuteCopyTest, EmptyTensorOfUnsupportedTypeFails) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel supports this type");
+  TensorFactory<ScalarType::UInt16> tf;
+  const Tensor in = tf.make({0}, {});
+  const std::vector<int64_t> dims = {0};
+  Tensor out = tf.zeros({0});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_permute_copy_out(
+          in, ArrayRef<int64_t>(dims.data(), dims.size()), out));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpPermuteCopyTest, OverflowingShapeFails) {
+  using executorch::aten::TensorImpl;
+  std::array<int32_t, 4> in_data = {1, 2, 3, 4};
+  std::array<int32_t, 4> out_data = {};
+  std::array<TensorImpl::DimOrderType, 4> dim_order = {0, 1, 2, 3};
+  std::array<TensorImpl::SizesType, 4> in_sizes = {4, 1, 1, 1};
+  std::array<TensorImpl::SizesType, 4> out_sizes = {1, 1, 1, 4};
+  TensorImpl in_impl(
+      ScalarType::Int, 4, in_sizes.data(), in_data.data(), dim_order.data());
+  TensorImpl out_impl(
+      ScalarType::Int, 4, out_sizes.data(), out_data.data(), dim_order.data());
+  // These sizes multiply to 2^64 + 4, which wraps to the 4 elements the tensors
+  // hold. They are set afterwards because the constructor would overflow.
+  in_sizes = {384773, 49477, 34724, 27905};
+  out_sizes = {27905, 49477, 34724, 384773};
+
+  const std::vector<int64_t> dims = {3, 1, 2, 0};
+  Tensor out(&out_impl);
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_permute_copy_out(
+          Tensor(&in_impl), ArrayRef<int64_t>(dims.data(), dims.size()), out));
+}
+#endif
+
+TEST_F(OpPermuteCopyTest, ScalarIsCopied) {
+  TensorFactory<ScalarType::Float> tf;
+  const Tensor in = tf.make({}, {2.5f});
+  Tensor out = tf.zeros({});
+  op_permute_copy_out(in, ArrayRef<int64_t>(), out);
+  EXPECT_TENSOR_EQ(out, tf.make({}, {2.5f}));
 }
