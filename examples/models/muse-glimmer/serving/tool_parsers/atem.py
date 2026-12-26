@@ -13,6 +13,7 @@ declared tool schema. Malformed or invalid calls fail the entire response.
 import json
 import re
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Optional
 
 from executorch.examples.llm_server.python.tool_parsers.types import (
@@ -247,6 +248,30 @@ def parameter_value_spans(text):
     return _Syntax(text).parameters
 
 
+def _partial_tool_block(text, parameters, tools):
+    """Yield an incomplete block if a tool message ends inside its opener."""
+    tag = text.rfind("<", -len(_FUNCTION_CALLS_OPEN))
+    if tag < 0:
+        return
+    fragment = text[tag:]
+    if not any(
+        opener != fragment and opener.startswith(fragment)
+        for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
+    ):
+        return
+    body = tag
+    while body and text[body - 1].isspace():
+        body -= 1
+    for header in recipient_headers(text, parameters):
+        if header.end() == body:
+            name = header.group(1)
+            if name not in ("self", "user", "commentary") and (
+                name in tools or any(wire_tool_name(key) == name for key in tools)
+            ):
+                yield tag, None, header.start()
+            return
+
+
 class IncompleteToolOutputError(ToolOutputError):
     pass
 
@@ -271,10 +296,13 @@ class AtemToolCallDetector:
         incomplete = False
         budget = ToolOutputBudget()
         syntax = _Syntax(text)
+        blocks = _tool_blocks(text, syntax, tools)
+        if finish_reason == "length" and tools:
+            blocks = chain(blocks, _partial_tool_block(text, syntax.parameters, tools))
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
-            for start, end, header in _tool_blocks(text, syntax, tools):
+            for start, end, header in blocks:
                 normal.append(text[offset:header])
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.

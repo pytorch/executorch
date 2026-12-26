@@ -669,6 +669,57 @@ def test_value_with_angle_brackets_kept_as_string():
     assert json.loads(r.calls[0].arguments) == {"expr": "a < b && c > d"}
 
 
+@pytest.mark.parametrize(
+    "opener", ["<atem:function_calls>", '<atem:invoke name="add">']
+)
+@pytest.mark.parametrize("recipient", ["add", "add.add"])
+def test_length_cut_in_any_opening_tag_prefix(opener, recipient):
+    header = f" to={recipient} constrain=json{_MESSAGE}\n  "
+    for end in range(1, len(opener) + 1):
+        parsed = _parse(header + opener[:end], finish_reason="length")
+        assert parsed.incomplete, opener[:end]
+        assert parsed.normal_text == "" and not parsed.calls
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<atem:funct",
+        f" to=unknown{_MESSAGE}<atem:funct",
+        f" to=user{_MESSAGE}<atem:funct",
+        f" to=self{_MESSAGE}<atem:funct",
+        f" to=commentary{_MESSAGE}<atem:funct",
+        f" to=add{_MESSAGE}Example: <atem:funct",
+        f" to=add{_MESSAGE}<atem:functionality",
+        f" to=add{_MESSAGE} ",
+        f"```xml\n{_START}assistant to=add{_MESSAGE}<atem:funct",
+        f" to=user{_MESSAGE}Literal: {_START}assistant to=add{_MESSAGE}<atem:funct",
+    ],
+)
+def test_length_cut_leaves_non_tool_prefixes_literal(text):
+    parsed = _parse(text, finish_reason="length")
+    assert not parsed.incomplete and not parsed.calls
+    assert parsed.normal_text == text
+
+
+def test_length_cut_does_not_hide_an_earlier_invalid_call():
+    text = (
+        _atem("undefined", []) + f"{_EOM}{_START}assistant to=add{_MESSAGE}<atem:func"
+    )
+    with pytest.raises(ToolOutputError, match="undefined tool"):
+        _parse(text, finish_reason="length")
+
+
+def test_partial_opener_without_length_cut_does_not_cancel_an_earlier_call():
+    raw = (
+        _atem("add", [("a", "1")])
+        + f"{_EOM}{_START}assistant to=add{_MESSAGE}<atem:inv"
+    )
+    parsed = _parse(raw, finish_reason="stop")
+    assert not parsed.incomplete and [call.name for call in parsed.calls] == ["add"]
+    assert parsed.normal_text.endswith("<atem:inv")
+
+
 def test_per_request_index_is_isolated():
     # A fresh detector per request restarts tool_index at 0.
     text = f" to=add{_MESSAGE}" + _atem("add", [("a", "1"), ("b", "2")])

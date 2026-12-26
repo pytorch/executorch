@@ -26,6 +26,9 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import 
 )
 from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (  # noqa: E402
     _atem,
+    _EOM,
+    _MESSAGE,
+    _START,
 )
 from executorch.examples.models.muse_glimmer.tests.test_serve import (  # noqa: E402
     _FakeRuntime,
@@ -129,6 +132,43 @@ def test_length_truncation_never_emits_incomplete_call_set(stream, prefix):
     assert "atem:" not in (message.get("content") or "")
 
     assert serving._transcript._turns["truncated"][0]["ids"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("first_call", [False, True])
+@pytest.mark.parametrize("fragment", ["<atem:function_ca", "<atem:inv"])
+def test_length_inside_tool_opener_withholds_call_set(stream, first_call, fragment):
+    header = f"{_START}assistant to=edit.edit{_MESSAGE}"
+    raw = (
+        f" to=self{_MESSAGE}Need to edit.{_EOM}"
+        f"{_START}assistant to=user{_MESSAGE}Editing now.{_EOM}"
+    )
+    if first_call:
+        raw += header + _atem("edit.edit", [("q", "first")]) + _EOM
+    client, serving = client_for(raw + header + fragment)
+    serving._runtime._outputs[0].update(finish_reason="length", gen_ids=[41, 42])
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["session_id"] = "partial-opener"
+
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "length"
+    assert not message.get("tool_calls")
+    assert message["content"] == "Editing now."
+    assert message["reasoning_content"] == "Need to edit."
+    assert serving._transcript._turns["partial-opener"][0]["ids"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_normal_stop_keeps_partial_tool_opener_as_text(stream):
+    client, _ = client_for(f" to=edit.edit{_MESSAGE}<atem:inv")
+    response = client.post("/v1/chat/completions", json=request({}, stream))
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "stop"
+    assert not message.get("tool_calls")
+    assert message["content"] == "<atem:inv"
 
 
 @pytest.mark.parametrize("stream", [False, True])
