@@ -384,6 +384,11 @@ class Bmm(torch.nn.Module):
         return torch.matmul(x, y)
 
 
+class BmmSoftmax(torch.nn.Module):
+    def forward(self, x):
+        return torch.bmm(x.softmax(1), x)
+
+
 class Cast(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -847,6 +852,32 @@ class Conv2dMaxPool2d(torch.nn.Module):
         return self.pool(self.conv(x))
 
 
+class Conv2dPermutedOutput(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3)
+
+    def forward(self, x):
+        y = self.conv(x)
+        return (
+            torch.relu(y),
+            y.permute(0, 3, 2, 1).permute(0, 2, 3, 1),
+            y.permute(0, 2, 3, 1)[..., 1:],
+        )
+
+
+class Conv2dReadTwice(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = torch.nn.Conv2d(2, 2, 3, padding=1)
+        self.conv2 = torch.nn.Conv2d(2, 2, 3, padding=1)
+
+    def forward(self, x):
+        y = self.conv1(x)
+        z = self.conv2(y)
+        return torch.stack((y, y)), z @ z
+
+
 class Conv2dReLU(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -953,6 +984,17 @@ class Conv2dTopK(torch.nn.Module):
         x = self.conv(x)
         topk_values, topk_indices = torch.topk(x, 5, dim=1)
         return topk_values
+
+
+class Conv2dSoftmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+
+    def forward(self, x):
+        y = self.conv(x)
+        z = y * x.softmax(1) + x.log_softmax(1)
+        return z, y.softmax(1), y.log_softmax(1), y.flatten(1)
 
 
 class Conv2dSort(torch.nn.Module):
@@ -1858,6 +1900,16 @@ class LayerNormAdd(torch.nn.Module):
         return self.layer_norm(x) + y
 
 
+class LayerNormConv2d(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer_norm = torch.nn.LayerNorm(8)
+        self.conv = torch.nn.Conv2d(3, 3, 3)
+
+    def forward(self, x):
+        return self.conv(self.layer_norm(x))
+
+
 class LeakyReLUDefault(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2106,6 +2158,15 @@ class MaxPool2d(torch.nn.Module):
 
     def forward(self, x):
         return self.max_pool2d(x)
+
+
+class MaxPool2dTopKIndices(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.max_pool2d = torch.nn.MaxPool2d(2)
+
+    def forward(self, x):
+        return torch.topk(self.max_pool2d(x), 2, dim=1)[1]
 
 
 class MaxPool3d(torch.nn.Module):
@@ -2380,6 +2441,7 @@ class PReLUPerChannel(torch.nn.Module):
     def __init__(self, channels):
         super().__init__()
         self.prelu = torch.nn.PReLU(channels)
+        self.prelu.weight.data = torch.linspace(0.1, 0.9, channels)
 
     def forward(self, x):
         return self.prelu(x)
@@ -3120,6 +3182,33 @@ class Stack(torch.nn.Module):
 
     def forward(self, x, y, z):
         return torch.stack((x, y, z))
+
+
+class StatefulConv2d(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3, padding=1)
+        self.register_buffer("state", torch.zeros(1, 3, 8, 8))
+
+    def forward(self, x):
+        y = self.conv(x) + self.state
+        self.state.add_(y)
+        return y
+
+
+class StatefulConv2dWeight(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("weight", torch.zeros(3, 3, 3, 3))
+
+    def convs(self, x):
+        y = torch.nn.functional.conv2d(x, self.weight, padding=1)
+        return x + torch.nn.grad.conv2d_input(x.shape, self.weight, y, padding=1)
+
+    def forward(self, x):
+        x = self.convs(x)
+        self.weight.add_(0.1)
+        return self.convs(x).topk(2, dim=1)[0]
 
 
 class Stft(torch.nn.Module):

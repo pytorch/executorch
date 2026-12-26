@@ -53,9 +53,10 @@ def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
     reconciles that walk with the number of arguments ExecuTorch actually passes,
     so a graph that publishes extra I/O reads past the end of the argument list on
     device. Catching it here costs one pass over the wrappers and reports the
-    offending tensor names instead of a register dump.
+    offending tensor names instead of a register dump. Outputs in another order
+    would be swapped on device without an error, so their order is checked too.
     """
-    qnn_inputs, qnn_outputs = set(), set()
+    qnn_inputs, qnn_outputs = set(), {}
     for wrappers in nodes_to_wrappers.values():
         for wrapper in wrappers.values():
             name = PyQnnManager.PyQnnTensorWrapper(wrapper).GetName()
@@ -66,12 +67,22 @@ def _check_io_binding(edge_program: ExportedProgram, nodes_to_wrappers) -> None:
             if name.startswith("input_"):
                 qnn_inputs.add(name)
             elif name.startswith("output_"):
-                qnn_outputs.add(name)
+                qnn_outputs[name] = None
 
     signature = edge_program.graph_signature
     num_inputs = len(signature.user_inputs)
     num_outputs = len(signature.user_outputs)
     if len(qnn_inputs) == num_inputs and len(qnn_outputs) == num_outputs:
+        # QNN lists the outputs in the order in which their tensors are created.
+        outputs = edge_program.graph.output_node().args[0][-num_outputs:]
+        for node, qnn_name in zip(outputs, qnn_outputs):
+            wrapper = nodes_to_wrappers[node.name][0]
+            name = PyQnnManager.PyQnnTensorWrapper(wrapper).GetName()
+            if name != qnn_name:
+                raise RuntimeError(
+                    f"QNN writes {qnn_name} into the output {name}. If you lower a whole "
+                    "program, return its outputs in the order in which they are computed."
+                )
         return
 
     raise RuntimeError(

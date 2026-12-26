@@ -15,7 +15,7 @@ from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
 from .node_visitor import dq_ops, NodeVisitor
 from .node_visitor_manager import register_node_visitor
 from .qnn_constants import OpTranspose, OpTransposeConv2d, QNN_OP_PACKAGE_NAME_QTI_AISW
-from .utils import get_parameter
+from .utils import get_parameter, is_static_parameter
 
 
 logger = logging.getLogger(__name__)
@@ -87,13 +87,13 @@ class ConvBackward(NodeVisitor):
     def _get_filter_and_grad_input_tensors(
         self, node: torch.fx.Node, filter_node: torch.fx.Node
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        filter_tensor = get_parameter(filter_node, self.edge_program)
-        if filter_tensor is None:
+        if not is_static_parameter(filter_node, self.edge_program):
             logger.warning(
                 "ConvBackward %s is unsupported: weight must be a static parameter",
                 node.name,
             )
             return None
+        filter_tensor = get_parameter(filter_node, self.edge_program)
         if not filter_tensor.is_floating_point():
             logger.warning(
                 "ConvBackward %s is unsupported: weight must be floating point; got %s",

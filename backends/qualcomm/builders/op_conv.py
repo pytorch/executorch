@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import warnings
 from typing import cast, Dict, List
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
@@ -21,7 +22,7 @@ from .qnn_constants import (
     OpTransposeConv3d,
     QNN_OP_PACKAGE_NAME_QTI_AISW,
 )
-from .utils import get_parameter
+from .utils import get_parameter, is_static_parameter
 
 
 @register_node_visitor
@@ -149,6 +150,12 @@ class Conv2d(NodeVisitor):
         )
 
         filter_node = self.get_node(node.args[1])
+        if not is_static_parameter(filter_node, self.edge_program):
+            warnings.warn(
+                "[QNN Delegate Op Builder]: The weight is not static, fallback op",
+                stacklevel=1,
+            )
+            return
         filter_tensor = get_parameter(filter_node, self.edge_program)
 
         stride = cast(List[int], node.args[3])
