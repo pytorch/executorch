@@ -226,6 +226,10 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     cache::CacheConfig cache_config{
         .capacity = config.max_sessions * state->max_session_tokens,
         .kv_dtype = static_cast<int>(kv_dtype),
+        .max_write = state->max_step_tokens > 0
+            ? std::optional<int>(state->max_step_tokens)
+            : std::nullopt,
+        .max_seqs = config.max_sessions,
         .layer_storage = std::move(config.layer_storage),
         .kv_quant_impl = config.kv_quant_impl};
     if (const auto initial = config.offgraph_initial_capacity) {

@@ -94,6 +94,10 @@ class ET_EXPERIMENTAL CellCache : public Cache,
 
   int free_cells() const;
   int used_end() const;
+  // Per-layer ring row counts (0 = flat). Non-zero only in single-session ring mode.
+  const std::vector<int>& ring_rows() const {
+    return ring_rows_;
+  }
 
   // -- CellStepper -------------------------------------------------------
 
@@ -187,6 +191,10 @@ class ET_EXPERIMENTAL CellCache : public Cache,
   std::vector<int32_t> step_pos_; // set when the step is placed
   std::vector<int32_t> cells_; // the step's placement, shared by every layer
   std::vector<int> windows_; // per layer; 0 = keeps all history
+  std::vector<int> ring_rows_; // per layer; 0 = flat
+  std::map<int, int> window_ring_size_; // window -> ring row count
+  bool single_seq_ring_ = false;
+  int min_ring_slack_ = 0;
   // window -> step, memoized per forward. Node-based is required: a step
   // handed to one layer must survive another layer's insert.
   std::map<int, CellStep> steps_;

@@ -1492,3 +1492,143 @@ TEST_F(CacheTest, CellRejectedDeclarationLeavesTheLastOneStanding) {
   EXPECT_FALSE(c.ctl->declare_step({s0 + 5})); // never handed out
   EXPECT_NE(c.place(0, {0}), nullptr);
 }
+
+TEST_F(CacheTest, SingleSessionCellCacheRingsWindowedLayersCausal) {
+  CacheGeometry geometry{{flat_layer(), ring_layer(4)}};
+  CacheConfig cfg = config(32);
+  cfg.max_seqs = 1;
+  cfg.max_write = 4;
+  CellCache cache(geometry, cfg);
+
+  EXPECT_EQ(cache.ring_rows(), (std::vector<int>{0, 8}));
+  EXPECT_EQ(cache.max_seqs(), 1);
+  const auto seq = cache.seq_new();
+  ASSERT_TRUE(seq.has_value());
+  EXPECT_EQ(cache.seq_new(), std::nullopt);
+  EXPECT_EQ(cache.seq_clone(*seq, std::nullopt), std::nullopt);
+
+  // Oversized step (> min_ring_slack_ + 1 = 5) is refused without advancing.
+  {
+    const std::vector<int32_t> too_many(6, *seq);
+    const std::vector<int32_t> pos{0, 1, 2, 3, 4, 5};
+    ASSERT_TRUE(cache.declare_step(too_many));
+    EXPECT_EQ(cache.place_step(1, pos.data(), 6), nullptr);
+    EXPECT_EQ(cache.pos(*seq), 0);
+  }
+
+  // Step through positions 0..15 in chunks of 4, crossing wrap-around at 8.
+  for (int start = 0; start < 16; start += 4) {
+    const std::vector<int32_t> seq_ids(4, *seq);
+    const std::vector<int32_t> positions{
+        start, start + 1, start + 2, start + 3};
+    ASSERT_TRUE(cache.declare_step(seq_ids));
+
+    const auto* flat_step = cache.place_step(0, positions.data(), 4);
+    ASSERT_NE(flat_step, nullptr);
+    EXPECT_EQ(flat_step->read_len, start + 4);
+    for (int i = 0; i < 4; ++i) {
+      std::string expected(flat_step->read_len, '.');
+      for (int k = 0; k <= start + i; ++k) {
+        expected[k] = '1';
+      }
+      EXPECT_EQ(row(*flat_step, i), expected);
+    }
+
+    const auto* ring_step = cache.place_step(1, positions.data(), 4);
+    ASSERT_NE(ring_step, nullptr);
+    EXPECT_EQ(ring_step->read_len, 8);
+    EXPECT_FALSE(ring_step->query_rows_only);
+    for (int i = 0; i < 4; ++i) {
+      const int tok_pos = start + i;
+      EXPECT_EQ(ring_step->cells[i], tok_pos % 8);
+      std::string expected(8, '.');
+      const int oldest = std::max(0, tok_pos - 3);
+      for (int kp = oldest; kp <= tok_pos; ++kp) {
+        expected[kp % 8] = '1';
+      }
+      EXPECT_EQ(row(*ring_step, i), expected) << "tok_pos=" << tok_pos;
+    }
+    cache.end_step();
+  }
+
+  // Rewind beyond ring slack (4) is rejected; within slack succeeds.
+  EXPECT_EQ(cache.pos(*seq), 16);
+  EXPECT_FALSE(cache.rewind(*seq, 11));
+  EXPECT_TRUE(cache.rewind(*seq, 12));
+  EXPECT_EQ(cache.pos(*seq), 12);
+}
+
+TEST_F(CacheTest, SingleSessionDFlashCellCacheRingsWindowedLayersNonCausal) {
+  struct CompactDFlashCellCache : public CellCache {
+    CompactDFlashCellCache(const CacheGeometry& g, const CacheConfig& c)
+        : CellCache(g, c) {
+      mask_query_rows_only();
+    }
+  };
+
+  CacheGeometry geometry{{ring_layer(4)}};
+  geometry.dflash_block_size = 3;
+  CacheConfig cfg = config(32);
+  cfg.max_seqs = 1;
+  cfg.max_write = 4;
+
+  for (const bool compact : {false, true}) {
+    SCOPED_TRACE(compact ? "query_rows_only" : "full_mask");
+    std::unique_ptr<CellCache> owned = compact
+        ? std::unique_ptr<CellCache>(
+              std::make_unique<CompactDFlashCellCache>(geometry, cfg))
+        : std::make_unique<CellCache>(geometry, cfg);
+    CellCache& cache = *owned;
+
+    EXPECT_EQ(cache.ring_rows(), (std::vector<int>{8}));
+    EXPECT_EQ(cache.max_seqs(), 1);
+    const auto seq = cache.seq_new();
+    ASSERT_TRUE(seq.has_value());
+    EXPECT_EQ(cache.seq_new(), std::nullopt);
+    EXPECT_EQ(cache.seq_clone(*seq, std::nullopt), std::nullopt);
+
+    // 2 context tokens + 3 draft block tokens = 5 (<= slack + 1 = 5), then
+    // rewind the 3 draft tokens; repeat 6 times to cross wrap-around cleanly.
+    for (int iter = 0; iter < 6; ++iter) {
+      const int start = iter * 2;
+      const std::vector<int32_t> seq_ids(5, *seq);
+      const std::vector<int32_t> positions{
+          start, start + 1, start + 2, start + 3, start + 4};
+      ASSERT_TRUE(cache.declare_step(seq_ids));
+      const auto* step = cache.place_step(0, positions.data(), 5);
+      ASSERT_NE(step, nullptr);
+      EXPECT_EQ(step->read_len, 8);
+      EXPECT_EQ(step->query_rows, (std::vector<int32_t>{2, 3, 4}));
+      EXPECT_EQ(step->query_rows_only, compact);
+      EXPECT_EQ(
+          step->mask_bits.size(),
+          static_cast<size_t>(compact ? 3 * 8 : 5 * 8));
+      for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(step->cells[i], positions[i] % 8);
+      }
+      const int max_pos = positions.back();
+      for (size_t q = 0; q < step->query_rows.size(); ++q) {
+        const int query_row = step->query_rows[q];
+        const int tok_pos = positions[query_row];
+        const int oldest = std::max(0, tok_pos - 3);
+        const int newest = std::min(max_pos, tok_pos + 3);
+        std::string expected(8, '.');
+        for (int kp = oldest; kp <= newest; ++kp) {
+          expected[kp % 8] = '1';
+        }
+        const int mask_idx = compact ? static_cast<int>(q) : query_row;
+        const uint8_t* bits = step->mask_bits.data() + mask_idx * 8;
+        std::string actual;
+        actual.reserve(8);
+        for (int j = 0; j < 8; ++j) {
+          actual.push_back(bits[j] ? '1' : '.');
+        }
+        EXPECT_EQ(actual, expected)
+            << "iter=" << iter << " query_row=" << query_row;
+      }
+      cache.end_step();
+      ASSERT_TRUE(cache.rewind(*seq, start + 2));
+      EXPECT_EQ(cache.pos(*seq), start + 2);
+    }
+  }
+}

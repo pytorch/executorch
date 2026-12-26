@@ -3205,7 +3205,7 @@ class GgmlExecutable final : public EngineExecutable,
             "ggml: the cell cache refused the step: declare it first, with "
             "positions continuing each sequence and room in the pool");
       }
-      step.rows = placed->read_len;
+      step.rows = kv_cache_.cells->used_end();
       return step;
     }
     step.rows = checked_sequence_step(step.positions);
