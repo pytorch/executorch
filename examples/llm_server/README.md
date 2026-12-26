@@ -38,8 +38,8 @@ serialized execution; a worker can host isolated sessions on one weight load whe
 capacity > 1 (with warm append-only resume across turns). KV/prefix state lives inside the
 worker/session, not the control plane. Unsupported params (including
 `n>1`, `reasoning_effort`, penalties, `logit_bias`, `response_format`,
-`logprobs`, and `tool_choice="required"`) are rejected with a structured 400
-rather than silently ignored. See `python/README.md` to run it and
+`logprobs`, and forced tool choices outside the Glimmer ATEM adapter) are
+rejected with a structured 400 rather than silently ignored. See `python/README.md` to run it and
 `spec/README.md` for the exact contract.
 
 ## Use from pi (or any OpenAI-compatible harness)
@@ -86,10 +86,11 @@ Supported contract for pi:
 - Tool calls: the model's Hermes-style `<tool_call>...</tool_call>` output is
   parsed and returned as OpenAI `tool_calls`. This generic server uses Hermes by
   default; a model-specific server may select the Qwen XML format.
-- `tool_choice`: only `"auto"`, `"none"`, or unset.
-- Rejected with a structured 400 (`unsupported_parameter`), not silently
-  ignored: `tool_choice="required"` or specific-function forcing,
-  `response_format` JSON/constrained output, and `logprobs`.
+- `tool_choice`: `"auto"`, `"none"`, or unset. The [Glimmer ATEM adapter](../models/muse-glimmer/BATCHING_SERVING.md)
+  also supports `"required"` and selecting a declared function by name. Other
+  adapters reject forced choices with a structured 400 (`unsupported_parameter`).
+- `response_format` JSON/constrained output and `logprobs` are also rejected
+  with a structured 400 rather than silently ignored.
 - `top_p`, `top_k`, and `seed` are supported, but only take effect when
   `temperature > 0`; the default greedy decoding (`temperature = 0`) ignores
   them, and an omitted `seed` uses the worker's unset/random value.

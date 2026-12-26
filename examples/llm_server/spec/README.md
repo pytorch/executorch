@@ -22,8 +22,8 @@ budgeting; advertising it does not make every client consume it automatically.
 
 OpenAI Chat Completions subset. **Honored** request fields: `model`, `messages`,
 `stream`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens` /
-`max_completion_tokens`, `stop`, `tools`, `tool_choice` (only `"none"` to disable
-tools, or `"auto"`/unset for default parsing), `stream_options.include_usage`, and
+`max_completion_tokens`, `stop`, `tools`, `tool_choice` (`"none"` to disable
+tools, `"auto"`/unset for default parsing, or [forced choices with Glimmer ATEM](../../models/muse-glimmer/BATCHING_SERVING.md)), `stream_options.include_usage`, and
 `chat_template_kwargs` (e.g. `enable_thinking`). `top_p` defaults to `1.0`, `top_k`
 defaults to `0` (disabled), and an explicit `seed` must be positive; omitted seed
 uses the worker's unset/random value.
@@ -90,8 +90,7 @@ rather than silently ignored — a client relying on them would otherwise get
 wrong behavior: `n` (> 1), `reasoning_effort` and OpenRouter `reasoning`
 (except `{}` and `{"exclude": false}`, or options supported by a model-specific adapter),
 `frequency_penalty`/`presence_penalty` (nonzero), `logit_bias`, `tool_choice` =
-`"required"` or a specific-function choice
-(forcing/restricting a call needs constrained decoding, not implemented),
+`"required"` or a specific-function choice outside the Glimmer ATEM adapter,
 `response_format` other than `{"type": "text"}` (no constrained JSON),
 `logprobs`/`top_logprobs` (not returned), and `parallel_tool_calls: false`
 (single-call can't be guaranteed without constraining). Unknown fields that
