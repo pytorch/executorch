@@ -15,6 +15,7 @@ def define_common_targets(is_fbcode = False):
         base_module = "executorch.examples.models.lfm3",
         resources = {
             "config/1_7b_config.json": "config/1_7b_config.json",
+            "config/lfm3_vulkan_q8da4w.yaml": "config/lfm3_vulkan_q8da4w.yaml",
         },
         deps = [
             "//caffe2:torch",

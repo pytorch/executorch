@@ -201,6 +201,7 @@ class ModelConfig:
         output_prune_map: Path to the output pruning token mapping file (token_map.json).
         input_prune_map: Path to the output pruning token mapping file (token_map.json).
         use_kv_cache: Whether to use KV cache.
+        use_ring_kv_cache: Use a ring cache for sliding-window attention.
         quantize_kv_cache: Whether to perform int8 per token quantization on the KV cache.
         static_quantize_kv_cache: Whether to use static-qparams int8 KV cache storage.
         static_quantize_kv_cache_per_channel: Whether cache scales vary by
@@ -237,6 +238,7 @@ class ModelConfig:
     # Replace eager MOEFeedForward modules with the
     # `llama::quantized_moe_ffn` portable-runtime custom op.
     use_moe_quantized_op: bool = False
+    use_ring_kv_cache: bool = True
 
     def __post_init__(self):
         self._validate_attention_sink()
@@ -521,6 +523,8 @@ class QuantizationConfig:
         calibration_limit: Number of samples used for calibration from lm_eval.
         calibration_seq_length: Sequence length for GPTQ calibration from lm_eval.
         calibration_data: Prompts use for calibration.
+        promote_to_fp32: Promote floating-point weights before source quantization.
+        embedding_use_hqq: Optional embedding-only HQQ setting; defaults to use_hqq.
     """
 
     # Constants.
@@ -548,6 +552,8 @@ class QuantizationConfig:
     calibration_seq_length: Optional[int] = None
     calibration_data: str = "Once upon a time"
     use_hqq: bool = True
+    promote_to_fp32: bool = False
+    embedding_use_hqq: Optional[bool] = None
 
     def __post_init__(self):
         if self.attention_activation_bits is not None and (
@@ -644,6 +650,8 @@ class VulkanConfig:
 
     enabled: bool = False
     force_fp16: bool = False
+    alias_buffer_mutations: bool = False
+    skip_decode_activation_qparams: bool = False
 
 
 @dataclass

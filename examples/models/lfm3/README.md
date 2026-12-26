@@ -4,7 +4,8 @@
 model: short convolution layers (width 7) interleaved with full and 256-token
 sliding-window attention layers, with QK norm, a per-head sigmoid output gate,
 partial RoPE on full attention, and sandwich norms. ExecuTorch runs it on
-XNNPACK (CPU), CUDA, MLX (Apple Silicon) and Qualcomm HTP. For
+XNNPACK (CPU), CUDA, MLX (Apple Silicon), Qualcomm HTP and Vulkan
+(Android GPU). For
 LFM3-1.7B, LFM3-VL-2B and LFM3-Omni-2B on Qualcomm HTP, see
 [LFM3 on Qualcomm](../../qualcomm/oss_scripts/lfm3/README.md).
 
@@ -147,3 +148,35 @@ longer than the sliding window.
 ### Qualcomm HTP
 
 See [LFM3 on Qualcomm](../../qualcomm/oss_scripts/lfm3/README.md) for LFM3-1.7B text (static-LLM path), LFM3-VL-2B image input, and LFM3-Omni-2B image and speech input and speech output.
+
+### Vulkan
+
+Run the standard exporter from the repository root:
+```sh
+python -m extension.llm.export.export_llm \
+  --config examples/models/lfm3/config/lfm3_vulkan_q8da4w.yaml
+```
+The exporter downloads the checkpoint and applies the shared LFM3 weight converter.
+To use an already converted checkpoint, add `+base.checkpoint=/path/to/consolidated.pth`.
+
+The recipe uses group-32 8-bit dynamic activations / 4-bit affine linear
+weights, group-32 4-bit HQQ embeddings, and FP16 Vulkan computation. It uses
+full-context KV caches while preserving the 256-token sliding attention window.
+The recipe allows prefill chunks of up to 1024 tokens; the prompt and requested
+continuation must fit in the 1024-token context. The CPU and XNNPACK paths still
+use ring caches for sliding layers.
+
+Build `llama_main` with `-DEXECUTORCH_BUILD_VULKAN=ON` in the CMake configuration,
+with the Vulkan SDK's `glslc` in `PATH`; Android builds also need the Android NDK.
+See the [Vulkan build and runtime requirements](../../../docs/source/backends/vulkan/vulkan-overview.md)
+and [building from source](../../../docs/source/using-executorch-building-from-source.md).
+Linking the `vulkan_backend` target registers the delegate and its operators.
+
+Use the checkpoint's `tokenizer.json` and an explicit BOS in the prompt:
+```bash
+./llama_main \
+  --model_path=lfm3_1_7b_vulkan.pte \
+  --tokenizer_path=/path/to/tokenizer.json \
+  --num_bos=0 \
+  --prompt=$'<|startoftext|><|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>'
+```

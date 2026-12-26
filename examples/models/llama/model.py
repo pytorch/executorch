@@ -126,6 +126,7 @@ class Llama2Model(EagerModelBase):
             r=lora_config.lora_rank if lora_config else None,
             lora_alpha=lora_config.lora_alpha if lora_config else None,
             target_modules=lora_config.target_modules if lora_config else None,
+            use_ring_kv_cache=self.llm_config.model.use_ring_kv_cache,
             **params,
         )
 

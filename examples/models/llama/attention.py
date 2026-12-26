@@ -570,7 +570,7 @@ class AttentionMHA(Attention):
     def _init_kv_cache(self, args: ModelArgs) -> None:
         """Initialize KV cache (only for non-shared layers)."""
         if self.has_kv_weights:
-            if self.is_sliding and args.sliding_window:
+            if self.is_sliding and args.sliding_window and args.use_ring_kv_cache:
                 self.kv_cache = RingKVCache(
                     args.max_batch_size,
                     args.sliding_window,
