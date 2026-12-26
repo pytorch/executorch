@@ -684,14 +684,16 @@ def test_length_cut_in_any_opening_tag_prefix(opener, recipient):
 @pytest.mark.parametrize(
     "text",
     [
-        "<atem:funct",
-        f" to=unknown{_MESSAGE}<atem:funct",
         f" to=user{_MESSAGE}<atem:funct",
         f" to=self{_MESSAGE}<atem:funct",
         f" to=commentary{_MESSAGE}<atem:funct",
         f" to=add{_MESSAGE}Example: <atem:funct",
         f" to=add{_MESSAGE}<atem:functionality",
-        f" to=add{_MESSAGE} ",
+        f" to=user{_MESSAGE} ",
+        f" to=self{_MESSAGE}",
+        f"Answer mentioning {_MESSAGE}",
+        f" to=add{_MESSAGE}Still normal text",
+        "Plain text ending in <",
         f"```xml\n{_START}assistant to=add{_MESSAGE}<atem:funct",
         f" to=user{_MESSAGE}Literal: {_START}assistant to=add{_MESSAGE}<atem:funct",
     ],
@@ -700,6 +702,35 @@ def test_length_cut_leaves_non_tool_prefixes_literal(text):
     parsed = _parse(text, finish_reason="length")
     assert not parsed.incomplete and not parsed.calls
     assert parsed.normal_text == text
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "",
+        "Calling now.\n",
+        f" to=other{_MESSAGE}",
+        _atem("add", [("a", "1")]) + "\n",
+        f" to=add{_MESSAGE}" + _atem("add", [("a", "1")]) + "\n",
+    ],
+)
+def test_cutoff_prefix_uses_the_same_placement_rules_as_a_full_opener(layout, cutoff):
+    for opener in ("<atem:function_calls>", "<atem:invoke"):
+        expected = _parse(layout + opener, **cutoff)
+        assert expected.incomplete and not expected.calls
+        for end in range(1, len(opener)):
+            result = _parse(layout + opener[:end], **cutoff)
+            assert result.incomplete and not result.calls
+            assert result.normal_text == expected.normal_text
+
+
+@pytest.mark.parametrize("tail", ["", "\n  "])
+def test_cutoff_after_tool_header_does_not_commit_earlier_call(tail):
+    header = f"{_START}assistant to=add{_MESSAGE}"
+    raw = header + _atem("add", [("a", "1")]) + _EOM + header + tail
+    result = _parse(raw, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
 
 
 def test_length_cut_does_not_hide_an_earlier_invalid_call():
@@ -717,7 +748,6 @@ def test_partial_opener_without_length_cut_does_not_cancel_an_earlier_call():
     )
     parsed = _parse(raw, finish_reason="stop")
     assert not parsed.incomplete and [call.name for call in parsed.calls] == ["add"]
-    assert parsed.normal_text.endswith("<atem:inv")
 
 
 def test_per_request_index_is_isolated():

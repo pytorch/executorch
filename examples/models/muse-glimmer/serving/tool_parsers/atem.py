@@ -13,7 +13,6 @@ declared tool schema. Malformed or invalid calls fail the entire response.
 import json
 import re
 from dataclasses import dataclass, field
-from itertools import chain
 from typing import Optional
 
 from executorch.examples.llm_server.python.tool_parsers.types import (
@@ -136,6 +135,25 @@ class _Syntax:
                 )
             self._active = None
 
+    def mark_cutoff(self):
+        # Run the trailing candidate through exactly the same eligibility checks
+        # as a complete opener. Never add a marker inside a parameter value.
+        text = self.text
+        start = text.rfind("<")
+        if start < 0:
+            return
+        if self.parameters and self.parameters[-1][0] <= start < self.parameters[-1][1]:
+            return
+        if text.rstrip().endswith("<|message|>"):
+            self.markers.append(len(text))
+            return
+        width = len(text) - start
+        if any(
+            width < len(opener) and text.endswith(opener[:width])
+            for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
+        ):
+            self.markers.append(start)
+
     def block_end(self, start):
         if self.text.startswith(_INVOKE_OPEN, start):
             return self.invocations[start].end
@@ -227,6 +245,8 @@ def _eligible_blocks(text, syntax, visible, headers):
                 if following is not None:
                     excluded_until = min(excluded_until, following.start())
             continue
+        if start == len(text) and not adjacent:
+            return  # An empty body is incomplete only after a real tool header.
         end = syntax.block_end(start)
         yield start, end, header.start() if adjacent else start
         if end is None:
@@ -246,30 +266,6 @@ def parameter_value_spans(text):
     if "<atem:" not in text:
         return []
     return _Syntax(text).parameters
-
-
-def _partial_tool_block(text, parameters, tools):
-    """Yield an incomplete block if a tool message ends inside its opener."""
-    tag = text.rfind("<", -len(_FUNCTION_CALLS_OPEN))
-    if tag < 0:
-        return
-    fragment = text[tag:]
-    if not any(
-        opener != fragment and opener.startswith(fragment)
-        for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
-    ):
-        return
-    body = tag
-    while body and text[body - 1].isspace():
-        body -= 1
-    for header in recipient_headers(text, parameters):
-        if header.end() == body:
-            name = header.group(1)
-            if name not in ("self", "user", "commentary") and (
-                name in tools or any(wire_tool_name(key) == name for key in tools)
-            ):
-                yield tag, None, header.start()
-            return
 
 
 class IncompleteToolOutputError(ToolOutputError):
@@ -296,13 +292,13 @@ class AtemToolCallDetector:
         incomplete = False
         budget = ToolOutputBudget()
         syntax = _Syntax(text)
-        blocks = _tool_blocks(text, syntax, tools)
-        if finish_reason == "length" and tools:
-            blocks = chain(blocks, _partial_tool_block(text, syntax.parameters, tools))
+        cutoff = finish_reason == "length" or truncated
+        if cutoff and tools:
+            syntax.mark_cutoff()
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
-            for start, end, header in blocks:
+            for start, end, header in _tool_blocks(text, syntax, tools):
                 normal.append(text[offset:header])
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
@@ -323,7 +319,7 @@ class AtemToolCallDetector:
                 )
                 _reject_orphan_at(text, end)
         except IncompleteToolOutputError:
-            if finish_reason != "length" and not truncated:
+            if not cutoff:
                 raise
             calls = []
             incomplete = True

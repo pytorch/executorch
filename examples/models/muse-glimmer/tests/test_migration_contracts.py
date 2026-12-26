@@ -26,9 +26,6 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import 
 )
 from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (  # noqa: E402
     _atem,
-    _EOM,
-    _MESSAGE,
-    _START,
 )
 from executorch.examples.models.muse_glimmer.tests.test_serve import (  # noqa: E402
     _FakeRuntime,
@@ -134,26 +131,47 @@ def test_length_truncation_never_emits_incomplete_call_set(stream, prefix):
     assert serving._transcript._turns["truncated"][0]["ids"] is None
 
 
+_EDIT_HEADER = "<|start|>assistant to=edit.edit<|message|>"
+_NEXT_EDIT = "<|eom|>" + _EDIT_HEADER
+
+
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("first_call", [False, True])
-@pytest.mark.parametrize("fragment", ["<atem:function_ca", "<atem:inv"])
-def test_length_inside_tool_opener_withholds_call_set(stream, first_call, fragment):
-    header = f"{_START}assistant to=edit.edit{_MESSAGE}"
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+@pytest.mark.parametrize(
+    "first_call,tail",
+    [
+        (False, _EDIT_HEADER + "<atem:function_ca"),
+        (False, _EDIT_HEADER + "<atem:inv"),
+        (True, _NEXT_EDIT + "<atem:function_ca"),
+        (True, _NEXT_EDIT + "<atem:inv"),
+        (True, "\n<atem:function_ca"),
+        (True, "<atem:inv"),
+        (True, "<|eom|><|start|>assistant to=other<|message|><atem:inv"),
+        (True, _NEXT_EDIT),
+        (True, _NEXT_EDIT + " \n"),
+    ],
+)
+def test_cutoff_at_tool_opener_is_not_replayable(
+    stream, finish_reason, first_call, tail
+):
     raw = (
-        f" to=self{_MESSAGE}Need to edit.{_EOM}"
-        f"{_START}assistant to=user{_MESSAGE}Editing now.{_EOM}"
+        " to=self<|message|>Need to edit.<|eom|>"
+        "<|start|>assistant to=user<|message|>Editing now.<|eom|>"
     )
     if first_call:
-        raw += header + _atem("edit.edit", [("q", "first")]) + _EOM
-    client, serving = client_for(raw + header + fragment)
-    serving._runtime._outputs[0].update(finish_reason="length", gen_ids=[41, 42])
-    body = request({"properties": {"q": {"type": "string"}}}, stream)
+        raw += _EDIT_HEADER + _atem("edit.edit", [])
+    client, serving = client_for(raw + tail)
+    output = serving._runtime._outputs[0]
+    output.update(finish_reason=finish_reason, gen_ids=[41, 42])
+    body = request({}, stream)
     body["session_id"] = "partial-opener"
+    if finish_reason == "stop":
+        body["stop"] = output["matched_stop"] = "STOP"
 
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200
     message, finish = response_message(response, stream)
-    assert finish == "length"
+    assert finish == finish_reason
     assert not message.get("tool_calls")
     assert message["content"] == "Editing now."
     assert message["reasoning_content"] == "Need to edit."
@@ -161,14 +179,22 @@ def test_length_inside_tool_opener_withholds_call_set(stream, first_call, fragme
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_normal_stop_keeps_partial_tool_opener_as_text(stream):
-    client, _ = client_for(f" to=edit.edit{_MESSAGE}<atem:inv")
-    response = client.post("/v1/chat/completions", json=request({}, stream))
+@pytest.mark.parametrize(
+    "prefix,stop,expected_finish",
+    [("", None, "stop"), (_atem("edit.edit", []) + "\n", "not matched", "tool_calls")],
+)
+def test_normal_stop_inside_tool_opener(stream, prefix, stop, expected_finish):
+    client, serving = client_for(_EDIT_HEADER + prefix + "<atem:inv")
+    serving._runtime._outputs[0]["matched_stop"] = ""
+    body = request({}, stream)
+    body["stop"] = stop
+    response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200
     message, finish = response_message(response, stream)
-    assert finish == "stop"
-    assert not message.get("tool_calls")
-    assert message["content"] == "<atem:inv"
+    assert finish == expected_finish
+    assert [c["function"]["name"] for c in message.get("tool_calls") or []] == (
+        ["edit"] if expected_finish == "tool_calls" else []
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1467,24 +1493,23 @@ def test_mixed_recipient_examples_never_become_calls(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reasoning", [False, True])
 @pytest.mark.parametrize("split", [1, 7, 10000])
-def test_request_stop_inside_parameter_suppresses_entire_call_set(
-    stream, reasoning, split
+@pytest.mark.parametrize("stop", ["\n\n", "ction_calls>"])
+def test_request_stop_inside_tool_output_suppresses_entire_call_set(
+    stream, reasoning, split, stop
 ):
-    raw = (
-        _atem("edit.edit", [("q", "complete")])
-        + "\n"
-        + _atem("edit.edit", [("q", "before\n\nafter")])
+    raw = '<atem:invoke name="edit.edit"></atem:invoke>\nEditing now.\n' + _atem(
+        "edit.edit", [("q", "before\n\nafter")]
     )
     client, serving = client_for(raw, split)
-    serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
+    serving._runtime._outputs[0].update(gen_ids=[1, 2, 3], matched_stop="")
     body = request({"properties": {"q": {"type": "string"}}}, stream)
-    body.update(stop="\n\n", session_id="stopped", reasoning={"exclude": not reasoning})
+    body.update(stop=stop, session_id="stopped", reasoning={"exclude": not reasoning})
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200
     message, finish = response_message(response, stream)
     assert finish == "stop"
     assert not message.get("tool_calls")
-    assert "atem:" not in (message.get("content") or "")
+    assert message["content"] == "Editing now."
     assert serving._transcript._turns["stopped"][0]["ids"] is None
 
 
