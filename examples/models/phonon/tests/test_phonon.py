@@ -284,8 +284,7 @@ class TestPrograms(unittest.TestCase):
         self._check_swaps("cuda", [1, 2])
 
     def test_mlx_swaps_preserve_outputs(self):
-        # 7 ELUs, the depthwise upsampler, 2 decoder transposed convs.
-        self._check_swaps("mlx", [7, 1, 2])
+        self._check_swaps("mlx", [1, 2])
 
     def test_conv_transpose_as_conv_matches(self):
         torch.manual_seed(0)
@@ -477,6 +476,16 @@ class TestExport(unittest.TestCase):
             program.exported_program("mimi_decode").graph_module
         )
         self.assertEqual(node_types["XNNConvTranspose2d"], 0, node_types)
+
+    def test_mlx_lowering_delegates(self):
+        try:
+            from executorch.backends.mlx import MLXPartitioner  # noqa: F401
+        except ImportError:
+            self.skipTest("MLX backend not available")
+        _, _, delegation, _ = self._lower("mlx")
+        for method, summary in delegation.items():
+            self.assertEqual(summary["delegates"], 1, method)
+            self.assertEqual(summary["non_delegated_ops"], [], method)
 
 
 class TestHost(unittest.TestCase):

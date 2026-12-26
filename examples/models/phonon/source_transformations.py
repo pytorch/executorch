@@ -11,8 +11,9 @@ The model in model.py uses plain PyTorch ops. Each swap below computes the
 same function from more widely supported ops; export_phonon.py selects them
 per backend:
 
-  decompose_elu           MLX and Vulkan have no aten.elu kernel; without it
-                          the Mimi decoder splits at every ELU.
+  decompose_elu           Vulkan's partitioner does not claim aten.elu yet, so
+                          without this swap the Mimi decoder splits at every
+                          ELU.
   conv_transpose1d_as_2d  Older WebGPU runtimes have no 1-D transposed
                           convolution (use_webgpu_compat_ops).
   conv_transpose1d_as_conv1d
