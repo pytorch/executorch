@@ -1336,10 +1336,18 @@ class TestProgramManagers(unittest.TestCase):
         et = to_edge(
             torch.export.export(model, model._get_random_inputs(), strict=True)
         ).to_executorch()
+
+        def write_and_fail(cord, outfile):
+            outfile.write(bytes(cord))
+            raise OSError("disk full")
+
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(Cord, "write_to_file", side_effect=OSError("disk full")):
+            path = os.path.join(directory, "model.pte")
+            with patch.object(Cord, "write_to_file", write_and_fail):
                 with self.assertRaises(OSError):
-                    et.save(os.path.join(directory, "model.pte"))
+                    et.save(path)
+            # Empty, so it fails to load.
+            self.assertEqual(0, os.path.getsize(path))
 
     def test_save_pte_program_still_writes_a_legacy_program(self):
         model = TestLinear()
@@ -1439,9 +1447,9 @@ class TestProgramManagers(unittest.TestCase):
             write_old_outputs()
             with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
                 et.write_tensor_data_to_file(directory)
-            # Cut short, so it fails to load, unlike the old .ptd next to a new .pte.
+            # Empty, so it fails to load, unlike the old .ptd next to a new .pte.
             with open(outputs[2], "rb") as f:
-                self.assertEqual(b"FileBacked", f.read())
+                self.assertEqual(b"", f.read())
             write_unchanged(1)
             # Until the last case, file-backed data is only in a .ptd, as with CUDA. The
             # last case fails if save_pte_program writes the .ptd files first.
