@@ -4,11 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 import numpy as np
 import torch
+from executorch.backends.qualcomm.serialization.qc_schema import (
+    QnnExecuTorchBackendType,
+)
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS,
     QCOM_AXIS_ORDER,
@@ -565,6 +568,15 @@ class NodeVisitor:
         if node_name is None:
             node_name = tensor_source_node.name
 
+        # A constant that ops in both layouts read needs one tensor for each layout.
+        if (
+            QCOM_AXIS_ORDER in target_build_node.meta
+            and is_parameter(tensor_source_node, self.edge_program)
+            and not is_mutable_buffer_input(tensor_source_node, self.edge_program)
+            and any(QCOM_AXIS_ORDER not in u.meta for u in tensor_source_node.users)
+        ):
+            wrapper_idx = -1 - wrapper_idx
+
         if cached := nodes_to_wrappers[node_name].get(wrapper_idx, None):
             return cached
 
@@ -617,6 +629,49 @@ class NodeVisitor:
             )
         nodes_to_wrappers[node_name][wrapper_idx] = tensor_wrapper
         return tensor_wrapper
+
+    def define_add_or_mul_inputs(
+        self,
+        node: torch.fx.Node,
+        nodes_to_wrappers: Dict[str, Dict[int, PyQnnManager.TensorWrapper]],
+    ) -> List[PyQnnManager.TensorWrapper]:
+        """
+        When x has 5 dims and the constant c has 1 value everywhere, HTP in fp16 can
+        get x + c wrong, crashes in x * 0, and cannot lower the scale of an attention.
+        Up to 1024 rows, it gets these right when c goes first, and x + c also when c
+        has 1 element (https://github.com/pytorch/executorch/issues/27231).
+        """
+        x_node, c_node = map(self.get_node, node.args[:2])
+        c = self.get_tensor(c_node, node)
+        inputs = [(x_node, self.get_tensor(x_node, node), 0), (c_node, c, 0)]
+        if (
+            self.backend_type == QnnExecuTorchBackendType.kHtpBackend
+            and c.dim() > 4
+            and c.is_floating_point()
+            and QCOM_QUANT_ATTRS not in c_node.meta
+            and not is_mutable_buffer_input(c_node, self.edge_program)
+            # A computed input has no values.
+            and not isinstance(c, torch._subclasses.fake_tensor.FakeTensor)
+            and c.unique().numel() == 1
+        ):
+            is_add = node.target == exir_ops.edge.aten.add.Tensor
+            if is_add and x_node.meta["val"].shape == node.meta["val"].shape:
+                # Another op can read the whole constant, which has index 0.
+                inputs[1] = (c_node, c.flatten()[:1].view([1] * c.dim()), 1)
+            # With more than 1024 rows, c * x can be wrong where x * c is right.
+            elif is_add or self.get_tensor(node, node).shape[2] <= 1024:
+                inputs.reverse()
+        return [
+            self.define_tensor(
+                source,
+                node,
+                tensor,
+                PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
+                nodes_to_wrappers,
+                wrapper_idx=index,
+            )
+            for source, tensor, index in inputs
+        ]
 
     def define_constant(
         self,

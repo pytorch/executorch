@@ -289,6 +289,11 @@ def get_htp_skip_reason(
       CPU. A static tensor read through a reshape is read wrong too, so ops
       that only change the shape or the order of the dims are looked through.
       Quantized HTP graphs read it right.
+    - HTP can give wrong values, with no error, for a quantized GroupNorm with a
+      batch of 2048 or more, or with more than 1024 channels per group (some
+      only in a later run of a process). Fp16 is right.
+    - I64toI32 casts the index of gather to int64. HTP does not take this cast
+      above 4 dims, so it would read the int64 index as int32.
     """
     if is_htp and node.target in constant_operator and node.meta["val"].dim() > 5:
         return "more than 5 dims"
@@ -298,6 +303,26 @@ def get_htp_skip_reason(
     # CatBoolConstant in test_qnn_backend_cat checks.
     if is_htp_fp16 and _is_bool_cat_of_static_tensor(node, edge_program):
         return "bool concat of a static tensor"
+    # TODO: https://github.com/pytorch/executorch/issues/27303, seen on the x86
+    # simulator of QNN SDK 2.51. Remove this and the reshape in GroupNormVisitor once
+    # test_qnn_backend_group_norm_batch passes without them, also run twice.
+    if (
+        is_htp
+        and node.target == exir_ops.edge.aten.native_group_norm.default
+        and node.args[0].meta.get(QCOM_QUANT_ATTRS)
+    ):
+        batch, channels = node.args[0].meta["val"].shape[:2]
+        if batch >= 2048:
+            return "quantized GroupNorm with a batch of 2048 or more"
+        if channels // node.args[6] > 1024:
+            return "quantized GroupNorm with more than 1024 channels per group"
+    if (
+        is_htp
+        and node.target == exir_ops.edge.aten.gather.default
+        and node.meta["val"].dim() > 4
+        and not is_parameter(node.args[2], edge_program)
+    ):
+        return "gather with an int64 index of more than 4 dims"
     return None
 
 

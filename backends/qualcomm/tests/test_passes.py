@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 import torch
 from executorch.backends.qualcomm._passes import (
     AnnotateQuantAttrs,
+    CanonicalizeConv,
     ConstantFolding,
     ConvertBmmToMatmul,
     ConvertFullLikeToFull,
@@ -34,6 +35,7 @@ from executorch.backends.qualcomm._passes import (
     TagPositionalSinCos,
     TagQuantIO,
 )
+from executorch.backends.qualcomm._passes.canonicalize_conv import ConvParamIdx
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
     get_qnn_pass_manager_cls,
 )
@@ -51,7 +53,9 @@ from executorch.backends.qualcomm.builders.op_custom_op import (
 from executorch.backends.qualcomm.builders.qnn_constants import (
     OpCast,
     OpContextLoader,
+    OpGroupNorm,
     OpQuantize,
+    OpReshape,
 )
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.partition.qnn_partitioner import (
@@ -60,6 +64,7 @@ from executorch.backends.qualcomm.partition.qnn_partitioner import (
 )
 from executorch.backends.qualcomm.partition.utils import (
     filter_fn,
+    get_htp_skip_reason,
     get_skip_decomp_table,
 )
 from executorch.backends.qualcomm.qnn_preprocess import QnnBackend
@@ -77,7 +82,10 @@ from executorch.backends.qualcomm.tests.models import (
     ConvBackward,
     FullLikeShapeOnly,
     HardSigmoid,
+    IndexTwoDims,
+    IndexWithSum,
     Reciprocal,
+    RotaryComplex,
     ScaledRmsNorm,
     TopKandIndex,
     Unfold,
@@ -114,10 +122,11 @@ from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.lowered_backend_module import get_lowered_backend_modules
+from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from executorch.exir.program._program import _replace_aten_ops_with_transformed_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export.exported_program import OutputKind
-from torch.export.graph_signature import ExportGraphSignature
+from torch.export.graph_signature import ExportGraphSignature, InputKind
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
@@ -939,7 +948,7 @@ class TestPasses(unittest.TestCase):
         visitors["aten.convolution.default"].define_node(
             forward_conv, nodes_to_wrappers
         )
-        forward_weight_wrapper = nodes_to_wrappers[weight_node.name][0]
+        forward_weight_wrappers = dict(nodes_to_wrappers[weight_node.name])
         first_ops = visitors["aten.convolution_backward.default"].define_node(
             conv_backwards[0], nodes_to_wrappers
         )
@@ -951,9 +960,33 @@ class TestPasses(unittest.TestCase):
 
         self.assertEqual(2, len(first_ops))
         self.assertEqual(1, len(second_ops))
-        self.assertIs(forward_weight_wrapper, nodes_to_wrappers[weight_node.name][0])
+        self.assertEqual(forward_weight_wrappers, nodes_to_wrappers[weight_node.name])
         self.assertIn(f"{weight_node.name}_hwoi", nodes_to_wrappers)
         self.assertIs(first_hwoi_wrapper, second_hwoi_wrapper)
+
+    def test_state_in_both_layouts_stays_one_tensor(self):
+        # A second tensor would be one more graph input that never gets an update.
+        class StateAsBias(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(3, 3, 1, 1))
+                self.register_buffer("state", torch.zeros(3))
+
+            def forward(self, x):
+                y = torch.nn.functional.conv2d(x, self.weight, self.state)
+                self.state.add_(1)
+                return y
+
+        edge_program = to_edge(
+            torch.export.export(StateAsBias(), (torch.randn(1, 3, 2, 2),))
+        ).exported_program()
+        edge_program = LayoutTransform()(edge_program).exported_program
+        nodes_to_wrappers = defaultdict(dict)
+        visitors = get_node_visitors(edge_program)
+        for node in edge_program.graph.nodes:
+            if node.op == "call_function":
+                visitors[node.target.__name__].define_node(node, nodes_to_wrappers)
+        self.assertEqual([0], list(nodes_to_wrappers["b_state"]))
 
     def test_conv_backward_quantized_inputs_fallback(self):
         x = torch.randn(1, 3, 8, 8)
@@ -2078,6 +2111,139 @@ class TestPasses(unittest.TestCase):
                 skip_without_qnn_sdk(self, e)
             raise
 
+    def test_i64_to_i32_casts_an_int64_index_to_int32(self):
+        # The pass keeps the sum int64, so the index needs its own cast.
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        for select, target in (
+            (False, exir_ops.edge.aten.index.Tensor),
+            (True, exir_ops.edge.aten.index_select.default),
+        ):
+            with self.subTest(select=select):
+                module = IndexWithSum(select)
+                edge_program = to_edge(
+                    torch.export.export(module, (x,), strict=True)
+                ).exported_program()
+                graph_module = I64toI32(edge_program)(
+                    edge_program.graph_module
+                ).graph_module
+                torch.testing.assert_close(graph_module(module.rows, x)[0], module(x))
+                (op,) = graph_module.graph.find_nodes(op="call_function", target=target)
+                index = op.args[2] if select else op.args[1][0]
+                self.assertEqual(index.meta["val"].dtype, torch.int32)
+
+        # A lookup with 2 indices runs on the CPU, where int64 is right.
+        module = IndexTwoDims()
+        edge_program = to_edge(torch.export.export(module, (x,))).exported_program()
+        graph_module = I64toI32(edge_program)(edge_program.graph_module).graph_module
+        (op,) = graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.index.Tensor
+        )
+        self.assertEqual(op.args[1][0].meta["val"].dtype, torch.int64)
+
+    def test_i64_to_i32_matches_masked_scatter_dtypes(self):
+        # The pass narrows the int64 ids to int32 but keeps an integer sum as int64.
+        class SumMeetsInput(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x, ids):
+                return self.fn((x > 0.5).sum(-1), ids)
+
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        # The largest value that survives narrowing ids to int32.
+        big = torch.iinfo(torch.int32).max
+        ids = torch.tensor([[4, big, big], [2, 5, 0], [5, big, 9]])
+        cases = {
+            "into_sum": (lambda s, i: s.masked_scatter(i[:, 0] > 3, i[:, 1]), 2),
+            "into_input": (lambda s, i: i[:, 1].masked_scatter(i[:, 0] > 3, s), 0),
+            "args_already_match": (
+                lambda s, i: i[:, 1].masked_scatter(i[:, 0] > 3, i[:, 2]),
+                None,
+            ),
+            # The literal is lifted to a graph input, which the pass narrows.
+            "literal_source": (
+                lambda s, i: s.masked_scatter(i[:, 0] > 3, torch.tensor([7, 5])),
+                2,
+            ),
+        }
+        for name, (fn, cast_index) in cases.items():
+            with self.subTest(name=name):
+                sample_input = (x, ids)
+                module = SumMeetsInput(fn)
+                edge_program = to_edge(
+                    torch.export.export(module, sample_input, strict=True)
+                ).exported_program()
+                graph_module = I64toI32(edge_program)(
+                    edge_program.graph_module
+                ).graph_module
+                user_inputs = iter(sample_input)
+                inputs = [
+                    (
+                        edge_program.constants[spec.target]
+                        if spec.target
+                        else next(user_inputs)
+                    )
+                    for spec in edge_program.graph_signature.input_specs
+                ]
+                torch.testing.assert_close(
+                    graph_module(*inputs)[0], module(*sample_input)
+                )
+                (op,) = graph_module.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.masked_scatter.default
+                )
+                # The args (0 self, 2 source) cast to the masked_scatter dtype.
+                casts = [
+                    i
+                    for i in (0, 2)
+                    if op.args[i].target == exir_ops.edge.aten._to_copy.default
+                    and op.args[i].kwargs["dtype"] == op.meta["val"].dtype
+                ]
+                self.assertEqual(casts, [] if cast_index is None else [cast_index])
+
+        # Lowering runs the pass with the other QNN passes around it.
+        for name in ("into_sum", "into_input"):
+            with self.subTest(lowers=name):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        SumMeetsInput(cases[name][0]).eval(),
+                        (x, ids),
+                        self._htp_compiler_specs(True),
+                    )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                # QNN has no masked_scatter builder, so it stays on the CPU.
+                self.assertIn(
+                    exir_ops.edge.aten.masked_scatter.default,
+                    [n.target for n in edge.exported_program().graph.nodes],
+                )
+
+    def test_i64_to_i32_masked_scatter_with_a_folded_constant(self):
+        class SumIntoBuffer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("value", torch.arange(3))
+
+            def forward(self, y):
+                count = (y > 0.5).sum(-1)
+                return (self.value + self.value).masked_scatter(count > 1, count)
+
+        # A custom pass order can run ConstantFolding first. The pass then gets the
+        # folded constant as a get_attr node.
+        module = SumIntoBuffer()
+        y = torch.tensor([[1.0, -1.0, 2.0], [3.0, 0.0, -3.0], [1.0, 4.0, 5.0]])
+        edge_program = to_edge(
+            torch.export.export(module, (y,), strict=True)
+        ).exported_program()
+        edge_program = ConstantFolding(edge_program)(edge_program).exported_program
+        (op,) = edge_program.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.masked_scatter.default
+        )
+        self.assertEqual(op.args[0].op, "get_attr")
+        graph_module = I64toI32(edge_program)(edge_program.graph_module).graph_module
+        torch.testing.assert_close(graph_module(module.value, y)[0], module(y))
+
     def test_cast_to_float_adds_int32_step_and_quantize(self):
         quant_attrs = {
             QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
@@ -2127,6 +2293,148 @@ class TestPasses(unittest.TestCase):
                 self.assertEqual(
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
                 )
+
+    def test_group_norm_reshapes_a_batch_only_on_htp(self):
+        import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        norm, reshape = OpGroupNorm.op_name, OpReshape.op_name
+        quant_attrs = {
+            QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            QCOM_SCALE: 0.25,
+            QCOM_ZERO_POINT: 0,
+            QCOM_QUANT_MIN: 0,
+            QCOM_QUANT_MAX: 255,
+            QCOM_DTYPE: torch.uint8,
+        }
+        cases = [
+            ((2, 8), htp, None, [reshape, norm, reshape], [2, 1, 1, 8]),
+            ((2, 8, 4), htp, None, [reshape, norm, reshape], [2, 1, 4, 8]),
+            ((1, 8, 4), htp, None, [norm], [1, 4, 8]),
+            ((2, 8, 4, 4), htp, quant_attrs, [norm], [2, 4, 4, 8]),
+            ((2, 8, 2, 3, 4), htp, None, [norm], [2, 2, 3, 4, 8]),
+            ((2, 8, 2, 3, 4), htp, quant_attrs, [reshape, norm, reshape], [2, 6, 4, 8]),
+            ((2, 8, 4), gpu, None, [norm], [2, 4, 8]),
+        ]
+        for shape, backend_type, quant, expected, dims in cases:
+            with self.subTest(
+                shape=shape, backend_type=backend_type, quantized=bool(quant)
+            ):
+                module = torch.nn.GroupNorm(2, 8)
+                ep = torch.export.export(module, (torch.randn(shape),), strict=True)
+                ep = to_edge(ep).exported_program()
+                visitors = get_node_visitors(ep, backend_type=backend_type)
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                LayoutTransform().mark_as_transformed(node)
+                if quant:
+                    node.args[0].meta[QCOM_QUANT_ATTRS] = quant
+                    node.meta[QCOM_QUANT_ATTRS] = {**quant, QCOM_SCALE: 0.5}
+                visitor = visitors[node.target.__name__]
+                ops = visitor.define_node(node, defaultdict(dict))
+                ops = [op.GetOpWrapper() for op in ops]
+                self.assertEqual(expected, [op.GetOpType() for op in ops])
+                norm_op = ops[expected.index(norm)]
+                outer_dims = [shape[0], *shape[2:], shape[1]]
+                for tensor, tensor_dims, scale in (
+                    (norm_op.GetInputTensors()[0], dims, 0.25),
+                    (norm_op.GetOutputTensors()[0], dims, 0.5),
+                    (ops[0].GetInputTensors()[0], outer_dims, 0.25),
+                    (ops[-1].GetOutputTensors()[0], outer_dims, 0.5),
+                ):
+                    tensor = PyQnnManager.PyQnnTensorWrapper(tensor)
+                    self.assertEqual(tensor_dims, list(tensor.GetDims()))
+                    scales = tensor.GetEncodings().data["scale"].tolist()
+                    self.assertEqual([scale] if quant else [], scales)
+
+    def test_constant_with_one_value_changes_the_inputs_only_on_htp(self):
+        import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
+
+        class WithConstant(torch.nn.Module):
+            def __init__(self, op, constant, writes_constant):
+                super().__init__()
+                self.op = op
+                self.writes_constant = writes_constant
+                self.register_buffer("constant", constant)
+
+            def forward(self, x):
+                y = self.op(x, self.constant)
+                if self.writes_constant:
+                    self.constant.mul_(2)
+                return y
+
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        add, mul = torch.add, torch.mul
+        x, c, one = [1, 2, 3, 4, 5], [1, 1, 3, 1, 5], [1, 1, 1, 1, 1]
+        row, rows = [1, 2, 1, 4, 5], [1, 2, 1025, 1, 1]
+        fp32, int32 = torch.float32, torch.int32
+        cases = {
+            "add": (add, x, c, fp32, htp, "", [x, one]),
+            "add with x of 1 row": (add, row, c, fp32, htp, "", [c, row]),
+            "mul": (mul, x, c, fp32, htp, "", [c, x]),
+            "mul with 1025 rows": (mul, rows, one, fp32, htp, "", [rows, one]),
+            "4 dims": (mul, x[1:], c[1:], fp32, htp, "", [x[1:], c[1:]]),
+            "GPU": (add, x, c, fp32, gpu, "", [x, c]),
+            "integers": (add, x, c, int32, htp, "", [x, c]),
+            "an input": (lambda x, _: x + x, x, c, fp32, htp, "", [x, x]),
+            "quantized": (add, x, c, fp32, htp, "quantized", [x, c]),
+            "written by the model": (add, x, c, fp32, htp, "written", [x, c]),
+            "2 values": (add, x, c, fp32, htp, "2 values", [x, c]),
+        }
+        for name, (op, x_dims, c_dims, dtype, backend, kind, dims) in cases.items():
+            with self.subTest(name):
+                constant = torch.ones(c_dims, dtype=dtype)
+                if kind == "2 values":
+                    constant[..., 0] = 2
+                module = WithConstant(op, constant, kind == "written")
+                sample_input = (torch.ones(x_dims, dtype=dtype),)
+                ep = torch.export.export(module, sample_input, strict=True)
+                ep = to_edge(ep).exported_program()
+                visitors = get_node_visitors(ep, backend_type=backend)
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                if kind == "quantized":
+                    node.args[1].meta[QCOM_QUANT_ATTRS] = {
+                        QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                        QCOM_SCALE: 0.25,
+                        QCOM_ZERO_POINT: 0,
+                        QCOM_QUANT_MIN: 0,
+                        QCOM_QUANT_MAX: 255,
+                        QCOM_DTYPE: torch.uint8,
+                    }
+                visitor = visitors[node.target.__name__]
+                op_wrapper = visitor.define_node(node, defaultdict(dict))
+                inputs = map(
+                    PyQnnManager.PyQnnTensorWrapper,
+                    op_wrapper.GetOpWrapper().GetInputTensors(),
+                )
+                self.assertEqual(dims, [list(tensor.GetDims()) for tensor in inputs])
+
+    def test_constant_folding_of_an_empty_tensor(self):
+        class AddEmpty(torch.nn.Module):
+            def __init__(self, new_tensor):
+                super().__init__()
+                self.new_tensor = new_tensor
+                self.register_buffer("one", torch.ones(3))
+
+            def forward(self, x):
+                return x * self.one + self.new_tensor(x)
+
+        x = torch.randn(2, 3)
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        self.addCleanup(torch.use_deterministic_algorithms, deterministic)
+        # In this mode, PyTorch fills new memory with NaN.
+        torch.use_deterministic_algorithms(True)
+        for new_tensor in (
+            torch.empty_like,
+            lambda x: x.new_empty((2, 3)),
+            lambda x: torch.empty_permuted((2, 3), (0, 1)),
+        ):
+            module = AddEmpty(new_tensor)
+            ep = to_edge(torch.export.export(module, (x,))).exported_program()
+            graph_module = ConstantFolding(ep)(ep).exported_program.graph_module
+            self.assertEqual(1, len(graph_module.graph.find_nodes(op="get_attr")))
+            torch.testing.assert_close(graph_module(module.one, x)[0], x)
 
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could
@@ -2249,6 +2557,184 @@ class TestPasses(unittest.TestCase):
         self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
         self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
         self.assertEqual(torch.uint16, dq_node.args[-1])
+
+    def test_canonicalize_conv_with_folded_weight(self):
+        for conv, x in (
+            (torch.nn.Conv1d(8, 8, 3), torch.randn(1, 8, 16)),
+            (torch.nn.ConvTranspose1d(8, 8, 3), torch.randn(1, 8, 16)),
+            (torch.nn.ConvTranspose2d(8, 8, 3, dilation=2), torch.randn(1, 8, 8, 8)),
+        ):
+            with self.subTest(conv=type(conv).__name__):
+                conv = torch.nn.utils.parametrizations.weight_norm(conv)
+                ep = constant_prop_pass(torch.export.export(conv, (x,), strict=True))
+                # to_edge_transform_and_lower_to_qnn builds the passes from the
+                # program before to_edge. to_edge renames the folded weight.
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                passes.append(LiftConstantTensors())
+                edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+                edge_ep = edge.exported_program()
+                (conv_node,) = edge_ep.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.convolution.default
+                )
+                self.assertEqual([1, 1], conv_node.args[ConvParamIdx.DILATION])
+                torch.testing.assert_close(edge_ep.module()(x), conv(x))
+                # The pass replaced the folded weight, so the .pte must not keep it.
+                placeholders = edge_ep.graph.find_nodes(op="placeholder")
+                self.assertEqual([], [p.name for p in placeholders if not p.users])
+
+                try:
+                    lowered_ep = to_edge_transform_and_lower_to_qnn(
+                        ep, None, self._htp_compiler_specs(True)
+                    ).exported_program()
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                self.assertEqual(
+                    ["executorch_call_delegate", "getitem"],
+                    [
+                        node.target.__name__
+                        for node in lowered_ep.graph.nodes
+                        if node.op == "call_function"
+                    ],
+                )
+                self.assertEqual(
+                    [InputKind.USER_INPUT],
+                    [spec.kind for spec in lowered_ep.graph_signature.input_specs],
+                )
+
+    def test_canonicalize_conv_with_a_weight_that_is_not_constant(self):
+        class InputWeight(torch.nn.Module):
+            def forward(self, x, weight):
+                return torch.nn.functional.conv1d(x, weight)
+
+        class UpdatedWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.randn(8, 8, 3))
+
+            def forward(self, x):
+                y = torch.nn.functional.conv1d(x, self.weight)
+                self.weight.mul_(2)
+                return y
+
+        conv_with_computed_weight = torch.nn.utils.parametrizations.weight_norm(
+            torch.nn.ConvTranspose2d(8, 8, 3, dilation=2)
+        )
+        x = torch.randn(1, 8, 16)
+        for model, inputs in (
+            (conv_with_computed_weight, (torch.randn(1, 8, 8, 8),)),
+            (InputWeight(), (x, torch.randn(8, 8, 3))),
+        ):
+            with self.subTest(model=type(model).__name__):
+                try:
+                    with self.assertWarnsRegex(UserWarning, "stays on the CPU"):
+                        edge = to_edge_transform_and_lower_to_qnn(
+                            model, inputs, self._htp_compiler_specs(True)
+                        )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                self.assertEqual([], delegated_ops(edge))
+                output = edge.exported_program().module()(*inputs)
+                torch.testing.assert_close(output, model(*inputs))
+
+        edge = to_edge(torch.export.export(UpdatedWeight(), (x,)))
+        with self.assertRaisesRegex(RuntimeError, "forward changes 'b_weight'"):
+            CanonicalizeConv()(edge.exported_program())
+
+    def test_canonicalize_conv_with_a_kernel_size_known_at_runtime(self):
+        class SelectedRows(torch.nn.Module):
+            def forward(self, x, weight, keep):
+                return torch.nn.functional.conv_transpose2d(
+                    x, weight[:, :, keep, :1], dilation=(1, 2)
+                )
+
+        model = SelectedRows()
+        keep = torch.tensor([True, False, True])
+        inputs = (torch.randn(1, 4, 4, 4), torch.randn(4, 3, 3, 3), keep)
+        edge = to_edge(torch.export.export(model, inputs))
+        edge_ep = edge.transform([CanonicalizeConv()]).exported_program()
+        torch.testing.assert_close(edge_ep.module()(*inputs), model(*inputs))
+
+    def test_canonicalize_conv_with_kernel_size_1(self):
+        # The dilation does nothing here, so the weight does not need to be constant.
+        conv = torch.nn.utils.parametrizations.weight_norm(
+            torch.nn.ConvTranspose2d(8, 8, (1, 3), dilation=(2, 1))
+        )
+        x = torch.randn(1, 8, 8, 8)
+        edge = to_edge(torch.export.export(conv, (x,))).transform([CanonicalizeConv()])
+        edge_ep = edge.exported_program()
+        (conv_node,) = edge_ep.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.convolution.default
+        )
+        self.assertEqual([1, 1], conv_node.args[ConvParamIdx.DILATION])
+        torch.testing.assert_close(edge_ep.module()(x), conv(x))
+
+    def test_canonicalize_conv_with_one_dilation_for_both_axes(self):
+        class OneDilation(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(4, 4, 1, 3))
+
+            def forward(self, x):
+                return torch.nn.functional.conv_transpose2d(
+                    x, self.weight, dilation=(2,)
+                )
+
+        model = OneDilation()
+        x = torch.randn(1, 4, 8, 8)
+        passes = [CanonicalizeConv(), LiftConstantTensors()]
+        edge = to_edge(torch.export.export(model, (x,))).transform(passes)
+        torch.testing.assert_close(edge.exported_program().module()(x), model(x))
+
+    def test_canonicalize_conv_with_a_zero_point_in_the_weight(self):
+        # 16a8w quantizes a weight per tensor with the zero point 128.
+        conv = torch.nn.ConvTranspose2d(8, 8, 3, dilation=2)
+        x = torch.randn(1, 8, 8, 8)
+        quantizer = QnnQuantizer()
+        quantizer.set_default_quant_config(QuantDtype.use_16a8w)
+        prepared = prepare_pt2e(torch.export.export(conv, (x,)).module(), quantizer)
+        prepared(x)
+        quantized = convert_pt2e(prepared)
+        edge = to_edge(torch.export.export(quantized, (x,)))
+        edge = edge.transform([CanonicalizeConv(), LiftConstantTensors()])
+        # Rounding can change an output by 1 step of its 16 bits, about 6e-5.
+        torch.testing.assert_close(
+            edge.exported_program().module()(x), quantized(x), atol=1e-3, rtol=0
+        )
+
+    def test_fold_qdq_with_a_computed_weight(self):
+        # The per-channel scales of the weight are inputs of a quantize op.
+        class ComputedWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(4, 4, 3))
+
+            def forward(self, x):
+                return torch.nn.functional.conv1d(x, self.weight.sigmoid())
+
+        x = torch.randn(1, 4, 8)
+        quantizer = QnnQuantizer()
+        quantizer.set_default_quant_config(
+            QuantDtype.use_8a8w, is_conv_per_channel=True
+        )
+        prepared = prepare_pt2e(
+            torch.export.export(ComputedWeight(), (x,)).module(), quantizer
+        )
+        prepared(x)
+        quantized = convert_pt2e(prepared)
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                quantized, (x,), self._htp_compiler_specs(False)
+            )
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        self.assertNotIn(exir_ops.edge.aten.convolution.default, delegated_ops(edge))
+        ep = edge.exported_program()
+        placeholders = ep.graph.find_nodes(op="placeholder")
+        self.assertEqual([], [p.name for p in placeholders if not p.users])
+        torch.testing.assert_close(ep.module()(x), quantized(x), atol=0.1, rtol=0)
 
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
@@ -3020,6 +3506,66 @@ class TestPasses(unittest.TestCase):
                     raise
                 self.assertIn(exir_ops.edge.aten.mul.Tensor, delegated_ops(edge))
                 self.assertNotIn(exir_ops.edge.aten.full.default, delegated_ops(edge))
+
+    def test_htp_skips_large_quantized_group_norms(self):
+        batch, width = "a batch of 2048 or more", "more than 1024 channels per group"
+        cases = [
+            ((2047, 8), 2, True, None),
+            ((2048, 8), 2, True, batch),
+            ((2048, 8), 2, False, None),
+            ((2048, 8, 1, 1), 2, True, batch),
+            ((2, 2048, 4), 2, True, None),
+            ((2, 2050, 4), 2, True, width),
+            ((1, 1025, 2, 2, 2), 1, True, width),
+            ((1, 1025, 4, 4), 1, True, width),
+            ((1, 1025, 4, 4), 1, False, None),
+        ]
+        for shape, groups, quantized, reason in cases:
+            with self.subTest(shape=shape, quantized=quantized):
+                module = torch.nn.GroupNorm(groups, shape[1])
+                ep = torch.export.export(module, (torch.randn(shape),), strict=True)
+                ep = to_edge(ep).exported_program()
+                node = next(n for n in ep.graph.nodes if n.op == "call_function")
+                if quantized:
+                    node.args[0].meta[QCOM_QUANT_ATTRS] = {QCOM_SCALE: 1.0}
+                if reason:
+                    reason = f"quantized GroupNorm with {reason}"
+                self.assertEqual(
+                    reason, get_htp_skip_reason(node, ep, True, not quantized)
+                )
+                self.assertIsNone(get_htp_skip_reason(node, ep, False, False))
+
+    def test_partitioner_keeps_gather_with_a_5_dim_index_on_cpu(self):
+        class Gather(torch.nn.Module):
+            def __init__(self, get_index):
+                super().__init__()
+                self.get_index = get_index
+
+            def forward(self, x):
+                return x.gather(-1, self.get_index(x))
+
+        def computed(x):
+            return x.argmax(-1, keepdim=True)
+
+        def constant(x):
+            return torch.tensor([[[[[3, 0]]]]])
+
+        compiler_specs = self._htp_compiler_specs(True)
+        for get_index, shape, delegated in (
+            (computed, (1, 2, 3, 4), True),
+            (computed, (1, 1, 2, 3, 4), False),
+            (constant, (1, 1, 2, 3, 4), True),
+        ):
+            with self.subTest(index=get_index.__name__, shape=shape):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        Gather(get_index).eval(), (torch.randn(shape),), compiler_specs
+                    )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                is_delegated = exir_ops.edge.aten.gather.default in delegated_ops(edge)
+                self.assertEqual(delegated, is_delegated)
 
     def test_partitioner_keeps_bool_cat_of_static_tensor_on_cpu(self):
         class CatConstant(torch.nn.Module):
@@ -3936,6 +4482,51 @@ class TestPasses(unittest.TestCase):
         self._assert_cpu_conv_keeps_its_weight_dequantize(
             QuantDtype.use_fp16a8w, use_fp16=True
         )
+
+    def test_constant_folding_of_a_complex_constant(self):
+        model, x = RotaryComplex(), torch.randn(8, 3, 4)
+        ep = torch.export.export(model, (x,), strict=True)
+        for real in (True, False):
+            with self.subTest(real=real):
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                passes.append(LiftConstantTensors())
+                # to_edge_transform_and_lower replaces complex numbers with real
+                # ones, to_edge keeps them.
+                if real:
+                    edge = to_edge_transform_and_lower(
+                        ep, transform_passes=passes, compile_config=qnn_edge_config()
+                    )
+                else:
+                    edge = to_edge(ep, compile_config=qnn_edge_config())
+                    edge = edge.transform(passes)
+                edge_ep = edge.exported_program()
+                # The slice of the table is folded, so nothing reads the table.
+                self.assertNotIn("freqs", edge_ep.graph_signature.buffers)
+                torch.testing.assert_close(edge_ep.module()(x), model(x))
+
+    def test_index_cast_stays_on_cpu_with_its_lookup(self):
+        # HTP does not take the bool table, so the lookup stays on the CPU.
+        class Lookup(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(3, 3)
+                self.register_buffer("table", torch.eye(4) > 0)
+
+            def forward(self, x):
+                return self.linear(x), self.table[(x > 0.5).sum(-1)]
+
+        modules = {"lookup": Lookup(), "linear": torch.nn.Linear(3, 3)}
+        inputs = {name: (torch.rand(2, 3),) for name in modules}
+        specs = {name: self._htp_compiler_specs(True) for name in modules}
+        try:
+            # Fails if the methods have different numbers of partitions.
+            edge = to_edge_transform_and_lower_to_qnn(modules, inputs, specs)
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        for name in modules:
+            graph_module = edge.exported_program(name).graph_module
+            self.assertEqual(len(get_lowered_backend_modules(graph_module)), 1)
 
     def test_constant_only_partition_stays_on_cpu(self):
         """An int64 buffer gets an int32 cast from I64toI32. When the buffer's consumer is

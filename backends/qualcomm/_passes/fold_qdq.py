@@ -7,7 +7,6 @@ import torch
 from executorch.backends.qualcomm.builders.node_visitor import dq_ops, q_ops
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.utils.constants import QCOM_BYPASS_NODE
-from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
 
@@ -51,7 +50,6 @@ class FoldQDQ(ExportedProgramPassBase):
             if n.target not in q_ops:
                 continue
 
-            to_be_removed = [n]
             source_n = n.args[0]
 
             # TODO: remove this hack as source_fn_stack is internal implementation detail of torch.export.
@@ -61,18 +59,9 @@ class FoldQDQ(ExportedProgramPassBase):
                     "source_fn_stack"
                 )
 
-            # collecting quant nodes to be removed
-            for i in range(1, len(n.args)):
-                if isinstance(n.args[i], torch.fx.node.Node):
-                    to_be_removed.append(n.args[i])
-                    # could be a commonly shared attribute between q & dq
-                    if n.args[i].target == exir_ops.edge.aten._to_copy.default:
-                        to_be_removed.append(n.args[i].args[0])
-            # connect source node to quant users and remove quant node
+            # connect source node to quant users
             for user_n in list(n.users.keys()):
                 user_n.replace_input_with(n, n.args[0])
-            for n in to_be_removed:
-                graph_module.graph.erase_node(n)
 
     def call(
         self, exported_program: torch.export.ExportedProgram

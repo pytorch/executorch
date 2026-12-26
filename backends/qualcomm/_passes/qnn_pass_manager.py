@@ -90,6 +90,9 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.backends.transforms.decompose_sdpa import (
     DecomposeScaledDotProductAttention,
 )
+from executorch.backends.transforms.remove_unused_constants_pass import (
+    RemoveUnusedConstantsPass,
+)
 from executorch.backends.transforms.utils import reserve_node_names
 from executorch.exir import EdgeCompileConfig, ExportedProgram
 from executorch.exir.pass_manager import ExportedProgramPassManager
@@ -162,6 +165,7 @@ class QnnPassManager(ExportedProgramPassManager):
             (RecomposeRmsNorm, True),
             (Remove0DTensor, True),
             (RemoveRedundancy, True),
+            (RemoveUnusedConstantsPass, True),
             (TagQuantIO, False),
             (ResolveDebugHandle, True),
         ]
@@ -339,6 +343,13 @@ class QnnPassManager(ExportedProgramPassManager):
             RecomposePadMaxPool2d: [DecomposeMaxPool3d, FoldQDQ],
             RecomposePixelUnshuffle: [RemoveRedundancy],
             RecomposeRmsNorm: [RemoveRedundancy],
+            RemoveUnusedConstantsPass: [
+                CanonicalizeConv,
+                ConstantFolding,
+                ConvertLinearToConv2d,
+                FoldQDQ,
+                InsertCastForFpActQuantizedWeight,
+            ],
             TagQuantIO: [LayoutTransform],
             ResolveDebugHandle: [TagQuantIO],
         }
@@ -391,12 +402,10 @@ class QnnPassManager(ExportedProgramPassManager):
         """
         passes = OrderedDict()
         for p, act in cls.get_default_pass_activations():
-            init_signature = inspect.signature(p.__init__)
-
+            # p.__init__ may be object's, which takes *args and **kwargs.
             args_kwargs_defaults = {
                 k: v.default if v.default is not inspect.Parameter.empty else None
-                for k, v in init_signature.parameters.items()
-                if k != "self"
+                for k, v in inspect.signature(p).parameters.items()
             }
 
             passes[p] = {

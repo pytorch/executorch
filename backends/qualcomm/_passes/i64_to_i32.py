@@ -13,9 +13,9 @@ from executorch.backends.qualcomm.builders.utils import (
     is_constant,
     is_graph_output,
 )
-from executorch.backends.qualcomm.utils.constants import QCOM_ORIG_DTYPE
+from executorch.backends.qualcomm.utils.constants import QCOM_IDX_CAST, QCOM_ORIG_DTYPE
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportPass, NodeMetadata, PassResult
 from torch._subclasses.fake_tensor import FakeTensor
 
 
@@ -51,6 +51,7 @@ class I64toI32(ExportPass):
         exir_ops.edge.aten.scatter_reduce.two: [2],
     }
     copy_op = exir_ops.edge.aten._to_copy.default
+    wrap_op = exir_ops.edge.aten.remainder.Scalar
 
     def __init__(
         self,
@@ -65,7 +66,36 @@ class I64toI32(ExportPass):
     def _is_tensor_of_dtype(self, node_val, dtype: torch.dtype) -> bool:
         return isinstance(node_val, FakeTensor) and node_val.dtype == dtype
 
+    def _index_to_int32(self, index, size=None):
+        if index is None or index.data.dtype != torch.int64:
+            return index
+        meta = NodeMetadata(index.node.meta)
+        if isinstance(size, int):
+            # HTP does not wrap a negative index in a quantized graph.
+            index = super().call_operator(self.wrap_op, (index, size), {}, meta)
+        meta[QCOM_IDX_CAST] = True
+        return super().call_operator(
+            self.copy_op, (index,), {"dtype": torch.int32}, meta
+        )
+
     def call_operator(self, op, args, kwargs, meta):
+        # The builders declare the index as int32, so HTP would read an int64 one wrong.
+        if op == exir_ops.edge.aten.index.Tensor:
+            # A lookup with 2 or more indices runs on the CPU, where int64 is right.
+            if len(args[1]) - args[1].count(None) == 1:
+                sizes = args[0].data.shape
+                args = (args[0], list(map(self._index_to_int32, args[1], sizes)))
+        elif op == exir_ops.edge.aten.index_select.default:
+            args = (*args[:2], self._index_to_int32(args[2]))
+        elif op == exir_ops.edge.aten.masked_scatter.default:
+            self_dtype, source_dtype = args[0].data.dtype, args[2].data.dtype
+            # They need 1 dtype. Narrowing the int64 one would cut sums past int32.
+            if {self_dtype, source_dtype} == {torch.int32, torch.int64}:
+                arg_index = 0 if self_dtype == torch.int32 else 2
+                cast = super().call_operator(
+                    self.copy_op, (args[arg_index],), {"dtype": torch.int64}, meta
+                )
+                args = (*args[:arg_index], cast, *args[arg_index + 1 :])
         if op in self.I64_OPS and self._is_tensor_of_dtype(meta["val"], torch.int64):
             res = super().call_operator(op, args, kwargs, meta)
             return super().call_operator(

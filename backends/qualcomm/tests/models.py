@@ -695,6 +695,27 @@ class Conv1dSequential(torch.nn.Module):
 
 
 # small models
+class ConstantInBothLayouts(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 3, 3, padding=1)
+        constant = torch.linspace(0, 2, 27).reshape(1, 3, 3, 3)
+        self.register_buffer("constant", constant)
+
+    def forward(self, x):
+        return self.conv(x) + self.constant, x + self.constant
+
+
+class ConvsWithOneWeight(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(4, 3, 3, 3))
+
+    def forward(self, x):
+        x = torch.nn.functional.conv2d(x, self.weight).relu()
+        return torch.nn.functional.conv_transpose2d(x, self.weight)
+
+
 class Conv1dReluLogSoftmax(torch.nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -1551,6 +1572,16 @@ class FullLikeShapeOnly(torch.nn.Module):
         return (full, y * 2) if self.scale_y else full
 
 
+class FullReadTwice(torch.nn.Module):
+    def __init__(self, op, fill, shape):
+        super().__init__()
+        self.op = op
+        self.register_buffer("full", torch.full(shape, fill))
+
+    def forward(self, x, y):
+        return self.op(x, self.full), self.op(y, self.full)
+
+
 class Gather(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1685,12 +1716,13 @@ class Index(torch.nn.Module):
     def __init__(self, axis):
         super().__init__()
         self.idx0 = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
-        self.idx1 = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
+        self.idx1 = torch.tensor([[1, 2], [3, 4], [5, -1]], dtype=torch.int32)
         self.axis = axis
         self.dispatcher = {
             0: lambda x: x[self.idx0] + x[self.idx1],
             1: lambda x: x[:, self.idx0] + x[:, self.idx1],
             2: lambda x: x[:, :, self.idx0] + x[:, :, self.idx1],
+            3: lambda x: (x[:, self.idx1], x[:, :, self.idx1]),
         }
 
     def forward(self, x):
@@ -1778,6 +1810,25 @@ class IndexSelect(torch.nn.Module):
 
     def forward(self, x, indices):
         return torch.index_select(x, self.dim, indices)
+
+
+class IndexTwoDims(torch.nn.Module):
+    def forward(self, x):
+        rows = (x > 0.5).sum(-1, keepdim=True)
+        return x[rows, torch.tensor([0, 2])]
+
+
+class IndexWithSum(torch.nn.Module):
+    def __init__(self, select):
+        super().__init__()
+        self.select = select
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x):
+        count = (x > 0.5).sum(-1)
+        if self.select:
+            return torch.index_select(self.rows, 0, count)
+        return self.rows[-count]
 
 
 class InstanceNorm2d(torch.nn.Module):
@@ -2029,6 +2080,11 @@ class LinearSharedWeight(torch.nn.Module):
         return (x_0 + y_0) + (x_1 + y_1)
 
 
+class LinspaceThenScale(torch.nn.Module):
+    def forward(self, x):
+        return (x + torch.linspace(0, 8, 8)) * 1.7
+
+
 class Log(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2150,6 +2206,27 @@ class MaskedFill(torch.nn.Module):
         return attn_mask.masked_fill(attn_mask != 0, float(-100.0)).masked_fill(
             attn_mask == 0, float(0.0)
         )
+
+
+class MaskedScatterWithSum(torch.nn.Module):
+    def __init__(self, sum_as_self):
+        super().__init__()
+        self.sum_as_self = sum_as_self
+
+    def forward(self, x, ids):
+        count = (x > 0.5).sum(-1)
+        if self.sum_as_self:
+            return count.masked_scatter(ids[:, 0] > 3, ids[:, 1])
+        return ids[:, 1].masked_scatter(ids[:, 0] > 3, count)
+
+
+class MaskedScatterWithSumAsIndex(MaskedScatterWithSum):
+    def __init__(self, sum_as_self):
+        super().__init__(sum_as_self)
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x, ids):
+        return self.rows[super().forward(x, ids)]
 
 
 class MaskedSoftmax(torch.nn.Module):
@@ -2656,6 +2733,18 @@ class Roll(torch.nn.Module):
 
     def forward(self, x):
         return torch.roll(x, shifts=self.shifts, dims=self.dims)
+
+
+class RotaryComplex(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        angle = torch.outer(torch.arange(16.0), torch.tensor([1.0, 0.1]))
+        self.register_buffer("freqs", torch.polar(torch.ones_like(angle), angle))
+
+    def forward(self, x):
+        *batch, tokens, heads, size = x.shape
+        x = torch.view_as_complex(x.reshape(*batch, tokens, heads, size // 2, 2))
+        return torch.view_as_real(x * self.freqs[:tokens, None]).flatten(-2)
 
 
 class RotaryPositions(torch.nn.Module):

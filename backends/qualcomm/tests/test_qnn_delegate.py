@@ -609,6 +609,25 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn(2, 3),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_constant_in_both_layouts(self):
+        # A convolution and a transposed one permute the weight differently.
+        for module in (ConstantInBothLayouts(), ConvsWithOneWeight()):  # noqa: F405
+            with self.subTest(module=type(module).__name__):
+                self.lower_module_and_test_output(module, (torch.randn(1, 3, 3, 3),))
+
+    def test_qnn_backend_constant_with_one_value(self):
+        for op, value, rows, y_heads in (
+            (torch.add, 1.0, 1025, 1),
+            (torch.mul, 0.0, 1024, 1),
+            (torch.mul, 0.5, 1025, 8),
+        ):
+            with self.subTest(op=op.__name__, value=value):
+                module = FullReadTwice(op, value, (1, 1, rows, 4, 2))  # noqa: F405
+                x = torch.randn(1, 8, rows, 4, 2)
+                # The output for y gets its rows from the constant.
+                y = torch.randn(1, y_heads, 1, 4, 2)
+                self.lower_module_and_test_output(module, (x, y))
+
     def test_qnn_backend_conv1d(self):
         modules = [Conv1dSequential(), Conv1dSequential(bias=False)]  # noqa: F405
         sample_input = (torch.randn([1, 1, 3]),)
@@ -1530,6 +1549,28 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_group_norm_batch(self):
+        module = torch.nn.GroupNorm(2, 8)
+        # The defaults of 1 and 0 would hide a lost weight or bias.
+        module.weight.data = torch.linspace(0.5, 2, 8)
+        module.bias.data = torch.linspace(-1, 1, 8)
+        sample_inputs = [
+            torch.arange(16.0).reshape(2, 8),
+            torch.arange(64.0).reshape(2, 8, 4),
+        ]
+        for i, x in enumerate(sample_inputs):
+            # Without this, both samples have the same expected output.
+            x[1] = x[1].flip(0)
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, (x,))
+
+        # HTP refuses 5 dims in fp16, so the op stays on CPU.
+        if get_backend_type(self.backend) == QnnExecuTorchBackendType.kHtpBackend:
+            with self.subTest(msg="rank5"):
+                self.lower_module_and_test_output(
+                    module, (torch.randn(2, 8, 2, 3, 4),), expected_partitions=0
+                )
+
     def test_qnn_backend_hardsigmoid(self):
         module = HardSigmoid()  # noqa: F405
         sample_input = (torch.randn(2, 5, 1, 3),)
@@ -1546,7 +1587,7 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_index(self):
-        modules = [Index(0), Index(1), Index(2)]  # noqa: F405
+        modules = [Index(0), Index(1), Index(2), Index(3)]  # noqa: F405
         sample_input = (torch.randn([8, 172, 64]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -1812,6 +1853,28 @@ class TestQNNFloatingPointOperator(TestQNN):
             torch.tensor([0, 2]),
         )
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_index_two_dims(self):
+        # QNN takes 1 index, so the lookup runs on the CPU with the int64 sum.
+        sample_input = (torch.tensor([[0.9, 0.1, 0.2], [0.1, 0.3, 0.4]]),)
+        self.lower_module_and_test_output(
+            IndexTwoDims(), sample_input, expected_partitions=1  # noqa: F405
+        )
+
+    def test_qnn_backend_index_with_sum(self):
+        # The int64 sum runs on the CPU and the lookup on the HTP. Table rows
+        # differ by 4, so atol=1 still catches a wrong row.
+        self.atol, self.rtol = 1, 0
+        sample_input = (
+            torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]]),
+        )
+        for select in (False, True):
+            with self.subTest(select=select):
+                self.lower_module_and_test_output(
+                    IndexWithSum(select),  # noqa: F405
+                    sample_input,
+                    expected_partitions=2,
+                )
 
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405
@@ -2096,6 +2159,11 @@ class TestQNNFloatingPointOperator(TestQNN):
                     module, sample_input, passes_job=passes_job
                 )
 
+    def test_qnn_backend_linspace_then_scale(self):
+        # With the linspace folded into 1 constant, HTP returns x * 1.7.
+        module = LinspaceThenScale()  # noqa: F405
+        self.lower_module_and_test_output(module, (torch.randn(2, 8),))
+
     def test_qnn_backend_log(self):
         module = Log()  # noqa: F405
         sample_input = (torch.rand([1, 2, 3, 4]),)
@@ -2150,6 +2218,26 @@ class TestQNNFloatingPointOperator(TestQNN):
                     with self.subTest(i=index):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_masked_scatter_with_sum(self):
+        # The sum stays int64 and the int64 ids are narrowed to int32, so
+        # I64toI32 widens the ids for masked_scatter, which runs on the CPU.
+        self.rtol = 0
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        ids = torch.tensor([[4, 7, 1], [2, 5, 0], [5, 9, 2]])
+        for sum_as_self in (True, False):
+            # The table model indexes on the HTP with the masked_scatter result.
+            # Integers compare exactly. Table rows differ by 4, so atol=1 still
+            # catches a wrong row while allowing the HTP's small float error.
+            for module, atol, partitions in (
+                (MaskedScatterWithSum(sum_as_self), 0, 1),  # noqa: F405
+                (MaskedScatterWithSumAsIndex(sum_as_self), 1, 2),  # noqa: F405
+            ):
+                with self.subTest(sum_as_self=sum_as_self, model=type(module).__name__):
+                    self.atol = atol
+                    self.lower_module_and_test_output(
+                        module, (x, ids), expected_partitions=partitions
+                    )
 
     def test_qnn_backend_maximum(self):
         module = Maximum()  # noqa: F405
@@ -2570,6 +2658,13 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_rotary_complex(self):
+        module = RotaryComplex()  # noqa: F405
+        # With 1 token, all values of the table are 1 or 0. A batch dim makes it 5-dim.
+        for shape in ((3, 3, 4), (1, 1, 3, 4)):
+            with self.subTest(shape=shape):
+                self.lower_module_and_test_output(module, (torch.randn(shape),))
+
     def test_qnn_backend_round(self):
         module = Round()  # noqa: F405
         sample_input = (torch.randn([3, 4]),)
@@ -2684,6 +2779,9 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+        with self.subTest(msg="rank5"):
+            sample_input = tuple(tensor.unsqueeze(0) for tensor in sample_input)
+            self.lower_module_and_test_output(modules[0], sample_input)
 
     def test_qnn_backend_sigmoid(self):
         module = Sigmoid()  # noqa: F405
@@ -4107,6 +4205,18 @@ class TestQNNQuantizedOperator(TestQNN):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_constant_in_both_layouts(self):
+        self.rtol = 1e-1
+        sample_input = (torch.randn(1, 3, 3, 3),)
+        for quant_dtype in (QuantDtype.use_8a8w, QuantDtype.use_16a8w):
+            with self.subTest(quant_dtype=quant_dtype):
+                module = self.get_qdq_module(
+                    ConstantInBothLayouts(),  # noqa: F405
+                    sample_input,
+                    quant_dtype=quant_dtype,
+                )
+                self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_conv1d(self):
         modules = [Conv1dSequential(), Conv1dSequential(bias=False)]  # noqa: F405
         sample_input = (torch.randn([1, 1, 3]),)
@@ -4958,6 +5068,40 @@ class TestQNNQuantizedOperator(TestQNN):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_group_norm_batch(self):
+        large_batch = torch.outer(torch.linspace(1, 4, 2048), torch.arange(4.0))
+        sample_inputs = [
+            (2, torch.arange(16.0).reshape(2, 8), 1),
+            (2, torch.arange(64.0).reshape(2, 8, 4), 1),
+            (4, torch.arange(2.0**15).reshape(2, 16, 4, 16, 16), 1),
+            (1, torch.arange(2.0**19).reshape(1, 64, 8, 32, 32), 1),
+            (2, torch.arange(2.0**14).reshape(2, 2048, 4), 1),
+            # HTP gets these wrong, so they stay on CPU.
+            (1, large_batch.reshape(2048, 4, 1, 1), 0),
+            (1, torch.arange(8200.0).reshape(2, 1025, 4), 0),
+            (1, torch.arange(5 * 2.0**18).reshape(1, 1280, 32, 32), 0),
+        ]
+        # The default rtol of 1 would pass a norm output of zeros. In 8a8w, rounding
+        # alone gives an error of about 0.2.
+        tolerances = {QuantDtype.use_8a8w: 3e-1, QuantDtype.use_16a8w: 1e-2}
+        for groups, x, partitions in sample_inputs:
+            channels = x.shape[1]
+            module = torch.nn.GroupNorm(groups, channels)
+            # The defaults of 1 and 0 would hide a lost weight or bias.
+            module.weight.data = torch.linspace(0.5, 2, channels)
+            module.bias.data = torch.linspace(-1, 1, channels)
+            # Without this, both samples of a batch have the same expected output.
+            x[-1] = x[-1].flip(0)
+            for quant_dtype, atol in tolerances.items():
+                self.atol, self.rtol = atol, 1e-1
+                with self.subTest(shape=x.shape, quant_dtype=quant_dtype):
+                    qdq_module = self.get_qdq_module(
+                        module, (x,), quant_dtype=quant_dtype
+                    )
+                    self.lower_module_and_test_output(
+                        qdq_module, (x,), expected_partitions=partitions
+                    )
+
     @unittest.skipIf(
         is_qnn_sdk_version_less_than("2.47"),
         "UT pass after QNN 2.47.",
@@ -5162,7 +5306,9 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_index(self):
-        modules = [Index(0), Index(1), Index(2)]  # noqa: F405
+        # The class rtol of 1 would accept zeros for the negative index.
+        self.rtol = 1e-1
+        modules = [Index(0), Index(1), Index(2), Index(3)]  # noqa: F405
         sample_input = (torch.randn([8, 172, 64]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -5438,6 +5584,20 @@ class TestQNNQuantizedOperator(TestQNN):
         )
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_index_with_sum(self):
+        # The class rtol of 1 would accept a wrong table row.
+        self.atol, self.rtol = 1, 0
+        sample_input = (
+            torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]]),
+        )
+        for select in (False, True):
+            with self.subTest(select=select):
+                module = IndexWithSum(select)  # noqa: F405
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=2
+                )
 
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405
@@ -5775,6 +5935,24 @@ class TestQNNQuantizedOperator(TestQNN):
                         index += 1
                         module = self.get_qdq_module(module, sample_input)
                         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_masked_scatter_with_sum(self):
+        # The class rtol of 1 would accept a wrong integer or a wrong table row.
+        self.rtol = 0
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        ids = torch.tensor([[4, 7, 1], [2, 5, 0], [5, 9, 2]])
+        for sum_as_self in (True, False):
+            # Table rows differ by 4, so atol=1 still catches a wrong row.
+            for module, atol, partitions in (
+                (MaskedScatterWithSum(sum_as_self), 0, 1),  # noqa: F405
+                (MaskedScatterWithSumAsIndex(sum_as_self), 1, 2),  # noqa: F405
+            ):
+                with self.subTest(sum_as_self=sum_as_self, model=type(module).__name__):
+                    self.atol = atol
+                    module = self.get_qdq_module(module, (x, ids))
+                    self.lower_module_and_test_output(
+                        module, (x, ids), expected_partitions=partitions
+                    )
 
     def test_qnn_backend_maximum(self):
         module = Maximum()  # noqa: F405
