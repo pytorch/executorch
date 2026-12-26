@@ -664,7 +664,11 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
                     and isinstance(node.meta["val"], torch.Tensor)
                     and len(node.meta["val"].shape) == 4
                 ):
-                    if self._is_nhwc(node.meta["val"]):
+                    # Constant params/weights are serialized from contiguous NCHW
+                    # by XNNPACK, so only runtime graph inputs keep an initial NHWC tag.
+                    if not is_param_node(self.exported_program, node) and self._is_nhwc(
+                        node.meta["val"]
+                    ):
                         self.mark_as_nhwc_node(node)
                     else:
                         self.mark_as_nchw_node(node)
