@@ -2557,6 +2557,8 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = ScaledRmsNorm()  # noqa: F405
         sample_input = (torch.linspace(-1000, 1000, 128).reshape(4, 32),)
         self.lower_module_and_test_output(module, sample_input)
+        checked = UpcastRmsNorm(torch.float32, check=True)  # noqa: F405
+        self.lower_module_and_test_output(checked, sample_input)
 
     def test_qnn_backend_roll(self):
         modules = [

@@ -2629,11 +2629,14 @@ class RmsNorm(torch.nn.Module):
 
 
 class UpcastRmsNorm(torch.nn.Module):
-    def __init__(self, dtype, dim=32):
+    def __init__(self, dtype, dim=32, check=False):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.randn(dim, dtype=dtype))
+        self.check = check
 
     def forward(self, x):
+        if self.check:
+            torch._check(self.weight.nonzero().shape[0] > 0)
         h = x.float()
         h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-6)
         return self.weight * h.to(x.dtype)

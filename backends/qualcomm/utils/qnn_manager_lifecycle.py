@@ -149,3 +149,12 @@ def get_current_qnn_manager(
     return active_registry.get_or_create_qnn_manager(
         backend_type, option, target_soc_model
     )
+
+
+def get_soc_models(compile_specs: List[CompileSpec]) -> set[QcomChipset]:
+    """The chips of `compile_specs`, and of every method of a QnnManagerContext."""
+    registry = getattr(_current_qnn_managers, "active_registry", None)
+    managers = registry._registry if registry else {}
+    options = flatbuffer_to_option(generate_qnn_executorch_option(compile_specs))
+    targets = options.target_options.targets if options.target_options else [options]
+    return {soc for _, soc in managers} | {t.soc_info.soc_model for t in targets}
