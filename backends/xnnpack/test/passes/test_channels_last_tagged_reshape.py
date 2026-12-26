@@ -1587,3 +1587,70 @@ class TestChannelsLastTaggedReshapePass(unittest.TestCase):
             .serialize()
             .run_method_and_compare_outputs()
         )
+
+    def test_channels_last_conv_filter(self):
+        x_contig = torch.randn(2, 16, 8, 8)
+        x_cl = x_contig.to(memory_format=torch.channels_last)
+        for mod, inp in (
+            (
+                torch.nn.Conv2d(16, 32, 3).to(memory_format=torch.channels_last),
+                x_contig,
+            ),
+            (
+                torch.nn.Conv2d(16, 32, 3).to(memory_format=torch.channels_last),
+                x_cl,
+            ),
+            (
+                torch.nn.ConvTranspose2d(16, 32, 3).to(
+                    memory_format=torch.channels_last
+                ),
+                x_contig,
+            ),
+        ):
+            with self.subTest(mod=type(mod).__name__, cl_in=inp is x_cl):
+                (
+                    Tester(mod.eval(), (inp,))
+                    .export()
+                    .to_edge()
+                    .run_passes(self.PassStage)
+                    .run_method_and_compare_outputs()
+                )
+                (
+                    Tester(mod.eval(), (inp,))
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs()
+                )
+
+    def test_quantized_channels_last_conv_filter(self):
+        x = torch.randn(2, 16, 8, 8)
+        for is_dynamic in (False, True):
+            with self.subTest(is_dynamic=is_dynamic):
+                mod = (
+                    torch.nn.Conv2d(16, 32, 3)
+                    .to(memory_format=torch.channels_last)
+                    .eval()
+                )
+                qconfig = get_symmetric_quantization_config(
+                    is_per_channel=True,
+                    is_dynamic=is_dynamic,
+                )
+                (
+                    Tester(mod, (x,))
+                    .quantize(Quantize(quantization_config=qconfig))
+                    .export()
+                    .to_edge()
+                    .run_passes(self.PassStage)
+                    .run_method_and_compare_outputs(atol=5e-2)
+                )
+                (
+                    Tester(mod, (x,))
+                    .quantize(Quantize(quantization_config=qconfig))
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(atol=5e-2)
+                )
