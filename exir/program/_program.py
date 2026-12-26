@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 # pyre-strict
+import contextlib
 import copy
 import io
 import logging
@@ -1972,6 +1973,20 @@ class EdgeProgramManager:
         return et_pm
 
 
+@contextlib.contextmanager
+def _open_or_empty(path: str) -> Iterator[io.BufferedWriter]:
+    """Opens `path` for writing, and leaves it empty if the body raises, since
+    what was written can be complete yet mix old and new data."""
+    f = open(path, "wb")
+    try:
+        with f:
+            yield f
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.truncate(path, 0)
+        raise
+
+
 class ExecutorchProgramManager:
     """
     Package of one or more `ExportedPrograms` in Execution dialect. Designed to simplify
@@ -2164,20 +2179,21 @@ class ExecutorchProgramManager:
     def write_tensor_data_to_file(self, outdir) -> None:
         """
         Writes the serialized ExecuTorch data files to the directory at `outdir`.
+        If writing a .ptd file raises, it is left empty, so the runtime refuses it.
 
         Raises:
-            RuntimeError: File-backed data to write changed. The .ptd file being
-                written keeps what was written before the error.
+            RuntimeError: File-backed data to write changed.
             OSError: A file could not be read or written.
         """
         for filename, cord in self._tensor_data_files():
-            with open(os.path.join(outdir, filename), "wb") as f:
+            with _open_or_empty(os.path.join(outdir, filename)) as f:
                 logging.info(f"Writing data file to {filename}")
                 cord.write_to_file(f)
 
     def save(self, path: str) -> None:
         """
-        Saves the serialized ExecuTorch binary to the file at `path`.
+        Saves the serialized ExecuTorch binary to the file at `path`. If writing
+        it raises, it is left empty, so the runtime refuses it.
 
         Raises:
             ValueError: `path` does not end with ".pte".
@@ -2192,6 +2208,6 @@ class ExecutorchProgramManager:
         for cord in [self._pte_data, *self._tensor_data.values()]:
             for data in cord.file_backed_buffers():
                 data._checked_stat()
-        with open(path, "wb") as file:
+        with _open_or_empty(path) as file:
             self.write_to_file(file)
         logging.info(f"Saved exported program to {path}")
