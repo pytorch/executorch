@@ -40,6 +40,41 @@ std::optional<int> fit_kv_growth_rows(
     size_t room,
     const std::function<size_t(int)>& bytes);
 
+// Strategy chosen when growing an already-allocated GgmlKvPool on a device
+// that reports free memory.
+enum class GgmlKvGrowthMode {
+  // Fast path: keep the old device buffer alive while allocating the new one
+  // and copying device-to-device (zero host round-trip).
+  Direct,
+  // Fallback path: triggered ONLY when direct growth to `most` rows would not
+  // fit in `free_bytes - headroom_bytes`. Stages the existing K/V tensors to
+  // host RAM, invalidates bindings and releases the old device buffer so its
+  // bytes are reclaimed before allocating the grown buffer, then restores each
+  // head's slice.
+  HostStaged,
+};
+
+struct GgmlKvGrowthDecision {
+  GgmlKvGrowthMode mode = GgmlKvGrowthMode::Direct;
+  int rows = 0;
+};
+
+// Chooses how to grow a KV pool from at least `least` toward `most` rows.
+//  1. Fast path (Direct): if `bytes(most) <= free_bytes - headroom_bytes`,
+//     keep the old buffer alive and double straight to `most` on device.
+//  2. Fallback path (HostStaged): otherwise check whether freeing `old_bytes`
+//     yields room for a valid step in `[least, most]` via fit_kv_growth_rows.
+//  3. OOM (nullopt): even releasing the old buffer cannot fit `least` rows
+//     plus `headroom_bytes`.
+std::optional<GgmlKvGrowthDecision> plan_kv_growth(
+    int least,
+    int most,
+    int step,
+    size_t free_bytes,
+    size_t old_bytes,
+    size_t headroom_bytes,
+    const std::function<size_t(int)>& bytes);
+
 // K/V storage per cache layer in the buffer type of the first backend that
 // binds it. Each layer's K and V are ggml [head_dim, rows, n_kv_heads] (torch
 // [1, n_kv_heads, rows, head_dim]). A growing layer starts at `initial_rows`
@@ -167,6 +202,26 @@ class GgmlKvPool {
   std::shared_ptr<const Storage> storage_;
   std::vector<Binding*> bindings_;
 };
+
+// Host-RAM copy of one K or V tensor captured during host-staged KV growth.
+struct GgmlStagedKvTensor {
+  std::vector<uint8_t> bytes;
+  int64_t ne1 = 0;
+  int64_t ne2 = 0;
+  size_t nb1 = 0;
+  size_t nb2 = 0;
+};
+
+// Stages every layer's K/V tensors of `from_storage` into host RAM.
+std::vector<GgmlStagedKvTensor> stage_kv_storage_to_host(
+    const GgmlKvPool::Storage& from_storage);
+
+// Restores per-head slices from `staged` into `to_storage`. Throws
+// std::runtime_error if the layer count, row stride, head count, or row/head
+// capacities do not match the staged layout.
+void restore_kv_storage_from_host(
+    const std::vector<GgmlStagedKvTensor>& staged,
+    const GgmlKvPool::Storage& to_storage);
 
 // The off-graph KV cache of one sequence for the ggml engine: the neutral
 // SequenceCache controller over a GgmlKvPool. A flat layer's row r holds
