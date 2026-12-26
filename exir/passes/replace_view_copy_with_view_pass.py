@@ -10,7 +10,7 @@
 import copy
 import logging
 import operator
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
 from executorch.exir import memory
@@ -31,6 +31,8 @@ from torch.fx.passes.infra.pass_base import PassBase, PassResult
 from torch.utils import _pytree as pytree
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+_NodeMap = Dict[torch.fx.Node, torch.fx.Node]
 
 
 def _is_view_copy(node: torch.fx.Node) -> bool:
@@ -80,13 +82,11 @@ def _mutated_inputs(node: torch.fx.Node) -> Set[torch.fx.Node]:
     return mutated
 
 
-def _alias_source(
-    node: torch.fx.Node, aliasing_ops: FrozenSet[Any]
-) -> Optional[torch.fx.Node]:
+def _alias_source(node: torch.fx.Node) -> Optional[torch.fx.Node]:
     if node.op != "call_function":
         return None
 
-    if node.target in aliasing_ops and node.args:
+    if node.target == _VIEW_OP and node.args:
         base = node.args[0]
         return base if isinstance(base, torch.fx.Node) else None
 
@@ -120,84 +120,24 @@ def _alias_source(
     return base if isinstance(base, torch.fx.Node) else None
 
 
-def _alias_root(
-    node: torch.fx.Node,
-    aliasing_ops: FrozenSet[Any],
-    roots: Dict[torch.fx.Node, torch.fx.Node],
-) -> torch.fx.Node:
-    if node in roots:
-        return roots[node]
-    source = _alias_source(node, aliasing_ops)
-    root = (
-        node
-        if source is None or source is node
-        else _alias_root(source, aliasing_ops, roots)
-    )
-    roots[node] = root
-    return root
-
-
-def _is_alias_only_node(node: torch.fx.Node, aliasing_ops: FrozenSet[Any]) -> bool:
-    if node.op != "call_function":
-        return False
-    if node.target in aliasing_ops:
-        return True
-    return (
-        node.target == operator.getitem
-        and _alias_source(node, aliasing_ops) is not None
-    )
-
-
-def is_copy_to_view_safe(
-    node: torch.fx.Node,
-    aliasing_ops: Optional[Iterable[Any]] = None,
+def _can_share_memory(
+    node: torch.fx.Node, roots: _NodeMap, last_read: _NodeMap, next_write: _NodeMap
 ) -> bool:
-    """Return whether replacing a copy with an alias preserves mutation semantics.
-
-    The replacement merges the storage of ``node`` and its first argument. A
-    mutation of either storage is safe only after the other storage's last read.
-    Existing aliases and outputs of in-place operations are included in each
-    storage group.
     """
-    if not node.args or not isinstance(node.args[0], torch.fx.Node):
+    Return whether a view_copy can become a view of its base. The next write into one
+    of them must come after the last read of the other one.
+    """
+    base_root = roots[node.args[0]]
+    # The caller or the next call may need the old value of a base from outside the
+    # graph. An earlier view_copy can still become a view if an in-place op follows it.
+    # A written view of it would keep the old spec, and lose its memory too early.
+    if node in next_write and (
+        base_root.op != "call_function"
+        or _is_view_copy(base_root)
+        or next_write[node] <= last_read[base_root]
+    ):
         return False
-
-    aliases = (
-        frozenset(aliasing_ops) if aliasing_ops is not None else frozenset({_VIEW_OP})
-    )
-    roots: Dict[torch.fx.Node, torch.fx.Node] = {}
-    base_root = _alias_root(node.args[0], aliases, roots)
-    copy_root = _alias_root(node, aliases, roots)
-    if base_root is copy_root:
-        return True
-
-    nodes = list(node.graph.nodes)
-    copy_index = nodes.index(node)
-    last_base_read = copy_index
-    last_copy_read = copy_index
-
-    for index, current in enumerate(nodes):
-        if _is_alias_only_node(current, aliases):
-            continue
-        input_roots = {
-            _alias_root(input_node, aliases, roots)
-            for input_node in current.all_input_nodes
-        }
-        if base_root in input_roots:
-            last_base_read = index
-        if copy_root in input_roots:
-            last_copy_read = index
-
-    for index, current in enumerate(nodes[copy_index + 1 :], copy_index + 1):
-        mutated_roots = {
-            _alias_root(input_node, aliases, roots)
-            for input_node in _mutated_inputs(current)
-        }
-        if copy_root in mutated_roots and index <= last_base_read:
-            return False
-        if base_root in mutated_roots and index <= last_copy_read:
-            return False
-    return True
+    return base_root not in next_write or next_write[base_root] > last_read[node]
 
 
 class _Guard:
@@ -440,19 +380,30 @@ class ReplaceViewCopyWithViewPass(PassBase):
         """
 
         n_replaced = 0
+        new_specs: Dict[TensorSpec, TensorSpec] = {}
         for module in graph_module.modules():
             if not isinstance(module, torch.fx.GraphModule):
                 continue
+            # For each node, the first node with the same memory.
+            roots: _NodeMap = {}
+            for node in module.graph.nodes:
+                source = _alias_source(node)
+                roots[node] = node if source is None else roots[source]
+            # For each root, the last read, and the next write after the node of the loop.
+            last_read: _NodeMap = {node: node for node in module.graph.nodes}
+            next_write: _NodeMap = {}
             # Process consumers before producers so nested view copies are
             # analyzed with their final aliasing behavior.
             for node in reversed(module.graph.nodes):
                 # Note: We only replace view_copy nodes that are not output, since
                 # the output pointer could be modified at runtime (T187925929)
+                # A view keeps the spec of its base, so its direct base stays a copy. Else
+                # the memory can be reused too early.
                 if (
                     _is_view_copy(node)
-                    and all(u.op != "output" for u in node.users)
+                    and all(u.target not in ("output", _VIEW_OP) for u in node.users)
                     and node.args[0].meta["val"].is_contiguous()
-                    and is_copy_to_view_safe(node)
+                    and _can_share_memory(node, roots, last_read, next_write)
                 ):
                     base, _ = node.args
                     node.target = _VIEW_OP
@@ -472,16 +423,26 @@ class ReplaceViewCopyWithViewPass(PassBase):
                         # SpecPropPass may have propagated this spec to results of
                         # in-place consumers, getitems, and outputs. Preserve those
                         # aliases when replacing the view node's spec object.
-                        for other_node in module.graph.nodes:
-                            if "spec" in other_node.meta:
-                                other_node.meta["spec"] = pytree.tree_map(
-                                    lambda spec, old=old_spec, new=view_spec: (
-                                        new if spec is old else spec
-                                    ),
-                                    other_node.meta["spec"],
-                                )
+                        new_specs[old_spec] = view_spec
 
                     n_replaced += 1
+
+                    # The view and its base are one memory now.
+                    root = roots[base]
+                    last_read[root] = max(last_read[root], last_read[node])
+                    if node in next_write:
+                        next_write[root] = next_write[node]
+                else:
+                    for read in node.all_input_nodes:
+                        last_read[roots[read]] = max(last_read[roots[read]], node)
+                for written in _mutated_inputs(node):
+                    next_write[roots[written]] = node
+
+            for node in module.graph.nodes:
+                if "spec" in node.meta:
+                    node.meta["spec"] = pytree.tree_map(
+                        lambda spec: new_specs.get(spec, spec), node.meta["spec"]
+                    )
 
             module.recompile()
 
@@ -493,28 +454,5 @@ class ReplaceViewCopyWithViewPass(PassBase):
             if not isinstance(module, torch.fx.GraphModule):
                 continue
             for node in module.graph.nodes:
-                # Note: We only replace view_copy nodes that are not output, since
-                # the output pointer could be modified at runtime (T187925929)
-                assert not (
-                    _is_view_copy(node)
-                    and all(u.op != "output" for u in node.users)
-                    and node.args[0].meta["val"].is_contiguous()
-                    and is_copy_to_view_safe(node)
-                )
                 if node.op == "call_function" and node.target == _VIEW_OP:
                     assert isinstance(node.meta["spec"], _ViewSpec)
-
-    def requires(self, graph_module: torch.fx.GraphModule) -> None:
-        """
-        This pass should be called after NormalizeViewCopyBasePass.
-        We check that all view_copy nodes have been normalized.
-        """
-        for module in graph_module.modules():
-            if not isinstance(module, torch.fx.GraphModule):
-                continue
-            for node in module.graph.nodes:
-                # Note: We only replace view_copy nodes that are not output, since
-                # the output pointer could be modified at runtime (T187925929)
-                if _is_view_copy(node) and all(u.op != "output" for u in node.users):
-                    base, size = node.args
-                    assert not _is_view_copy(base)

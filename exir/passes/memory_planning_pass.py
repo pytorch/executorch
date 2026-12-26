@@ -173,7 +173,7 @@ def _move_memory_meta_to_spec(node: Node) -> None:
     if not isinstance(input_node, Node):
         raise TypeError("_share_alloc_with_arg_idx must reference a Node argument")
 
-    base_spec = input_node.meta.get("spec")
+    base_spec = _get_spec_from_node(input_node)
     if not isinstance(base_spec, TensorSpec):
         raise TypeError(
             "_share_alloc_with_arg_idx must reference an argument with a TensorSpec"

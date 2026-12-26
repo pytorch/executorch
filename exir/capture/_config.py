@@ -150,5 +150,7 @@ class ExecutorchBackendConfig:
     # Add ops to the set of re-inplace ops to be used by the reinplace pass.
     # Re-inplace pass checks the eligibility of an op to be re-inplaced and
     # memory planning pass allcoates the output buffer of the op to be the same
-    # as the input buffer.
+    # as the input buffer. An op with an in-place form, like relu, becomes that form,
+    # and the runtime needs a kernel for it. The kernel of any other op writes over
+    # its input. The passes do not check that it can: softmax can, flip cannot.
     reinplace_extra_ops: Optional[FrozenSet[Any]] = None

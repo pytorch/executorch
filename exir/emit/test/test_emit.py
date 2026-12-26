@@ -538,6 +538,28 @@ class TestEmit(unittest.TestCase):
         self._assertCallLength(program, 0, 4)
         self._assertCallLength(program, 1, 5)
 
+    def test_stacktrace_of_view(self) -> None:
+        class View(torch.nn.Module):
+            def forward(self, p, x):
+                return x.view(-1, 1) + 1
+
+        class ViewAfterCond(torch.nn.Module):
+            def forward(self, p, x):
+                x = torch_cond(p, torch.relu, torch.sigmoid, (x,))
+                return torch_cond(p, torch.relu, torch.sigmoid, (x.view(-1, 1),))
+
+        def get_traces(model):
+            inputs = (torch.tensor(True), torch.rand(4, 3))
+            shapes = (None, {0: torch.export.Dim("n", max=8)})
+            program = to_edge(
+                export(model, inputs, dynamic_shapes=shapes, strict=True)
+            ).to_executorch(exir.ExecutorchBackendConfig(emit_stacktrace=True))
+            return program.executorch_program.execution_plan[0].chains[0].stacktrace
+
+        self.assertIn("x.view(-1, 1)", get_traces(View())[0].items[-1].context)
+        # A torch.cond has no trace, so the trace of the view would be in its place.
+        self.assertFalse(get_traces(ViewAfterCond()))
+
     def test_stacktrace(self) -> None:
         def f(x: torch.Tensor) -> torch.Tensor:
             return torch.mul(x, torch.randn(3, 2))
@@ -957,6 +979,33 @@ class TestEmit(unittest.TestCase):
             torch.allclose(et_outputs[1], eager_outputs[1]),
             f"Stacked outputs mismatch: {et_outputs[1]} vs {eager_outputs[1]}",
         )
+
+    def test_run_emit_view_of_subgraph_inputs(self) -> None:
+        """Test that a static view of a subgraph input reads the tensor that it gets."""
+
+        class MapAndCond(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("offset", torch.tensor([[10.0, 20.0, 30.0]]))
+                self.register_buffer("state", torch.zeros(1, 3))
+
+            def forward(self, xs: torch.Tensor):
+                mapped = torch_map(lambda x, y: x + y.view(3), xs, self.offset)
+                old = torch_cond(
+                    xs.sum() > 0,
+                    lambda state: state.view(3) + 1,
+                    lambda state: state.view(3) * 2,
+                    (self.state,),
+                )
+                self.state.add_(self.offset)
+                return mapped, old
+
+        f = MapAndCond()
+        inputs = (torch.arange(6.0).reshape(2, 3),)
+        module = to_edge(export(f, inputs, strict=True)).to_executorch()
+        loaded_model = _load_for_executorch_from_buffer(module.buffer)
+        for _ in range(2):
+            torch.testing.assert_close(tuple(loaded_model(inputs)), f(*inputs))
 
     def test_emit_scan_add_mul(self) -> None:
         """Test scan with add operation in combine_fn."""

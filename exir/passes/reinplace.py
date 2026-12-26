@@ -15,6 +15,7 @@ from executorch.exir.operator.convert import (
     unwrap_op_overload,
 )
 from torch.export import ExportedProgram
+from torch.utils import _pytree as pytree
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +288,12 @@ def _is_safe_to_reinplace(
     # There is probably a faster way to do this but this works for now.
     if node in later_nodes:
         return False
+    # An op that moves values, such as y.index_put((rows,), y), can read values that
+    # it has just written. A pointwise one, such as y + y, reads each value first.
+    reads = pytree.tree_leaves((consuming_node.args, consuming_node.kwargs)).count(node)
+    tags = getattr(consuming_node.target, "tags", ())
+    if reads > 1 and torch.Tag.pointwise not in tags:
+        return False
     # The mutated argument must already hold the op's output shape/dtype;
     # otherwise the in-place op would have to broadcast-grow or change dtype,
     # which is invalid (e.g. add_(small, big), lt_(float, ...)).
@@ -338,6 +345,8 @@ def reinplace_pass(  # noqa: C901
     Safety rules:
       * The mutated arg must not be used by any later node in the
         graph or be returned as an unmodified output.
+      * The mutated arg must not also be another arg of the same node,
+        unless the op is pointwise.
       * If the mutated arg is a placeholder (program input), it must
         be a *mutable* input — i.e., declared in
         `graph_signature.user_inputs_to_mutate` or
@@ -445,7 +454,6 @@ def reinplace_pass(  # noqa: C901
                 mutable_nodes,
             ):
                 node.meta["_share_alloc_with_arg_idx"] = first_tensor_idx
-                continue
             seen_nodes.update(node.all_input_nodes)
             continue
 
