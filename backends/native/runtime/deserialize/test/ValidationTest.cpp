@@ -235,14 +235,6 @@ TEST(ValidationTest, ValidateMethodConstants_MatchingBinding_Succeeds) {
   EXPECT_NO_THROW(validate_method_constants(method, package));
 }
 
-TEST(ValidationTest, ValidateMethodConstants_MissingBinding_Throws) {
-  const Package package = make_package();
-  Method method = make_method();
-  method.data_bindings[0].key = "missing";
-
-  EXPECT_THROW(validate_method_constants(method, package), std::runtime_error);
-}
-
 std::string validation_error(const Method& method, const Package& package) {
   try {
     validate_method_constants(method, package);
@@ -250,6 +242,48 @@ std::string validation_error(const Method& method, const Package& package) {
     return error.what();
   }
   return "";
+}
+
+TEST(
+    ValidationTest,
+    ValidateMethodConstants_BufferMutationRequiresABufferBinding) {
+  Method method = make_op_method();
+  method.graph.values[0].role = ValueRole::Buffer;
+  method.data_bindings[0].role = ValueRole::Buffer;
+  method.output_specs = {{OutputKind::BufferMutation, 0}};
+  const Package package = make_package();
+  EXPECT_NO_THROW(validate_method_constants(method, package));
+  method.data_bindings.clear();
+  EXPECT_EQ(
+      validation_error(method, package),
+      "native program: mutation target 'weight' has no buffer binding");
+}
+
+TEST(
+    ValidationTest,
+    ValidateMethodConstants_BufferMutationTargetsMustBeUnique) {
+  Method method = make_op_method();
+  method.graph.values[0].role = ValueRole::Buffer;
+  method.data_bindings[0].role = ValueRole::Buffer;
+  method.data_bindings[0].mutated = true;
+  method.graph.output_ids.push_back(1);
+  method.graph.nodes.back().inputs.push_back({"", TensorArg{1}});
+  method.graph.rebuild_def_use();
+  method.output_specs = {{OutputKind::BufferMutation, 0}, {}};
+  const Package package = make_package();
+  EXPECT_NO_THROW(validate_method_constants(method, package));
+  method.output_specs[1] = {OutputKind::BufferMutation, 0};
+  EXPECT_EQ(
+      validation_error(method, package),
+      "native program: multiple mutation outputs target buffer 'weight'");
+}
+
+TEST(ValidationTest, ValidateMethodConstants_MissingBinding_Throws) {
+  const Package package = make_package();
+  Method method = make_method();
+  method.data_bindings[0].key = "missing";
+
+  EXPECT_THROW(validate_method_constants(method, package), std::runtime_error);
 }
 
 // A binding of an import keeps its data; until the import is bound to a base,

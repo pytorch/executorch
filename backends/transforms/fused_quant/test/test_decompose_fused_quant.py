@@ -25,7 +25,7 @@ from executorch.backends.transforms.utils import add_constant, get_constant
 from executorch.exir import EdgeCompileConfig
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
-from executorch.frontends.fused_quant.colorer import claim, CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim, get_claim
 from torch import fx
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind
@@ -368,7 +368,7 @@ class DecomposeFusedQuantTest(unittest.TestCase):
         result = DecomposeFusedQuant()(program)
 
         self.assertFalse(result.modified)
-        self.assertEqual(requantize_node.meta[CLAIM_KEY], "test_backend")
+        self.assertEqual(get_claim(requantize_node), "test_backend")
         self.assertIn(requantize_node, result.exported_program.graph.nodes)
 
     def test_rejects_group_quantization(self) -> None:

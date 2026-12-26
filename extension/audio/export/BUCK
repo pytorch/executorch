@@ -94,8 +94,63 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "phonon",
+    srcs = [
+        "phonon/adapter.py",
+        "phonon/checkpoint.py",
+        "phonon/model.py",
+        "phonon/spec.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        ":flow_lm",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "pocket_tts",
+    srcs = [
+        "pocket_tts/adapter.py",
+        "pocket_tts/model.py",
+        "pocket_tts/spec.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        ":flow_lm",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "whisper",
+    srcs = [
+        "whisper/adapter.py",
+        "whisper/model.py",
+        "whisper/spec.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":export_core",
+        "//caffe2:torch",
+        "//executorch/extension/llm/cache:positioned_static_layer",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
+        "__main__.py",
         "checkpoint.py",
         "export.py",
         "registry.py",
@@ -105,11 +160,23 @@ fbcode_target(
         ":export_core",
         ":export_lowering",
         ":export_quantization",
+        ":phonon",
+        ":pocket_tts",
+        ":whisper",
         "//caffe2:torch",
         "//executorch/extension/export_util:quantization",
         "//executorch/exir/native:native",
         "//executorch/export:lib",
     ],
+)
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_audio",
+    main_function = "executorch.extension.audio.export.export.main",
+    par_style = "xar",
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [":export_audio_lib"],
 )
 
 fbcode_target(
@@ -122,5 +189,30 @@ fbcode_target(
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_flow_lm",
+    srcs = [
+        "test_flow_lm.py",
+        "tests/flow_lm_fixtures.py",
+        "tests/flow_lm_reference.py",
+    ],
+    env = {
+        "MKL_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+    },
+    preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
+    deps = [
+        ":export_audio_lib",
+        ":flow_lm",
+        "//caffe2:torch",
+        "//executorch/backends/native:lib",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "//executorch/exir/native:native",
+        "//executorch/exir:lib",
     ],
 )

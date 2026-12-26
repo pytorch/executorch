@@ -7,6 +7,7 @@
 import unittest
 
 import torch
+from executorch.backends.vulkan._passes import insert_prepack_nodes
 from executorch.backends.vulkan.serialization.vulkan_graph_builder import VkGraphBuilder
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     Bool,
@@ -14,6 +15,7 @@ from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     Double,
     Int,
     IntList,
+    VkTensor,
 )
 from executorch.backends.vulkan.vulkan_preprocess import apply_passes
 from executorch.exir import to_edge
@@ -109,6 +111,39 @@ class TestVkGraphBuilderInputIds(unittest.TestCase):
 
 
 class TestVkGraphBuilderBufferMutations(unittest.TestCase):
+    def test_only_mutable_prepack_is_persistent(self) -> None:
+        class Accumulate(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+                self.register_buffer("weight", torch.ones(4))
+
+            def forward(self, x):
+                self.state.add_(x * self.weight)
+                return self.state.clone()
+
+        edge = to_edge(torch.export.export(Accumulate(), (torch.ones(4),)))
+        program = apply_passes(
+            edge.exported_program(), [SpecPropPass(), insert_prepack_nodes]
+        )
+        for alias in (False, True):
+            builder = VkGraphBuilder(
+                program,
+                DelegateMappingBuilder(generated_identifiers=True),
+                alias_buffer_mutations=alias,
+            )
+            graph = builder.build_graph()
+            persistent = [
+                i
+                for i, entry in enumerate(graph.values)
+                if isinstance(entry.value, VkTensor) and entry.value.persistent
+            ]
+            if alias:
+                (state,) = builder.buffer_mutation_inputs.values()
+                self.assertEqual(persistent, [builder.node_to_value_ids[state]])
+            else:
+                self.assertEqual(persistent, [])
+
     def test_copy_from_user_input_keeps_mutation_output(self) -> None:
         class CopyInput(torch.nn.Module):
             def __init__(self):

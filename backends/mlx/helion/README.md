@@ -103,7 +103,7 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo --torchao a
     --torchao-helion-kernels /tmp/m5_max_8da4w_kernels.json --output-dir exports/solo-8da4w-helion
 ```
 
-Helion at `90bede6d5` on main captures the kernels the target pins. Other
+Helion at each target's pinned `HELION` commit on main (`d357bab869` for updated targets; check `<target>.HELION`) captures the kernels the target pins. Other
 Helion revisions may capture different code.
 
 Such a program carries the operator's lowering beside the kernels, so a

@@ -32,7 +32,7 @@ from executorch.exir.dialects.fused_quant.ops import QuantParamsStruct
 from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import base_pre_op_replace_passes, OpReplacePass
 from executorch.exir.tracer import _default_decomposition_table
-from executorch.frontends.fused_quant.colorer import CLAIM_KEY, is_colored
+from executorch.frontends.fused_quant.colorer import get_claim, is_colored
 from torch import fx
 from torch._C import Argument
 from torch._export.passes import ReplaceViewOpsWithViewCopyOpsPass
@@ -571,7 +571,7 @@ class AssertNoFusedQuantOps(ExportedProgramPassBase):
     def call(self, exported_program: ExportedProgram) -> ExportedProgramPassResult:
         leaked = [
             (
-                f"{node.name} (claimed by {node.meta[CLAIM_KEY]})"
+                f"{node.name} (claimed by {get_claim(node)})"
                 if is_colored(node)
                 else node.name
             )

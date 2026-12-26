@@ -12,7 +12,8 @@ MPS device the generator captures pipelines of both (the M5 Max target's only on
 an M5 Max, as its pipelines need more threadgroup memory than earlier GPUs
 have), and where MLX can compile Metal each captured pipeline matches the 8da4w
 formula on the operator's activation codes and unsigned INT4 codes in float64
-to the BF16 rounding of its output: M5 Max pipelines of o, qkv and down, and M4
+to the BF16 rounding of its output: M5 Max pipelines of o, qkv, down, gate_up
+and lm_head, and M4
 Max pipelines of o, down and gate_up that together launch every kernel of the
 M4 Max target. Every M5 Max pipeline of o, and every M4 Max pipeline, keeps a
 weight offset too small to survive being added to 1024 in FP32, as the TorchAO
@@ -185,9 +186,11 @@ class M5Max8da4wTargetTest(unittest.TestCase):
             self.skipTest(f"pinned for an Apple M5 Max, not {capture_gpu()}")
         for (n, k), rows_checked in (
             ((6656, 4096), None),
-            # 16 rows reach the split and whole-K pipelines of the larger shapes.
-            ((8704, 6656), (2, 8, 16)),
-            ((6656, 19968), (2, 16)),
+            # Reach split-K, whole-K (M=16), and centered INT8 NAX pipelines across all five shapes.
+            ((8704, 6656), (2, 8, 12, 16, 24, 32, 48)),
+            ((6656, 19968), (2, 12, 16, 24, 32, 48)),
+            ((39936, 6656), (12, 16, 24, 32, 48)),
+            ((202048, 6656), (12, 16, 24, 32, 48)),
         ):
             calls = [
                 (gen.pipeline_spec(f"probe_n{n}_m{rows}", pipeline), rows)
@@ -265,8 +268,10 @@ class M5Max8da4wTargetTest(unittest.TestCase):
         g = torch.Generator().manual_seed(4)
         for (n, k), rows_checked in (
             ((6656, 4096), None),
-            ((6656, 19968), (1, 70)),
-            ((39936, 6656), (1,)),
+            ((8704, 6656), (16,)),
+            ((6656, 19968), (1, 16, 70)),
+            ((39936, 6656), (1, 16)),
+            ((202048, 6656), (16,)),
         ):
             weights = Weights(n, k, m4_max_8da4w.GROUP)
             for rows, pipeline in sorted(m4_max_8da4w.KERNELS[(n, k)].items()):
@@ -385,6 +390,52 @@ class M5Max8da4wTargetTest(unittest.TestCase):
                         rtol=0,
                         atol=0,
                     )
+
+    @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
+    def test_m4_pipelines_preserve_cross_half_cancellation(self):
+        """Regression test: when two 128-wide halves of a 256-element weight
+        group cancel in their integer dots ((1016, 127) and (-1016, 0) with
+        scale=4096 and offset=-2**-24), folding per 128-wide half rounds
+        1016 - 127 * 2**-24 to 1016 and returns 0 instead of the exact BF16
+        result (0 - 127 * 2**-24) * 4096 = -0.031005859375."""
+        import mlx.core as mx
+        from executorch.backends.mlx.helion.tools import (
+            generate_packed_int4_kernels as gen,
+        )
+
+        if not mlx_can_compile():
+            self.skipTest("MLX cannot compile Metal here")
+        group = m4_max_8da4w.GROUP
+        rows = 16
+        expected_val = -127.0 * (2.0**-24) * 4096.0
+        for n, k in sorted(m4_max_8da4w.KERNELS):
+            pipeline = m4_max_8da4w.KERNELS[(n, k)][rows]
+            x = torch.zeros((rows, k), dtype=torch.bfloat16)
+            x[:, 0], x[:, 128], x[:, 192] = 127, -127, 127
+            codes = torch.zeros((n, k // 2), dtype=torch.uint8)
+            codes[:, 0] = codes[:, 64] = 0x08
+            scale = torch.full((n, k // group), 4096.0, dtype=torch.float16)
+            offset = torch.full_like(scale, -(2**-24))
+            planes = {
+                "x": mx.array(x.float().numpy()).astype(mx.bfloat16),
+                "codes": mx.array(codes.numpy()),
+                "scale": mx.array(scale.T.contiguous().numpy()),
+                "offset": mx.array(offset.T.contiguous().numpy()),
+            }
+            tag = f"m4_cancel_n{n}_k{k}_m{rows}"
+            spec = gen.pipeline_spec(tag, pipeline)
+            written = run(spec, rows, planes, tag)
+            expected = torch.full((rows, n), expected_val, dtype=torch.float64)
+            with self.subTest(n=n, k=k, rows=rows):
+                if n <= 8192:
+                    weight = Int4WeightInt8ActTensor(
+                        codes[:8], scale[:8], offset[:8], group
+                    )
+                    ref = torch.nn.functional.linear(x, weight).double()
+                    torch.testing.assert_close(ref, expected[:, :8], rtol=0, atol=0)
+                torch.testing.assert_close(
+                    result(spec, written, rows, n), expected, rtol=0, atol=0
+                )
 
 
 if __name__ == "__main__":
