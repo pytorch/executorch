@@ -136,6 +136,50 @@ def test_stop_watch_source_offsets(preamble, chunks, stops, holds, cancels):
         assert result.hold_from == (text.index(holds[step]) if step in holds else None)
 
 
+def _covered(spans, start, end):
+    return {pos - start for a, b in spans for pos in range(max(a, start), min(b, end))}
+
+
+@pytest.mark.parametrize(
+    "preamble,raw",
+    [
+        # Whitespace after a terminator has opposite fates for these suffixes.
+        (_USER, "🧭" + _EOM + "\t  " + _SELF + "private!"),
+        (_USER, "🧭" + _EOM + "\t  literal!"),
+        # A prefilled hidden body switches to a tool. Its parameter contains
+        # an apparent transition that is literal even across chunk boundaries.
+        (
+            _SELF,
+            f"plan{_EOM} to=f.f{_MESSAGE}{_PARAMETER}{_EOM}{_SELF}"
+            "値</atem:parameter></atem:invoke>!",
+        ),
+        ("", "~~~md\n" + _SELF + _CHANNEL + "\n~~~\n" + _SELF + "hidden!"),
+    ],
+    ids=["gap-removed", "gap-retained", "prefilled-atem", "fenced-header"],
+)
+def test_visible_ranges_settled_generated_offsets(preamble, raw):
+    """Each published frontier commits only source classifications valid at EOF."""
+    update = MuseGlimmerStreamParser.visible_ranges(preamble)
+    expected = serve._muse_glimmer_visible_spans(preamble + raw)
+    offset = len(preamble)
+    committed = 0
+    for end in range(len(raw) + 1):
+        spans, stable_end = update(raw[:end])
+        assert committed <= stable_end <= end
+        previous = 0
+        for a, b in spans:
+            assert previous <= a < b <= end
+            previous = b
+        # A provisional span may cross the frontier. Only compare its settled
+        # part, including any offsets the tracker committed on an earlier call.
+        committed = stable_end
+        assert _covered(spans, 0, committed) == _covered(
+            expected, offset, offset + committed
+        )
+    # These fixtures all end in ordinary resolved body text, not pending syntax.
+    assert stable_end == len(raw)
+
+
 def _channel_chunks(n):
     return (
         [_USER]
@@ -148,42 +192,45 @@ def _channel_chunks(n):
 @pytest.mark.parametrize("n", [8, 16])
 def test_stop_watch_visibility_work(monkeypatch, n):
     """Count raw characters passed to framing scans, not calls or wall time."""
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        _ParameterMask,
+    )
+
     # The old whole-turn spans alone saw 5,673 and 19,633 chars respectively.
-    work = 0
+    work = {"buffered": 0, "mask": 0, "drain": 0}
     drain = MuseGlimmerStreamParser._drain
 
-    def count_input(scan):
-        def counted(text):
-            nonlocal work
-            work += len(text)
-            return scan(text)
+    def count_input(stage, scan):
+        def counted(*args):
+            work[stage] += len(args[-1])
+            return scan(*args)
 
         return counted
 
     def counted_drain(parser, *, final):
-        nonlocal work
-        work += len(parser._previous) + len(parser._pending)
+        work["drain"] += len(parser._previous) + len(parser._pending)
         return drain(parser, final=final)
 
     monkeypatch.setattr(
         serve,
         "_muse_glimmer_visible_spans",
-        count_input(serve._muse_glimmer_visible_spans),
+        count_input("buffered", serve._muse_glimmer_visible_spans),
+    )
+    monkeypatch.setattr(
+        _ParameterMask, "feed", count_input("mask", _ParameterMask.feed)
     )
     monkeypatch.setattr(MuseGlimmerStreamParser, "_drain", counted_drain)
     _, serving = client_for("")
     req = ChatCompletionRequest(**dict(request({}, True), stop="channel"))
     watch = serving._content_stop_watch(req, None)
-    # Older watchers fed the cursor directly, without an incremental ATEM mask.
-    if hasattr(watch, "_mask"):
-        monkeypatch.setattr(watch._mask, "feed", count_input(watch._mask.feed))
     parts = _channel_chunks(n)
     text = ""
     for step, part in enumerate(parts, 1):
         start = len(text)
         text += part
         assert watch(text, start).cancel == (step == len(parts))
-    assert 0 < work <= 4 * len(text)
+    assert work["mask"] > 0 and work["drain"] > 0, work
+    assert sum(work.values()) <= 4 * len(text), work
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])

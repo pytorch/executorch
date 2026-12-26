@@ -15,6 +15,8 @@ import json
 import logging
 import math
 import re
+from bisect import bisect_left
+from collections.abc import Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable, Iterable, NamedTuple, Optional, Protocol
@@ -178,6 +180,47 @@ class ContentStopDecision(NamedTuple):
 
 
 ContentStopWatch = Callable[[str, int], ContentStopDecision]
+VisibleSpanUpdate = Callable[[str], tuple[Sequence[tuple[int, int]], int]]
+
+
+def _stop_in_spans(text, stops, spans, start, end):
+    # The first position may lie inside the preceding span. Never join across
+    # a removed delimiter or revisit spans from the start of the generation.
+    index = max(0, bisect_left(spans, (start,)) - 1)
+    while index < len(spans):
+        a, b = spans[index]
+        if a >= end:
+            break
+        at, stop = _earliest_stop_match(text, stops, max(start, a), min(end, b))
+        if at is not None:
+            return at, stop
+        index += 1
+    return None, None
+
+
+def _watch_visible_ranges(
+    stops: list[str], update: VisibleSpanUpdate
+) -> ContentStopWatch:
+    hold = None
+    previous_end = 0
+
+    def watch(text: str, new_from: int) -> ContentStopDecision:
+        nonlocal hold, previous_end
+        first = _first_new_stop(text, stops, new_from)
+        if hold is not None:
+            first = hold if first is None else min(first, hold)
+        if first is not None:
+            spans, stable_end = update(text)
+            if previous_end < stable_end and first < stable_end:
+                if _stop_in_spans(text, stops, spans, first, stable_end)[0] is not None:
+                    return ContentStopDecision(cancel=True)
+                # A candidate crossing the frontier might still become visible.
+                first = _first_new_stop(text, stops, stable_end, first)
+            previous_end = stable_end
+        hold = first
+        return ContentStopDecision(hold_from=hold)
+
+    return watch
 
 
 class StreamingResponseParser(Protocol):
@@ -486,8 +529,8 @@ class ServingChat:
         return self._reasoning_extractor(text)
 
     def _visible_spans(self, text: str) -> Optional[list[tuple[int, int]]]:
-        """The `[start, end)` spans of raw `text` its visible content is taken
-        from, or None when the reasoning extractor cannot say."""
+        """Ordered, disjoint `[start, end)` source spans of visible content,
+        or None when the reasoning extractor cannot identify them."""
         return None
 
     @staticmethod
@@ -561,17 +604,10 @@ class ServingChat:
         framed = prefix + text
         spans = self._visible_spans(framed)
         if spans is not None:
-            # Search the ordered source spans, not every match against every span.
-            for a, b in spans:
-                at, stop = _earliest_stop_match(
-                    framed,
-                    stops,
-                    max(len(prefix) + start, a),
-                    min(len(prefix) + end, b),
-                )
-                if at is not None:
-                    return at - len(prefix), stop
-            return None, None
+            at, stop = _stop_in_spans(
+                framed, stops, spans, len(prefix) + start, len(prefix) + end
+            )
+            return (at - len(prefix), stop) if at is not None else (None, None)
 
         matches = sorted(
             (position, order, stop)
@@ -586,12 +622,24 @@ class ServingChat:
                 return position, stop
         return None, None
 
+    def _incremental_visible_spans(self, preamble: str) -> Optional[VisibleSpanUpdate]:
+        """Optional request-local parser for the same visibility as `_visible_spans`.
+
+        Given cumulative generated text (excluding preamble), return its ordered,
+        disjoint raw character spans and the exclusive offset through which they
+        are final. The caller may skip updates until there is a stop to classify.
+        """
+        return None
+
     def _content_stop_watch(
         self, req: ChatCompletionRequest, preamble: Optional[str]
     ) -> Optional[ContentStopWatch]:
         if not self._content_stops_only(req):
             return None
         stops = self._request_stops(req)
+        update = self._incremental_visible_spans(self._preamble_for_parser(preamble))
+        if update is not None:
+            return _watch_visible_ranges(stops, update)
         hold = None
         recheck_at = 0
 

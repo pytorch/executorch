@@ -12,7 +12,7 @@ No model stop is inferred.
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import regex
 from executorch.examples.llm_server.python.protocol import DeltaMessage
@@ -28,10 +28,16 @@ from .framing import (
     IDENT,
     RECIPIENT,
     recipient_headers,
+    TERMINATORS,
     WHITESPACE,
 )
 
-from .tool_parsers.atem import _OPEN_RE, _PARAMETER_END_RE, parameter_value_spans
+from .tool_parsers.atem import (
+    _OPEN_RE,
+    _PARAMETER_END_RE,
+    _TAG_RE,
+    parameter_value_spans,
+)
 
 _IDENT = re.compile(IDENT)
 _RECIPIENT = re.compile(RECIPIENT)
@@ -83,6 +89,11 @@ class _OpeningTag:
         self.phase = "space"
         self.attribute_pos = 0
 
+    @classmethod
+    def at(cls, text, start):
+        opening = cls()
+        return opening if opening.pending(text, start) else None
+
     def pending(self, text, start=0):
         for pos in range(start, len(text)):
             char = text[pos]
@@ -122,8 +133,108 @@ def _parameter_tail(tail, text):
     return tail[-len(marker) :]
 
 
+class _ParameterMask:
+    """Length-preserving input for source ranges: only ATEM values are opaque.
+
+    Name attributes can themselves contain framing, fences, or even ATEM tags.
+    An undecided opening or close is resumed from bounded lexical state; replay
+    its held chunks once, when the syntax is known.
+    """
+
+    _tag = regex.compile(
+        r"<atem:(?:invoke|parameter)|</atem:(?:invoke|function_calls)>"
+    )
+
+    def __init__(self):
+        self._active = self.in_value = False
+        self._opening = None
+        self._held = []
+        self._tail = ""
+        self.lookahead = 0
+
+    def _tag_end(self, text, tag):
+        start, end = tag.span()
+        if tag.partial:
+            return None
+        if text[start + 1] == "/":
+            self._active = False
+            return end
+        if end == len(text):
+            return None  # Need the word boundary after the tag name.
+        if not _TAG_RE.match(text, start):
+            return end
+        opening = _OPEN_RE.match(text, start)
+        if opening is None:
+            self._opening = _OpeningTag.at(text, end)
+            if self._opening is not None:
+                return None
+        if tag.group() == "<atem:invoke":
+            self._active = True
+        elif self._active and opening is not None:
+            # Buffered ATEM starts the close search at the tag, not its value.
+            close = _PARAMETER_END_RE.search(text, start, opening.end())
+            if close is not None:
+                return close.end()
+            self.in_value = True
+            return opening.end()
+        return end
+
+    def feed(self, text):
+        if self._held:
+            self._held.append(text)
+            if self._opening is not None and self._opening.pending(text):
+                return ""
+            if self.in_value:
+                self._tail = _parameter_tail(self._tail, text)
+                if self._tail is not None:
+                    return ""
+            text = "".join(self._held)
+            self._held.clear()
+            self._opening = None
+        emitted = self.lookahead
+        self.lookahead = 0
+        pieces = []
+        pos = 0
+        while True:
+            if self.in_value:
+                close = _PARAMETER_END_RE.search(text, pos)
+                if close is None or close.end() == len(text):
+                    self._held.append(text[pos:])
+                    self._tail = _parameter_tail("", self._held[0])
+                    break
+                pieces.extend((" " * (close.start() - pos), close.group()))
+                self.in_value = False
+                pos = close.end()
+            tag = self._tag.search(text, pos, partial=True)
+            start = tag.start()
+            pieces.append(text[pos:start])
+            end = self._tag_end(text, tag)
+            if end is None:
+                if start < len(text):
+                    self._held.append(text[start:])
+                    # The signature is never masked, even while its attribute is
+                    # pending. It can disprove a preceding EOF terminator now.
+                    pieces.append(tag.group())
+                    self.lookahead = tag.end() - start
+                break
+            pieces.append(text[start:end])
+            pos = end
+        return "".join(pieces)[emitted:]
+
+
 class MuseGlimmerStreamParser:
-    """Keep only unresolved framing and boundary whitespace, never prior bodies."""
+    """One framing cursor with delta and raw-source output modes."""
+
+    @classmethod
+    def visible_ranges(
+        cls, preamble: str
+    ) -> Callable[[str], tuple[Sequence[tuple[int, int]], int]]:
+        """Track cumulative generated text; preamble establishes framing only.
+
+        The returned spans are a live, parser-owned sequence. Membership below
+        the exclusive frontier is permanent; read it before the next update.
+        """
+        return _RangeStream(cls(), preamble).update
 
     def __init__(self) -> None:
         self._pending = ""
@@ -145,8 +256,42 @@ class MuseGlimmerStreamParser:
         self._wait_tail = ""
         self._opening = None
         self._consumed = self._last_control_end = 0
+        self._ranges: list[tuple[int, int]] | None = None
+
+    def _record(self, start, end):
+        spans = self._ranges
+        assert spans is not None
+        start = max(start, 0)  # The prefilled prefix has negative offsets.
+        if self._field == "content" and start < end:
+            if spans and start <= spans[-1][1]:
+                a, b = spans[-1]
+                spans[-1] = (a, max(b, end))
+            else:
+                spans.append((start, end))
+
+    def _source_frontier(self, fed, mask, value_end):
+        end = self._consumed
+        if self._has_header and self._header_allowed:
+            end = self._last_control_end  # Whitespace may be removed at a boundary.
+        elif self._has_header and self._wait_for == "header":
+            prefix = self._wait_tail
+            if not prefix.startswith("<"):
+                # An interrupted bare header in a body is literal, even before
+                # its name resolves. Only its pending control can disappear.
+                _, delim, rest = prefix.partition("<")
+                end = fed - len(delim) - len(rest)
+                self._record(self._consumed, end)
+        if mask.in_value and end == fed:
+            # A raw terminator at the end of a protected value is still removed
+            # by recipient_bodies at EOF. Nothing else in it can be framing.
+            self._record(end, value_end)
+            return value_end
+        return min(end, fed - mask.lookahead)
 
     def _body_range(self, text, start, end, base) -> list[DeltaMessage]:
+        if self._ranges is not None:
+            self._record(base + start, base + end)
+            return []
         text = text[start:end]
         # Leading visible whitespace is stripped even if the block ends here.
         if not self._in_block and self._field == "content":
@@ -177,6 +322,15 @@ class MuseGlimmerStreamParser:
         return [DeltaMessage(**{self._field: stable})]
 
     def _close_block(self) -> list[DeltaMessage]:
+        if self._ranges is not None:
+            if (
+                self._has_header
+                and self._header_allowed
+                and self._ranges
+                and self._ranges[-1][0] >= self._last_control_end
+            ):
+                self._ranges.pop()  # An accepted header strips the provisional gap.
+            return []
         result = []
         if self._field == "reasoning_content" and self._in_block:
             if self._end_space_start is not None:
@@ -248,7 +402,7 @@ class MuseGlimmerStreamParser:
         return self._drain(final=True) + self._close_block()
 
     def _atem(self, text, pos, final):
-        if text[pos] != "<":
+        if text[pos] != "<" or self._ranges is not None:  # Source input is pre-masked.
             return pos
         for marker in ("<atem:invoke", "<atem:parameter", "</atem:invoke>"):
             if (
@@ -283,8 +437,8 @@ class MuseGlimmerStreamParser:
     def _hold_opening(self, text, pos):
         for marker in ("<atem:invoke", "<atem:parameter"):
             if text.startswith(marker, pos):
-                self._opening = _OpeningTag()
-                if self._opening.pending(text, pos + len(marker)):
+                self._opening = _OpeningTag.at(text, pos + len(marker))
+                if self._opening is not None:
                     self._wait_for = "opening"
                     return True
         return False
@@ -322,7 +476,8 @@ class MuseGlimmerStreamParser:
         # Prime the buffered parameter masker if the line begins mid-invocation.
         context = '<atem:invoke name="">\n' if self._in_invocation else ""
         line = context + span
-        first = next(recipient_headers(line, parameter_value_spans(line)), None)
+        protected = parameter_value_spans(line) if self._ranges is None else ()
+        first = next(recipient_headers(line, protected), None)
         return pos + first.start() - len(context) if first is not None else 0
 
     def _hold_header(self, text, pos, control, final):
@@ -411,9 +566,63 @@ class MuseGlimmerStreamParser:
         result = self._body_range(text, body_start, pos, base)
         # This control proves that whitespace after any previous terminator
         # belongs to the body. Only a new terminator can start another hold.
-        self._header_allowed = control.group() in ("<|eom|>", "<|eot|>")
+        self._header_allowed = control.group() in TERMINATORS
         self._end_space_start = len(self._space) if self._header_allowed else None
         return control.end(), result
+
+
+class _RangeStream:
+    """Feed newly generated raw text, independent of any tool/display filtering."""
+
+    def __init__(self, parser, preamble):
+        self._parser = parser
+        self.spans = parser._ranges = []
+        self._mask = _ParameterMask()
+        parser._consumed = -len(preamble)
+        masked = self._mask.feed(preamble)
+        parser.feed(masked)
+        self._fed = len(masked) - len(preamble)
+        self._parsed = self._nonspace_end = self._stable = 0
+        width = len(TERMINATORS[0])
+        self._prefix_tail = preamble[-width:]
+        self._prefix_terminated = preamble.rstrip().endswith(TERMINATORS)
+
+    def _value_end(self, text):
+        # recipient_bodies strips an EOF terminator from the *raw* body,
+        # even when the masked grammar cannot see it. Only inspect its suffix.
+        end = self._nonspace_end
+        if not end:
+            return 0 if self._prefix_terminated else len(text)
+        width = len(TERMINATORS[0])
+        tail = text[max(0, end - width) : end]
+        if end < width:
+            tail = self._prefix_tail + tail
+        if tail.endswith(TERMINATORS):
+            return max(0, end - width)
+        if end == len(text):
+            i = tail.rfind("<")
+            if i >= 0 and any(t.startswith(tail[i:]) for t in TERMINATORS):
+                return max(0, end - (len(tail) - i))
+        return len(text)
+
+    def update(self, text: str) -> tuple[Sequence[tuple[int, int]], int]:
+        if added := text[self._parsed :]:
+            if n := len(added.rstrip()):
+                self._nonspace_end = self._parsed + n
+            self._parsed = len(text)
+            masked = self._mask.feed(added)
+            self._fed += len(masked)
+            self._parser.feed(masked)
+            end = (
+                self._value_end(text)
+                if self._mask.in_value and self._parser._has_header
+                else len(text)
+            )
+            end = self._parser._source_frontier(self._fed, self._mask, end)
+            # Confirming a parameter close can hand a previously visible ATEM
+            # signature to the framing cursor as lookahead. It stays visible.
+            self._stable = max(self._stable, end)
+        return self.spans, self._stable
 
 
 class MuseGlimmerToolReasoningParser(ToolStreamingParser):

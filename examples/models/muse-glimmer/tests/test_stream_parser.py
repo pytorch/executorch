@@ -100,6 +100,50 @@ def test_disputed_preamble_masks_a_header_inside_an_open_invocation():
     _check_chunks(trace, ("", expected))
 
 
+@pytest.mark.parametrize("prefilled", range(8))
+def test_visible_ranges_across_protected_terminator_in_preamble(prefilled):
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, eom = CONTROLS[1], CONTROLS[5]
+    parameter = '<atem:invoke name="f"><atem:parameter name="q">'
+    update = MuseGlimmerStreamParser.visible_ranges(
+        "to=user" + message + parameter + "🧭" + eom[:prefilled]
+    )
+    raw = eom[prefilled:] + " \t"
+    spans, frontier = update(raw)
+    assert frontier == 0  # The whole remaining suffix could still disappear at EOF.
+    raw += "値"
+    live, frontier = update(raw)
+    assert live is spans
+    assert (live, frontier) == ([(0, len(raw))], len(raw))
+
+
+def test_parameter_follower_lookahead_never_retracts_the_frontier():
+    update = MuseGlimmerStreamParser.visible_ranges('<atem:invoke name="f">')
+    raw = '<atem:parameter name="q">text</atem:parameter>\n<atem:para'
+    spans, end = update(raw)
+    assert (spans, end) == ([(0, len(raw))], len(raw))
+    spans, next_end = update(raw + "meter")
+    assert next_end >= end
+    assert spans[0][0] == 0 and spans[0][1] >= end
+
+
+def test_visible_ranges_interrupted_literal_header_commits_only_the_name():
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    message, channel = CONTROLS[1:3]
+    update = MuseGlimmerStreamParser.visible_ranges("to=user" + message)
+    name = "example: to=δοκιμή; to=long.name"
+    partial = message[:2]
+    spans, frontier = update(name + partial)
+    assert frontier == len(name)
+    assert spans == [(0, len(name))]
+    raw = name + channel + "終"
+    spans, frontier = update(raw)
+    assert frontier == len(raw)
+    assert spans == [(0, len(name)), (len(raw) - 1, len(raw))]
+
+
 def test_long_valid_tag_names_and_unclosed_parameters_have_linear_holds():
     import subprocess
     import sys

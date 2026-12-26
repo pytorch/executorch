@@ -22,6 +22,7 @@ CONTROLS = tuple(
     f"<|{name}|>"
     for name in ("start", "message", "channel", "constrain", "end", "eom", "eot")
 )
+TERMINATORS = CONTROLS[-2:]
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
 _LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
@@ -164,7 +165,7 @@ def recipient_headers(text, protected_spans=()):
             end = header.start()
             while end > previous.end() and text[end - 1].isspace():
                 end -= 1
-            if not text.endswith(("<|eom|>", "<|eot|>"), previous.end(), end):
+            if not text.endswith(TERMINATORS, previous.end(), end):
                 fences.scan(visible, header.start(), header.end())
                 continue
         fences.new_body()
