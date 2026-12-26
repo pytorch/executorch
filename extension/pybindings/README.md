@@ -357,6 +357,36 @@ CMAKE_ARGS="-DEXECUTORCH_BUILD_VULKAN=ON" ./install_executorch.sh
 ### BundledModule
 This class is currently empty and serves as a placeholder for future methods and attributes.
 - `verify_result_with_bundled_expected_output(method_name: str, testset_idx: int, rtol: float = 1e-5, atol: float = 1e-8)`: Verify result with bundled expected output.
+## Daemon threads at exit
+Python stops daemon threads abruptly when it exits. If such a thread is still
+inside an ExecuTorch call, the process can crash or the exit can hang. To avoid
+this, stop and join the thread in an `atexit` handler:
+
+```python
+import atexit
+import threading
+
+stop = threading.Event()
+
+def work():
+    while not stop.is_set():
+        module.forward(inputs)
+
+worker = threading.Thread(target=work, daemon=True)
+worker.start()
+
+@atexit.register
+def stop_worker():
+    stop.set()
+    worker.join()
+```
+
+`stop_worker` waits for `work`, so every wait in `work` needs a timeout. If
+stderr or stdout is a pipe, something must read it, or `work` can wait forever
+for room. To end a long answer of the LLM runner, check `stop` in its token
+callback and call `runner.stop()`. Keep the thread a daemon, since Python waits
+for all others before it runs `atexit` handlers.
+
 ## Note
 Runtime logs go straight to the process's stderr as they are logged. On Windows,
 a console shows text that is not ASCII in its own code page, so such text can
@@ -397,11 +427,14 @@ Up to 1 MiB of lines wait at a time; past that, about the newest 512 KiB to
 line goes straight to the process's stderr while it has room, with the lines its
 binding call kept, since an abort usually follows. Any crash or hang of the
 process, including that abort, or an `os._exit()` loses the lines still waiting.
-Once Python starts to exit, the lines still waiting are written, and later lines
-logged outside a call go to the process's stderr while it has room. Lines for
-the process's stderr are left out instead if the bindings' thread is still
-writing to it then.
+When Python exits, an `atexit` handler of the bindings writes the lines still
+waiting. Later lines that a thread with the GIL logs outside a call go to the
+process's stderr, on Linux and macOS only while it has room. Lines for the
+process's stderr are left out instead if the bindings' thread is still writing
+to it then. After a line that found no room for 100 ms, the next ones are left
+out at once until one finds room, so a reader that stops that long loses lines.
 
 On Linux with Python before 3.13.8, a daemon thread never writes through Python,
 because at exit Python can stop such a thread in the middle of that write, which
-crashes the process. The bindings' thread writes its lines instead.
+crashes the process. The bindings' thread writes its lines instead. After that
+`atexit` handler has run, the daemon thread's lines follow the rule above.
