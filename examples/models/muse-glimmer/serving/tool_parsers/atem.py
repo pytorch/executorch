@@ -20,7 +20,13 @@ from executorch.examples.llm_server.python.tool_parsers.types import (
     ToolCallItem,
 )
 
-from ..framing import _masked_text, FenceTracker, recipient_headers, wire_tool_name
+from ..framing import (
+    CONTROLS,
+    _masked_text,
+    FenceTracker,
+    recipient_headers,
+    wire_tool_name,
+)
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
 
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
@@ -33,6 +39,10 @@ _PARAMETER_END_RE = re.compile(
     r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>|\Z)"
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
+_ORPHAN_BODY_RE = re.compile(
+    rf"({re.escape(CONTROLS[1])})\s*"
+    r"(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>)"
+)
 
 
 @dataclass
@@ -123,6 +133,23 @@ class _Syntax:
         if self.text.startswith(_INVOKE_OPEN, start):
             return self.invocations[start].end
         return self.wrapper_ends.get(start)
+
+
+def _reject_orphan_bodies(text, parameters, tools):
+    # An orphan has no block opener. Only inspect recipients when a message
+    # delimiter is immediately followed by a parameter or a closing tag.
+    starts = {match.end(1) for match in _ORPHAN_BODY_RE.finditer(text)}
+    if not starts:
+        return
+    recipients = {
+        header.group(1)
+        for header in recipient_headers(text, parameters)
+        if header.end() in starts
+    } - {"self", "user", "commentary"}
+    if recipients and any(
+        name in recipients or wire_tool_name(name) in recipients for name in tools
+    ):
+        raise ToolOutputError("Missing ATEM invocation opener")
 
 
 def _tool_blocks(text, syntax=None):
@@ -223,6 +250,9 @@ class AtemToolCallDetector:
         syntax = _Syntax(text)
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
+        complete = finish_reason != "length" and not truncated
+        if complete and tools:
+            _reject_orphan_bodies(text, syntax.parameters, tools)
         try:
             for start, end, header in _tool_blocks(text, syntax):
                 normal.append(text[offset:header])
@@ -244,7 +274,7 @@ class AtemToolCallDetector:
                     self._parse_calls(text, start, end, selected, tools, budget=budget)
                 )
         except IncompleteToolOutputError:
-            if finish_reason != "length" and not truncated:
+            if complete:
                 raise
             calls = []
             incomplete = True

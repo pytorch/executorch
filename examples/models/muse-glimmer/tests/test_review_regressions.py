@@ -194,6 +194,59 @@ def test_closed_malformed_bare_invocation_is_not_hidden_by_cutoff(stream):
     assert '"tool_calls"' not in response.text
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    "mixed", [False, True], ids=["orphan-only", "after-valid-call"]
+)
+@pytest.mark.parametrize(
+    "orphan",
+    [
+        '<atem:parameter name="q">orphan</atem:parameter>\n'
+        "</atem:invoke></atem:function_calls>",
+        "</atem:invoke>",
+    ],
+    ids=["parameter-tail", "lone-close"],
+)
+def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan):
+    header = " to=edit.edit<|message|>"
+    raw = header + orphan
+    if mixed:
+        raw = (
+            header
+            + _atem("edit.edit", [("q", "ok")])
+            + "<|eom|><|start|>assistant"
+            + raw
+        )
+    client, serving = client_for(raw)
+    serving._runtime._outputs[0]["gen_ids"] = [41, 42]
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["session_id"] = "orphan"
+    response = client.post("/v1/chat/completions", json=body)
+
+    if stream:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        frames = [
+            line[6:] for line in response.iter_lines() if line.startswith("data: ")
+        ]
+        assert frames.pop() == "[DONE]"
+        chunks = [json.loads(frame) for frame in frames]
+        error = chunks.pop()
+        for chunk in chunks:
+            for choice in chunk["choices"]:
+                assert choice.get("finish_reason") is None
+                for field in ("tool_calls", "content", "reasoning_content"):
+                    assert not choice["delta"].get(field), choice
+    else:
+        assert response.status_code == 502
+        error = response.json()
+
+    assert error["error"]["code"] == "invalid_tool_output"
+    assert "choices" not in error
+    assert "atem:" not in response.text
+    assert not serving._transcript._turns.get("orphan")
+
+
 def test_detector_subclass_receives_cutoff_context():
     from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
         AtemToolCallDetector,

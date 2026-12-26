@@ -107,6 +107,82 @@ def test_malformed_parameter_never_becomes_a_call(body):
         _parse(text)
 
 
+_ORPHAN_TAIL = (
+    '<atem:parameter name="city">Paris</atem:parameter>\n'
+    "</atem:invoke></atem:function_calls>"
+)
+
+
+@pytest.mark.parametrize(
+    "recipient,body",
+    [
+        ("get_weather", _ORPHAN_TAIL),
+        ("get_weather.get_weather", "\n  " + _ORPHAN_TAIL),
+        ("get_weather", "</atem:invoke>"),
+        ("get_weather", "</atem:function_calls>"),
+        ("get_weather", "</atem:parameter>"),
+    ],
+)
+def test_orphan_at_start_of_declared_tool_message_is_an_error(recipient, body):
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(f" to={recipient}{_MESSAGE}{body}")
+
+
+def test_orphan_after_valid_call_invalidates_whole_turn():
+    first = f" to=add{_MESSAGE}" + _atem("add", [("a", "1"), ("b", "2")])
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(
+            first + f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+        )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        f" to=user{_MESSAGE}",
+        f" to=self{_MESSAGE}",
+        f" to=commentary{_MESSAGE}",
+        f" to=unknown{_MESSAGE}",
+        f" to=get_weather{_MESSAGE}Example: ",
+    ],
+)
+def test_orphan_outside_declared_tool_body_start_remains_literal(prefix):
+    raw = prefix + _ORPHAN_TAIL
+    result = _parse(raw)
+    assert result.normal_text == raw
+    assert not result.calls
+
+
+def test_fenced_recipient_header_does_not_start_an_orphan_body():
+    raw = f"```xml\n{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}\n```"
+    assert _parse(raw).normal_text == raw
+
+
+def test_private_opener_does_not_complete_a_later_tool_body():
+    raw = (
+        f' to=self{_MESSAGE}<atem:function_calls><atem:invoke name="get_weather">'
+        f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+    )
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(raw)
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+def test_orphan_check_does_not_reclassify_cutoff_output(cutoff):
+    text = f" to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+    parsed = AtemToolCallDetector().detect_and_parse(
+        text, {"get_weather": ToolSchema({})}, **cutoff
+    )
+    assert not parsed.calls and parsed.normal_text == text
+
+
+def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message():
+    literal = f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}</atem:invoke>"
+    result = _parse(_atem("get_weather", [("city", literal)]))
+    assert json.loads(result.calls[0].arguments) == {"city": literal}
+
+
 def test_malformed_invocation_does_not_emit_partial_set():
     text = '<atem:invoke name="bad">unfinished' + _atem(
         "get_weather", [("city", "Paris")]
