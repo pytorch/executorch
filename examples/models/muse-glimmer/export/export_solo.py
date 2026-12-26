@@ -1433,15 +1433,15 @@ def add_nvfp4_attn_act_argument(parser) -> None:
         "LM head BF16 activations. "
         "Checkpoints without NVFP4 attention projections ignore the default; "
         "an explicit value requires them. mxfp8 and mxfp8_prefill need native "
-        "MXFP8 tensor cores (SM120) on the export GPU: on any other GPU, or "
-        "without one, the export fails before tracing instead of building the "
-        "exact but 3-4x slower emulation.",
+        "MXFP8 tensor cores (SM100, SM103 or SM120+) on the export GPU: on any "
+        "other GPU, or without one, the export fails before tracing instead of "
+        "building the exact but 3-4x slower emulation.",
     )
 
 
 def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
-    attention activations need the native MXFP8 MMA (SM120); elsewhere the
+    attention activations need the native MXFP8 MMA (SM100, SM103 or SM120+); elsewhere the
     dispatch's capability check picks the exact but 3-4x slower emulation."""
     if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
         return None
@@ -1449,21 +1449,25 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     if (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 12
+        and (
+            (capability := torch.cuda.get_device_capability()) in ((10, 0), (10, 3))
+            or capability[0] >= 12
+        )
     ):
         return None
     needs = (
         f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
-        "(SM120, RTX 50-series)"
+        "(SM100, SM103 or SM120+)"
     )
     if not torch.cuda.is_available():
         return (
-            f"{needs}; no CUDA GPU is visible. Export on an SM120 GPU or use "
+            f"{needs}; no CUDA GPU is visible. Export on such a GPU or use "
             "--nvfp4-attn-act bf16."
         )
     major, minor = torch.cuda.get_device_capability()
+    gpu = f"sm_{major}{minor}" if torch.version.hip is None else "ROCm"
     return (
-        f"{needs}; on this GPU (sm_{major}{minor}) it would run an exact but "
+        f"{needs}; on this GPU ({gpu}) it would run an exact but "
         "3-4x slower emulation. Use --nvfp4-attn-act bf16."
     )
 
@@ -1472,7 +1476,7 @@ def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> Non
     """Set the NVFP4 linears' activation dtypes (``mark_nvfp4_act_dtypes``):
     the attention projections ``bf16`` unless ``nvfp4_attn_act`` says
     otherwise; an explicit value requires NVFP4 attention projections and the
-    CUDA backend, and MXFP8 activations an SM120 export GPU."""
+    CUDA backend, and MXFP8 activations an export GPU with native MXFP8."""
     if backend != "cuda":
         if nvfp4_attn_act is not None:
             raise ValueError("nvfp4_attn_act requires the CUDA backend")
@@ -1494,7 +1498,7 @@ def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> Non
 
 def check_nvfp4_attn_act(backend: str, nvfp4_attn_act: str | None) -> None:
     """Refuse an explicit ``nvfp4_attn_act`` before any checkpoint is read: an
-    unknown value, a backend other than CUDA, or MXFP8 off SM120
+    unknown value, a backend other than CUDA, or MXFP8 without native MXFP8
     (``_nvfp4_attn_act_gpu_error``). Whether the target has NVFP4 attention
     projections is checked once it is loaded (``apply_nvfp4_attn_act``)."""
     if nvfp4_attn_act is None:

@@ -37,10 +37,11 @@ up to half an E4M3 ulp: E4M3 holds 4 significant bits, and products such as
 1.5 x a K16 scale with an odd mantissa need 5-6. Its torch reference is
 ``nvfp4_tensor.nvfp4_to_mxfp8_weight_reference``.
 
-Without native FP4 conversion and block-scaled MMA (below SM120) the op
-emulates the same grid exactly: the activations quantize-dequantized (the
-same quantizer, as FP32 values), the weights dequantized onto the MXFP8 grid
-as FP32 by ``nvfp4_dequant_mxfp8`` (the same conversion), and an FP32 matmul,
+Without native FP4 conversion and block-scaled MMA (native on SM100, SM103
+and SM120+) the op emulates the same grid exactly: the activations
+quantize-dequantized (the same quantizer, as FP32 values), the weights
+dequantized onto the MXFP8 grid as FP32 by ``nvfp4_dequant_mxfp8`` (the same
+conversion), and an FP32 matmul,
 whose products are exact (MXFP8 values have at most 4 significant bits, so
 TF32 keeps them too), scaled in FP32 and rounded once. Only the accumulation
 order differs from the native kernel. The FP32 operands cost twice the
@@ -70,8 +71,10 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
     launch_nvfp4_kernel,
     prune_nvfp4_stages,
+    sm100_scaled_gemm,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
@@ -413,6 +416,16 @@ def _mxfp8_gemm(
     )
 
 
+_mxfp8_gemm_sm100 = sm100_scaled_gemm(_mxfp8_gemm)
+# A dynamic M runs the tile tuned at its example size, the widest step. Up to
+# this many rows that tile leaves SMs idle, and one with half the columns is
+# faster on every Muse Glimmer projection.
+_SM100_SHORT_ROWS = 256
+_mxfp8_gemm_sm100_short = triton.autotune(
+    configs=[_native_config(128, 64, 128, 1, 4, 3)], key=[]
+)(_mxfp8_gemm.fn)
+
+
 @triton.jit
 def _reduce_native_partials(
     P,
@@ -456,30 +469,31 @@ def _launch_native_impl(
         else out
     )
     gs = global_scale is not None
+    args = (a, sa, qdata, scale, pts, global_scale if gs else pts, partial)
+    args += (m, n, k, split_k)
+    flags = {
+        "ROW_PTS": pts.numel() != 1,
+        "GS": gs,
+        "ROW_GS": gs and global_scale.numel() != 1,
+    }
 
-    def grid(meta):
-        return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
-
-    launch_nvfp4_kernel(
-        _mxfp8_gemm,
-        grid,
-        (
-            a,
-            sa,
-            qdata,
-            scale,
-            pts,
-            global_scale if gs else pts,
-            partial,
-            m,
-            n,
-            k,
+    def grid(enabled):
+        return lambda meta: (
+            enabled * triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]),
             split_k,
-        ),
+        )
+
+    short = 0
+    if is_sm100() and isinstance(m, torch.SymInt):
+        # 1 up to _SM100_SHORT_ROWS, else 0: an empty grid launches nothing.
+        short = torch.sym_min(1, _SM100_SHORT_ROWS // m)
+        wrap_triton(_mxfp8_gemm_sm100_short)[grid(short)](*args, **flags)
+    launch_nvfp4_kernel(
+        _mxfp8_gemm_sm100 if is_sm100() else _mxfp8_gemm,
+        grid(1 - short),
+        args,
         7,
-        ROW_PTS=pts.numel() != 1,
-        GS=gs,
-        ROW_GS=gs and global_scale.numel() != 1,
+        **flags,
     )
     if split_k > 1 and not _QUEUING_ONLY.get():
         wrap_triton(_reduce_native_partials)[(triton.cdiv(m * n, 256),)](

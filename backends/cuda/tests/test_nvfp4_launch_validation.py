@@ -11,8 +11,17 @@ import triton
 import triton.language as tl
 
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
-from executorch.backends.cuda.tests.nvfp4_test_utils import dynamic_rows
-from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    dynamic_rows,
+    fake_gpu,
+    ROCM_CAPABILITIES,
+)
+from executorch.backends.cuda.triton.kernels import (
+    nvfp4_gated_gemm,
+    nvfp4_kv,
+    nvfp4_quantized_gemm as kernels,
+    nvfp4_small_m_gemm,
+)
 
 
 @pytest.mark.parametrize("k", [1, 15, 17, 31, 33, 49])
@@ -341,6 +350,103 @@ def test_w4a4_passes_traced_m_bound_to_the_autotuned_launch(upper):
     ) as launch:
         kernels.nvfp4_nvfp4_gemm(x, q, s, pts)
     assert launch.call_args.args[5] == upper
+
+
+@pytest.mark.parametrize(
+    "capability,sm100,native",
+    [
+        ((8, 9), False, False),
+        ((9, 0), False, False),
+        ((10, 0), True, True),
+        ((10, 1), False, False),
+        ((10, 3), True, True),
+        ((12, 0), False, True),
+    ],
+)
+def test_native_fp4_by_compute_capability(capability, sm100, native):
+    with fake_gpu(capability):
+        assert kernels.is_sm100() is sm100
+        assert kernels._has_native_fp4_conversion() is native
+        assert nvfp4_kv.cuda_arch() == 10 * capability[0] + capability[1]
+
+
+@pytest.mark.parametrize("capability", ROCM_CAPABILITIES)
+def test_rocm_never_takes_the_native_kernels(capability):
+    x = torch.empty(2, 64)
+    q, s = (torch.empty(8, k, dtype=torch.uint8) for k in (32, 4))
+    with fake_gpu(capability, hip="6.2"):
+        assert not kernels.is_sm100()
+        assert not kernels._has_native_fp4_conversion()
+        assert not kernels._has_native_e4m3()
+        with pytest.raises(RuntimeError, match="NVIDIA GPU"):
+            nvfp4_kv.cuda_arch()
+        with pytest.raises(RuntimeError, match="gate/up GEMM requires"):
+            nvfp4_gated_gemm.nvfp4_nvfp4_gate_up(x, q, s, torch.ones(1))
+
+
+@pytest.mark.parametrize("sm100", [False, True])
+@pytest.mark.parametrize("max_rows", [1, 16, 17, None])
+def test_w4a4_tiles_follow_the_row_bound(max_rows, sm100):
+    with mock.patch.object(kernels, "is_sm100", return_value=sm100), mock.patch.object(
+        kernels, "launch_nvfp4_kernel"
+    ) as launch:
+        kernels._launch_w4a4_kernel(
+            kernels._w4a4, max_rows, None, range(11), 7, ROW_PTS=False
+        )
+    kernel = launch.call_args.args[0]
+    if not sm100:
+        assert kernel is kernels._w4a4
+    elif max_rows in (1, 16):
+        assert kernel is kernels._w4a4_sm100_small
+    else:
+        assert kernel is kernels._w4a4_sm100
+        assert not any(c.kwargs["WEIGHT_MAJOR"] for c in kernel.configs)
+    # Decode keeps its candidates; only wider steps add the BK 256, 3-stage tile.
+    prefill = [c for c in kernel.configs if c.kwargs["BK"] == 256 and c.num_stages == 3]
+    if sm100:
+        assert len(prefill) == (max_rows not in (1, 16))
+    # PyTorch assumes that a kernel writes all its inputs unless the launch
+    # and the config pass every argument, defaults included.
+    names = kernel.fn.arg_names
+    for config in kernel.configs:
+        passed = [*names[:11], *launch.call_args.kwargs, *config.kwargs]
+        assert sorted(passed) == sorted(names)
+
+
+@pytest.mark.parametrize("capability", ROCM_CAPABILITIES)
+@pytest.mark.parametrize("max_rows", [16, 4096, None])
+def test_rocm_keeps_the_generic_tiles(max_rows, capability):
+    with fake_gpu(capability, hip="6.2"), mock.patch.object(
+        kernels, "launch_nvfp4_kernel"
+    ) as launch:
+        kernels._launch_w4a4_kernel(kernels._w4a4, max_rows, None, range(11), 7)
+        assert launch.call_args.args[0] is kernels._w4a4
+        assert (
+            nvfp4_gated_gemm._gate_up_kernel(max_rows, 1024, 1)
+            is nvfp4_gated_gemm._gate_up
+        )
+
+
+@pytest.mark.parametrize(
+    "capability,hip,packed",
+    [
+        ((9, 0), None, False),
+        ((10, 0), None, True),
+        ((10, 3), None, True),
+        ((12, 0), None, False),
+        *((capability, "6.2", False) for capability in ROCM_CAPABILITIES),
+    ],
+)
+def test_w4a16_packs_pairs_only_on_nvidia_sm100_and_sm103(capability, hip, packed):
+    x = torch.empty(16, 1024, dtype=torch.bfloat16)
+    q, s = (torch.empty(512, k, dtype=torch.uint8) for k in (512, 64))
+    with fake_gpu(capability, hip), mock.patch.object(
+        nvfp4_small_m_gemm, "launch_nvfp4_kernel"
+    ) as launch:
+        nvfp4_small_m_gemm.launch_w4a16(16, x, q, s, torch.ones(1), False, 1)
+    assert launch.call_args.kwargs["PACKED"] is packed
+    # The PTX decoders, packed or not, are for NVIDIA GPUs.
+    assert launch.call_args.kwargs["PERMUTE"] is (hip is None)
 
 
 def test_unsplit_launch_needs_no_partial_workspace():
