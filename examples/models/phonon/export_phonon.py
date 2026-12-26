@@ -92,7 +92,7 @@ def source_transforms_for(backend: str, webgpu_compat_ops: bool):
     return {
         "xnnpack": [st.depthwise_conv_transpose_as_mul],
         "cuda": mimi_convs,
-        "mlx": [st.decompose_elu, *mimi_convs],
+        "mlx": mimi_convs,
         "vulkan": [st.decompose_elu, *mimi_convs],
     }.get(backend, [])
 

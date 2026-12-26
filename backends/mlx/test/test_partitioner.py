@@ -117,17 +117,17 @@ def _cpu_ops(program) -> set:
     }
 
 
-def _cast_targets(program) -> list:
-    """The scalar_type of every AsTypeNode in the program, in order."""
+def _cast_targets(program, op_name="AsTypeNode") -> list:
+    """The scalar_type of every op_name node in the first MLX delegate, in order."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
         path.write_bytes(program.buffer)
         chains = inspect_pte_file(path)["graph"]["instruction_chains"]
     return [
-        instr["scalar_type"]
+        instr.get("scalar_type")
         for chain in chains
         for instr in chain["instructions"]
-        if instr["op_name"] == "AsTypeNode"
+        if instr["op_name"] == op_name
     ]
 
 
@@ -336,32 +336,47 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
                     x = torch.arange(size, dtype=dtype) - 1
                     self.assertTrue(torch.equal(method.execute([x])[0], model(x)))
 
-    def test_int_fill_a_double_cannot_hold_runs_on_the_cpu(self):
-        # full_like and scalar_tensor hold their fill as a double, which cannot
-        # hold 2^53 + 1. Eager rounds a float fill of it the same way, so those
-        # stay on MLX. The output dtype decides, not the input's.
+    def test_int_fill_a_double_cannot_hold_stays_on_mlx(self):
+        # FullLikeNode and FullNode hold the fill as a double, which cannot
+        # hold 2^53 + 2^29 + 1. As in full, an int64 fill like that fills
+        # zeros and adds the int as an int64 constant, and a float32 fill
+        # takes the int converted as in eager, also at 2^63 and above. The
+        # output dtype decides, not the input's.
         class BigFill(nn.Module):
             def forward(self, x, i):
-                big = 2**53 + 1
+                big = 2**53 + 2**29 + 1
                 ints = torch.full_like(x, -big, dtype=i.dtype)
                 floats = torch.full_like(i, big, dtype=x.dtype)
                 big_i = torch.scalar_tensor(big, dtype=i.dtype)
-                return x + floats + torch.scalar_tensor(big), i + ints + big_i
+                above = torch.full_like(x, 2**63 + 2**39 + 1)
+                return x + floats + torch.scalar_tensor(big), i + ints, big_i, above
 
         model, inputs = BigFill(), (torch.zeros(4), torch.arange(4))
         program = _lower(model, inputs)
-        self.assertEqual(
-            _cpu_ops(program), {"aten.full_like.out", "aten.scalar_tensor.out"}
-        )
+        self.assertEqual(_cpu_ops(program), set())
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.pte"
             path.write_bytes(program.buffer)
             counts = get_mlx_node_counts(path)
-        self.assertEqual(counts.get("FullLikeNode", 0), 1)
-        self.assertEqual(counts.get("FullNode", 0), 1)
+        self.assertEqual(counts.get("FullNode", 0), 2)
+        # Without a dtype, a full_like would take the one its input has at run time,
+        # which is float32 for i // 3 in older runtimes.
+        self.assertEqual(
+            _cast_targets(program, "FullLikeNode"),
+            [
+                torch_dtype_to_scalar_type(dtype)
+                for dtype in (torch.int64, torch.float32, torch.float32)
+            ],
+        )
         method = Runtime.get().load_program(program.buffer).load_method("forward")
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
+
+        # The constants are made on the CPU, whatever the default device is.
+        ep = export(model, inputs, strict=False)
+        with torch.device("meta"):
+            lowered = to_edge_transform_and_lower(ep, partitioner=[MLXPartitioner()])
+        self.assertEqual(_cpu_ops(lowered.to_executorch()), set())
 
     def test_bool_fill_of_a_big_int_stays_on_mlx(self):
         # A bool fill needs only v != 0, which a double keeps, so torch.full
@@ -412,6 +427,17 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
         self.assertTrue(
             torch.equal(method.load_method("forward").execute([i])[0], model(i))
         )
+        # 2^31 does not fit int32, so the fill stays on the CPU, which raises.
+        i = torch.zeros(2, dtype=torch.int32)
+        for v in (2**31, 2.0**31):
+            with self.subTest(v=v, dtype=i.dtype):
+                program = _lower(Fill(v), (i,))
+                self.assertEqual(_cpu_ops(program), {"aten.full.out"})
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                with self.assertRaisesRegex(RuntimeError, r"opt_val_casted\.has_value"):
+                    method.execute([i])
 
     def test_fills_take_the_default_dtype(self):
         # Eager makes both float32, which holds them as the same number.
@@ -503,6 +529,17 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
                 # Metal's pow need not round exactly like eager's.
                 self.assertLess(err, 1e-5)
 
+    def test_int_floor_division(self):
+        # The next op must read whole numbers, also below 0. The last quotients are
+        # 2^24 + 1 and its negative, which float32 cannot hold.
+        class Quotient(nn.Module):
+            def forward(self, i):
+                return (i // 3) * (i // -3)
+
+        i = torch.tensor([8, -8, 3 * 2**24 + 3])
+        _, delegates, err = _run(Quotient(), (i,))
+        self.assertEqual((delegates, err), (1, 0))
+
     def test_half_tensor_and_scalar(self):
         # Eager multiplies and divides float16 and bfloat16 by a float32 scalar
         # and rounds each result once. In float16, 65536 is inf, and 2 * 65536
@@ -543,28 +580,79 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
 
-    def test_float64_default_dtype_keeps_int_compare_on_the_cpu(self):
-        # Eager compares in float64 here, which MLX cannot hold. An int lift
-        # of 0.5 would give True at 0.
-        class Compare(nn.Module):
+    def test_int_tensor_and_scalar_under_a_half_default(self):
+        # Eager rounds the int input to the default dtype first: 257 is 256 in
+        # bfloat16, so 257 * 0.1 gives 25.625. Dividing by the int 3 gives a float
+        # too. The IR checks reject this graph, so turn them off, as the MLX export
+        # scripts do.
+        class MulDiv(nn.Module):
             def forward(self, i):
-                return i >= 0.5
+                return torch.cat(
+                    [
+                        torch.ops.aten.mul.Scalar(i, 0.1),
+                        torch.ops.aten.div.Scalar(i, 0.1),
+                        torch.ops.aten.div.Scalar(i, 3),
+                    ]
+                )
 
-        model, inputs = Compare(), (torch.arange(-2, 6),)
         default = torch.get_default_dtype()
-        torch.set_default_dtype(torch.float64)
+        torch.set_default_dtype(torch.bfloat16)
         try:
-            program = _lower(model, inputs)
+            _, delegates, err = _run(
+                MulDiv(),
+                (torch.tensor([257, 70001, -3]),),
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
         finally:
             torch.set_default_dtype(default)
-        method = Runtime.get().load_program(program.buffer).load_method("forward")
-        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
-        self.assertEqual(_delegate_count(program), 0)
+        self.assertEqual((delegates, err), (1, 0))
 
-    def test_float64_default_dtype_compares_a_whole_scalar_exactly(self):
-        # Eager compares in float64, where 16777217 and 16777216 differ. A
-        # float32 compare on the CPU would hold them as the same number. A
-        # bool tensor compares with 2.0 as a number too, so True == 2.0 is False.
+    def test_half_scaled_add_and_sub(self):
+        # The delegate rounds alpha to float16, computes a + alpha * b in float32
+        # and rounds once: 2 * 40000 alone is inf in float16. Eager does so only for
+        # some sizes and CPUs, so the expected values are written out. Adding 5 to
+        # 14496 gives 14504 in float16, so a sum left in float32 would show. The
+        # default passes turn the second sub into an in-place sub_.
+        class ScaledAdd(nn.Module):
+            def forward(self, h, g, x):
+                return (
+                    torch.sub(h, g, alpha=-2) + 5 - 14496,
+                    torch.sub(-h, g, alpha=2) - 5 + 14496,
+                    torch.add(h, g, alpha=x.shape[0]),
+                )
+
+        h = torch.tensor([-65504.0, 1.0], dtype=torch.float16)
+        g = torch.tensor([40000.0, 1.0], dtype=torch.float16)
+        edge = to_edge_transform_and_lower(
+            export(
+                ScaledAdd(),
+                (h, g, torch.zeros(3)),
+                dynamic_shapes={"h": None, "g": None, "x": {0: Dim("n", max=4096)}},
+                strict=False,
+            ),
+            transform_passes=get_default_passes(),
+            partitioner=[MLXPartitioner()],
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, _skip_dim_order=True
+            ),
+        )
+        (delegate,) = edge.exported_program().graph_module.children()
+        self.assertIn("aten.sub_.Tensor", str(delegate.original_module.graph))
+        program = edge.to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # alpha=2049 is 2048 in float16, and so is 1 + 2048.
+        for size, added in ((2, [14496.0, 3.0]), (2049, [float("inf"), 2048.0])):
+            out = method.execute([h, g, torch.zeros(size)])
+            self.assertEqual(
+                [o.tolist() for o in out], [[8.0, -14488.0], [-8.0, 14488.0], added]
+            )
+
+    def test_float64_default_dtype_compares_a_scalar_exactly(self):
+        # Eager compares in float64, where 16777217 and 16777216 differ, and
+        # 0.99999999 and 1. A float32 compare on the CPU would hold them as the
+        # same number. A bool tensor compares with 2.0 as a number too, so
+        # True == 2.0 is False. -0.5 needs floor, not truncation: 0 > -0.5 is True.
         class Compare(nn.Module):
             def forward(self, i):
                 return (
@@ -572,10 +660,17 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
                     i > 16777216.0,
                     i <= -16777217.0,
                     (i > 0) == 2.0,
+                    i > 0.99999999,
+                    i <= 0.99999999,
+                    i > -0.5,
+                    i < 1.00000001,
+                    i >= 1.00000001,
+                    i == 0.99999999,
+                    i != 0.99999999,
                 )
 
         model = Compare()
-        inputs = (torch.tensor([16777216, 16777217, -16777216, -16777218]),)
+        inputs = (torch.tensor([16777216, 16777217, -16777216, -16777218, 0, 1]),)
         default = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
         try:

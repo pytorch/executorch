@@ -878,10 +878,24 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
   if (x.dtype() == float16 || x.dtype() == bfloat16) {
-    // Match eager SiLU: compute in FP32 and round once at the output.
-    const auto xf = astype(x, float32, s);
-    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
-    st.set_tensor(n.out, astype(divide(xf, denominator, s), x.dtype(), s));
+    // Match eager SiLU: compute in FP32 and round once at the output. Compiled
+    // so the FP32 steps fuse into one kernel instead of six full-size passes.
+    static const auto silu_via_fp32 = compile(
+        [](const std::vector<array>& in) {
+          const auto xf = astype(in[0], float32);
+          const auto denominator = add(array(1.0f), exp(negative(xf)));
+          return std::vector<array>{
+              astype(divide(xf, denominator), in[0].dtype())};
+        },
+        /*shapeless=*/true);
+    // The compiled function cannot take `s`, so `s` becomes the default stream
+    // for this call: MLX keys compiled traces by it and runs the uncompiled
+    // fallback on it. A trace lives until its thread ends, so each loaded
+    // delegate leaves a few KB per dtype and rank. The default stream is per
+    // thread. The default device it also sets is process-wide, so MLXBackend
+    // holds mlx_global_mutex() here.
+    StreamContext ctx(to_stream(s));
+    st.set_tensor(n.out, silu_via_fp32({x})[0]);
     return;
   }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
@@ -2054,26 +2068,9 @@ inline void exec_floor_divide(
     const FloorDivideNode& n,
     ExecutionState& st,
     StreamOrDevice s) {
-  const array& a = st.const_tensor_ref(n.a);
-  const array& b = st.const_tensor_ref(n.b);
-
-  if (!issubdtype(a.dtype(), inexact)) {
-    // mlx::floor_divide for integer types uses C++ truncation toward zero,
-    // but PyTorch floor_divide floors toward negative infinity.
-    // Adjust: floor_div(a, b) = trunc_div(a, b) - ((a % b != 0) & (sign(a) !=
-    // sign(b)))
-    auto quot = divide(a, b, s);
-    auto rem = remainder(a, b, s);
-    auto zero = array(0, a.dtype());
-    auto has_rem = not_equal(rem, zero, s);
-    auto a_neg = less(a, zero, s);
-    auto b_neg = less(b, zero, s);
-    auto signs_differ = not_equal(a_neg, b_neg, s);
-    auto adjust = logical_and(has_rem, signs_differ, s);
-    st.set_tensor(n.out, subtract(quot, astype(adjust, a.dtype(), s), s));
-  } else {
-    st.set_tensor(n.out, floor_divide(a, b, s));
-  }
+  st.set_tensor(
+      n.out,
+      floor_divide(st.const_tensor_ref(n.a), st.const_tensor_ref(n.b), s));
 }
 
 inline void
