@@ -40,9 +40,9 @@ class ResizeBilinear(NodeVisitor):
         if len(node.all_input_nodes) > 1:
             return
 
-        # PyTorch rounds in float32, or steps by 1 / scale_factor. HTP steps exactly, but
-        # can read earlier pixels if the whole part of the factor is 24, 32, 40 and so on.
-        # LPAI rounds in another way.
+        # PyTorch rounds in float32, or steps by 1 / scale_factor. HTP mostly steps
+        # exactly, but can read earlier pixels in a shrink by 24.x, 32.x, 40.x and so on.
+        # The formula only finds these sizes. LPAI rounds in another way.
         _, (h, w) = self.get_dynamic_dimension(input_node.meta["val"].shape[2:])
         pixels = torch.arange(h * w, dtype=torch.float32).view(1, 1, h, w)
         resized = node.target(pixels, *node.args[1:], **node.kwargs)

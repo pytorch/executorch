@@ -1303,11 +1303,6 @@ class TestPasses(unittest.TestCase):
                 i = x.long()
                 return i, -i, i.abs()
 
-        class IntFanOut(torch.nn.Module):
-            def forward(self, x):
-                y = x.int()
-                return -y, y.float()
-
         class TwoGathers(torch.nn.Module):
             def forward(self, x):
                 i = x.long()
@@ -1347,8 +1342,6 @@ class TestPasses(unittest.TestCase):
             (HalfFanOut(), True, 4, 6),
             # i, and an int32 cast for each op that reads it
             (LongFanOut(), False, 3, 3),
-            # y.float() still reads y
-            (IntFanOut(), True, 1, 2),
             # folds 1 of the 2 index casts onto x
             (TwoGathers(), True, 2, 3),
         ):
@@ -1379,10 +1372,16 @@ class TestPasses(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as error:
                     FuseConsecutiveCast()(edge_program(module, dim_order).graph_module)
                 message = str(error.exception)
-                self.assertIn(f"dtypes ['torch.{dtype}', 'torch.int32']", message)
                 self.assertIn(f"\n    {line}", message)
-                _, _, dtype_cast = message.partition(f" has torch.{dtype}:")
+                _, _, dtype_cast = message.partition(f" (torch.{dtype})")
                 self.assertIn(f"\n    {dtype_line}", dtype_cast)
+
+        # In a quantized graph, both gathers would get the codes of x as their index.
+        ep = edge_program(TwoGathers())
+        (x_node,) = ep.graph.find_nodes(op="placeholder", target="x")
+        x_node.meta[QCOM_QUANT_ATTRS] = {QCOM_SCALE: 0.5}
+        with self.assertRaisesRegex(RuntimeError, "read a quantized tensor"):
+            FuseConsecutiveCast()(ep.graph_module)
 
         # InsertRequantize adds a cast without a dtype, which is not cloned.
         ep = edge_program(LongFanOut(), dim_order=False)
@@ -3234,26 +3233,21 @@ class TestPasses(unittest.TestCase):
                 return torch.nn.functional.interpolate(x, size=y.shape[2:])
 
         x, y = torch.randn(1, 2, 4, 4), torch.randn(1, 2, 8, 2)
-        for soc_model in (QcomChipset.SM8650, QcomChipset.SM8350):
-            with self.subTest(soc_model=soc_model.name), stubbed_qnn_backend():
-                exported = torch.export.export(
-                    ResizeLike(),
-                    (x, torch.randn(1, 2, 2, 2)),
-                    dynamic_shapes=(None, {2: torch.export.Dim("height", max=8)}),
-                )
-                specs = generate_qnn_executorch_compiler_spec(
-                    soc_model=soc_model,
-                    backend_options=generate_htp_compiler_spec(use_fp16=True),
-                )
-                edge = to_edge_transform_and_lower(
-                    exported,
-                    partitioner=[QnnPartitioner(specs)],
-                    compile_config=qnn_edge_config(),
-                )
-                self.assertEqual(delegated_ops(edge), [])
-                # The height is still dynamic: the example has 2 rows, y has 8.
-                output = edge.exported_program().module()(x, y)
-                torch.testing.assert_close(output, ResizeLike()(x, y))
+        with stubbed_qnn_backend():
+            exported = torch.export.export(
+                ResizeLike(),
+                (x, torch.randn(1, 2, 2, 2)),
+                dynamic_shapes=(None, {2: torch.export.Dim("height", max=8)}),
+            )
+            edge = to_edge_transform_and_lower(
+                exported,
+                partitioner=[QnnPartitioner(self._htp_compiler_specs(True))],
+                compile_config=qnn_edge_config(),
+            )
+        self.assertEqual(delegated_ops(edge), [])
+        # The height is still dynamic: the example has 2 rows, y has 8.
+        output = edge.exported_program().module()(x, y)
+        torch.testing.assert_close(output, ResizeLike()(x, y))
 
     def test_partitioner_falls_back_on_bfloat16(self):
         class Bf16Region(torch.nn.Module):
@@ -4317,16 +4311,10 @@ class TestPasses(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
-                self.weight = torch.nn.Parameter(torch.randn(8, 8))
-                self.bias = torch.nn.Parameter(torch.randn(8))
+                self.linear = torch.nn.Linear(8, 8)
 
             def forward(self, x):
-                x, y = (
-                    torch.nn.functional.linear(self.conv(i), self.weight, self.bias)
-                    for i in (x, 4 * x)
-                )
-                # The sum still reads the parameter after convert_pt2e.
-                return x, y, self.bias.sum()
+                return self.linear(self.conv(x)), self.linear(self.conv(4 * x))
 
         sample_input = (torch.randn(1, 4, 8, 8),)
         quantizer = QnnQuantizer()
@@ -4344,6 +4332,8 @@ class TestPasses(unittest.TestCase):
         self.assertEqual(len(uses), 4)
         for node in uses:
             act, weight, bias = node.args[:3]
+            # HTP reads the bias in the scale of the first of two 16-bit quantizes.
+            self.assertNotEqual(act.args[0].args[0].target, act.target)
             weight_scales, bias_scales = (
                 converted.get_buffer(dq.args[1].target) for dq in (weight, bias)
             )

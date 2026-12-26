@@ -153,7 +153,7 @@ class QnnOperatorSupport(OperatorSupportBase):
             )
         ):
             logger.warning(
-                f"[{self.phase}] {node.target.__name__} | Skipped: SM8350 only resizes by a whole factor in fp16"
+                f"[{self.phase}] {node.target.__name__} | Skipped: SM8350 can read wrong rows or fail to compile this resize in fp16"
             )
             return False
 

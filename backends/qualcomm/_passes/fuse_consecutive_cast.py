@@ -7,6 +7,7 @@
 
 import torch
 
+from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -20,7 +21,7 @@ class FuseConsecutiveCast(ExportPass):
     overhead.
     To simplify the fuse logic, we ensure each cast node's output has at most 1 cast node
     by cloning cast. If that is not possible and the connected casts have different
-    dtypes, it raises an error.
+    dtypes or read a quantized tensor, it raises an error.
     Example:
     Before clone cast:
     relu -> cast1 ─> cast2
@@ -77,20 +78,19 @@ class FuseConsecutiveCast(ExportPass):
             dtypes[n].setdefault(n.meta["val"].dtype, n)
         for n in casts:
             fan_out = sum(user in dtypes for user in n.users)
-            # cloning does not split a cast that reads a cast, or a convert node
+            # cloning only moves the fan-out to the cast that n reads, and it does not
+            # clone a convert node
             fork = fan_out > 1 and (n.args[0] in dtypes or not n.kwargs.get("dtype"))
-            if fork and len(dtypes[n]) > 1:
-                others = [c for d, c in dtypes[n].items() if d != n.meta["val"].dtype]
+            source = next(iter(dtypes[n].values())).args[0]
+            if fork and (len(dtypes[n]) > 1 or source.meta.get(QCOM_QUANT_ATTRS)):
                 lines = [
-                    f"\n{c} has {c.meta['val'].dtype}:\n{c.meta.get('stack_trace', '')}"
-                    for c in (n, *others)
+                    f"\n{c} ({c.meta['val'].dtype}) {c.meta.get('stack_trace', '')}"
+                    for c in dict.fromkeys((n, *dtypes[n].values()))
                 ]
                 raise RuntimeError(
-                    f"{n} feeds several casts, and the casts connected to it have the "
-                    f"dtypes {sorted(map(str, dtypes[n]))}. This pass and the backend can "
-                    "drop casts, which gives wrong values. Use one dtype: x.trunc() for "
-                    "x.int().float(), (x != 0).int() for x.bool().int(), x.int() for "
-                    f"x.long().{''.join(lines)}"
+                    f"{n} feeds several casts. The casts connected to it have different "
+                    "dtypes or read a quantized tensor, so this pass and the backend can "
+                    f"change the values:{''.join(lines)}"
                 )
 
         # clone nodes for future fusion

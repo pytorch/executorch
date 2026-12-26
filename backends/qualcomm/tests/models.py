@@ -392,15 +392,6 @@ class Cast(torch.nn.Module):
         return x.type(torch.IntTensor)
 
 
-class CastToIndex(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-    def forward(self, x, y):
-        index = x.to(torch.long)
-        return torch.gather(y, 1, index), torch.gather(-y, 1, index)
-
-
 class CastToLong(torch.nn.Module):
     def __init__(self):
         super().__init__()

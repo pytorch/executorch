@@ -50,12 +50,7 @@ from torch._ops import OpOverload
 from torch.fx import GraphModule
 from torch.fx.passes.utils.source_matcher_utils import get_source_partitions
 from torchao.quantization.pt2e import UniformQuantizationObserverBase
-from torchao.quantization.pt2e.quantizer import (
-    DerivedQuantizationSpec,
-    Quantizer,
-    SharedQuantizationSpec,
-)
-from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
+from torchao.quantization.pt2e.quantizer import Quantizer, SharedQuantizationSpec
 
 from .conv_bn import annotate_conv_bn_partitions
 
@@ -572,8 +567,6 @@ class QnnQuantizer(Quantizer):
             self._annotate(model)
             self._annotate_custom_annotation(model)
 
-        self._split_shared_biases(model)
-
         # This is the only place we have sufficient information for min-max ranges.
         # This has to be done before calibration since this affects scale/offset.
         self._replace_inf(model)
@@ -671,31 +664,6 @@ class QnnQuantizer(Quantizer):
     def _annotate_custom_annotation(self, gm: GraphModule) -> None:
         for annotation_func in self.custom_quant_annotations:
             annotation_func(gm)
-
-    def _split_shared_biases(self, gm: GraphModule) -> None:
-        """
-        Give each conv and linear its own node for a bias that another one reads too.
-
-        prepare_pt2e shares one observer between the readers of a node, but the scale
-        of a derived bias follows the input of its own conv or linear.
-        """
-        biases = set()
-        for node in gm.graph.nodes:
-            if QCOM_QUANT_ANNOTATION_KEY not in node.meta:
-                continue
-            input_qspec_map = node.meta[QCOM_QUANT_ANNOTATION_KEY].input_qspec_map
-            for arg, qspec in list(input_qspec_map.items()):
-                if not isinstance(qspec, DerivedQuantizationSpec):
-                    continue
-                if arg.op == "get_attr" and arg in biases:
-                    with gm.graph.inserting_before(node):
-                        own_arg = gm.graph.node_copy(arg)
-                    # convert_pt2e deletes the parameter when it folds the node.
-                    own_arg.target = get_new_attr_name_with_prefix("_bias_")(gm)
-                    setattr(gm, own_arg.target, attrgetter(arg.target)(gm))
-                    node.replace_input_with(arg, own_arg)
-                    input_qspec_map[own_arg] = input_qspec_map.pop(arg)
-                biases.add(arg)
 
     def _get_quant_config(self, node: torch.fx.Node) -> Optional[QuantizationConfig]:
         """
