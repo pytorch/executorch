@@ -182,7 +182,7 @@ struct DeferredLogs final {
   // finished exiting crashes on a new thread state and may have freed the
   // writer's saved one.
   bool writer_entering = false;
-  bool exiting = false;
+  std::atomic<bool> exiting{false};
 };
 
 DeferredLogs*& deferred_logs_state() {
@@ -366,12 +366,15 @@ void note_left_out_bytes(PendingLogs& logs) noexcept {
 
 // Writes lines to fd 2, oldest first, while it has room, and returns how many
 // bytes it wrote. Whole lines only, since a pipe that a Python thread drains
-// stays full while the GIL is held.
+// stays full while the GIL is held. After a line without room, the next ones do
+// not wait, since the main thread needs the GIL to exit.
 size_t write_lines_while_room(const std::string& lines) noexcept {
+  static std::atomic<bool> has_room{true};
   size_t begin = 0;
   while (begin < lines.size()) {
     const size_t end = lines.find('\n', begin) + 1;
-    if (!stderr_has_room(end - begin, kStderrRoomWaitMs)) {
+    has_room = stderr_has_room(end - begin, has_room ? kStderrRoomWaitMs : 0);
+    if (!has_room) {
       break;
     }
     write_to_stderr(lines.data() + begin, end - begin);
@@ -707,7 +710,9 @@ struct RuntimeErrorScope final {
     if (pending_logs == nullptr) {
       logs_ = std::make_unique<PendingLogs>();
       logs_->daemon = on_daemon_thread();
-      logs_->direct = stderr_is_process_stderr();
+      // While Python exits, defer_lines() writes a daemon thread's lines.
+      logs_->direct = stderr_is_process_stderr() &&
+          !(logs_->daemon && deferred_logs().exiting);
       pending_logs = logs_.get();
     }
   }
@@ -6598,11 +6603,11 @@ namespace {
 // holds the GIL can see where sys.stderr goes. Such a thread hands the line
 // over when sys.stderr goes elsewhere, when fd 2 has no room, since the GIL it
 // holds may be what a thread draining it needs, or when earlier lines still
-// wait. Any other thread writes to fd 2.
+// wait or Python exits. Any other thread writes to fd 2.
 bool line_outside_a_call_waits(size_t size) {
   return holds_gil() &&
       (!sys_stderr_is_checked_fd_2() || deferred_lines_wait() ||
-       !stderr_has_room(size, 0));
+       deferred_logs().exiting || !stderr_has_room(size, 0));
 }
 
 // Records the runtime's errors for exceptions and routes each line without

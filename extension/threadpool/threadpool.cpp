@@ -46,7 +46,8 @@ std::atomic<bool> leak_corrupted_threadpool{false};
 // Incremented in every child that fork() creates.
 size_t fork_generation = 0;
 // Guards the replacement of the threadpool in a forked child. Never
-// destroyed, since fork() can still use it after static destructors run.
+// destroyed, since fork() can still use it after static destructors run. No
+// prepare handler locks it, since that can deadlock with an app's own handler.
 std::mutex& leak_mutex() {
   static auto& mutex = *new std::mutex();
   return mutex;

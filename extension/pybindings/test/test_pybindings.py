@@ -1119,9 +1119,19 @@ import sys
 import threading
 import time
 
+durations = []
+
+
 # Registered before the import, so it runs after the bindings' own exit hook,
 # and the daemon threads log while it sleeps.
-atexit.register(time.sleep, 0.1)
+@atexit.register
+def count_waits():
+    before = len(durations)
+    time.sleep(0.3)
+    calls = len(durations) - before
+    waited = sum(duration >= 0.1 for duration in durations)
+    print("few calls waited:", 0 < waited < calls / 10, waited, calls)
+
 
 from executorch.extension.pybindings import portable_lib
 
@@ -1147,10 +1157,11 @@ class Sink:
 def spin():
     spinners.add(threading.get_ident())
     while True:
+        start = time.monotonic()
         try:
             portable_lib._load_program_from_buffer(b"x" * 128)
         except RuntimeError:
-            pass
+            durations.append(time.monotonic() - start)
 
 
 if "full" in sys.argv[1]:
@@ -1178,11 +1189,16 @@ print("lines through Python:", "".join(Sink.text).count("Program identifier"))
                 capture_output=True,
                 text=True,
                 timeout=120,
+                # No coverage in the child, since its exit hook can take minutes.
+                env={k: v for k, v in os.environ.items() if not k.startswith("COV")},
             )
             self.assertEqual(
                 completed.returncode, 0, f"{mode}: {completed.stderr[-2000:]}"
             )
             self.assertIn("writes from daemon threads: 0", completed.stdout)
+            if "full" in mode:
+                # Nobody reads, so only the first lines wait, with the GIL held.
+                self.assertIn("few calls waited: True", completed.stdout)
             if "replaced" in mode:
                 # Another thread wrote them, as a notebook shows only Python's
                 # stderr.
