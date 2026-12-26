@@ -144,6 +144,7 @@ Error TextLLMRunner::generate(
 
     // encode the (string) prompt into tokens sequence
     prompt_tokens = encode_res.get();
+    add_pending_token(prompt_tokens);
     num_prompt_tokens = prompt_tokens.size();
 
     ET_CHECK_OR_RETURN_ERROR(
@@ -187,7 +188,7 @@ Error TextLLMRunner::generate(
     // Prefill first
     // Here feed all tokens to the model and get the next predicted token
     // after the prompt. After that we will enter generate loop.
-    auto prefill_res = text_prefiller_->prefill(prompt_tokens, pos_);
+    auto prefill_res = prefill_tokens(prompt_tokens);
     ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
     cur_token = prefill_res.get();
     prefill_next_token_.reset();
@@ -258,6 +259,7 @@ Error TextLLMRunner::generate(
   int64_t num_generated_tokens = generate_result.get();
 
   pos_ += num_generated_tokens;
+  pending_token_ = text_token_generator_->last_token();
 
   stats_->inference_end_ms = time_in_ms();
   if (!config.warming) {
@@ -289,6 +291,23 @@ Error TextLLMRunner::generate(
   return Error::Ok;
 }
 
+void TextLLMRunner::add_pending_token(std::vector<uint64_t>& tokens) const {
+  if (pending_token_.has_value() && !tokens.empty() &&
+      tokens.front() != *pending_token_) {
+    tokens.insert(tokens.begin(), *pending_token_);
+  }
+}
+
+Result<uint64_t> TextLLMRunner::prefill_tokens(std::vector<uint64_t>& tokens) {
+  const int64_t start_pos = pos_;
+  auto prefill_res = text_prefiller_->prefill(tokens, pos_);
+  // A failed prefill can still have moved pos_ past the pending token.
+  if (pos_ > start_pos) {
+    pending_token_.reset();
+  }
+  return prefill_res;
+}
+
 Result<uint64_t> TextLLMRunner::prefill(
     const std::vector<MultimodalInput>& inputs,
     int32_t num_bos,
@@ -306,7 +325,8 @@ Result<uint64_t> TextLLMRunner::prefill(
           "Failed to encode prompt %s",
           input.get_text().c_str());
       std::vector<uint64_t> tokens = encode_res.get();
-      auto prefill_res = text_prefiller_->prefill(tokens, pos_);
+      add_pending_token(tokens);
+      auto prefill_res = prefill_tokens(tokens);
       ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
       prefill_next_token_ = prefill_res.get();
       num_bos = 0;
@@ -362,6 +382,7 @@ void TextLLMRunner::stop() {
 void TextLLMRunner::reset() {
   stats_->reset();
   pos_ = 0;
+  pending_token_.reset();
   prefill_next_token_.reset();
 }
 
