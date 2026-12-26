@@ -291,6 +291,9 @@ Json inspect_conv2d_route(
     if (name.rfind("conv_transpose2d", 0) == 0) {
       return selected("transposed");
     }
+    if (name.rfind("conv2d_wmma_", 0) == 0) {
+      return selected("wmma", {{"variant", name.substr(0, name.rfind('_'))}});
+    }
     if (name.rfind("conv2d_", 0) == 0) {
       return selected("direct");
     }
