@@ -84,9 +84,9 @@ MAX_ABS_TOL = 1e-2
 # compiles and times all of the kernel's tiles.
 _EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
 
-# Head dimensions: power-of-2 and non-power-of-2
+# Head dimensions that are a tile size, and the ones that are padded to one on NVIDIA
 HEAD_DIMS_POW2 = [64, 128, 256]
-HEAD_DIMS_NON_POW2 = [80, 96]
+HEAD_DIMS_PADDED = [1, 2, 4, 8, 80, 96]
 
 # Sequence length pairs (seqlen_q, seqlen_kv) adapted from FlashAttention
 SEQLEN_PAIRS_BASIC = [
@@ -165,9 +165,10 @@ class TestTritonSdpa(unittest.TestCase):
 
     def test_mha_bool_mask(self):
         """MHA with explicit bool attention mask."""
-        B, H, D = 1, 4, 64
-        for Lq, Lk in [(4, 128), (64, 64), (1, 256)]:
-            with self.subTest(Lq=Lq, Lk=Lk):
+        B, H = 1, 4
+        lengths = [(4, 128), (64, 64), (1, 256)]
+        for D, (Lq, Lk) in itertools.product((2, 8, 64), lengths):
+            with self.subTest(D=D, Lq=Lq, Lk=Lk):
                 torch.manual_seed(42)
                 q = torch.randn(B, H, Lq, D, dtype=torch.bfloat16, device="cuda")
                 k = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
@@ -183,9 +184,9 @@ class TestTritonSdpa(unittest.TestCase):
                 self.assertFalse(torch.isnan(out).any())
                 self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
 
-    def test_mha_non_pow2_head_dim(self):
-        """MHA with non-power-of-2 head dimensions."""
-        for D in HEAD_DIMS_NON_POW2:
+    def test_mha_padded_head_dim(self):
+        """MHA with head dimensions that are padded to a tile."""
+        for D in HEAD_DIMS_PADDED:
             for Lq, Lk in [(1, 64), (4, 128), (64, 64), (128, 128)]:
                 if Lq > Lk:
                     continue
@@ -202,9 +203,9 @@ class TestTritonSdpa(unittest.TestCase):
                     self.assertFalse(torch.isnan(out).any())
                     self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
 
-    def test_mha_non_pow2_causal(self):
-        """MHA with non-pow2 head dim and causal masking."""
-        for D in HEAD_DIMS_NON_POW2:
+    def test_mha_padded_causal(self):
+        """MHA with padded head dim and causal masking."""
+        for D in HEAD_DIMS_PADDED:
             for L in [64, 128]:
                 with self.subTest(D=D, L=L):
                     B, H = 1, 4
@@ -218,6 +219,30 @@ class TestTritonSdpa(unittest.TestCase):
 
                     self.assertFalse(torch.isnan(out).any())
                     self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
+
+    def test_output_like_query(self):
+        """Dense in the dim order of a query that is not dense."""
+        for D, L, H_kv in itertools.product((64, 80), (3, 40), (4, 2)):
+            with self.subTest(D=D, L=L, H_kv=H_kv):
+                torch.manual_seed(42)
+                # Heads split from one projection for q, k and v.
+                x = torch.randn(2, L, 3, 4, D, dtype=torch.bfloat16, device="cuda")
+                q, k, v = x.transpose(1, 3).unbind(2)
+                k, v = k[:, :H_kv], v[:, :H_kv]
+                out = self.sdpa(q, k, v, enable_gqa=H_kv != 4, output_like_query=True)
+                self.assertEqual(out.stride(), (L * 4 * D, D, 4 * D, 1))
+                ref = _reference_sdpa(q, k, v)
+                self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
+
+    def test_output_like_query_with_kv_len(self):
+        """The output of split-K stays contiguous, whatever the query looks like."""
+        q = torch.randn(4, 2, 1, 64, dtype=torch.bfloat16).transpose(0, 1)
+        k = torch.randn(2, 4, 300, 64, dtype=torch.bfloat16)
+        for device in ("cuda", "meta"):
+            q, k = q.to(device), k.to(device)
+            kv_len = torch.tensor(280, device=device)
+            out = self.sdpa(q, k, k, kv_len=kv_len, output_like_query=True)
+            self.assertTrue(out.is_contiguous(), device)
 
     # ------------------------------------------------------------------
     # GQA tests
@@ -407,9 +432,9 @@ class TestTritonSdpa(unittest.TestCase):
         self.assertTrue(configs)
         self.assertFalse(any(c.kwargs["PACK_GQA"] for c in configs))
 
-    def test_gqa_non_pow2_head_dim(self):
-        """GQA with non-power-of-2 head dimensions."""
-        for D in HEAD_DIMS_NON_POW2:
+    def test_gqa_padded_head_dim(self):
+        """GQA with head dimensions that are padded to a tile."""
+        for D in HEAD_DIMS_PADDED:
             for Lq, Lk in [(1, 128), (4, 200), (64, 64)]:
                 with self.subTest(D=D, Lq=Lq, Lk=Lk):
                     B, H_q, H_kv = 1, 8, 2
@@ -666,7 +691,6 @@ class TestTritonSdpa(unittest.TestCase):
         layer case: a prefill chunk of L_q new queries over a kv_len-long
         context in a large flat buffer).
         """
-        D = 128  # head_dim (pow2)
         B = 1
         # (H_q, H_kv, L_q, kv_len, L_kv_buffer)
         shapes = [
@@ -674,9 +698,10 @@ class TestTritonSdpa(unittest.TestCase):
             (16, 2, 64, 200, 256),  # later chunk: L_q < kv_len < buffer
             (8, 2, 32, 96, 512),  # smaller chunk, larger buffer
             (4, 4, 64, 64, 128),  # MHA square
+            (16, 2, 1, 300, 512),  # one token: split-K for D=128, padded for D=8
         ]
-        for H_q, H_kv, Lq, kv_len, Lk in shapes:
-            with self.subTest(H_q=H_q, H_kv=H_kv, Lq=Lq, kv_len=kv_len, Lk=Lk):
+        for D, (H_q, H_kv, Lq, kv_len, Lk) in itertools.product((8, 128), shapes):
+            with self.subTest(D=D, H_q=H_q, H_kv=H_kv, Lq=Lq, kv_len=kv_len, Lk=Lk):
                 torch.manual_seed(0)
                 q = torch.randn(B, H_q, Lq, D, dtype=torch.bfloat16, device="cuda")
                 k = torch.randn(B, H_kv, Lk, D, dtype=torch.bfloat16, device="cuda")

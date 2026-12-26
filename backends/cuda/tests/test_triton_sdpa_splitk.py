@@ -632,6 +632,16 @@ class TestTritonSdpaSplitK(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.legacy_splitk(q, k, v)
 
+    def test_head_smaller_than_a_tile_rejected(self):
+        """On NVIDIA ``tl.dot`` sums over at least 16 bfloat16 values."""
+        if torch.version.hip is not None:
+            self.skipTest("ROCm has no such limit")
+        q, k = torch.randn(2, 1, 2, 64, 8, dtype=torch.bfloat16, device="cuda")
+        for tokens, splitk in ((1, self.legacy_splitk), (2, self.small_query_splitk)):
+            with self.subTest(tokens=tokens):
+                with self.assertRaisesRegex(RuntimeError, ">= 16 on NVIDIA"):
+                    splitk(q[:, :, :tokens], k, k)
+
 
 if __name__ == "__main__":
     unittest.main()
