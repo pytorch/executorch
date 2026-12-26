@@ -314,21 +314,20 @@ def conv3d_rejection_reason(node: torch.fx.Node, ep: ExportedProgram) -> Optiona
     checks the batch and the memory formats.
     A kernel covering the whole unpadded input depth gives one output frame for
     any depth stride, so the Conv3d is a Conv2d over the merged channels and
-    frames.
+    frames. A kernel sliding over the depth is the same Conv2d on windows of the
+    input. A window is one slice without a step, so its frames must be adjacent.
     """
-    x, weight, bias, _, padding, _, transposed, out_padding, _ = node.args
+    x, weight, bias, _, padding, dilation, transposed, out_padding, _ = node.args
     features = x.meta["val"].shape[1:]
     kernel = weight.meta["val"].shape
     if transposed:
         return "Transposed Conv3d cannot be lowered to a Conv2d"
     if padding[0] or any(out_padding):
         return f"Conv3d requires zero depth padding (got {padding}, output padding {out_padding})"
-    if (
-        len(kernel) != 5
-        or not all(isinstance(d, int) for d in (*features, *kernel))
-        or features[1] != kernel[2]
-    ):
-        return "Conv3d requires a kernel covering the full depth of a static input"
+    if not all(isinstance(d, int) for d in (*features, *kernel)):
+        return "Conv3d requires static channels, depth, height and width"
+    if kernel[2] > 1 and dilation[0] != 1:
+        return f"Conv3d with a kernel deeper than 1 requires unit depth dilation (got {dilation})"
 
     dtype = x.meta["val"].dtype
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
