@@ -912,7 +912,7 @@ class ConstantFolding:
             quantizer=quantizer,
         )
         before = [n.name for n in edge_ep.graph.nodes]
-        edge_ep = _passes.ConstantFolding()(edge_ep).exported_program
+        edge_ep = _passes.ConstantFolding(edge_ep)(edge_ep).exported_program
         after = [n.name for n in edge_ep.graph.nodes]
         assert (
             before == after

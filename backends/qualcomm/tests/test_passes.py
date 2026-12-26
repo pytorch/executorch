@@ -17,7 +17,6 @@ from executorch.backends.qualcomm._passes import (
     ConvertLinearToConv2d,
     ConvertMhaToSha,
     DecomposeColIm,
-    DecomposeEmpty,
     DecomposeMinMaxDim,
     DecomposeWrapWithAutocast,
     ExpandBroadcastTensorShape,
@@ -83,6 +82,7 @@ from executorch.backends.qualcomm.tests.models import (
     ConvBackward,
     FullLikeShapeOnly,
     HardSigmoid,
+    IndexTwoDims,
     IndexWithSum,
     Reciprocal,
     RotaryComplex,
@@ -948,7 +948,7 @@ class TestPasses(unittest.TestCase):
         visitors["aten.convolution.default"].define_node(
             forward_conv, nodes_to_wrappers
         )
-        forward_weight_wrapper = nodes_to_wrappers[weight_node.name][0]
+        forward_weight_wrappers = dict(nodes_to_wrappers[weight_node.name])
         first_ops = visitors["aten.convolution_backward.default"].define_node(
             conv_backwards[0], nodes_to_wrappers
         )
@@ -960,7 +960,7 @@ class TestPasses(unittest.TestCase):
 
         self.assertEqual(2, len(first_ops))
         self.assertEqual(1, len(second_ops))
-        self.assertIs(forward_weight_wrapper, nodes_to_wrappers[weight_node.name][0])
+        self.assertEqual(forward_weight_wrappers, nodes_to_wrappers[weight_node.name])
         self.assertIn(f"{weight_node.name}_hwoi", nodes_to_wrappers)
         self.assertIs(first_hwoi_wrapper, second_hwoi_wrapper)
 
@@ -2131,6 +2131,15 @@ class TestPasses(unittest.TestCase):
                 index = op.args[2] if select else op.args[1][0]
                 self.assertEqual(index.meta["val"].dtype, torch.int32)
 
+        # A lookup with 2 indices runs on the CPU, where int64 is right.
+        module = IndexTwoDims()
+        edge_program = to_edge(torch.export.export(module, (x,))).exported_program()
+        graph_module = I64toI32(edge_program)(edge_program.graph_module).graph_module
+        (op,) = graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.index.Tensor
+        )
+        self.assertEqual(op.args[1][0].meta["val"].dtype, torch.int64)
+
     def test_i64_to_i32_matches_masked_scatter_dtypes(self):
         # The pass narrows the int64 ids to int32 but keeps an integer sum as int64.
         class SumMeetsInput(torch.nn.Module):
@@ -2211,22 +2220,23 @@ class TestPasses(unittest.TestCase):
                 )
 
     def test_i64_to_i32_masked_scatter_with_a_folded_constant(self):
-        class FromBuffer(torch.nn.Module):
+        class SumIntoBuffer(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.register_buffer("value", torch.full((2, 4), 0.5))
+                self.register_buffer("value", torch.arange(3))
 
             def forward(self, y):
-                return (self.value + self.value).masked_scatter(y > 0, y)
+                count = (y > 0.5).sum(-1)
+                return (self.value + self.value).masked_scatter(count > 1, count)
 
-        # A custom pass order can run ConstantFolding first; the pass then gets
-        # the folded constant as a plain tensor.
-        module = FromBuffer()
-        y = torch.tensor([[1.0, -1.0, 2.0, -2.0], [3.0, 0.0, -3.0, 4.0]])
+        # A custom pass order can run ConstantFolding first. The pass then gets the
+        # folded constant as a get_attr node.
+        module = SumIntoBuffer()
+        y = torch.tensor([[1.0, -1.0, 2.0], [3.0, 0.0, -3.0], [1.0, 4.0, 5.0]])
         edge_program = to_edge(
             torch.export.export(module, (y,), strict=True)
         ).exported_program()
-        edge_program = ConstantFolding()(edge_program).exported_program
+        edge_program = ConstantFolding(edge_program)(edge_program).exported_program
         (op,) = edge_program.graph.find_nodes(
             op="call_function", target=exir_ops.edge.aten.masked_scatter.default
         )
@@ -2400,24 +2410,31 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertEqual(dims, [list(tensor.GetDims()) for tensor in inputs])
 
-    def test_decompose_empty_like(self):
-        class EmptyLike(torch.nn.Module):
-            def forward(self, x):
-                return torch.empty_like(x)
+    def test_constant_folding_of_an_empty_tensor(self):
+        class AddEmpty(torch.nn.Module):
+            def __init__(self, new_tensor):
+                super().__init__()
+                self.new_tensor = new_tensor
+                self.register_buffer("one", torch.ones(3))
 
-        # ConstantFolding would save what is in the memory in the program. It does not
-        # fold a dynamic size, which full cannot take.
-        for dynamic_shapes, target in (
-            (None, torch.ops.aten.full.default),
-            ({"x": {0: torch.export.Dim("n")}}, torch.ops.aten.empty_like.default),
+            def forward(self, x):
+                return x * self.one + self.new_tensor(x)
+
+        x = torch.randn(2, 3)
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        self.addCleanup(torch.use_deterministic_algorithms, deterministic)
+        # In this mode, PyTorch fills new memory with NaN.
+        torch.use_deterministic_algorithms(True)
+        for new_tensor in (
+            torch.empty_like,
+            lambda x: x.new_empty((2, 3)),
+            lambda x: torch.empty_permuted((2, 3), (0, 1)),
         ):
-            with self.subTest(target=target):
-                graph_module = torch.export.export(
-                    EmptyLike(), (torch.ones(2, 3),), dynamic_shapes=dynamic_shapes
-                ).module()
-                DecomposeEmpty()(graph_module)
-                (output,) = graph_module.graph.output_node().all_input_nodes
-                self.assertEqual(target, output.target)
+            module = AddEmpty(new_tensor)
+            ep = to_edge(torch.export.export(module, (x,))).exported_program()
+            graph_module = ConstantFolding(ep)(ep).exported_program.graph_module
+            self.assertEqual(1, len(graph_module.graph.find_nodes(op="get_attr")))
+            torch.testing.assert_close(graph_module(module.one, x)[0], x)
 
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could
@@ -2585,7 +2602,7 @@ class TestPasses(unittest.TestCase):
                     [spec.kind for spec in lowered_ep.graph_signature.input_specs],
                 )
 
-    def test_canonicalize_conv_needs_a_constant_weight(self):
+    def test_canonicalize_conv_with_a_weight_that_is_not_constant(self):
         class InputWeight(torch.nn.Module):
             def forward(self, x, weight):
                 return torch.nn.functional.conv1d(x, weight)
@@ -2610,13 +2627,14 @@ class TestPasses(unittest.TestCase):
         ):
             with self.subTest(model=type(model).__name__):
                 try:
-                    edge = to_edge_transform_and_lower_to_qnn(
-                        model, inputs, self._htp_compiler_specs(True)
-                    )
+                    with self.assertWarnsRegex(UserWarning, "stays on the CPU"):
+                        edge = to_edge_transform_and_lower_to_qnn(
+                            model, inputs, self._htp_compiler_specs(True)
+                        )
                 except RuntimeError as e:
                     skip_if_qnn_sdk_is_missing(self, e)
                     raise
-                # All of it runs on the CPU, so the graph has no delegate.
+                self.assertEqual([], delegated_ops(edge))
                 output = edge.exported_program().module()(*inputs)
                 torch.testing.assert_close(output, model(*inputs))
 
@@ -2705,10 +2723,18 @@ class TestPasses(unittest.TestCase):
         )
         prepared(x)
         quantized = convert_pt2e(prepared)
-        edge = to_edge(torch.export.export(quantized, (x,))).transform([FoldQDQ()])
-        torch.testing.assert_close(
-            edge.exported_program().module()(x), quantized(x), atol=0.1, rtol=0
-        )
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                quantized, (x,), self._htp_compiler_specs(False)
+            )
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        self.assertNotIn(exir_ops.edge.aten.convolution.default, delegated_ops(edge))
+        ep = edge.exported_program()
+        placeholders = ep.graph.find_nodes(op="placeholder")
+        self.assertEqual([], [p.name for p in placeholders if not p.users])
+        torch.testing.assert_close(ep.module()(x), quantized(x), atol=0.1, rtol=0)
 
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
@@ -4477,29 +4503,6 @@ class TestPasses(unittest.TestCase):
                 # The slice of the table is folded, so nothing reads the table.
                 self.assertNotIn("freqs", edge_ep.graph_signature.buffers)
                 torch.testing.assert_close(edge_ep.module()(x), model(x))
-
-    def test_constant_folding_of_the_scalars_of_to_edge(self):
-        class AddLinspace(torch.nn.Module):
-            def forward(self, x):
-                return x + torch.linspace(0.5, 2, 8)
-
-        model, x = AddLinspace(), torch.randn(2, 8)
-        ep = torch.export.export(model, (x,), strict=True)
-        edge_ep = to_edge_transform_and_lower(
-            ep,
-            transform_passes=get_qnn_pass_manager_cls()().get_to_edge_transform_passes(
-                ep
-            ),
-            compile_config=qnn_edge_config(),
-        ).exported_program()
-        self.assertEqual(
-            [n.target for n in edge_ep.graph.nodes if n.op == "call_function"],
-            [exir_ops.edge.aten.add.Tensor],
-        )
-        # The builders and the emitter look a buffer up by its target.
-        for node in edge_ep.graph.find_nodes(op="placeholder"):
-            self.assertEqual(node.name, node.target)
-        torch.testing.assert_close(edge_ep.module()(x), model(x))
 
     def test_index_cast_stays_on_cpu_with_its_lookup(self):
         # HTP does not take the bool table, so the lookup stays on the CPU.

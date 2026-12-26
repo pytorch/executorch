@@ -15,6 +15,7 @@ from executorch.backends.qualcomm.utils.constants import QCOM_DATA
 from .node_visitor import NodeVisitor
 from .node_visitor_manager import register_node_visitor
 from .qnn_constants import OpGather, QNN_OP_PACKAGE_NAME_QTI_AISW
+from .utils import is_parameter
 
 
 @register_node_visitor
@@ -52,7 +53,8 @@ class Index(NodeVisitor):
         # > axis = 1
         axis = len(node.args[1]) - 1
         indices_node = node.args[1][axis]
-        indices_tensor = self.get_tensor(indices_node, node).to(torch.int32)
+        size = self.get_dynamic_dimension(input_tensor.size())[1][axis]
+        indices_tensor = (self.get_tensor(indices_node, node) % size).to(torch.int32)
         assert indices_tensor.size(0) != 0, "Not support empty indices list"
 
         indices_tensor_wrapper = self.define_tensor(
@@ -61,6 +63,8 @@ class Index(NodeVisitor):
             indices_tensor,
             PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
             nodes_to_wrappers,
+            # A lookup of another size can read the same constant.
+            wrapper_idx=size * is_parameter(indices_node, self.edge_program),
         )
 
         gather_input_tensors = [input_tensor_wrapper, indices_tensor_wrapper]

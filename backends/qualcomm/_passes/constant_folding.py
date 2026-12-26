@@ -45,6 +45,11 @@ class ConstantFolding(ExportedProgramPassBase):
 
     _TENSOR_CONSTANT_PREFIX = "_prop_tensor_constant_"
 
+    def __init__(self, edge_program: torch.export.ExportedProgram):
+        super().__init__()
+        # Run decomposition is required so graph_signature stores information about mutable buffer.
+        self.decomposed_aten_program = edge_program.run_decompositions({})
+
     def _get_const_placeholders(
         self, exported_program: torch.export.ExportedProgram
     ) -> dict[torch.fx.Node, torch.Tensor]:
@@ -58,10 +63,12 @@ class ConstantFolding(ExportedProgramPassBase):
             if node.op != "placeholder":
                 continue
             # Don't fold mutable buffer
-            if is_mutable_buffer_input(node, exported_program):
+            if is_mutable_buffer_input(node, self.decomposed_aten_program):
                 continue
-            if not is_parameter(node, exported_program):
+            # Not to_edge's scalars: in fp16, HTP can lose the add of a folded linspace.
+            if not is_parameter(node, self.decomposed_aten_program):
                 continue
+            # The current program has a complex constant as real numbers.
             node_to_tensor[node] = get_parameter(node, exported_program)
         return node_to_tensor
 
@@ -160,6 +167,10 @@ class ConstantFolding(ExportedProgramPassBase):
                     )
                     continue
 
+            # An empty tensor would save old data of this process in the program.
+            if "empty" in node.target.__name__:
+                result.zero_()
+
             # Save the node's result to the map.
             node_to_tensor[node] = result
 
@@ -241,11 +252,11 @@ class ConstantFolding(ExportedProgramPassBase):
 
             self._materialize_as_buffer(graph_module, node, tensor)
 
-    def call(
-        self, exported_program: torch.export.ExportedProgram
-    ) -> ExportedProgramPassResult:
+    def call(self, exported_program: torch.export.ExportedProgram):
         graph_module = exported_program.graph_module
         node_to_tensor = self._get_const_placeholders(exported_program)
+        if len(node_to_tensor) == 0:
+            return ExportedProgramPassResult(exported_program, False)
         self._propagate(graph_module, node_to_tensor)
         self._materialize(graph_module, node_to_tensor)
         dead_code_elimination_pass(graph_module)

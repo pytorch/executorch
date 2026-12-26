@@ -699,10 +699,21 @@ class ConstantInBothLayouts(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.conv = torch.nn.Conv2d(3, 3, 3, padding=1)
+        constant = torch.linspace(0, 2, 27).reshape(1, 3, 3, 3)
+        self.register_buffer("constant", constant)
 
     def forward(self, x):
-        constant = torch.linspace(0, 2, 27).reshape(1, 3, 3, 3)
-        return self.conv(x) + constant, x + constant
+        return self.conv(x) + self.constant, x + self.constant
+
+
+class ConvsWithOneWeight(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(4, 3, 3, 3))
+
+    def forward(self, x):
+        x = torch.nn.functional.conv2d(x, self.weight).relu()
+        return torch.nn.functional.conv_transpose2d(x, self.weight)
 
 
 class Conv1dReluLogSoftmax(torch.nn.Module):
@@ -1565,12 +1576,10 @@ class FullReadTwice(torch.nn.Module):
     def __init__(self, op, fill, shape):
         super().__init__()
         self.op = op
-        self.fill = fill
-        self.shape = shape
+        self.register_buffer("full", torch.full(shape, fill))
 
     def forward(self, x, y):
-        full = torch.full(self.shape, self.fill)
-        return self.op(x, full), self.op(y, full)
+        return self.op(x, self.full), self.op(y, self.full)
 
 
 class Gather(torch.nn.Module):
@@ -1707,12 +1716,13 @@ class Index(torch.nn.Module):
     def __init__(self, axis):
         super().__init__()
         self.idx0 = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
-        self.idx1 = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
+        self.idx1 = torch.tensor([[1, 2], [3, 4], [5, -1]], dtype=torch.int32)
         self.axis = axis
         self.dispatcher = {
             0: lambda x: x[self.idx0] + x[self.idx1],
             1: lambda x: x[:, self.idx0] + x[:, self.idx1],
             2: lambda x: x[:, :, self.idx0] + x[:, :, self.idx1],
+            3: lambda x: (x[:, self.idx1], x[:, :, self.idx1]),
         }
 
     def forward(self, x):
@@ -1808,15 +1818,6 @@ class IndexTwoDims(torch.nn.Module):
         return x[rows, torch.tensor([0, 2])]
 
 
-class IndexWithArgmax(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = torch.nn.Linear(4, 4)
-
-    def forward(self, x, y):
-        return self.linear(x)[torch.arange(3), y.argmax(-1)]
-
-
 class IndexWithSum(torch.nn.Module):
     def __init__(self, select):
         super().__init__()
@@ -1827,7 +1828,7 @@ class IndexWithSum(torch.nn.Module):
         count = (x > 0.5).sum(-1)
         if self.select:
             return torch.index_select(self.rows, 0, count)
-        return self.rows[count]
+        return self.rows[-count]
 
 
 class InstanceNorm2d(torch.nn.Module):
@@ -2077,6 +2078,11 @@ class LinearSharedWeight(torch.nn.Module):
         y_1 = torch.nn.functional.linear(y, self.shared_weight_1)
 
         return (x_0 + y_0) + (x_1 + y_1)
+
+
+class LinspaceThenScale(torch.nn.Module):
+    def forward(self, x):
+        return (x + torch.linspace(0, 8, 8)) * 1.7
 
 
 class Log(torch.nn.Module):

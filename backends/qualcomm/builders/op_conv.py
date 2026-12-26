@@ -173,6 +173,7 @@ class Conv2d(NodeVisitor):
             filter_tensor,
             PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_STATIC,
             nodes_to_wrappers,
+            wrapper_idx=3 + is_transpose_conv,  # no other op reads this order of dims
         )
         conv_input_tensors = [input_tensor_wrapper, filter_tensor_wrapper]
         if node.args[2] is not None:

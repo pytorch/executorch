@@ -130,9 +130,7 @@ class CanonicalizeConv(ExportedProgramPassBase):
         for user in node.users.copy():
             user.replace_input_with(node, squeeze_node)
 
-    def call(
-        self, exported_program: torch.export.ExportedProgram
-    ) -> ExportedProgramPassResult:
+    def call(self, exported_program: torch.export.ExportedProgram):
         graph_module = exported_program.graph_module
         graph = graph_module.graph
         for node in graph.nodes:
@@ -164,6 +162,7 @@ class CanonicalizeConv(ExportedProgramPassBase):
                     filter_node.args[0] if filter_node.target in dq_ops else filter_node
                 )
                 if is_mutable_buffer_input(filter_placeholder_node, exported_program):
+                    # On the CPU, it would start with zeros and give wrong values.
                     raise RuntimeError(
                         f"QNN needs a constant weight for {node.name}, but forward "
                         f"changes '{filter_placeholder_node.name}'."

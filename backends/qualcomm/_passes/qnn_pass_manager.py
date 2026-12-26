@@ -347,6 +347,7 @@ class QnnPassManager(ExportedProgramPassManager):
                 CanonicalizeConv,
                 ConstantFolding,
                 ConvertLinearToConv2d,
+                FoldQDQ,
                 InsertCastForFpActQuantizedWeight,
             ],
             TagQuantIO: [LayoutTransform],
@@ -385,12 +386,12 @@ class QnnPassManager(ExportedProgramPassManager):
 
     @classmethod
     def get_capture_program_passes(cls):
-        """Build an ordered mapping of passes with activation flags and argument defaults.
+        """Build an ordered mapping of passes with activation flags and init defaults.
 
         This is a classmethod that can be invoked without instantiating the
         pass manager, e.g. ``QnnHtpPassManager.get_capture_program_passes()``.
 
-        Introspects the signature of each pass class to extract default
+        Introspects each pass's ``__init__`` signature to extract default
         keyword arguments, which are later used by
         :meth:`get_to_edge_transform_passes` to instantiate active passes.
 

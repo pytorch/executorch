@@ -201,6 +201,7 @@ class ConvBackward(NodeVisitor):
             filter_tensor_hwio,
             PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_STATIC,
             nodes_to_wrappers,
+            wrapper_idx=3,
         )
         filter_hwoi_name = f"{filter_node.name}_hwoi"
         if filter_hwoi_name in nodes_to_wrappers:

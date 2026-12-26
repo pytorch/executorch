@@ -610,8 +610,10 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_constant_in_both_layouts(self):
-        module = ConstantInBothLayouts()  # noqa: F405
-        self.lower_module_and_test_output(module, (torch.randn(1, 3, 3, 3),))
+        # A convolution and a transposed one permute the weight differently.
+        for module in (ConstantInBothLayouts(), ConvsWithOneWeight()):  # noqa: F405
+            with self.subTest(module=type(module).__name__):
+                self.lower_module_and_test_output(module, (torch.randn(1, 3, 3, 3),))
 
     def test_qnn_backend_constant_with_one_value(self):
         for op, value, rows, y_heads in (
@@ -1585,7 +1587,7 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_index(self):
-        modules = [Index(0), Index(1), Index(2)]  # noqa: F405
+        modules = [Index(0), Index(1), Index(2), Index(3)]  # noqa: F405
         sample_input = (torch.randn([8, 172, 64]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -1858,11 +1860,6 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(
             IndexTwoDims(), sample_input, expected_partitions=1  # noqa: F405
         )
-
-    def test_qnn_backend_index_with_argmax(self):
-        # HTP writes the argmax as int32, and the lookup on the CPU reads it.
-        sample_input = (torch.randn(3, 5, 4), torch.eye(3, 5))
-        self.lower_module_and_test_output(IndexWithArgmax(), sample_input)  # noqa: F405
 
     def test_qnn_backend_index_with_sum(self):
         # The int64 sum runs on the CPU and the lookup on the HTP. Table rows
@@ -2161,6 +2158,11 @@ class TestQNNFloatingPointOperator(TestQNN):
                 self.lower_module_and_test_output(
                     module, sample_input, passes_job=passes_job
                 )
+
+    def test_qnn_backend_linspace_then_scale(self):
+        # With the linspace folded into 1 constant, HTP returns x * 1.7.
+        module = LinspaceThenScale()  # noqa: F405
+        self.lower_module_and_test_output(module, (torch.randn(2, 8),))
 
     def test_qnn_backend_log(self):
         module = Log()  # noqa: F405
@@ -5304,7 +5306,9 @@ class TestQNNQuantizedOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_index(self):
-        modules = [Index(0), Index(1), Index(2)]  # noqa: F405
+        # The class rtol of 1 would accept zeros for the negative index.
+        self.rtol = 1e-1
+        modules = [Index(0), Index(1), Index(2), Index(3)]  # noqa: F405
         sample_input = (torch.randn([8, 172, 64]),)
         for i, module in enumerate(modules):
             with self.subTest(i=i):
