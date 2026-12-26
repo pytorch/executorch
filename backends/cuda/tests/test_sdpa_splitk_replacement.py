@@ -15,6 +15,7 @@ regular lowering.
 import importlib.util
 import logging
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn as nn
@@ -375,6 +376,23 @@ class TestSDPAKernelSupportCheck(unittest.TestCase):
                 self.assertEqual([c.name for c in plan.legal()], ["inductor", "sdpa"])
                 self.assertEqual(plan.static_choice, "sdpa")
 
+    def test_small_heads_do_not_use_split_k(self):
+        _require_splitk(self)
+        # Only the standard kernel pads them to the 16 values that tl.dot needs.
+        from executorch.backends.cuda.triton.kernels.sdpa import plan as plan_sdpa
+
+        node = self._sdpa_node((1, 2, 256, 8))
+        node.args[0].meta["val"] = self._sdpa_node((1, 2, 1, 8)).args[0].meta["val"]
+        kernel = plan_sdpa(node).candidate("sdpa").kernel
+        self.assertIs(kernel, torch.ops.triton.sdpa)
+
+    def test_rocm_has_no_smallest_tile(self):
+        from executorch.backends.cuda.triton.kernels.sdpa import _is_tile_size
+
+        for hip, sizes in ((None, [16, 32]), ("7.0", [1, 2, 4, 8, 16, 32])):
+            with self.subTest(hip=hip), mock.patch.object(torch.version, "hip", hip):
+                self.assertEqual([n for n in range(40) if _is_tile_size(n)], sizes)
+
     def test_the_replacement_keeps_the_call_arguments(self):
         from executorch.backends.cuda.triton.replacement_pass import (
             ReplaceEdgeOpWithTritonOpPass,
@@ -391,6 +409,202 @@ class TestSDPAKernelSupportCheck(unittest.TestCase):
         (call,) = [n for n in graph_module.graph.nodes if n.op == "call_function"]
         self.assertIs(call.target, torch.ops.triton.sdpa)
         self.assertEqual((call.args, call.kwargs), (args, kwargs))
+
+
+class TestSDPAReadsViews(unittest.TestCase):
+    """The strides of q, k, v and the output of ``triton::sdpa``, without their
+    batch dim, on fake CUDA tensors, which compile nothing."""
+
+    # Heads split from a third of one projection.
+    SPLIT = (16, 192, 1)
+    X = torch.zeros(2, 5, 192, dtype=torch.bfloat16)
+    DYNAMIC = ({1: torch.export.Dim("tokens", min=2, max=64)},)
+
+    def setUp(self):
+        if importlib.util.find_spec("triton") is None:
+            self.skipTest("Triton required")
+
+    def _strides(self, attend, dynamic_shapes=None, x=X):
+        from executorch.backends.aoti.passes.replace_view_copy_with_view import (
+            ReplaceViewCopyWithViewPass,
+        )
+        from executorch.backends.cuda.tests.routing_test_utils import backend_graphs
+        from executorch.backends.cuda.triton.replacement_pass import (
+            ReplaceEdgeOpWithTritonOpPass,
+        )
+
+        class Model(nn.Module):
+            def forward(self, x):
+                return attend(x)
+
+        graph_module = backend_graphs(
+            Model, lambda: x, dynamic_shapes=dynamic_shapes, device="cpu"
+        )["to_edge_transform_and_lower"]
+        ReplaceViewCopyWithViewPass()(graph_module)
+        ReplaceEdgeOpWithTritonOpPass()(graph_module)
+        (node,) = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.triton.sdpa
+        )
+        values = [n.meta["val"] for n in (*node.args[:3], node)]
+        self.offsets = [t.storage_offset() for t in values[:3]]
+        return [t.stride()[1:] for t in values]
+
+    @staticmethod
+    def _split(x):
+        return [t.view(2, -1, 4, 16).transpose(1, 2) for t in x.chunk(3, dim=-1)]
+
+    def test_split_heads_are_not_copied(self):
+        def one_by_one(x):
+            q, k, v = self._split(x)
+            return k, F.scaled_dot_product_attention(q, k, v)
+
+        def unbound(x):
+            q, k, v = x.view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4).unbind(0)
+            return F.scaled_dot_product_attention(q, k, v)
+
+        def selected(x):
+            qkv = x.view(2, -1, 3, 4, 16).permute(2, 0, 3, 1, 4)
+            return F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
+
+        def in_steps(x):
+            # The last dim has gaps until the last step.
+            q, k, v = (
+                t.transpose(1, 2).reshape(2, 4, 16, -1).transpose(2, 3)
+                for t in x.split((64, 64, 64), dim=-1)
+            )
+            return F.scaled_dot_product_attention(q, k, v)
+
+        for attend in (one_by_one, unbound, selected, in_steps):
+            with self.subTest(attend=attend.__name__):
+                strides = self._strides(attend, self.DYNAMIC)
+                self.assertEqual(strides[:3], [self.SPLIT] * 3)
+                self.assertEqual(self.offsets, [0, 64, 128])
+
+    def test_joined_heads_are_not_copied(self):
+        def joined(x):
+            q, k, v = self._split(x)
+            k, v = k[:, :2], v[:, :2]
+            mask = x[:, None, :, :1] < x[:, None, None, :, 0]
+            y = F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
+            return y.transpose(1, 2).reshape(2, -1, 64)
+
+        def tokens_first(x):
+            # As nn.MultiheadAttention does.
+            q = x.view(2, 60, 16).transpose(0, 1).view(5, 12, 2, 16)
+            y = F.scaled_dot_product_attention(q, q, q)
+            return y.permute(2, 0, 1, 3).reshape(2, 5, 192)
+
+        def returned_too(x):
+            y = F.scaled_dot_product_attention(*self._split(x))
+            return y, y.transpose(1, 2).reshape(2, -1, 64)
+
+        for attend, shapes, strides in (
+            # The order of the query.
+            (joined, self.DYNAMIC, [self.SPLIT] * 3 + [(16, 64, 1)]),
+            (tokens_first, None, [(16, 960, 1)] * 4),
+            # Contiguous for a reader that does not transpose.
+            (returned_too, None, [self.SPLIT] * 3 + [(80, 16, 1)]),
+        ):
+            with self.subTest(attend=attend.__name__):
+                self.assertEqual(self._strides(attend, shapes), strides)
+
+    def test_heads_with_gaps_are_copied(self):
+        def every_second_value(x):
+            q, k, v = (
+                t.view(2, 5, 4, 8, 2)[..., 0].transpose(1, 2)
+                for t in x.chunk(3, dim=-1)
+            )
+            return F.scaled_dot_product_attention(q, k, v)
+
+        self.assertEqual(self._strides(every_second_value)[:3], [(40, 8, 1)] * 3)
+
+    def test_only_stored_tensors_are_not_copied(self):
+        """Inductor computes most other tensors again for each view of them."""
+        bias = torch.ones(64, dtype=torch.bfloat16)
+        products = (
+            lambda x, w: F.linear(x, w),
+            lambda x, w: F.linear(F.layer_norm(x, (192,)), w),
+            # Some vision transformers join the bias.
+            lambda x, w: F.linear(x, w, torch.cat((bias, bias, bias))),
+            lambda x, w: torch.addmm(w[0], x.view(10, 192), w),
+        )
+        others = (
+            lambda x, w: F.linear(x, w) + x,
+            lambda x, w: x @ w,
+            lambda x, w: torch.bmm(x, w.expand(2, 192, 192)),
+            # A width of 196, a matrix as the bias, a slice as the input.
+            lambda x, w: F.linear(x, torch.cat((w, w[:4])))[..., :192],
+            lambda x, w: F.linear(x, w, x[0] + 1),
+            lambda x, w: F.linear(torch.cat((x, x), 1)[:, 1:6], w),
+        )
+        copies = (80, 16, 1)
+        cases = [(f, self.X, self.SPLIT) for f in products]
+        cases += [(f, self.X, copies) for f in others]
+        permuted = self.X.mT.contiguous().mT
+        cases.append((products[0], permuted, copies))
+        for i, (project, x, strides) in enumerate(cases):
+
+            def attend(x, project=project):
+                # The weight can be computed too, as with a merged LoRA branch.
+                projection = project(x, x[0].T @ x[0] + 1)
+                return F.scaled_dot_product_attention(*self._split(projection))
+
+            with self.subTest(case=i):
+                self.assertEqual(self._strides(attend, x=x)[:3], [strides] * 3)
+
+    def test_arguments_given_by_name_count(self):
+        """``exir.load`` gives a bias and the dim of a slice by name."""
+        from executorch.backends.cuda.triton.routing import _as_views, _is_stored
+        from executorch.exir.dialects._ops import ops as exir_ops
+
+        graph = torch.fx.Graph()
+        x, bias = graph.placeholder("x"), graph.placeholder("bias")
+        column = graph.call_function(exir_ops.edge.aten.select.int, (x, 1, 0))
+        x.meta["val"] = torch.zeros(64, 64)
+        bias.meta["val"] = column.meta["val"] = torch.zeros(64)
+        for vector, stored in ((bias, True), (column, False)):
+            product = graph.call_function(
+                exir_ops.edge.aten.linear.default, (x, x), {"bias": vector}
+            )
+            product.meta["val"] = torch.zeros(64, 64)
+            with self.subTest(bias=vector.name):
+                self.assertEqual(_is_stored(product), stored)
+        half = graph.call_function(
+            exir_ops.edge.aten.slice.Tensor, (x,), {"dim": 1, "end": 32}
+        )
+        self.assertIs(_as_views(half), half)
+
+    def test_heads_of_a_data_dependent_length_are_copied(self):
+        """Inductor cannot prove that their strides are those of the input."""
+        from executorch.backends.cuda.triton.routing import _as_views
+        from executorch.exir.dialects._ops import ops as exir_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            tokens = torch.ones(5).nonzero().shape[0]
+            x.meta["val"] = torch.empty(2, tokens, 192)
+            q = graph.call_function(exir_ops.edge.aten.slice.Tensor, (x, 2, 0, 64))
+            self.assertIs(_as_views(q), q)
+
+    def test_views_with_large_offsets_stay_copies(self):
+        """The kernels compute offsets in int32."""
+
+        def attend(x):
+            return F.scaled_dot_product_attention(*self._split(x))
+
+        copies = (80, 16, 1)
+        # 2 batches of these many tokens, 192 values each, are just under 2**31.
+        most = 2**31 // 384
+        for dim, strides in (
+            (torch.export.Dim("tokens", min=2, max=most), self.SPLIT),
+            (torch.export.Dim("tokens", min=2, max=most + 1), copies),
+            (torch.export.Dim.AUTO, copies),  # Without a maximum.
+        ):
+            with self.subTest(dim=dim):
+                self.assertEqual(self._strides(attend, ({1: dim},))[:3], [strides] * 3)
 
 
 if __name__ == "__main__":

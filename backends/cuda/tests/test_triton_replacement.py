@@ -8,10 +8,12 @@
 export device, planned replacement and its transactional rewrite."""
 
 import importlib.util
+import operator
 import unittest
 from unittest import mock
 
 import torch
+from executorch.exir.dialects._ops import ops as exir_ops
 
 
 class DeviceSupportTest(unittest.TestCase):
@@ -42,10 +44,13 @@ _SIGMOID = torch.ops.aten.sigmoid.default
 
 
 def _graph():
-    """relu(x) with two users."""
+    """relu(half of x) with two users."""
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
-    y = graph.call_function(_RELU, (x,))
+    x.meta["val"] = torch.zeros(2, 4)
+    halves = graph.call_function(exir_ops.edge.aten.split.Tensor, (x, 2, 1))
+    half = graph.call_function(operator.getitem, (halves, 1))
+    y = graph.call_function(_RELU, (half,))
     graph.output((graph.call_function(torch.ops.aten.add.Tensor, (y, 1.0)), y))
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
@@ -72,6 +77,7 @@ class PlannedReplacementTest(unittest.TestCase):
 
         self.legal = {"inductor", "fake"}
         self.static_choice = "fake"
+        self.strided = 1
         for patch in (mock.patch.dict(replacement_pass.PLANNERS, {_RELU: self.plan}),):
             patch.start()
             self.addCleanup(patch.stop)
@@ -92,6 +98,7 @@ class PlannedReplacementTest(unittest.TestCase):
                     "test kernel",
                     _SIGMOID,
                     node.args,
+                    strided=self.strided,
                 ),
             ),
             self.static_choice,
@@ -212,8 +219,25 @@ class PlannedReplacementTest(unittest.TestCase):
             real_replace_input(user, old, new)
             rewired.append(user)
 
-        return {
-            "node creation": mock.patch.object(torch.fx.Graph, "call_function", fail),
+        real_call_function = torch.fx.Graph.call_function
+
+        def fail_at(failing):
+            def call_function(graph, target, *args, **kwargs):
+                if target is failing:
+                    fail()
+                return real_call_function(graph, target, *args, **kwargs)
+
+            return mock.patch.object(torch.fx.Graph, "call_function", call_function)
+
+        real_call = torch._ops.OpOverload.__call__
+
+        def fail_in_the_kernel(op, *args, **kwargs):
+            if op is _SIGMOID:
+                fail()
+            return real_call(op, *args, **kwargs)
+
+        faults = {
+            "node creation": fail_at(_SIGMOID),
             "rewiring the second user": mock.patch.object(
                 torch.fx.Node, "replace_input_with", fail_after_the_first_user
             ),
@@ -221,6 +245,16 @@ class PlannedReplacementTest(unittest.TestCase):
                 torch.fx.Graph, "erase_node", fail_erasing_the_original
             ),
         }
+        faults_of_views = {
+            "the kernel on fake values": mock.patch.object(
+                torch._ops.OpOverload, "__call__", fail_in_the_kernel
+            ),
+            "the second view": fail_at(operator.getitem),
+        }
+        for strided, steps in ((0, faults), (1, {**faults_of_views, **faults})):
+            self.strided = strided
+            rewired.clear()
+            yield from steps.items()
 
     def assertUnchanged(self, graph_module, before):
         graph_module.graph.lint()
@@ -228,10 +262,10 @@ class PlannedReplacementTest(unittest.TestCase):
         self.assertNotIn(_SIGMOID, _targets(graph_module))
 
     def test_failures_keep_the_node_the_regular_lowering_runs(self):
-        for step, fault in self.faults().items():
+        for step, fault in self.faults():
             graph_module = _graph()
             before = _nodes(graph_module)
-            with self.subTest(step=step):
+            with self.subTest(step=step, strided=self.strided):
                 with fault:
                     self.run_pass(graph_module)
                 self.assertUnchanged(graph_module, before)
@@ -240,10 +274,10 @@ class PlannedReplacementTest(unittest.TestCase):
         from executorch.backends.cuda.triton import routing
 
         self.legal = {"fake"}
-        for step, fault in self.faults().items():
+        for step, fault in self.faults():
             graph_module = _graph()
             before = _nodes(graph_module)
-            with self.subTest(step=step):
+            with self.subTest(step=step, strided=self.strided):
                 with fault, self.assertRaisesRegex(
                     routing.ReplacementError,
                     r"relu\(x\) \(inductor: only a kernel; fake: legal\)",
@@ -283,7 +317,6 @@ class PlannedReplacementTest(unittest.TestCase):
 class TopkPlanTest(unittest.TestCase):
     def test_rows_the_kernel_loads_whole_are_replaced(self):
         from executorch.backends.cuda.triton.kernels.topk import plan as plan_topk
-        from executorch.exir.dialects._ops import ops as exir_ops
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         for n, replaced in ((4096, True), (4097, False)):
