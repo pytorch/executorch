@@ -15,8 +15,8 @@ class ComputeQuantizedConstantOpsPass(ComputeConstantOpsAOTPass):
     Folding removes the Q node after these ops but leaves them producing float,
     so the int8 kernels they feed would read float data. A ``full`` stays a
     runtime fill with its fill value quantized, so it adds no constant data; the
-    other ops are computed in float and stored as quantized constants. Runs
-    after ``ConvertFullLikeToFullPass``, so a ``full_like`` arrives as ``full``.
+    other ops are computed in float and stored as quantized constants.
+    Channels-last fills are already quantized by _ConvertCortexMFullLikePass.
     """
 
     def compute_node_aot(self, node: torch.fx.Node) -> bool:

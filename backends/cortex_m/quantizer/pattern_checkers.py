@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import operator
+
 import torch
 from executorch.backends.arm._passes.arm_pass_utils import get_first_fake_tensor
 from executorch.backends.arm.quantizer.arm_quantizer_utils import PatternCheck
@@ -12,8 +14,8 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
     CMSIS_SOFTMAX_ZERO_POINT,
 )
 from executorch.backends.cortex_m.utils import (
+    arithmetic_output_template,
     coerce_int_pair,
-    is_channel_broadcast,
     is_channels_last,
     is_foldable_alpha,
 )
@@ -25,7 +27,56 @@ from torchao.quantization.pt2e.quantizer import (
 )
 
 
+def _layout_depends_on_view(producer: Node) -> bool:
+    """Trace layout-preserving inputs to views that Edge materializes as copies."""
+    order = get_first_fake_tensor(producer).dim_order()
+    pending = [producer]
+    seen: set[Node] = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.target in (
+            torch.ops.aten.conv2d.default,
+            torch.ops.aten.convolution.default,
+        ):
+            # Channels-last weights establish the output layout independently.
+            weight = get_first_fake_tensor(node.all_input_nodes[1])
+            if weight.dim() == 4 and weight.is_contiguous(
+                memory_format=torch.channels_last
+            ):
+                continue
+        if node.target == operator.getitem:
+            pending.append(node.all_input_nodes[0])
+            continue
+        if isinstance(node.target, torch._ops.OpOverload) and node.target.is_view:
+            return True
+        for source in node.all_input_nodes:
+            value = source.meta.get("val")
+            if isinstance(value, torch.Tensor) and value.dim_order() == order:
+                pending.append(source)
+    return False
+
+
+def _supports_arithmetic_layout(node: Node, *, allow_channel_broadcast: bool) -> bool:
+    lhs, rhs = node.all_input_nodes
+    left, right = get_first_fake_tensor(lhs), get_first_fake_tensor(rhs)
+    template = arithmetic_output_template(
+        left, right, allow_channel_broadcast=allow_channel_broadcast
+    )
+    if left.shape == right.shape:
+        if template is not None:
+            return True
+        output = get_first_fake_tensor(node)
+        return output.dim_order() in (tuple(range(output.dim())), (0, 2, 3, 1))
+    if template is None:
+        return False
+    return not _layout_depends_on_view(lhs if template is left else rhs)
+
+
 class CortexMAddMulCheck(PatternCheck):
+    allow_channel_broadcast = True
 
     @classmethod
     def check_pattern(cls, pattern):
@@ -36,13 +87,10 @@ class CortexMAddMulCheck(PatternCheck):
         for node in pattern:
             if not is_foldable_alpha(node.kwargs.get("alpha", 1)):
                 return False
-            if len(node.all_input_nodes) == 2:
-                t1 = get_first_fake_tensor(node.all_input_nodes[0])
-                t2 = get_first_fake_tensor(node.all_input_nodes[1])
-                if t1.shape != t2.shape and not (
-                    is_channel_broadcast(t1, t2) and is_channels_last(t1)
-                ):
-                    return False
+            if len(node.all_input_nodes) == 2 and not _supports_arithmetic_layout(
+                node, allow_channel_broadcast=cls.allow_channel_broadcast
+            ):
+                return False
 
         return True
 
@@ -60,6 +108,11 @@ class CortexMAddMulCheck(PatternCheck):
         return is_per_tensor and is_int8
 
 
+class CortexMExplicitAddMulCheck(CortexMAddMulCheck):
+    # Explicit NHWC moves channels to axis 3, but the flat kernels use size(1).
+    allow_channel_broadcast = False
+
+
 class CortexMDivCheck(PatternCheck):
 
     @classmethod
@@ -70,11 +123,10 @@ class CortexMDivCheck(PatternCheck):
         only identically shaped inputs are supported.
         """
         for node in pattern:
-            if len(node.all_input_nodes) == 2:
-                t1 = get_first_fake_tensor(node.all_input_nodes[0])
-                t2 = get_first_fake_tensor(node.all_input_nodes[1])
-                if t1.shape != t2.shape:
-                    return False
+            if len(node.all_input_nodes) == 2 and not _supports_arithmetic_layout(
+                node, allow_channel_broadcast=False
+            ):
+                return False
 
         return True
 
