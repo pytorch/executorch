@@ -40,6 +40,15 @@ namespace serving {
 // explicit open or reset. Every captures the prompt end of every generation.
 enum class ET_EXPERIMENTAL PromptEndCapture { Initial, Every };
 
+// All keeps global LRU eviction with no per-session limit. Newest keeps at most
+// each session's newest prompt end. InitialAndNewest keeps at most each
+// session's initial and newest prompt ends.
+enum class ET_EXPERIMENTAL PromptEndRetention {
+  All,
+  Newest,
+  InitialAndNewest,
+};
+
 struct ET_EXPERIMENTAL ServingRuntimeConfig {
   std::size_t max_sessions = 1;
   // Decoder-position context bound and reported metadata; 0 means unknown.
@@ -73,6 +82,10 @@ struct ET_EXPERIMENTAL ServingRuntimeConfig {
   // capacity and is rejected with an interval or policy, whose serialized
   // checkpoint lane would drop prompt ends while another checkpoint is pending.
   PromptEndCapture prefix_checkpoint_prompt_end = PromptEndCapture::Initial;
+  // Per-session prompt-end retention policy. All uses global LRU with no
+  // per-session limit; Newest and InitialAndNewest require cache capacity and
+  // cannot be combined with periodic/custom checkpoints or custom retention.
+  PromptEndRetention prefix_prompt_end_retention = PromptEndRetention::All;
   // Override the interval and prompt-end capture with increasing checkpoints
   // in (start, prompt.size()]; return prompt.size() to keep the prompt end.
   // Invalid or throwing policies skip capture. Requires cache capacity. Runs

@@ -38,6 +38,11 @@ using PrefixCacheRetentionPolicy = std::function<std::optional<std::size_t>(
     const PrefixCacheEntryView& incoming,
     const PrefixCacheEntries& entries)>;
 
+// On insertion into a non-empty cache, optionally return an existing entry's
+// MRU index to replace even before capacity is reached, or nullopt to keep all
+// existing entries (falling back to PrefixCacheRetentionPolicy if full).
+using PrefixCacheReplacementPolicy = PrefixCacheRetentionPolicy;
+
 // Global LRU, with no protected early checkpoints.
 inline std::optional<std::size_t> lru_prefix_cache_retention(
     const PrefixCacheEntryView&,

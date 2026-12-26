@@ -52,6 +52,11 @@ refreshed instead of cloned again, and a snapshot becomes reusable and frees its
 capture slot at the source request's first output after the clone completes, or
 when the request finishes. Retention uses global LRU; early checkpoints are not
 protected, and with `every` each captured turn takes an entry.
+`--prefix-prompt-end-retention` (`all`, `newest`, or `initial-and-newest`) can
+cap per-session prompt-end retention to each session's newest or initial + newest
+prompt ends within the shared `--prefix-cache-entries` capacity without
+reserving space. This prevents one long conversation from evicting other
+sessions' prompt ends, trading off reuse when returning to older turns.
 
 A snapshot only helps a request whose prompt starts with the same tokens. The
 Python adapters splice a named session's own generated tokens into its earlier
