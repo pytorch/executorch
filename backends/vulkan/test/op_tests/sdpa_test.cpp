@@ -739,6 +739,80 @@ void test_vulkan_sdpa(
   }
 }
 
+// fp16 attention scores can overflow to -inf. A row that sees no other score
+// must be zero, as a fully masked row is, and finite scores must still count.
+void test_vulkan_sdpa_overflowing_scores(
+    const int head_dim,
+    const int num_heads,
+    const int num_kv_heads) {
+  constexpr int kOverflowing = 64;
+  constexpr int kSeqLen = 96;
+  const auto options = at::device(at::kCPU).dtype(at::kHalf);
+  const at::Tensor q =
+      at::full({1, kSeqLen, num_heads, head_dim}, 100.0, options);
+  at::Tensor k = at::zeros({1, kSeqLen, num_kv_heads, head_dim}, options);
+  k.slice(1, 0, kOverflowing).fill_(-100.0);
+  const at::Tensor v = at::ones_like(k);
+  at::Tensor expected = at::ones_like(q);
+  expected.slice(1, 0, kOverflowing).zero_();
+  const at::Tensor cache_data = at::zeros_like(k);
+
+  using namespace vkcompute;
+
+  for (auto storage_type : {utils::kTexture3D, utils::kBuffer}) {
+    ComputeGraph graph{GraphConfig()};
+    const auto add_input = [&](const at::Tensor& t) {
+      return graph.add_input_tensor(
+          t.sizes().vec(), vkapi::kHalf, storage_type);
+    };
+    const IOValueRef r_q = add_input(q);
+    const IOValueRef r_k = add_input(k);
+    const IOValueRef r_v = add_input(v);
+    const auto add_cache = [&]() {
+      return graph.add_tensorref(
+          cache_data.sizes().vec(), vkapi::kHalf, cache_data.const_data_ptr());
+    };
+    const ValueRef r_k_cache = add_cache();
+    const ValueRef r_v_cache = add_cache();
+    const ValueRef r_input_pos = graph.add_symint(0);
+    const ValueRef r_out =
+        graph.add_tensor(q.sizes().vec(), vkapi::kHalf, storage_type);
+    VK_GET_OP_FN("sdpa_with_kv_cache.default")
+    (graph,
+     {
+         r_q.value,
+         r_k.value,
+         r_v.value,
+         r_k_cache,
+         r_v_cache,
+         r_input_pos,
+         kDummyValueRef, // sequence_len
+         kDummyValueRef, // attn_mask
+         kDummyValueRef, // dropout_p
+         graph.add_none(), // is_causal
+         kDummyValueRef, // scale
+         r_out,
+     });
+    const ValueRef staging_out = graph.set_output_tensor(r_out);
+    graph.prepare();
+    graph.prepack();
+
+    const auto copy_input = [&](const IOValueRef& ref, const at::Tensor& t) {
+      graph.maybe_cast_and_copy_into_staging(
+          ref.staging, t.const_data_ptr(), t.numel(), vkapi::kHalf);
+    };
+    copy_input(r_q, q);
+    copy_input(r_k, k);
+    copy_input(r_v, v);
+    graph.execute();
+
+    at::Tensor vk_out = at::empty_like(q);
+    graph.maybe_cast_and_copy_from_staging(
+        staging_out, vk_out.mutable_data_ptr(), vk_out.numel(), vkapi::kHalf);
+    EXPECT_TRUE(at::allclose(vk_out, expected, 1e-2, 1e-2));
+  }
+}
+
 // Sliding-window masks supply causality explicitly with is_causal=False.
 void test_vulkan_sdpa_sliding_window(
     const std::vector<int>& sequence_lens,
@@ -1301,6 +1375,26 @@ TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128) {
 
 TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_128_fp16) {
   test_vulkan_sdpa(0, kShortDecode, 128, 8, 2, 1, at::kHalf);
+}
+
+// Full and partial cooperative-matrix tiles, prefills too short for one, and
+// decode steps, at aligned and unaligned start positions.
+const std::vector<int> kMixedPrefill = {64, 1, 33, 7, 100, 1, 16, 128};
+
+TEST(VulkanSDPATest, test_sdpa_op_mixed_prefill_head_dim_64_fp16) {
+  test_vulkan_sdpa(0, kMixedPrefill, 64, 8, 2, 1, at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_mixed_prefill_head_dim_128_fp16) {
+  test_vulkan_sdpa(0, kMixedPrefill, 128, 8, 8, 1, at::kHalf);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_overflowing_scores_head_dim_64_fp16) {
+  test_vulkan_sdpa_overflowing_scores(64, 8, 2);
+}
+
+TEST(VulkanSDPATest, test_sdpa_op_overflowing_scores_head_dim_128_fp16) {
+  test_vulkan_sdpa_overflowing_scores(128, 8, 8);
 }
 
 TEST(VulkanSDPATest, test_sdpa_op_short_decode_head_dim_256) {

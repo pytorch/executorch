@@ -10,6 +10,7 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Common.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/SDPA.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/SdpaCoopmat.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/RepeatInterleave.h>
@@ -783,9 +784,14 @@ GlobalWorkGrid pick_sdpa_qk_softmax_gwg(
 }
 
 // A grid that DispatchNode::encode skips, keeping the picker's intent and
-// required local work group.
+// required local work group. Without one, a fixed group is required, since an
+// lwg picker cannot derive it from empty extents.
 GlobalWorkGrid zero_grid_of(const GlobalWorkGrid& gwg) {
-  return GlobalWorkGrid({0u, 0u, 0u}, gwg.intent(), gwg.required_lwg_size());
+  return GlobalWorkGrid(
+      {0u, 0u, 0u},
+      gwg.intent(),
+      gwg.required_lwg_size().is_valid() ? gwg.required_lwg_size()
+                                         : LocalWorkGroup(8u, 8u, 1u));
 }
 
 // The separate pair stands down whenever the fused node serves the step.
@@ -813,6 +819,22 @@ GlobalWorkGrid pick_sdpa_softmax_gwg_beside_fused_decode(
   return gwg;
 }
 
+// Makes a node stand down whenever the cooperative-matrix prefill nodes
+// (SdpaCoopmat.h) serve the step.
+DynamicDispatchNode::PickGwgFn beside_coopmat_prefill(
+    const DynamicDispatchNode::PickGwgFn& pick_gwg) {
+  return [pick_gwg](
+             ComputeGraph* graph,
+             const vkapi::ShaderInfo& shader,
+             const std::vector<ArgGroup>& args,
+             const std::vector<ValueRef>& resize_args) {
+    const GlobalWorkGrid gwg = pick_gwg(graph, shader, args, resize_args);
+    return sdpa_coopmat_serves_step(graph, resize_args.at(0))
+        ? zero_grid_of(gwg)
+        : gwg;
+  };
+}
+
 // Adds the attn-weights and softmax nodes of an LLM attention, and the fused
 // decode node for eligible unmasked graphs.
 void add_sdpa_llm_attn_weights_softmax_nodes(
@@ -824,7 +846,13 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
     const float scale_val,
     const ValueRef attn_weights,
     const ValueRef attn_weights_softmax,
-    const ValueRef shader_override) {
+    const ValueRef shader_override,
+    const bool use_coopmat_prefill) {
+  const auto beside_coopmat =
+      [use_coopmat_prefill](const DynamicDispatchNode::PickGwgFn& pick_gwg) {
+        return use_coopmat_prefill ? beside_coopmat_prefill(pick_gwg)
+                                   : pick_gwg;
+      };
   const bool has_bias = is_valid(attn_mask);
   if (has_bias || graph.size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
     add_sdpa_compute_attn_weights_node_impl(
@@ -836,7 +864,7 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
         scale_val,
         attn_weights,
         SDPAMode::LLM,
-        pick_sdpa_qk_gwg,
+        beside_coopmat(pick_sdpa_qk_gwg),
         shader_override);
     add_sdpa_attn_weights_softmax_node_impl(
         graph,
@@ -846,7 +874,7 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
         input_pos_symint,
         attn_weights_softmax,
         SDPAMode::LLM,
-        pick_sdpa_softmax_gwg,
+        beside_coopmat(pick_sdpa_softmax_gwg),
         shader_override,
         !has_bias);
     return;
@@ -886,7 +914,7 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
       scale_val,
       attn_weights,
       SDPAMode::LLM,
-      pick_sdpa_qk_gwg_beside_fused_decode,
+      beside_coopmat(pick_sdpa_qk_gwg_beside_fused_decode),
       shader_override);
 
   add_sdpa_attn_weights_softmax_node_impl(
@@ -897,7 +925,7 @@ void add_sdpa_llm_attn_weights_softmax_nodes(
       input_pos_symint,
       attn_weights_softmax,
       SDPAMode::LLM,
-      pick_sdpa_softmax_gwg_beside_fused_decode,
+      beside_coopmat(pick_sdpa_softmax_gwg_beside_fused_decode),
       shader_override,
       true);
 }
@@ -912,7 +940,8 @@ static void add_sdpa_compute_out_node_impl(
     const ValueRef out,
     const SDPAMode mode,
     const ValueRef shader_override,
-    const bool is_causal) {
+    const bool is_causal,
+    const DynamicDispatchNode::PickGwgFn& pick_gwg = pick_sdpa_av_gwg) {
   vkapi::ParamsBindList param_ubos;
   if (mode == SDPAMode::LLM) {
     param_ubos = {
@@ -940,7 +969,7 @@ static void add_sdpa_compute_out_node_impl(
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
       graph,
       pick_sdpa_av_shader,
-      pick_sdpa_av_gwg,
+      pick_gwg,
       pick_sdpa_av_lwg,
       // Inputs and Outputs
       {{out, vkapi::kWrite}, {{attn_weights_softmax, v}, vkapi::kRead}},
@@ -1115,6 +1144,16 @@ void sdpa_impl_with_shader_override(
       ? 1.0f / std::sqrt(static_cast<float>(head_dim_size))
       : graph.extract_scalar<float>(scale);
 
+  // The shader overrides select among the other kernels.
+  const bool use_coopmat_prefill =
+      use_causal_mask && shader_override == kDummyValueRef &&
+      sdpa_coopmat_supported(
+          graph, q_projected, k_cache, v_cache, input_pos_symint, out);
+  if (use_coopmat_prefill) {
+    add_sdpa_coopmat_nodes(
+        graph, q_projected, k_cache, v_cache, input_pos_symint, scale_val, out);
+  }
+
   add_sdpa_llm_attn_weights_softmax_nodes(
       graph,
       q_projected,
@@ -1124,7 +1163,8 @@ void sdpa_impl_with_shader_override(
       scale_val,
       attn_weights,
       attn_weights_softmax,
-      shader_override);
+      shader_override,
+      use_coopmat_prefill);
 
   add_sdpa_compute_out_node_impl(
       graph,
@@ -1136,7 +1176,9 @@ void sdpa_impl_with_shader_override(
       out,
       SDPAMode::LLM,
       shader_override,
-      use_causal_mask);
+      use_causal_mask,
+      use_coopmat_prefill ? beside_coopmat_prefill(pick_sdpa_av_gwg)
+                          : DynamicDispatchNode::PickGwgFn(pick_sdpa_av_gwg));
 }
 
 void sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
