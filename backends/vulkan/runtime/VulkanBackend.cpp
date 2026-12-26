@@ -1232,10 +1232,9 @@ class VulkanBackend final : public ::executorch::runtime::BackendInterface {
               "a scalar tensor nor an Int.");
         }
       }
-      // TensorRef values represent constant tensors which will not have been
-      // modified by the graph execution. Therefore, if a constant tensor is
-      // returned as an output, no action is required.
+      // Only older programs return a constant (TensorRef). Nothing writes it.
       else if (compute_graph->val_is_tref(oref)) {
+        ET_LOG(Error, "Output %zu was not written, export the model again", i);
         continue;
       } else {
         VK_THROW(
