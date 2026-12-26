@@ -16,10 +16,13 @@ from executorch.backends.qualcomm._passes.utils import (
 )
 from executorch.backends.qualcomm.builders.node_visitor import (
     dq_ops,
+    q_ops,
     QNN_TENSOR_TYPE_MAP,
 )
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.partition.utils import get_backend_info
+from executorch.backends.qualcomm.serialization.qc_schema import QcomChipset
+from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import get_soc_models
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -51,6 +54,20 @@ VIEW_TARGETS = {
     torch.ops.aten.view.default,
     torch.ops.aten.view_as.default,
     torch.ops.aten.view_copy.default,
+}
+
+# The float types of rms_norm that HTP refuses, by chip, each tried with QNN SDK 2.51.
+# SM8350 refuses only a float32 one. The 8 others have no FP16 on HTP, for any op.
+REFUSED_DTYPES = {
+    QcomChipset.QCM6490: {torch.float16, torch.float32},
+    QcomChipset.SAR2230P: {torch.float16, torch.float32},
+    QcomChipset.SM7675: {torch.float16, torch.float32},
+    QcomChipset.SM8350: {torch.float32},
+    QcomChipset.SM8635: {torch.float16, torch.float32},
+    QcomChipset.SSG2115P: {torch.float16, torch.float32},
+    QcomChipset.SSG2125P: {torch.float16, torch.float32},
+    QcomChipset.SW6100: {torch.float16, torch.float32},
+    QcomChipset.SXR1230P: {torch.float16, torch.float32},
 }
 
 
@@ -114,20 +131,11 @@ def _tensor_dtype(node):
     return value.dtype if value is not None else None
 
 
-def _get_scalar(value, lifted_tensor_constants=None):
+def _get_scalar(value):
     while _is_node(value) and value.target in SCALAR_WRAPPER_TARGETS:
         value = value.args[0]
     if _is_node(value):
-        node = value
-        value = (
-            lifted_tensor_constants.get(node.name)
-            if lifted_tensor_constants is not None
-            else None
-        )
-        if value is None:
-            node_val = node.meta.get("val")
-            if isinstance(node_val, FakeTensor):
-                value = maybe_get_fake_constant(node_val)
+        value = maybe_get_fake_constant(value.meta.get("val"))
     if isinstance(value, torch.Tensor):
         if value.numel() != 1:
             return None
@@ -185,6 +193,7 @@ class RecomposeRmsNorm(ExportPass):
         super(RecomposeRmsNorm, self).__init__()
         self.skip_node_id_set = skip_node_id_set or set()
         self.skip_node_op_set = skip_node_op_set or set()
+        self.compiler_specs = compiler_specs
         self.may_be_htp, self.htp_fp16, _ = get_backend_info(compiler_specs)
         self.skip_targets = [
             exir_ops.edge.aten.to.dtype,
@@ -197,9 +206,13 @@ class RecomposeRmsNorm(ExportPass):
         self.lifted_tensor_constants = {}
         self.allow_literal_scalars = False
         self.allow_buffer_scalars = False
+        self.second_round = False
         self.written_values = set()
         self.written_buffer_targets = set()
+        self.source_names = {}
         if edge_program is not None:
+            specs = edge_program.graph_signature.input_specs
+            self.source_names = {s.target: s.arg.name for s in specs if s.target}
             # FP export keeps lifted tensor literals in ExportedProgram.constants,
             # rather than attaching them to the placeholder's FakeTensor metadata.
             for (
@@ -216,6 +229,11 @@ class RecomposeRmsNorm(ExportPass):
                 torch.ops.aten.to.device,
                 torch.ops.aten.type_as.default,
             ]
+
+    def _get_source_name(self, node):
+        """The name in edge_program. to_edge can swap the names of 2 placeholders."""
+        target = getattr(node.meta.get("desc"), "target", None)
+        return self.source_names.get(target, node.name)
 
     def _get_rms_scalar(self, operand, *, exponent=False):
         while _is_node(operand) and operand.target in SCALAR_WRAPPER_TARGETS:
@@ -239,19 +257,19 @@ class RecomposeRmsNorm(ExportPass):
                 or operand.name in signature.inputs_to_parameters
             ):
                 return None
-        if self.allow_literal_scalars:
-            scalar = _get_scalar(operand, self.lifted_tensor_constants)
+        if self.allow_literal_scalars or self.second_round:
+            name = self._get_source_name(operand)
+            scalar = _get_scalar(self.lifted_tensor_constants.get(name, operand))
             if scalar is not None:
                 return scalar
         if not self.allow_buffer_scalars:
             return None
-        return self._get_buffer_scalar(operand, descriptor, exponent)
+        return self._get_buffer_scalar(operand, exponent)
 
-    def _get_buffer_scalar(self, operand, descriptor, exponent):
+    def _get_buffer_scalar(self, operand, exponent):
         if operand.op == "placeholder" and self.edge_program is not None:
             target = self.edge_program.graph_signature.inputs_to_buffers.get(
-                operand.name,
-                descriptor.target if isinstance(descriptor, BufferAOTInput) else None,
+                self._get_source_name(operand)
             )
             value = self.edge_program.state_dict.get(
                 target, self.edge_program.constants.get(target)
@@ -278,7 +296,7 @@ class RecomposeRmsNorm(ExportPass):
         rounds the values, which the rebuilt rms_norm in `dtype` would not do,
         and rms_norm computes in float32 at most.
         """
-        if not _is_call(node) or node.target not in self.skip_targets:
+        if dtype is None or not _is_call(node) or node.target not in self.skip_targets:
             return False
         source, cast = node.args[0].meta["val"], node.meta["val"]
         return (
@@ -384,6 +402,10 @@ class RecomposeRmsNorm(ExportPass):
         return None
 
     def _is_static_weight(self, node):
+        if self.second_round:
+            # A write to a buffer that the pass missed lasts into the next call. A
+            # constant has the same descriptor as a buffer, so it is refused too.
+            return isinstance(node.meta.get("desc"), ParamAOTInput)
         source = node.args[0] if _is_dq(node) else node
         if source in self.runtime_placeholders:
             return False
@@ -408,8 +430,8 @@ class RecomposeRmsNorm(ExportPass):
         if (
             source_val is None
             or node_val is None
-            or source_val.shape != node_val.shape
             or not self._is_static_weight(source)
+            or source_val.shape != node_val.shape
         ):
             return None
         return source
@@ -427,6 +449,7 @@ class RecomposeRmsNorm(ExportPass):
                 arg_val is not None
                 and input_val is not None
                 and len(arg_val.shape) == 1
+                and isinstance(input_val.shape[-1], int)
                 and list(arg_val.shape) == [input_val.shape[-1]]
             ):
                 return weight
@@ -507,7 +530,7 @@ class RecomposeRmsNorm(ExportPass):
             if node.op == "placeholder"
             and (
                 runtime_inputs is None
-                or node.name in runtime_inputs
+                or self._get_source_name(node) in runtime_inputs
                 or isinstance(node.meta.get("desc"), PlainAOTInput)
             )
         }
@@ -589,6 +612,21 @@ class RecomposeRmsNorm(ExportPass):
                 and node.target not in SCALAR_WRAPPER_TARGETS
             )
         )
+        # Without specs, the chip is not known. QNN refuses a norm of which only a part
+        # is quantized, and builders such as op_index_put can quantize a part later.
+        two_rounds = self.compiler_specs is not None and not any(
+            node.target in q_ops or node.target in dq_ops for node in graph.nodes
+        )
+        refused_dtypes = ()
+        if two_rounds and self.may_be_htp:
+            chips = get_soc_models(self.compiler_specs)
+            if len(chips) == 1:
+                refused_dtypes = REFUSED_DTYPES.get(*chips, ())
+            else:
+                # The table would keep the norms of the other chips separate too, and
+                # with online_prepare, SM8350's program does not load with a float32
+                # norm from the second round.
+                two_rounds = chips.isdisjoint(REFUSED_DTYPES)
 
         # Root Mean Square normalization math equivalent implementation
         patterns = [
@@ -602,14 +640,19 @@ class RecomposeRmsNorm(ExportPass):
         ]
 
         candidates = (
-            (node, match_patterns)
+            (second_round, node, match_patterns)
+            # After to_edge, every write is a new value, so the second round trusts
+            # literals. It refuses a weight in a buffer and a batch of matrices, which
+            # the first round can take, so it comes second.
+            for second_round in ((False, True) if two_rounds else (False,))
             for match_patterns in (patterns, [pattern[2:] for pattern in patterns])
             for node in graph.nodes
         )
-        for node, match_patterns in candidates:
-            if not _is_mul(node):
+        for second_round, node, match_patterns in candidates:
+            if not _is_mul(node) or "val" not in node.meta:
                 continue
 
+            self.second_round = second_round
             match = self._find_rms_norm_pattern(node, match_patterns)
             if match is None:
                 continue
@@ -641,12 +684,15 @@ class RecomposeRmsNorm(ExportPass):
                 input_node = self._get_input(rms_norm_pattern, dtype, output_node)
             else:
                 output_node = last_mul_node
-            if input_node is None:
+            if input_node is None or input_node.meta["val"].dtype in refused_dtypes:
                 continue
             input_shape = list(input_node.meta["val"].shape)
             if not 0 < len(input_shape) <= 4 or not all(
                 isinstance(dim, int) for dim in input_shape
             ):
+                continue
+            # TODO: remove once QNN's RmsNorm is right for batches of matrices (#27305).
+            if second_round and math.prod(input_shape[:-2]) != 1:
                 continue
 
             if gamma_node is not None:

@@ -37,6 +37,7 @@ from executorch.backends.qualcomm._passes import (
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
     get_qnn_pass_manager_cls,
 )
+from executorch.backends.qualcomm._passes.recompose_rms_norm import REFUSED_DTYPES
 from executorch.backends.qualcomm._passes.utils import get_runtime_inputs
 from executorch.backends.qualcomm.builders.node_visitor import (
     NodeVisitor,
@@ -67,6 +68,7 @@ from executorch.backends.qualcomm.quantizer.quantizer import QnnQuantizer, Quant
 from executorch.backends.qualcomm.recipes.qnn_recipe_provider import QNNRecipeProvider
 from executorch.backends.qualcomm.recipes.qnn_recipe_types import QNNRecipeType
 from executorch.backends.qualcomm.serialization.qc_schema import (
+    _soc_info_table,
     QcomChipset,
     QnnExecuTorchBackendType,
     QnnExecuTorchOpPackageInfo,
@@ -389,10 +391,13 @@ def stubbed_recipe_setup():
         yield
 
 
-def stubbed_compiler_specs(backend_options):
-    with patch("executorch.backends.qualcomm.utils.utils.setup_qnn_sdk"):
+def stubbed_compiler_specs(backend_options, soc_model=QcomChipset.SM8650):
+    utils = "executorch.backends.qualcomm.utils.utils"
+    with patch(f"{utils}.setup_qnn_sdk"), patch(
+        f"{utils}.is_qnn_sdk_version_less_than", return_value=False
+    ):
         return generate_qnn_executorch_compiler_spec(
-            soc_model=QcomChipset.SM8650, backend_options=backend_options
+            soc_model=soc_model, backend_options=backend_options
         )
 
 
@@ -434,6 +439,79 @@ class SkippedEmbeddings(torch.nn.Module):
         if self.multiple_outputs:
             return {"hidden": hidden, "pooled": hidden.mean(dim=1)}
         return hidden
+
+
+class RmsNormPrograms(torch.nn.Module):
+    def __init__(self, program, check):
+        super().__init__()
+        self.program, self.check = program, check
+        self.weight = torch.nn.Parameter(torch.randn(32))
+        self.one = torch.nn.Parameter(torch.randn(1))
+        self.register_buffer("gain", torch.ones(32))
+        self.register_buffer("mask", torch.arange(32) < 8)
+        # to_edge can swap the names of a pair such as norm.eps and norm_eps.
+        self.norm = torch.nn.Module()
+        self.norm.register_buffer("eps", torch.tensor(9.0))
+        self.register_buffer("norm_eps", torch.tensor(0.5))
+        self.norm.bias, self.norm_bias = torch.tensor(9.0), torch.tensor(0.5)
+
+    def forward(self, x):
+        if self.check:
+            torch._check(self.mask.nonzero().shape[0] == 8)
+        return getattr(self, self.program)(x)
+
+    def normalize(self, x, eps=0.5, add=torch.add):
+        return x * torch.rsqrt(add(x.pow(2).mean(-1, keepdim=True), eps))
+
+    def plain(self, x, eps=0.5):
+        return self.weight * self.normalize(x, eps)
+
+    def write(self, x):
+        with torch.no_grad():
+            top, _ = x.topk(32)
+        top += 1
+        return self.plain(top)
+
+    def unknown_size(self, x):
+        norm = self.one * self.normalize(x[..., self.mask])
+        return norm * self.gain[self.mask].view(1, -1)
+
+    def unknown_batch(self, x):
+        return self.plain(x[x[..., 0] < 99].view(-1, 1, 32))
+
+    def batch_view(self, x):
+        return self.weight * self.normalize(x.view(1, 2, 2, 32)).view(4, 32)
+
+    def buffer_eps(self, x):
+        return self.plain(x + self.norm.eps, self.norm_eps)
+
+    def tensor_eps(self, x):
+        return self.plain(x + self.norm.bias, self.norm_bias)
+
+    def constant(self, x):
+        return x + self.norm.eps.fill_(9.0) + self.plain(self.norm_eps.expand(32))
+
+    def cast(self, x):
+        return self.plain(x.half().float())
+
+    def quantized(self, x):
+        dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor
+        return self.plain(dequantize(x.to(torch.int8), 0.1, 0, -128, 127, torch.int8))
+
+    def quantized_index_put(self, x):
+        quantize = torch.ops.quantized_decomposed.quantize_per_tensor
+        y = x.index_put((torch.tensor([0]),), x[:1])
+        return self.plain(x), quantize(y, 0.1, 0, -128, 127, torch.int8)
+
+    def mixed(self, x):
+        # With plain numbers, the first round takes the gain, and a batch.
+        add = torch.ops.aten.add.Scalar
+        x = self.gain * self.normalize(x, add=add)
+        x = self.weight * self.normalize(x.view(2, 2, 32), add=add)
+        # The second round takes neither, but it rebuilds the rest, in 3 forms.
+        x = self.gain * self.normalize(self.plain(x).view(4, 32))
+        x = self.weight * (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 0.5))
+        return self.weight * (x * (x.pow(2).mean(-1, keepdim=True) + 0.5).pow(-0.5))
 
 
 class TestPasses(unittest.TestCase):
@@ -845,11 +923,12 @@ class TestPasses(unittest.TestCase):
                 for _ in scalar_shape:
                     self.scalar = [self.scalar]
                 self.tensor_exponent = tensor_exponent
+                self.eps = torch.tensor(1e-6)
 
             def forward(self, x):
                 scalar = torch.tensor(self.scalar)
                 square = x.pow(scalar if self.tensor_exponent else 2)
-                eps = 1e-6 if self.tensor_exponent else scalar
+                eps = self.eps if self.tensor_exponent else scalar
                 return (
                     x * torch.rsqrt(square.mean(-1, keepdim=True) + eps) * self.weight
                 )
@@ -868,7 +947,7 @@ class TestPasses(unittest.TestCase):
                 ):
                     model = Norm(scalar_shape, tensor_exponent)
                     inputs = (torch.rand(input_shape) + 0.5,)
-                    program = torch.export.export(model, inputs)
+                    program = torch.export.export(model, inputs, strict=True)
                     RecomposeRmsNorm(
                         quantization_capture=True, edge_program=program
                     ).call(program.graph_module)
@@ -1989,6 +2068,99 @@ class TestPasses(unittest.TestCase):
                 )
                 module = graph_module if capture else ep.module()
                 torch.testing.assert_close(module(*inputs), InputScaledNorm()(*inputs))
+
+    def test_recompose_rms_norm_by_neighbor_and_chip(self):
+        gpu = generate_gpu_compiler_spec()
+        htp = generate_htp_compiler_spec(use_fp16=False)
+        fp16 = generate_htp_compiler_spec(use_fp16=True)
+        takes, refuses = QcomChipset.SM8650, QcomChipset.SM8350
+
+        def run(program, kept, check=True, soc=takes, spec=fp16, no_val=0):
+            with self.subTest(program=program, check=check, soc=soc, spec=spec):
+                model = RmsNormPrograms(program, check)
+                x = torch.arange(128.0).view(1, 4, 32)
+                exported = torch.export.export(model, (x,), strict=True)
+                if program != "mixed":
+                    # The export pipeline turns plain numbers into literals.
+                    pipeline = get_qnn_pass_manager_cls()()
+                    exported = pipeline.transform_for_export_pipeline(exported)
+                ep = to_edge(exported).exported_program()
+                RemoveRedundancy()(ep.graph_module)
+                mul = exir_ops.edge.aten.mul.Tensor
+                muls = ep.graph.find_nodes(op="call_function", target=mul)
+                for node in muls[:no_val]:
+                    del node.meta["val"]
+                # As in to_edge_transform_and_lower_to_qnn, the pass gets the program
+                # before to_edge, which has the writes.
+                RecomposeRmsNorm(
+                    edge_program=exported,
+                    compiler_specs=spec and stubbed_compiler_specs(spec, soc),
+                )(ep.graph_module)
+                self.assertEqual(self._rms_norm_kept_weights(ep.graph_module), kept)
+                torch.testing.assert_close(ep.module()(x), model(x))
+
+        run("plain", [True], spec=htp)
+        run("plain", [True], spec=gpu)
+        run("plain", [True], soc=[takes, QcomChipset.SM8750], spec=[fp16] * 2)
+        run("write", [True], check=False)
+        run("mixed", [True, True, False, True, True])
+        run("unknown_size", [], check=False)
+        run("unknown_batch", [])
+        # QNN's RmsNorm is wrong for many batches of matrices, see #27305.
+        run("batch_view", [])
+        # A program can write a buffer, so next to a check it gives no epsilon.
+        run("buffer_eps", [])
+        run("buffer_eps", [True], check=False)
+        run("tensor_eps", [True])
+        # HTP drops a partition that reads only constants.
+        run("constant", [])
+        # As if a pass had created both mul nodes, or the inner one, without a val.
+        run("plain", [], no_val=2)
+        run("cast", [True], no_val=1)
+        # QNN refuses a norm of which only a part is quantized.
+        run("quantized_index_put", [])
+        # Without specs, the pass does not know the chip.
+        run("plain", [], spec=None)
+        # The table of refusing chips is not for the GPU, for quantized programs, and
+        # for several chips: one of them can take a norm that another one refuses.
+        run("plain", [], check=False, soc=refuses, spec=htp)
+        run("plain", [True], check=False, soc=refuses, spec=gpu)
+        run("quantized", [True], check=False, soc=refuses)
+        both = [refuses, QcomChipset.SM8635]
+        run("plain", [True], check=False, soc=both, spec=[fp16] * 2)
+
+    def test_rms_norm_lowers_for_every_chip(self):
+        skip_without_qnn_sdk(self, "QNN_SDK_ROOT is not set")
+        options = generate_htp_compiler_spec(use_fp16=True)
+        for soc in _soc_info_table:
+            # float16 next to a check, so that the second round meets every chip too.
+            for dtype, check in ((torch.float32, False), (torch.float16, True)):
+                with self.subTest(soc=soc.name, dtype=dtype):
+                    x = torch.randn(4, 32, dtype=dtype)
+                    specs = stubbed_compiler_specs(options, soc)
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        UpcastRmsNorm(dtype, check=check), (x,), specs
+                    )
+                    refused = dtype in REFUSED_DTYPES.get(soc, ())
+                    in_qnn = exir_ops.edge.aten.rms_norm.default in delegated_ops(edge)
+                    self.assertNotEqual(in_qnn, refused)
+                    if refused:
+                        # The pass leaves torch.nn.RMSNorm as it is, so QNN refuses it.
+                        norm = torch.nn.RMSNorm(32, eps=1e-6, dtype=dtype)
+                        errors = AssertionError, RuntimeError
+                        with self.assertRaisesRegex(errors, "delegated|context binary"):
+                            to_edge_transform_and_lower_to_qnn(norm, (x,), specs)
+
+    def test_rms_norm_stays_separate_if_another_method_refuses_it(self):
+        skip_without_qnn_sdk(self, "QNN_SDK_ROOT is not set")
+        options = generate_htp_compiler_spec(use_fp16=True)
+        specs = {
+            "forward": stubbed_compiler_specs(options, QcomChipset.SM8650),
+            "refuses": stubbed_compiler_specs(options, QcomChipset.SM8350),
+        }
+        models = dict.fromkeys(specs, UpcastRmsNorm(torch.float32, check=True))
+        edge = to_edge_transform_and_lower_to_qnn(models, (torch.randn(4, 32),), specs)
+        self.assertNotIn(exir_ops.edge.aten.rms_norm.default, delegated_ops(edge))
 
     def test_recompose_rms_norm_needs_the_norm_of_one_tensor(self):
         class AlmostNorm(torch.nn.Module):
