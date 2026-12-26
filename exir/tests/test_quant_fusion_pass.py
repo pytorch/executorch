@@ -8,6 +8,7 @@
 
 import copy
 import unittest
+from typing import Optional
 
 import torch
 from executorch import exir
@@ -442,6 +443,44 @@ class TestQuantFusionPass(unittest.TestCase):
                 mapping_type=mapping_type,
                 dtype=torch.bfloat16,
             )
+
+    def test_embedding_torchao_with_a_zero_point_that_changes(self) -> None:
+        class Embedding(torch.nn.Module):
+            def __init__(self, change: bool) -> None:
+                super().__init__()
+                self.change = change
+                self.register_buffer("values", torch.ones(2, 4, dtype=torch.int8))
+                self.register_buffer("scale", torch.ones(2, 1))
+                self.register_buffer("zero_point", torch.zeros(2, 1).long())
+
+            def forward(
+                self, indices: torch.Tensor, zero_point: Optional[torch.Tensor] = None
+            ) -> torch.Tensor:
+                if zero_point is None:
+                    zero_point = self.zero_point
+                weight = torch.ops.torchao.dequantize_affine(
+                    self.values, [1, 4], self.scale, zero_point, torch.int8, -128, 127
+                )
+                embedding = torch.ops.aten.embedding(weight, indices)
+                if self.change:
+                    self.zero_point.add_(1)
+                return embedding
+
+        indices, zero_point = torch.tensor([0, 1]), torch.zeros(2, 1).long()
+        # Fusion drops a constant 0. Here the method changes the zero point, another
+        # method does, or it is an input.
+        for change, inputs, mutable_buffers, fuses in (
+            (False, (indices,), (), True),
+            (True, (indices,), (), False),
+            (False, (indices,), {"zero_point"}, False),
+            (False, (indices, zero_point), (), False),
+        ):
+            edge = to_edge(export(Embedding(change), inputs))
+            program = quant_fusion_and_const_prop_pass(
+                edge.exported_program(), mutable_buffers
+            )
+            with self.subTest(change=change, inputs=len(inputs), fuses=fuses):
+                self.assertEqual("embedding_byte" in program.graph_module.code, fuses)
 
     def _test_embedding_torchao(
         self,

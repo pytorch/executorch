@@ -269,10 +269,10 @@ class Program:
 
         A program exported with ``share_mutable_buffers=True`` relies on every
         method reading its shared mutable state from one allocation. A method
-        with accelerator-placed buffers gets its own arenas instead, so it also
-        gets its own copy of that state and will not observe writes made through
-        another method. Export without ``share_mutable_buffers`` if a method
-        needs both accelerator memory and shared state.
+        with accelerator-placed buffers gets its own arenas instead, so export
+        refuses such a method if it uses shared state. Load every method before
+        you execute one, since loading a method writes the initial values that
+        it stores over the shared state.
 
         Args:
             name: The name of the method to load.

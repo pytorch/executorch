@@ -188,6 +188,7 @@ class _MemoryPlanningState:
     mutable_buffers: Dict[str, Set[TensorSpec]] = field(default_factory=dict)
     maybe_mutable_buffers: Dict[str, Set[TensorSpec]] = field(default_factory=dict)
     graph_modules: List[torch.fx.GraphModule] = field(default_factory=list)
+    alignment: int = 1
 
 
 class MemoryPlanningPass(PassBase):
@@ -206,6 +207,22 @@ class MemoryPlanningPass(PassBase):
         to control if the memory planning algorithm need allocate memory for
         the graph input/output. The default behavior is the algorithm will allocate
         memory for both graph input and output.
+
+        share_mutable_buffers gives each buffer that a method changes one place in
+        memory id 2, for all methods of the program that are planned with it. They
+        match buffers by name: one buffer needs one name in every method, and unrelated
+        buffers need different names. A buffer that every user keeps in its delegate
+        stays with the backend. to_executorch raises if one method uses the shared copy
+        and another has its own. It misses a read under another name, and one that was
+        folded before the call, or that ExecutorchBackendConfig.passes fold or add.
+
+        Load the program with executorch.runtime or, if no method plans device memory,
+        with a C++ Module that has share_memory_arenas=true or with executor_runner
+        --server_mode --server_methods. They share memory id 1 too, so set this option
+        for every method that changes a buffer. They start the buffers at 0. For another
+        value, use InitializedMutableBufferPass with the name of the placeholder, like
+        b_sub_state for sub.state, and load every method before you run one: loading a
+        method copies the initial data that it stores over the shared buffer.
         """
         if memory_planning_algo is None:
             memory_planning_algo = MemoryPlanningAlgorithmSuite()
@@ -348,8 +365,8 @@ class MemoryPlanningPass(PassBase):
         if self.share_mutable_buffers:
             arena: int = 0
 
-            # Every spec that shares an fqn is the same tensor! So we give it the same id and offset
-            # anywhere it appears.
+            # Methods that use one fqn use one tensor. So we give its specs the same id and offset
+            # anywhere they appear.
             for fqn, specs_set in self.state.mutable_buffers.items():
                 specs = list(specs_set)
                 # If the same buffer appears in mutable and maybe mutable then we know it is in fact mutable.
@@ -358,11 +375,11 @@ class MemoryPlanningPass(PassBase):
                 for spec in specs:
                     # Assume a default memory planning placed all activations on 1, place shared state on 2.
                     spec.mem_id = 2
-                    spec.realign(self.alignment)
+                    spec.realign(max(self.alignment, self.state.alignment))
                     # State is persistent, so the memory never overlaps.
                     spec.mem_offset = arena
-                # They should all be the same size since they are the same tensor, so just bump off the first.
-                arena += specs[0].allocated_memory
+                # A method that does not use the buffer may hold a larger one of that name.
+                arena += max(spec.allocated_memory for spec in specs)
 
             for graph_module in self.state.graph_modules:
                 if len(graph_module.meta["non_const_buffer_sizes"]) != 2:

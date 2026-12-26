@@ -1178,7 +1178,8 @@ def naive(
     bufsizes = getattr(graph_module, "input_mem_buffer_sizes", None)
     if bufsizes is None:
         bufsizes = [0, 0]
-    bufsizes = cast(List[int], bufsizes)
+    # A copy, so the next algorithm of a suite does not start after these tensors.
+    bufsizes = list(cast(List[int], bufsizes))
 
     for spec in specs:
         if spec.storage_base is not None:
@@ -1542,6 +1543,9 @@ def apply_algo(
     specs_by_device = _partition_specs_by_device(
         all_specs, enable_non_cpu_memory_planning
     )
+    # Branch memory needs a CPU arena, also with no root specs.
+    if any(submodule_bufsizes):
+        specs_by_device.setdefault(_CPU_KEY, [])
 
     # Plan each device independently
     global_bufsizes: list[int] = [0]  # index 0 reserved for constants
@@ -1568,6 +1572,9 @@ def apply_algo(
         device_bufsizes = algo(
             alignment, device_specs, graph_module, graph_signature, extra_padding
         )
+        if device_key == _CPU_KEY:
+            # greedy sizes only the memory ids that root specs use.
+            device_bufsizes = _merge_bufsizes(device_bufsizes, submodule_bufsizes)
 
         # Calculate base mem_id in global space
         base_mem_id = len(global_bufsizes)
