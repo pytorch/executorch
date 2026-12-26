@@ -190,10 +190,61 @@ def test_private_opener_does_not_complete_a_later_tool_body():
 @pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
 def test_cutoff_cannot_explain_a_missing_tool_message_opener(cutoff):
     text = f" to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
-    with pytest.raises(ToolOutputError):
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
         AtemToolCallDetector().detect_and_parse(
             text, {"get_weather": ToolSchema({})}, **cutoff
         )
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize(
+    "tag,first",
+    [
+        ("<atem:parameter", "<atem:p"),
+        ("</atem:parameter>", "</atem:"),
+        ("</atem:invoke>", "</atem:"),
+        ("</atem:function_calls>", "</atem:"),
+    ],
+)
+def test_cutoff_inside_identifiable_orphan_tag(tag, first, cutoff):
+    header = f" to=add.add{_MESSAGE}\n  "
+    for end in range(len(first), len(tag) + 1):
+        with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+            AtemToolCallDetector().detect_and_parse(
+                header + tag[:end], {"add": ToolSchema({})}, **cutoff
+            )
+
+
+@pytest.mark.parametrize(
+    "recipient,body,finish",
+    [
+        ("add", "</a", "length"),
+        ("add", "</atem:other", "length"),
+        ("add", "<atem:parent", "length"),
+        ("add", "Example: </atem:invo", "length"),
+        ("user", "</atem:invo", "length"),
+        ("self", "<atem:par", "length"),
+        ("unknown", "</atem:invo", "length"),
+        ("add", "</atem:invo", "stop"),
+    ],
+)
+def test_partial_orphan_check_only_rejects_identifiable_tool_fragments(
+    recipient, body, finish
+):
+    raw = f" to={recipient}{_MESSAGE}{body}"
+    parsed = AtemToolCallDetector().detect_and_parse(
+        raw, {"add": ToolSchema({})}, finish_reason=finish
+    )
+    assert not parsed.calls
+    assert parsed.normal_text == raw
+
+
+@pytest.mark.parametrize("fragment", ["<", "<atem:", "<atem:func", "<atem:inv"])
+def test_possible_call_opener_at_cutoff_is_not_an_orphan(fragment):
+    parsed = AtemToolCallDetector().detect_and_parse(
+        f" to=add{_MESSAGE}{fragment}", {"add": ToolSchema({})}, finish_reason="length"
+    )
+    assert not parsed.calls
 
 
 def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message():

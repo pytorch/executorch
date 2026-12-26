@@ -40,7 +40,14 @@ _PARAMETER_END_RE = re.compile(
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
 _ORPHAN_BODY_RE = re.compile(
-    r"<\|message\|>(?=\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>))"
+    r"<\|message\|>(?=\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>"
+    r"|(?P<partial></atem:[a-z_]*|<atem:p[a-z_]*)\Z))"
+)
+_ORPHAN_TAGS = (
+    "<atem:parameter",
+    "</atem:parameter>",
+    "</atem:invoke>",
+    "</atem:function_calls>",
 )
 
 
@@ -134,10 +141,15 @@ class _Syntax:
         return self.wrapper_ends.get(start)
 
 
-def _reject_orphan_bodies(text, parameters, tools):
-    # Each tool message needs its own opener. A length or stop cutoff can
-    # remove the end of an invocation, but not its beginning.
-    starts = {match.end() for match in _ORPHAN_BODY_RE.finditer(text)}
+def _reject_orphan_bodies(text, parameters, tools, *, cutoff):
+    # A cutoff can remove the end of a tag, but not its opener. Don't reject
+    # ambiguous prefixes such as '<atem:' that could still open a valid call.
+    starts = {
+        match.end()
+        for match in _ORPHAN_BODY_RE.finditer(text)
+        if (partial := match.group("partial")) is None
+        or (cutoff and any(tag.startswith(partial) for tag in _ORPHAN_TAGS))
+    }
     if not starts:
         return
     declared = (
@@ -247,7 +259,12 @@ class AtemToolCallDetector:
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         if tools:
-            _reject_orphan_bodies(text, syntax.parameters, tools)
+            _reject_orphan_bodies(
+                text,
+                syntax.parameters,
+                tools,
+                cutoff=finish_reason == "length" or truncated,
+            )
         try:
             for start, end, header in _tool_blocks(text, syntax):
                 normal.append(text[offset:header])

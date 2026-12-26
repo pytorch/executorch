@@ -209,6 +209,17 @@ def test_closed_malformed_bare_invocation_is_not_hidden_by_cutoff(stream):
 )
 @pytest.mark.parametrize("cutoff", ["stop", "length", "matched-stop", "legacy-stop"])
 def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan, cutoff):
+    _assert_orphan_rejected(stream, mixed, orphan, cutoff)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("cutoff", ["length", "matched-stop"])
+@pytest.mark.parametrize("orphan", ["<atem:par", "</atem:invo"])
+def test_partial_orphan_after_valid_call_rejects_whole_turn(stream, cutoff, orphan):
+    _assert_orphan_rejected(stream, True, orphan, cutoff)
+
+
+def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
     header = " to=edit.edit<|message|>"
     raw = header + orphan
     if mixed:
@@ -253,6 +264,32 @@ def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan, cutoff):
     assert "choices" not in error
     assert "atem:" not in response.text
     assert not serving._transcript._turns.get("orphan")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("finish", ["length", "stop"])
+@pytest.mark.parametrize("name", ["edit", "edit.edit"])
+def test_opened_tool_parameter_cutoff_is_not_an_orphan(stream, finish, name):
+    raw = (
+        f"<|start|>assistant to={name}<|message|><atem:function_calls>\n"
+        f'<atem:invoke name="{name}">\n<atem:parameter name="q">unfinished'
+    )
+    client, serving = client_for(raw)
+    output = serving._runtime._outputs[0]
+    output.update(gen_ids=[41, 42], finish_reason=finish)
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["session_id"] = "opened"
+    if finish == "stop":
+        body["stop"] = output["matched_stop"] = "STOP"
+    response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    message, actual_finish = response_message(response, stream)
+    assert actual_finish == finish
+    assert not message.get("tool_calls")
+    assert not message.get("content")
+    assert not message.get("reasoning_content")
+    assert serving._transcript._turns["opened"][0]["ids"] is None
 
 
 def test_detector_subclass_receives_cutoff_context():
