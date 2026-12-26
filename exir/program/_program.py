@@ -12,7 +12,8 @@ import logging
 import os
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Tuple, Type, Union
 
 import torch
 import torch._export
@@ -28,6 +29,7 @@ from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.capture._config import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.delegate import executorch_call_delegate, is_lowered_module
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.emit import emit_program, EmitterOutput
 from executorch.exir.emit._emitter import _DelegateDebugIdentifierMap
 from executorch.exir.error import ExportError
@@ -48,11 +50,15 @@ from executorch.exir.passes import (
     EdgeToBackendOpsPass,
     LegalizePortableDimOrderPass,
     MemoryFormatOpsPass,
+    MemoryPlanningPass,
     OpReplacePass,
     remove_unused_parameters_pass,
     ReplaceEmptyLikePass,
 )
-from executorch.exir.passes.constant_prop_pass import fold_constant_transposes
+from executorch.exir.passes.constant_prop_pass import (
+    _placeholder_hash,
+    fold_constant_transposes,
+)
 from executorch.exir.passes.delegate_scratch_pass import DelegateScratchSpecPass
 from executorch.exir.passes.external_constants_pass import (
     external_constants_pass,
@@ -61,6 +67,7 @@ from executorch.exir.passes.external_constants_pass import (
 from executorch.exir.passes.insert_write_back_for_buffers_pass import (
     insert_write_back_for_buffers_pass,
 )
+from executorch.exir.passes.memory_planning_pass import _MemoryPlanningState
 from executorch.exir.passes.normalize_view_copy_base_pass import (
     NormalizeViewCopyBasePass,
 )
@@ -235,6 +242,115 @@ def _update_exported_program_graph_module(
     transformed_ep.graph_module.meta.update(exported_program.graph_module.meta)
     transformed_ep.graph_module.meta.update(gm.meta)
     return transformed_ep
+
+
+def _buffer_uses(program: ExportedProgram) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Buffers that a method uses on the host, keeps inside a delegate, and changes."""
+    buffers = program.graph_signature.inputs_to_buffers
+    changed = set(program.graph_signature.buffers_to_mutate.values())
+    host, held = set(changed), set()
+    full_like = exir_ops.edge.aten.full_like.default  # It uses only the shape.
+    for node in program.graph.find_nodes(op="placeholder"):
+        if node.target in buffers and any(u.target != full_like for u in node.users):
+            host.add(buffers[node.target])
+    for module in program.graph_module.modules():
+        if is_lowered_module(module):
+            inner_host, inner_held, inner_changed = _buffer_uses(module.original_module)
+            held.update(inner_host, inner_held)
+            changed.update(inner_changed)
+    return host, held, changed
+
+
+def _check_buffer_users(
+    programs: Dict[str, ExportedProgram], sharing: Set[str]
+) -> Set[str]:
+    """
+    Returns the buffers that sharing methods change. Raises if some methods use the
+    shared copy of a buffer that changes, and others a copy of their own.
+    """
+    uses = {name: _buffer_uses(program) for name, program in programs.items()}
+    for fqn in sorted(set().union(*(changed for _, _, changed in uses.values()))):
+        host = {n for n in uses if fqn in uses[n][0]}
+        own = (host - sharing) | {n for n in uses if fqn in uses[n][1]}
+        shared = host & sharing
+        if shared and own:
+            raise ValueError(
+                f"Methods {sorted(shared)} share buffer {fqn}, which a method changes, "
+                f"but {sorted(own)} have a copy of their own, in a delegate or because "
+                "their planning pass does not set share_mutable_buffers. Share it in "
+                "every method, outside delegates, or rename unrelated buffers"
+            )
+    return set().union(*(uses[name][2] for name in sharing))
+
+
+def _check_shared_buffers(  # noqa: C901
+    programs: Dict[str, ExportedProgram], sharing: Dict[str, PassType], const_prop: bool
+) -> None:
+    """Raises if methods would not use one shared buffer alike, or can write over it."""
+    found: Dict[Tuple[str, str], Dict[str, Any]] = defaultdict(dict)
+    tensors: Dict[Tuple[int, Any], str] = {}
+    changed: Dict[int, Set[str]] = defaultdict(set)
+    for name, p in sharing.items():
+        changed[id(p)].update(programs[name].graph_signature.buffers_to_mutate.values())
+    for name in sorted(sharing):
+        program, graph_module = programs[name], programs[name].graph_module
+        buffers = program.graph_signature.inputs_to_buffers
+        by_others = set().union(*changed.values()) - changed[id(sharing[name])]
+        # executorch.runtime gives a method with device memory arenas of its own.
+        device = graph_module.meta.get("non_const_buffer_device")
+        arenas = f"arenas of {name}" if device else "shared arenas"
+        nodes = program.graph.nodes if const_prop else ()
+        needs = {t for n in nodes for t in n.meta.get("et_needs_init", ())}
+        for node in program.graph.find_nodes(op="placeholder"):
+            fqn, spec = buffers.get(node.target), node.meta.get("spec")
+            if fqn is None or getattr(spec, "mem_id", None) != 2:
+                continue
+            data = program.state_dict.get(fqn, program.constants.get(fqn))
+            address = (data.untyped_storage()._cdata, data.storage_offset())
+            if tensors.setdefault(address, fqn) != fqn:
+                raise ValueError(
+                    f"Buffers {tensors[address]} and {fqn} are one tensor. Use one name "
+                    "for it in every method"
+                )
+            # If only methods with another pass change it, this can be an unrelated constant.
+            reads = any(u.target != torch.ops.aten.full_like.out for u in node.users)
+            # Loading copies initial data in even where the method does not use it.
+            if node.meta.get("et_init_buffer"):
+                found["initial data", fqn][name] = _placeholder_hash(data.cpu())
+            elif node.target in needs or reads and fqn in by_others and data.any():
+                raise ValueError(
+                    f"Method {name} needs the initial value of buffer {fqn}, which "
+                    "changes at run time. Store it in this method, before memory "
+                    f"planning, with InitializedMutableBufferPass(['{node.target}']) "
+                    "in ExecutorchBackendConfig.passes, and load every method before "
+                    "you run one. If another method has an unrelated buffer of this "
+                    "name, rename one of them"
+                )
+            if node.users and spec.nbytes():
+                # A size-1 dim can sit anywhere in the order.
+                order = [d for d in spec.dim_order if spec.shape[d] != 1]
+                layout = (list(spec.shape), spec.dtype, order, arenas)
+                found["shape, dtype, dim order or memory", fqn][name] = layout
+    for (what, fqn), by_method in found.items():
+        if len({repr(value) for value in by_method.values()}) > 1:
+            raise ValueError(
+                f"Methods give shared buffer {fqn} a different {what}: {by_method}. "
+                "Make them the same or rename one"
+            )
+    # Loaders that share memory id 2 between methods share memory id 1 too.
+    one_pass = len(changed) < len(sharing)
+    if one_pass or any(len(by_method) > 1 for by_method in found.values()):
+        for name in sorted(programs.keys() - sharing.keys()):
+            meta = programs[name].graph_module.meta
+            if not meta.get("non_const_buffer_device") and (
+                programs[name].graph_signature.buffers_to_mutate
+                or sum(meta.get("non_const_buffer_sizes", ())[2:3])
+            ):
+                raise ValueError(
+                    f"Method {name} changes a buffer or uses memory id 2, but methods "
+                    f"{sorted(sharing)} share memory and can write over it. Plan it "
+                    "with share_mutable_buffers too"
+                )
 
 
 def _copy_module(new_prog, new_gm):
@@ -1843,6 +1959,9 @@ class EdgeProgramManager:
                 which is the default, or uses external_constants. Copy the
                 manager before the first call to lower it more than once with
                 different settings.
+            ValueError: If methods cannot share mutable buffers as planned with
+                MemoryPlanningPass(share_mutable_buffers=True). Methods can already
+                be lowered then, so copy the manager to try other settings.
         """
         config = config if config else ExecutorchBackendConfig()
         # External constants are matched by name, which a fold would change.
@@ -1863,6 +1982,25 @@ class EdgeProgramManager:
             if program is not self._edge_programs[name]
         }
         execution_programs: Dict[str, ExportedProgram] = {}
+        planning = config.memory_planning_pass
+        default = ExecutorchBackendConfig().memory_planning_pass
+        planning_passes = {
+            n: planning.get(n, default) if isinstance(planning, dict) else planning
+            for n in programs
+        }
+        sharing = {
+            name: p
+            for name, p in planning_passes.items()
+            if isinstance(p, MemoryPlanningPass) and p.share_mutable_buffers
+        }
+        # The program has one memory id 2, so its passes plan the same buffers alike.
+        alignment = max((p.alignment for p in sharing.values()), default=1)
+        plan = _MemoryPlanningState(alignment=alignment)
+        for p in sharing.values():
+            p.state = replace(plan, graph_modules=[])
+        # Before constant propagation, which can hide a use, and before any method is
+        # lowered, since some methods cannot be lowered twice.
+        changed = _check_buffer_users(programs, set(sharing)) if sharing else ()
         for name, program in programs.items():
             if config.do_quant_fusion_and_const_prop:
                 if program.graph_signature.backward_signature is not None:
@@ -1870,7 +2008,7 @@ class EdgeProgramManager:
                         "Cannot run do_quant_fusion_and_const_prop on a graph with a backward signature intended for on-device training."
                         " Please set do_quant_fusion_and_const_prop to False in the ExecutorchBackendConfig."
                     )
-                program = quant_fusion_and_const_prop_pass(program)
+                program = quant_fusion_and_const_prop_pass(program, changed)
             if config.run_reinplace_pass or config.reinplace_extra_ops:
                 extra = config.reinplace_extra_ops or frozenset()
                 program = reinplace_pass(
@@ -1916,12 +2054,7 @@ class EdgeProgramManager:
                 new_gm_res = external_mutable_weights_pass(new_gm, program)
                 new_gm = new_gm_res.graph_module
 
-            if isinstance(config.memory_planning_pass, dict):
-                memory_planning_pass = config.memory_planning_pass.get(
-                    name, ExecutorchBackendConfig().memory_planning_pass
-                )
-            else:
-                memory_planning_pass = config.memory_planning_pass
+            memory_planning_pass = planning_passes[name]
             # Propagate enable_non_cpu_memory_planning from the top-level config
             # to the pass instance so that device-aware partitioning is applied.
             if hasattr(memory_planning_pass, "enable_non_cpu_memory_planning"):
@@ -1945,15 +2078,15 @@ class EdgeProgramManager:
         # as every other program is lowered in place.
         self._folded_methods.update(folded)
         self._edge_programs.update(execution_programs)
-        # After running memory planning on all entry points we can run the cross entry point memory planning
-        if isinstance(config.memory_planning_pass, dict):
-            for memory_planning_pass in config.memory_planning_pass.values():
-                if hasattr(memory_planning_pass, "run_multimethod"):
-                    memory_planning_pass.run_multimethod()
-        else:
-            memory_planning_pass = config.memory_planning_pass
+        # After running memory planning on all entry points we can run the cross entry
+        # point memory planning, once per pass even if it plans several methods.
+        distinct_passes = {id(p): p for p in planning_passes.values()}
+        for memory_planning_pass in distinct_passes.values():
             if hasattr(memory_planning_pass, "run_multimethod"):
                 memory_planning_pass.run_multimethod()
+        _check_shared_buffers(
+            execution_programs, sharing, config.do_quant_fusion_and_const_prop
+        )
 
         et_pm = ExecutorchProgramManager(
             execution_programs,

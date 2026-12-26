@@ -523,14 +523,13 @@ class _Emitter(torch.fx.Interpreter):
 
             hashed = hashlib.sha256(buffer_data).hexdigest()
 
-            if allocation_info and spec.extra_tensor_info is None:
+            info = spec.extra_tensor_info
+            external = info is not None and info.location == TensorDataLocation.EXTERNAL
+            if allocation_info and not external:
                 buffer_idx = self.program_state.cached_spec_mutable_hash_values.get(
                     hashed, -1
                 )
-            elif (
-                spec.extra_tensor_info is not None
-                and spec.extra_tensor_info.location == TensorDataLocation.EXTERNAL
-            ):
+            elif external:
                 buffer_idx = self.program_state.external_constant_hash.get(hashed, -1)
                 if buffer_idx != -1:
                     # This constant already exists in the external_constant_buffer,
@@ -2107,8 +2106,9 @@ class _TopLevelEmitter(_Emitter):
             )
 
             # If the placeholder has a constant_tag, it is external to the PTE file
-            # and requires a fqn and location=TensorDataLocation.EXTERNAL
-            if constant_tag is not None:
+            # and requires a fqn and location=TensorDataLocation.EXTERNAL. A buffer
+            # that another method changes keeps its data, if any, in the PTE file.
+            if constant_tag is not None and not is_mutable_buffer:
                 assert (
                     fqn is not None
                 ), "constant tagged tensors require a fully qualified name"

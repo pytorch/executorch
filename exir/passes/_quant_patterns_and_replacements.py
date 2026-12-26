@@ -1005,6 +1005,8 @@ def _get_embedding_ops_patterns_and_replacements_torchao(  # noqa C901
                 return val
 
             zero_point = get_val("zero_point")
+            if isinstance(zero_point, torch.fx.Node):
+                return False  # Its value is not known, or it changes at run time.
             all_zero = (zero_point == 0).all().item()
             if has_nonzero_zero_point:
                 return not all_zero

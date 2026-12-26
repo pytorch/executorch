@@ -9,7 +9,7 @@ import hashlib
 import logging
 import operator
 from collections import Counter, OrderedDict
-from typing import Any, cast, Mapping, Optional
+from typing import Any, cast, Collection, Mapping, Optional
 
 import torch
 from executorch.exir import memory
@@ -253,9 +253,11 @@ def _nodes_written_in_place(
 def get_propagated_const_tensor_dict(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]],
+    mutable_buffers: Collection[str] = (),
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
     Propagates constants and returns a dictionary of node->constant tensors.
+    mutable_buffers are the FQNs of buffers that another method changes.
     """
     # Initialize dict with all constant placeholders.
     const_node_to_tensor = get_constant_placeholder_dict(exported_program)
@@ -267,6 +269,12 @@ def get_propagated_const_tensor_dict(
         all_skip_targets = _DEFAULT_SKIP_TARGETS
 
     written_in_place = _nodes_written_in_place(exported_program.graph_module)
+    buffers = exported_program.graph_signature.inputs_to_buffers
+    changing = {
+        n for n in const_node_to_tensor if buffers.get(n.target) in mutable_buffers
+    }
+    # What needs the value of such a buffer, with the initial values that a fold uses.
+    kept: dict[torch.fx.Node, set[str]] = {}
 
     for node in exported_program.graph.nodes:
         if (
@@ -290,6 +298,16 @@ def get_propagated_const_tensor_dict(
             exported_program,
             const_node_to_tensor,
         ):
+            continue
+
+        needs = [kept[n] for n in node.all_input_nodes if n in kept]
+        # full_like uses only the shape of a buffer.
+        if node.target != exir_ops.edge.aten.full_like.default:
+            for n in changing.intersection(node.all_input_nodes):
+                needs.append({n.target} if const_node_to_tensor[n].any() else set())
+        if needs:
+            kept[node] = node.meta["et_needs_init"] = set().union(*needs)
+            const_node_to_tensor[node] = None  # Not known, so the loop below drops it.
             continue
 
         args_data, kwargs_data = pytree.tree_map(
@@ -509,6 +527,7 @@ def constant_prop_pass(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]] = None,
     _skip_dim_order: bool = True,
+    _mutable_buffers: Collection[str] = (),
 ) -> ExportedProgram:
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
@@ -540,7 +559,7 @@ def constant_prop_pass(
         )
 
     const_node_to_tensor = get_propagated_const_tensor_dict(
-        exported_program, custom_skip_targets
+        exported_program, custom_skip_targets, _mutable_buffers
     )
 
     # Get old input specs.
