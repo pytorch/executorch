@@ -19,6 +19,7 @@
 using namespace ::testing;
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
+using executorch::aten::TensorImpl;
 using torch::executor::native::quantize_per_channel_out;
 using torch::executor::native::quantize_per_tensor_out;
 using torch::executor::native::quantize_per_tensor_tensor_args_out;
@@ -501,6 +502,55 @@ TEST(OpQuantizeOutTest, QuantizePerChannel4D) {
       input, scale, zero_point, 2, quant_min, quant_max, ScalarType::Char, out);
 
   EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelChannelsLast) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  // In memory, the 2 channels of a pixel are next to each other.
+  Tensor input = tf_float.make_with_dimorder(
+      {1, 2, 2, 2}, {10, 20, 30, 40, 50, 60, 70, 80}, {0, 2, 3, 1});
+  Tensor scale = tf_double.make({2}, {1, 10});
+  Tensor zero_point = tf_long.make({2}, {0, 100});
+  Tensor out = tfo.zeros_channels_last({1, 2, 2, 2});
+
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, -128, 127, ScalarType::Char, out);
+
+  EXPECT_TENSOR_EQ(
+      out,
+      tfo.make_with_dimorder(
+          {1, 2, 2, 2}, {10, 102, 30, 104, 50, 106, 70, 108}, {0, 2, 3, 1}));
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelWithoutUsableStrides) {
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  TensorImpl::SizesType sizes[] = {2, 2};
+  float data[] = {10, 20, 30, 40};
+  Tensor scale = tf_double.make({2}, {1, 10});
+  Tensor zero_point = tf_long.make({2}, {0, 100});
+  Tensor out = tfo.zeros({2, 2});
+  const auto quantize = [&](TensorImpl input) {
+    quantize_per_channel_out(
+        Tensor(&input), scale, zero_point, 1, -128, 127, ScalarType::Char, out);
+  };
+
+  quantize(TensorImpl(ScalarType::Float, 2, sizes, data));
+  EXPECT_TENSOR_EQ(out, tfo.make({2, 2}, {10, 102, 30, 104}));
+
+  // PyTorch expands a tensor with a stride of 0.
+  TensorImpl::DimOrderType dim_order[] = {0, 1};
+  TensorImpl::StridesType strides[] = {1, 0};
+  ET_EXPECT_DEATH(
+      quantize(
+          TensorImpl(ScalarType::Float, 2, sizes, data, dim_order, strides)),
+      "not positive");
 }
 
 TEST(OpQuantizeOutTest, QuantizePerChannelNegativeAxis) {

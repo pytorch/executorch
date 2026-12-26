@@ -555,6 +555,19 @@ TEST_F(OpToDimOrderCopyTest, DynamicShapeUnbound) {
       {1, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_UNBOUND);
 }
 
+TEST_F(OpToDimOrderCopyTest, ResizedOutputStaysChannelsLast) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor x = tf.make({2, 2, 1, 2}, {1, 2, 3, 4, 5, 6, 7, 8});
+  Tensor out = tf.zeros_channels_last(
+      {3, 2, 1, 2}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+  std::vector<int64_t> dim_order_vec = {0, 2, 3, 1};
+  ArrayRef<int64_t> dim_order(dim_order_vec.data(), dim_order_vec.size());
+
+  op__to_dim_order_copy_out(x, /*non_blocking=*/false, dim_order, out);
+
+  EXPECT_TENSOR_EQ(out, tf.channels_last_like(x));
+}
+
 TEST_F(OpToDimOrderCopyTest, ContiguousToChannelsLast) {
   TensorFactory<ScalarType::Float> tf;
 

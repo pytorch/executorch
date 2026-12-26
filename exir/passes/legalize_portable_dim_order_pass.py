@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Optional
-
 import executorch.exir.passes.dim_order_ops_registry  # noqa: F401
 
 import torch
@@ -15,9 +13,11 @@ from executorch.exir.dim_order_utils import (
     is_channel_last_dim_order,
     is_contiguous_dim_order,
 )
-from executorch.exir.pass_base import ExportPass, NodeMetadata, ProxyValue
+from executorch.exir.pass_base import ExportPass, NodeMetadata, PassResult, ProxyValue
+from executorch.exir.tensor import dim_order_from_stride
 from torch._prims_common import is_contiguous_for_memory_format_or_false
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.utils import _pytree as pytree
 
 
 # aten.copy_ writes mutated buffers and inputs back, and reinplace_pass can
@@ -25,10 +25,35 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 _IN_PLACE_COPY_OPS = (torch.ops.aten.copy_.default, exir_ops.edge.aten.copy_.default)
 
 
-def _meta_with_own_memory(value: ProxyValue) -> NodeMetadata:
-    # reinplace_pass may let a node reuse the memory of its input. A copy of the
-    # node's output into another layout needs memory of its own.
-    meta = NodeMetadata(value.node.meta)
+# tensors_have_same_dim_order() in the kernels accepts a mix of these two.
+_CHANNELS_LAST_DIM_ORDERS = {(0, 2, 3, 1), (0, 2, 3, 4, 1)}
+
+
+def _elementwise_kernel_refuses(op, values) -> bool:
+    # A custom op may take mixed dim orders, an in-place op has to write its own input.
+    if (
+        torch.Tag.pointwise not in op.tags
+        or op.namespace != "aten"
+        or op._schema.is_mutable
+    ):
+        return False
+    values = pytree.tree_map_only(ProxyValue, lambda value: value.data, values)
+    # The program stores these. Tensor.dim_order() differs for an image from an HWC array.
+    dim_orders = {
+        dim_order_from_stride(value.stride(), tuple(value.shape))
+        for value in pytree.tree_leaves(values)
+        if isinstance(value, torch.Tensor)
+    }
+    return not (
+        all(dim_order == tuple(range(len(dim_order))) for dim_order in dim_orders)
+        or dim_orders <= _CHANNELS_LAST_DIM_ORDERS
+    )
+
+
+def _meta_with_own_memory(meta: NodeMetadata) -> NodeMetadata:
+    # reinplace_pass may let a node reuse the memory of its input. A copy into another
+    # layout needs memory of its own.
+    meta = meta.copy()
     meta.data.pop("_share_alloc_with_arg_idx", None)
     meta.data.pop("_shared_alloc_offset", None)
     return meta
@@ -72,19 +97,27 @@ def _copy_is_correct(op, destination, source, memory_format, has_dim_order) -> b
 
 
 class LegalizePortableDimOrderPass(ExportPass):
-    """Insert dim-order copies before portable ops that need another layout.
+    """Insert dim-order copies around portable ops that need another layout.
 
-    Runs during ``edge -> executorch`` lowering on leftover edge ops whose
-    portable kernels require default dim order on their primary input. The
-    portable ``copy`` kernels read the source in the memory order of the tensor
+    Runs during ``edge -> executorch`` lowering on leftover edge ops. The ops of
+    ``_target_ops`` get default dim order on their primary input. The portable
+    ``copy`` kernels read the source in the memory order of the tensor
     they copy into, except when they broadcast: then they write that tensor as
     if it were contiguous. The in-place ``copy_`` also needs both tensors to
     have the same dim order. When a copy would go wrong, the source is first
     copied into the dim order of the destination, and into its shape when the
     destination is channels last.
+
+    Elementwise kernels refuse mixed dim orders, and those of ``_contiguous_ops`` need
+    contiguous inputs. There, channels last inputs with 4 dims get contiguous copies. If
+    the first input got one (any input, for elementwise ops), a channels last result is
+    copied back, because later ops, delegates and the caller expect that layout. An op
+    whose result has a third dim order does not get these copies, and neither does a
+    program with control flow or its own ``as_strided``.
     """
 
     _copy_op = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+    # The results of these stay contiguous, even if the program expects channels last.
     _target_ops = {
         exir_ops.edge.aten._adaptive_avg_pool2d.default,
         exir_ops.edge.aten.avg_pool2d.default,
@@ -94,45 +127,82 @@ class LegalizePortableDimOrderPass(ExportPass):
         exir_ops.edge.aten.sum.dim_IntList,
     }
 
+    _contiguous_ops = {
+        exir_ops.edge.aten.alias_copy.default,
+        exir_ops.edge.aten.cat.default,
+        exir_ops.edge.aten.flip.default,
+        exir_ops.edge.aten.gather.default,
+        exir_ops.edge.aten.index.Tensor,
+        exir_ops.edge.aten.index_put.default,
+        exir_ops.edge.aten.masked_scatter.default,
+        exir_ops.edge.aten.narrow_copy.default,
+        exir_ops.edge.aten.permute_copy.default,
+        exir_ops.edge.aten.scatter.src,
+        exir_ops.edge.aten.scatter.value,
+        exir_ops.edge.aten.select_copy.int,
+        exir_ops.edge.aten.slice_copy.Tensor,
+        exir_ops.edge.aten.unsqueeze_copy.default,
+    }
+
+    def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        # The runtime reads loop results as contiguous, and the branches of torch.cond
+        # have to return the same dim orders.
+        has_loop_or_cond = any(
+            isinstance(module, torch.fx.GraphModule)
+            for module in graph_module.children()
+        )
+        as_strided = graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.as_strided_copy.default
+        )
+        # as_strided reads the memory. The one in adaptive_avg_pool2d reads one pixel.
+        inputs = [node.args[0].meta.get("val") for node in as_strided]
+        self._may_run_contiguous = not has_loop_or_cond and all(
+            isinstance(x, torch.Tensor) and _same_sizes(x.shape[2:], (1, 1))
+            for x in inputs
+        )
+        return super().call(graph_module)
+
     def call_operator(self, op, args, kwargs, meta):
         if op == exir_ops.edge.aten.copy.default or op in _IN_PLACE_COPY_OPS:
             return self._legalize_copy(op, args, kwargs, meta)
-        if op not in self._target_ops:
+        if op in self._target_ops and not is_contiguous_dim_order(args[0].data):
+            copy = self._copy_to(args[0], torch.contiguous_format, meta)
+            args = (copy, *args[1:])
+        # Without a single tensor in "val", it is not known what to copy back.
+        elif (
+            self._may_run_contiguous
+            and isinstance(meta.data.get("val"), torch.Tensor)
+            and (
+                op in self._contiguous_ops
+                or _elementwise_kernel_refuses(op, (args, meta.data["val"]))
+            )
+        ):
+            return self._run_contiguous(op, args, kwargs, meta)
+        return super().call_operator(op, args, kwargs, meta)
+
+    def _copy_to(self, value, memory_format, meta):
+        kwargs = {"dim_order": get_dim_order(memory_format, value.data.dim())}
+        meta = _meta_with_own_memory(meta)
+        return super().call_operator(self._copy_op, (value,), kwargs, meta)
+
+    def _run_contiguous(self, op, args, kwargs, meta):
+        val = meta.data["val"]
+        # No copy can restore a third dim order, and a delegate behind it may need that.
+        if not (is_contiguous_dim_order(val) or is_channel_last_dim_order(val)):
             return super().call_operator(op, args, kwargs, meta)
 
-        input_arg = args[0]
-        if isinstance(input_arg, ProxyValue) and input_arg.is_tensor():
-            input_tensor: Optional[torch.Tensor] = input_arg.to_tensor()
-            input_meta = _meta_with_own_memory(input_arg)
-        elif isinstance(input_arg, torch.Tensor):
-            input_tensor = input_arg
-            input_meta = meta.copy()
-        else:
-            input_tensor = None
-            input_meta = meta.copy()
+        def to_contiguous(value):
+            if value.is_tensor() and is_channel_last_dim_order(value.data):
+                return self._copy_to(value, torch.contiguous_format, meta)
+            return value
 
-        if input_tensor is None or tuple(
-            int(d) for d in input_tensor.dim_order()
-        ) == tuple(range(input_tensor.dim())):
-            return super().call_operator(op, args, kwargs, meta)
-
-        contiguous_dim_order = get_dim_order(
-            torch.contiguous_format, input_tensor.dim()
-        )
-        assert contiguous_dim_order is not None
-
-        legalized_input = super().call_operator(
-            self._copy_op,
-            (input_arg,),
-            {"dim_order": contiguous_dim_order},
-            input_meta,
-        )
-        return super().call_operator(
-            op,
-            (legalized_input, *args[1:]),
-            kwargs,
-            meta,
-        )
+        contiguous_args = pytree.tree_map_only(ProxyValue, to_contiguous, args)
+        result = super().call_operator(op, contiguous_args, kwargs, meta)
+        # Behind a pool, "val" can be channels last although the first input is not.
+        n = len(args) if torch.Tag.pointwise in op.tags else 1
+        if contiguous_args[:n] != args[:n] and is_channel_last_dim_order(val):
+            result = self._copy_to(result, torch.channels_last, meta)
+        return result
 
     def _legalize_copy(self, op, args, kwargs, meta):
         destination, source = args[0], args[1]
@@ -161,14 +231,8 @@ class LegalizePortableDimOrderPass(ExportPass):
                 exir_ops.edge.aten.expand_copy.default,
                 (source, self.call_size_operator_all(destination, meta)),
                 {},
-                _meta_with_own_memory(source),
+                meta,
             )
-        source_tensor = source.to_tensor()
-        if not has_dim_order(source_tensor):
-            source = super().call_operator(
-                self._copy_op,
-                (source,),
-                {"dim_order": get_dim_order(memory_format, source_tensor.dim())},
-                _meta_with_own_memory(source),
-            )
+        if not has_dim_order(source.to_tensor()):
+            source = self._copy_to(source, memory_format, meta)
         return super().call_operator(op, (destination, source, *args[2:]), kwargs, meta)
