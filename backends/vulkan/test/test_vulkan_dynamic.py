@@ -581,6 +581,103 @@ class TestVulkanDynamic(unittest.TestCase):
                 )
                 self._run(edge, model, inputs, atol=0, rtol=0)
 
+    def test_returned_constants(self):
+        class ReturnConstants(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(7, 5)
+                self.register_buffer("mask", torch.tensor([True, False, True]))
+                self.register_buffer("table", torch.randn(1, 2, 3, 5, 7))
+
+            def forward(self, x):
+                # The linear op needs the constant itself, the add op reads the copy.
+                weight = self.linear.weight.clone()
+                bias = self.linear.bias.clone()
+                y = F.linear(x, weight) + bias
+                return y, weight, bias, self.mask.clone(), self.table.clone()
+
+        model = ReturnConstants()
+        inputs = [(torch.randn(3, 7),) for _ in range(2)]
+        edge = self._lower(model, inputs[0])
+        self._run(edge, model, inputs)
+
+    def test_unsupported_state_copies(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_for_executorch_from_buffer,
+        )
+
+        def return_old(state, init, x):
+            old = state.clone()
+            state.add_(x)
+            return old
+
+        def reset(state, init, x):
+            y = state + x
+            state.copy_(init.clone())
+            return y
+
+        class State(torch.nn.Module):
+            def __init__(self, step):
+                super().__init__()
+                self.step = step
+                self.register_buffer("state", torch.zeros(3, 7))
+                self.register_buffer("init", torch.ones(3, 7))
+
+            def forward(self, x):
+                return self.step(self.state, self.init, x)
+
+        inputs = (torch.randn(3, 7),)
+
+        def lower_and_run(step, alias):
+            edge = to_edge_transform_and_lower(
+                export(State(step), inputs),
+                partitioner=[VulkanPartitioner({"alias_buffer_mutations": alias})],
+            )
+            module = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+            module.run_method("forward", inputs)
+
+        for step, alias, error in (
+            (return_old, False, "Vulkan cannot output state: "),
+            (return_old, True, "Vulkan cannot output state: "),
+            (reset, True, "Vulkan graph declares"),
+        ):
+            with (
+                self.subTest(step=step.__name__, alias=alias),
+                self.assertRaisesRegex(RuntimeError, error),
+            ):
+                lower_and_run(step, alias)
+
+    def test_returned_inputs(self):
+        class ReturnInput(torch.nn.Module):
+            def forward(self, x, y):
+                return x.detach(), y + 1
+
+        model = ReturnInput()
+        inputs = [(torch.randn(1, n), torch.randn(3, 7)) for n in (8, 300)]
+        # A texture is at most 16384 texels wide.
+        for limit, storage in (
+            (300, VkStorageType.TEXTURE_3D),
+            (70000, VkStorageType.BUFFER),
+        ):
+            with self.subTest(limit=limit):
+                edge = self._lower(model, inputs[0], ({1: Dim("n", max=limit)}, None))
+                (graph,) = _vulkan_graphs(edge)
+                x = graph.values[graph.input_ids[0]].value
+                self.assertEqual(x.storage_type, storage)
+                self._run(edge, model, inputs, atol=0, rtol=0)
+
+    def test_input_that_no_op_reads(self):
+        class Overwrite(torch.nn.Module):
+            def forward(self, x, y):
+                part = x[0].clone()
+                part.copy_(y)
+                return part + 1
+
+        model = Overwrite()
+        inputs = [(torch.randn(1, 2, 3, 5, 7), torch.randn(2, 3, 5, 7))]
+        edge = self._lower(model, inputs[0])
+        self._run(edge, model, inputs)
+
     def test_scalar_types_before_conv_and_view(self):
         class ScalarTypes(torch.nn.Module):
             def __init__(self):

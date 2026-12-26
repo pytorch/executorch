@@ -546,4 +546,16 @@ class TagMemoryMetaPass(ExportPass):
         for node in graph_module.graph.nodes:
             self.set_op_node_tensor_reprs(graph_module, node, transition_cache)
 
+        # Some tensors have no representation yet, for example an input that no op reads
+        for node in graph_module.graph.nodes:
+            if (
+                utils.is_single_tensor_node(node)
+                and self.is_non_constant_tensor_node(node)
+                and not utils.has_node_repr(node)
+            ):
+                valid_reprs = utils.filter_invalid_reprs(
+                    node.meta["val"], utils.ANY_STORAGE, self.texture_limits
+                )
+                utils.set_node_repr(node, valid_reprs.make_tensor_repr())
+
         return PassResult(graph_module, True)

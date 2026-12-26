@@ -2518,13 +2518,6 @@ class TestVulkanPasses(unittest.TestCase):
                 expected = repeat.args[0] if unwraps else repeat
                 self.assertIs(unwrap_identity_repeat(repeat), expected)
 
-        # RemoveRedundantOpsTransform must keep identity repeats: if the repeat is
-        # delegated on its own, dropping it would make a constant the delegate's
-        # output, which nothing on the GPU writes.
-        ep = export_to_edge(RepeatModule([1]), (torch.rand(8),))
-        RemoveRedundantOpsTransform().call(ep.graph_module)
-        self.assertEqual(op_node_count(ep.graph_module, "repeat.default"), 1)
-
     def test_can_rewrite_batch_norm_as_group_norm(self):  # noqa: C901
         class InstanceNormModule(torch.nn.Module):
             def __init__(self, affine=True):
@@ -2661,7 +2654,7 @@ class TestVulkanPasses(unittest.TestCase):
     def test_instance_norm_delegates_have_no_constant_outputs(self):
         """
         Whether or not the instance norm is delegated, no delegate may output a
-        constant: nothing on the GPU writes it, so the CPU reads garbage.
+        constant itself: nothing on the GPU writes it, so the CPU reads garbage.
         """
 
         class Conv1dInstanceNormModule(torch.nn.Module):

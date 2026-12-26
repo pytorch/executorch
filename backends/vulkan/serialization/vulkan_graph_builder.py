@@ -18,6 +18,7 @@ from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkStorageType,
 )
 from executorch.backends.vulkan.utils import (
+    get_tensor_name,
     get_vk_datatype,
     is_constant,
     is_get_attr_node,
@@ -600,6 +601,11 @@ class VkGraphBuilder:
                 ):
                     continue
 
+            if self._is_user_output_slot(idx) and is_param_node(self.program, out_node):
+                raise RuntimeError(
+                    f"Vulkan cannot output {get_tensor_name(self.program, out_node)}: "
+                    "the program also changes this buffer or copies it into another one"
+                )
             self.output_ids.append(self.node_to_value_ids[out_node])
 
     def process_node(self, node: Node, call_node_debug_hdl: int) -> None:

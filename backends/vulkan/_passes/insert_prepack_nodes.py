@@ -9,9 +9,10 @@
 from copy import deepcopy
 
 from executorch.backends.vulkan.op_registry import handles_own_prepacking
-from executorch.backends.vulkan.utils import is_param_node
+from executorch.backends.vulkan.utils import is_mutable_buffer_node, is_param_node
 
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.program._program import _get_updated_graph_signature
 
 from torch.export import ExportedProgram
 
@@ -45,6 +46,12 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
         nodes_to_replace_input = []
         for user in node.users:
             if user.op != "call_function":
+                # Nothing writes a constant to an output, so return its GPU tensor
+                if (
+                    not is_mutable_buffer_node(node, program)
+                    and node.name not in program.graph_signature.buffers_to_mutate
+                ):
+                    nodes_to_replace_input.append(user)
                 continue
 
             if not handles_own_prepacking(user.target):
@@ -68,8 +75,6 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
         if len(nodes_to_replace_input) == 0:
             continue
 
-        replace_all_uses = len(nodes_to_replace_input) == len(node.users)
-
         with program.graph_module.graph.inserting_after(node):
             prepack_node = program.graph_module.graph.create_node(
                 "call_function",
@@ -92,14 +97,12 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
             # Set the mem_obj_id to -1 to indicate that this node requires a dedicated
             # memory object.
             prepack_node.meta["spec"].mem_obj_id = -1
-            if replace_all_uses:
-                node.replace_all_uses_with(
-                    prepack_node,
-                    lambda x, y=prepack_node: (x != y and x.op != "output"),
-                )
-            else:
-                for user_node in nodes_to_replace_input:
-                    user_node.replace_input_with(node, prepack_node)
+            for user_node in nodes_to_replace_input:
+                user_node.replace_input_with(node, prepack_node)
 
     program.graph.eliminate_dead_code()
+    # A returned constant has the name of its prepack node now.
+    program._graph_signature = _get_updated_graph_signature(
+        program.graph_signature, program.graph_module
+    )
     return program
