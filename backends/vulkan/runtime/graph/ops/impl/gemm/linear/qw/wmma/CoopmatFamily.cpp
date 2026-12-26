@@ -147,6 +147,89 @@ const std::vector<WmmaRow>& nvidia_rows() {
   return rows;
 }
 
+//
+// AMD integrated GPU rows (RADV), 4w only. MMA 16x16x16 (fp16 with fp32
+// accumulation), subgroup 32. Tuned on the Radeon 780M.
+//
+
+// 4w, texture3d: a 128-row tile that holds only 20 rows is about as fast as
+// linear_q4gsw_tiled, the fallback for smaller M.
+constexpr int64_t kRadvMinPartialM = 20;
+
+// 4w, texture3d. The 256-row tiles stage the weights half as often, which pays
+// off once K is large; the subgroup grid follows the shape. Buffer IO has no
+// row: after a resize to an unaligned M it would fall back to
+// linear_q4gsw_tiled, which is slower here than the existing GEMM.
+bool radv_k_from_4096(const WmmaShape& s) {
+  return s.N >= 1024 && s.K >= 4096;
+}
+bool radv_k_from_3072(const WmmaShape& s) {
+  return s.N >= 2048 && s.K >= 3072 && s.K < 4096;
+}
+bool radv_wide_small_k(const WmmaShape& s) {
+  return s.N >= 8192 && s.K < 3072;
+}
+bool radv_small_k(const WmmaShape& s) {
+  return s.K < 3072;
+}
+bool radv_n_from_1024(const WmmaShape& s) {
+  return s.N >= 1024;
+}
+
+const std::vector<WmmaRow>& radv_integrated_rows() {
+  static const std::vector<WmmaRow> rows = {
+      // 4w, texture3d: N-major B in shared memory, drain in the A tile.
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t256x128k32g18s32btf32c",
+       {256, 128, 32, 1, 8, 32, 16},
+       kWmmaTex3dTex2d,
+       {61440, 0},
+       radv_k_from_4096},
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t256x128k32g24s32btf32c",
+       {256, 128, 32, 2, 4, 32, 16},
+       kWmmaTex3dTex2d,
+       {61440, 0},
+       radv_k_from_3072},
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t256x128k32g28s32btf32c",
+       {256, 128, 32, 2, 8, 32, 16},
+       kWmmaTex3dTex2d,
+       {61440, 0},
+       radv_wide_small_k},
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t128x128k32g24s32btf32c",
+       {128, 128, 32, 2, 4, 32, 16},
+       kWmmaTex3dTex2d,
+       {40960, 0},
+       radv_small_k,
+       /*rowmajor_a=*/false,
+       /*image_a=*/false,
+       kRadvMinPartialM},
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t128x256k32g42s32btf32c",
+       {128, 256, 32, 4, 2, 32, 16},
+       kWmmaTex3dTex2d,
+       {61440, 0},
+       radv_n_from_1024,
+       /*rowmajor_a=*/false,
+       /*image_a=*/false,
+       kRadvMinPartialM},
+      // 4w, texture3d, the remaining shapes (K >= 3072 with a narrow N or an N
+      // that is not a multiple of 256).
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_t128x128k32g24s32btf32c",
+       {128, 128, 32, 2, 4, 32, 16},
+       kWmmaTex3dTex2d,
+       {40960, 0},
+       nullptr,
+       /*rowmajor_a=*/false,
+       /*image_a=*/false,
+       kRadvMinPartialM},
+  };
+  return rows;
+}
+
 } // namespace
 
 CoopmatFamily coopmat_family(const CoopmatDeviceKey& device) {
@@ -170,6 +253,13 @@ CoopmatFamily coopmat_family(const CoopmatDeviceKey& device) {
       subgroup_size_available(device, 32)) {
     return CoopmatFamily::kNvidia;
   }
+  if (device.vendor_id == kVendorIdAmd &&
+      device.driver_id == kDriverIdMesaRadv && device.integrated_gpu &&
+      has_shape(device, 16, 16, 16, T::kFp16, T::kFp32) &&
+      has_shape(device, 16, 16, 16, T::kSint8, T::kSint32) &&
+      subgroup_size_available(device, 32)) {
+    return CoopmatFamily::kRadvIntegrated;
+  }
   return CoopmatFamily::kNone;
 }
 
@@ -179,6 +269,8 @@ const char* coopmat_family_name(const CoopmatFamily family) {
       return "xe2";
     case CoopmatFamily::kNvidia:
       return "nvidia";
+    case CoopmatFamily::kRadvIntegrated:
+      return "radv_integrated";
     case CoopmatFamily::kNone:
       break;
   }
@@ -192,6 +284,8 @@ const std::vector<WmmaRow>& coopmat_family_rows(const CoopmatFamily family) {
       return xe2_rows();
     case CoopmatFamily::kNvidia:
       return nvidia_rows();
+    case CoopmatFamily::kRadvIntegrated:
+      return radv_integrated_rows();
     case CoopmatFamily::kNone:
       break;
   }
@@ -251,7 +345,7 @@ bool wmma_row_fits(
   }
   WmmaShape sel = shape;
   if (shape.op == WmmaOp::kQ4gsw && combo == kWmmaTex3dTex2d &&
-      shape.M >= kWmmaPartialTileM) {
+      shape.M >= row.min_partial_m) {
     sel.M = (shape.M + kWmmaPartialTileM - 1) / kWmmaPartialTileM *
         kWmmaPartialTileM;
   }
@@ -276,7 +370,9 @@ std::optional<WmmaChoice> select_wmma_kernel(
 
 std::optional<WmmaTile> wmma_tile_for_kernel(const std::string& kernel_name) {
   for (const CoopmatFamily family :
-       {CoopmatFamily::kXe2, CoopmatFamily::kNvidia}) {
+       {CoopmatFamily::kXe2,
+        CoopmatFamily::kNvidia,
+        CoopmatFamily::kRadvIntegrated}) {
     for (const WmmaRow& row : coopmat_family_rows(family)) {
       const std::string base(row.kernel_base);
       if (kernel_name.size() > base.size() &&

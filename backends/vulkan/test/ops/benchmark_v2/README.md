@@ -1124,13 +1124,14 @@ step sets `validate_output` to false. See the `dynamic_resize` cases in
 `wmma_family_route` (`operators/gemm/linear/qw/wmma/`) runs the same steps
 for the 4-bit linear operators and also checks the kernels each step
 dispatches, read from the shader profiling records. A step's
-`expected_kernels` maps a cooperative-matrix family (`xe2`, `nvidia`) to the
-name prefix of the kernel the step must dispatch on a device of that family;
-a family without an entry, and a device that matches no family, must dispatch
-no `_wmma` kernel. `ETVK_WMMA_EXPECTED_FAMILY` states the device's family
-independently of the selector under test: with `xe2`, `nvidia` or `none` the
-device must match that family, every step must have profiling records, and a
-case whose shader or route is unsupported fails instead of reporting `SKIP`.
+`expected_kernels` maps a cooperative-matrix family (`xe2`, `nvidia`,
+`radv_integrated`) to the name prefix of the kernel the step must dispatch on a
+device of that family; a family without an entry, and a device that matches no
+family, must dispatch no `_wmma` kernel. `ETVK_WMMA_EXPECTED_FAMILY` states the
+device's family independently of the selector under test: with `xe2`, `nvidia`,
+`radv_integrated` or `none` the device must match that family, every step must
+have profiling records, and a case whose shader or route is unsupported fails
+instead of reporting `SKIP`.
 A step's `family_validation_method` replaces the case's `validation_method` on
 devices of that family, so a family kernel is held to its own measured
 tolerance while other devices validate the existing kernels at the case's; it

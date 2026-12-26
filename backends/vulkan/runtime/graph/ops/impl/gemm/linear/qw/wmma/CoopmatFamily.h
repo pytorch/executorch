@@ -47,6 +47,9 @@ struct CoopmatShape {
 // use.
 constexpr uint32_t kVendorIdIntel = 0x8086;
 constexpr uint32_t kVendorIdNvidia = 0x10de;
+constexpr uint32_t kVendorIdAmd = 0x1002;
+// VK_DRIVER_ID_MESA_RADV
+constexpr uint32_t kDriverIdMesaRadv = 3;
 // VK_DRIVER_ID_NVIDIA_PROPRIETARY
 constexpr uint32_t kDriverIdNvidiaProprietary = 4;
 // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
@@ -55,6 +58,7 @@ constexpr uint32_t kDriverIdIntelMesa = 6;
 struct CoopmatDeviceKey {
   uint32_t vendor_id = 0;
   uint32_t driver_id = 0; // VkDriverId, 0 when not reported
+  bool integrated_gpu = false; // VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
   uint32_t min_subgroup_size = 0;
   uint32_t max_subgroup_size = 0;
   // Logical-device state. The family kernels declare a required subgroup
@@ -81,6 +85,11 @@ enum class CoopmatFamily {
   // key does not separate them from other NVIDIA generations with the same
   // shapes.
   kNvidia,
+  // AMD integrated GPUs on the Mesa RADV driver: fp16 16x16x16 with fp32
+  // result, int8 16x16x16, subgroup size 32 available. Measured on RDNA3
+  // (Radeon 780M). Discrete RDNA GPUs report the same shapes but prefer other
+  // tiles, so they keep the existing kernels.
+  kRadvIntegrated,
 };
 
 // The only keying point. kNone keeps the existing kernels.
@@ -125,9 +134,10 @@ struct WmmaShape {
 };
 
 // The kQ4gsw texture-IO kernels accept a partial last M tile. Their rows take
-// an M of at least this many rows that is not a multiple of their tile, and are
-// selected as for M rounded up to a multiple of it (the smallest WG_TILE_M of
-// the family rows), so an unaligned M gets the kernel of the next aligned M.
+// an M that is not a multiple of their tile, and are selected as for M rounded
+// up to a multiple of this many rows (the smallest WG_TILE_M of the family
+// rows), so an unaligned M gets the kernel of the next aligned M. The smallest
+// such M is this value too, unless the row lowers it (WmmaRow::min_partial_m).
 // Smaller M, buffer IO and kDq8caQ4gsw keep the alignment requirement.
 constexpr int64_t kWmmaPartialTileM = 128;
 
@@ -171,6 +181,9 @@ struct WmmaRow {
   // kQ4gsw: the texture3d variant reads A through a storage image, so the
   // input must be bound in VK_IMAGE_LAYOUT_GENERAL.
   bool image_a = false;
+  // kQ4gsw, texture IO: the smallest M served by a partial M tile. A tile costs
+  // the same however few rows it holds, so below this the fallback is faster.
+  int64_t min_partial_m = kWmmaPartialTileM;
 };
 
 struct WmmaChoice {

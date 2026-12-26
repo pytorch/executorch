@@ -46,7 +46,7 @@ vkapi::ShaderInfo pick_q4gsw_linear_wmma_shader(
     kernel_name = choice->kernel_base;
   } else {
     // Shapes no family row covers after a resize (decode, M below
-    // kWmmaPartialTileM, buffer IO at unaligned M): the kernels that read
+    // WmmaRow::min_partial_m, buffer IO at unaligned M): the kernels that read
     // this packed weight layout.
     kernel_name =
         is_gemv(graph, fp_input) ? "linear_q4gsw_coop" : "linear_q4gsw_tiled";

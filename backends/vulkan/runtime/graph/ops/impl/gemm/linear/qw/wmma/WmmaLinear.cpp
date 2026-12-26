@@ -55,6 +55,7 @@ CoopmatDeviceKey coopmat_device_key(vkapi::Adapter* adapter) {
   CoopmatDeviceKey key;
   key.vendor_id = adapter->vendor_id();
   key.driver_id = adapter->driver_id();
+  key.integrated_gpu = adapter->is_integrated_gpu();
   key.min_subgroup_size = adapter->min_subgroup_size();
   key.max_subgroup_size = adapter->max_subgroup_size();
   key.subgroup_size_control = adapter->supports_subgroup_size_control();

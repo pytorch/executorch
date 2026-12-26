@@ -52,9 +52,9 @@ std::vector<std::string> dispatched_kernels(ComputeGraph& graph) {
 
 // What the run expects of the device, from ETVK_WMMA_EXPECTED_FAMILY rather
 // than from the selector under test:
-//   xe2, nvidia, none: the device must match that family, every step must have
-//     profiling records to check, and a case that does not run (unsupported
-//     shader or route) fails instead of reporting SKIP.
+//   xe2, nvidia, radv_integrated, none: the device must match that family,
+//     every step must have profiling records to check, and a case that does not
+//     run (unsupported shader or route) fails instead of reporting SKIP.
 //   software: a device without timestamp queries (e.g. SwiftShader); it must
 //     match no family, a case that does not run fails as above, and kernels
 //     are checked only when records exist.
@@ -76,8 +76,10 @@ RouteExpectation route_expectation() {
     return {"none", true, true};
   }
   reference::require(
-      value == "xe2" || value == "nvidia" || value == "none",
-      "ETVK_WMMA_EXPECTED_FAMILY must be xe2, nvidia, none or software, not " +
+      value == "xe2" || value == "nvidia" || value == "radv_integrated" ||
+          value == "none",
+      "ETVK_WMMA_EXPECTED_FAMILY must be xe2, nvidia, radv_integrated, none or "
+      "software, not " +
           value);
   return {value, true, false};
 }
@@ -227,7 +229,9 @@ Json check_wmma_family_route(const Json& spec, ComputeGraph& graph) {
 Json check_wmma_family_shared_memory(const Json&, ComputeGraph&) {
   Json variants = Json::array();
   for (const CoopmatFamily family :
-       {CoopmatFamily::kXe2, CoopmatFamily::kNvidia}) {
+       {CoopmatFamily::kXe2,
+        CoopmatFamily::kNvidia,
+        CoopmatFamily::kRadvIntegrated}) {
     for (const WmmaRow& row : coopmat_family_rows(family)) {
       const std::pair<uint8_t, const char*> storages[] = {
           {kWmmaTex3dTex2d, "_texture3d_texture2d_half"},
