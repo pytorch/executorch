@@ -39,6 +39,7 @@ except ImportError:  # TODO: delete once executorch requires torch 2.17
 from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind
 from torch.export.graph_signature import TensorArgument
+from torch.utils._sympy.numbers import is_infinite
 
 TorchOpType = Union[EdgeOpOverload, torch._ops.OpOverload, str]
 
@@ -1277,7 +1278,7 @@ def upper_bound_size(dim: Union[int, torch.SymInt]) -> Optional[int]:
         upper = shape_env.bound_sympy(dim.node.expr).upper
     except Exception:
         return None
-    if upper is None or not upper.is_finite:
+    if upper is None or is_infinite(upper) or not upper.is_finite:
         return None
     return int(upper)
 

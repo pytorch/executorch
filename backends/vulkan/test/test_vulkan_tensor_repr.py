@@ -36,6 +36,7 @@ from executorch.backends.vulkan.utils import (
     TensorReprList,
     TensorRepSet,
     TensorRepSetList,
+    upper_bound_size,
     WIDTH_PACKED_TEXTURE,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -1009,6 +1010,31 @@ class TestTensorReprList(unittest.TestCase):
         lst = TensorReprList(tr)
         s = str(lst)
         self.assertIn("TensorRepr", s)
+
+
+class TestUpperBoundSize(unittest.TestCase):
+    def _exported_dimension(self, dim):
+        program = torch.export.export(
+            torch.nn.ReLU(),
+            (torch.randn(2, 8),),
+            dynamic_shapes=({1: dim},),
+        )
+        tensor = next(
+            node.meta["val"] for node in program.graph.nodes if node.op == "placeholder"
+        )
+        return tensor.shape[1]
+
+    def test_unbounded_symbolic_dimension(self):
+        for dim in (torch.export.Dim.AUTO, torch.export.Dim("n")):
+            with self.subTest(dim=dim):
+                self.assertIsNone(upper_bound_size(self._exported_dimension(dim)))
+
+    def test_bounded_symbolic_dimension(self):
+        dim = self._exported_dimension(torch.export.Dim("n", min=2, max=64))
+        self.assertEqual(upper_bound_size(dim), 64)
+
+    def test_static_dimension(self):
+        self.assertEqual(upper_bound_size(8), 8)
 
 
 class TestGeneralSDPAStorage(unittest.TestCase):
