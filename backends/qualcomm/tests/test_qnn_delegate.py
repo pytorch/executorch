@@ -4026,6 +4026,31 @@ class TestQNNQuantizedOperator(TestQNN):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_cast_quantized_to_int(self):
+        class CastValues(torch.nn.Module):
+            def forward(self, x):
+                return x.int()
+
+        class CastValuesAndCodes(torch.nn.Module):
+            def forward(self, x):
+                qparams = (0.125, 128, 0, 255, torch.uint8)
+                q = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    x, *qparams
+                )
+                dq = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    q, *qparams
+                )
+                return dq.int(), q.int()
+
+        self.atol, self.rtol = 0, 0
+        sample_input = (torch.tensor([0.5, 1.5, 2.5, 4.0]),)
+        module = self.get_qdq_module(CastValues(), sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
+        # The same quantized tensor feeds both casts. Only one needs DQ.
+        sample_input = (torch.arange(-128, 128, dtype=torch.float32) / 8,)
+        self.lower_module_and_test_output(CastValuesAndCodes(), sample_input)
+
     def test_qnn_backend_cast_int_to_float(self):
         # absolute: the class rtol of 1 accepts the raw integer copied into the
         # fixed-point tensor

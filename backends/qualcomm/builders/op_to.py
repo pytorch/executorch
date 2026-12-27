@@ -12,11 +12,20 @@ import torch
 from executorch.backends.qualcomm.serialization.qc_schema import (
     QnnExecuTorchBackendType,
 )
-from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
+from executorch.backends.qualcomm.utils.constants import (
+    QCOM_DEQUANTIZE_BEFORE_CAST,
+    QCOM_QUANT_ATTRS,
+)
 
 from .node_visitor import NodeVisitor, QNN_TENSOR_TYPE_MAP
 from .node_visitor_manager import register_node_visitor
-from .qnn_constants import OpCast, OpConvert, OpQuantize, QNN_OP_PACKAGE_NAME_QTI_AISW
+from .qnn_constants import (
+    OpCast,
+    OpConvert,
+    OpDequantize,
+    OpQuantize,
+    QNN_OP_PACKAGE_NAME_QTI_AISW,
+)
 
 
 @register_node_visitor
@@ -57,9 +66,8 @@ class To(NodeVisitor):
         output_tensor = self.get_tensor(node, node)
         _, out_qconfs = self.get_quant_encoding_conf(node, node)
         out_dtype = self.get_data_type(output_tensor, out_qconfs)
-        is_qparam_castable = (
-            lambda o1, o2, s1, s2, diff: abs(s1 - s2) < self.epsilon
-            and abs(o1 - o2) == diff
+        is_qparam_castable = lambda o1, o2, s1, s2, diff: (
+            abs(s1 - s2) < self.epsilon and abs(o1 - o2) == diff
         )
 
         if {inp_dtype, out_dtype} == self.sufixed_8:
@@ -181,7 +189,15 @@ class To(NodeVisitor):
             nodes_to_wrappers,
         )
 
-        if int_to_quantized:
+        # HTP Cast copies fixed-point codes. Restore the folded DQ only
+        # when the original cast read the dequantized values.
+        dequantize_before_cast = (
+            self.backend_type == QnnExecuTorchBackendType.kHtpBackend
+            and node.meta.get(QCOM_DEQUANTIZE_BEFORE_CAST)
+            and input_node.meta.get(QCOM_QUANT_ATTRS)
+            and not node.meta.get(QCOM_QUANT_ATTRS)
+        )
+        if int_to_quantized or dequantize_before_cast:
             float_tensor_wrapper = self.define_custom_tensor_wrapper(
                 node_name=node.name + "_float",
                 tensor_type=PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
@@ -193,19 +209,18 @@ class To(NodeVisitor):
                 is_fake_tensor=True,
                 nodes_to_wrappers=nodes_to_wrappers,
             )
-            cast_op = PyQnnManager.PyQnnOpWrapper(
-                f"{node.name}_float", QNN_OP_PACKAGE_NAME_QTI_AISW, OpCast.op_name
+            to_float_op = OpCast if int_to_quantized else OpDequantize
+            to_float = PyQnnManager.PyQnnOpWrapper(
+                f"{node.name}_float", QNN_OP_PACKAGE_NAME_QTI_AISW, to_float_op.op_name
             )
-            cast_op.AddInputTensors(node_input_tensors)
-            cast_op.AddOutputTensors([float_tensor_wrapper])
-            quantize_op = PyQnnManager.PyQnnOpWrapper(
-                node.name, QNN_OP_PACKAGE_NAME_QTI_AISW, OpQuantize.op_name
-            )
-            quantize_op.AddInputTensors([float_tensor_wrapper])
-            quantize_op.AddOutputTensors([output_tensor_wrapper])
-            return ops + [cast_op, quantize_op]
+            to_float.AddInputTensors(node_input_tensors)
+            to_float.AddOutputTensors([float_tensor_wrapper])
+            ops.append(to_float)
+            node_input_tensors = [float_tensor_wrapper]
+            qnn_op = OpQuantize if int_to_quantized else OpCast
+        else:
+            qnn_op = OpCast if self.is_cast_node(node) else OpConvert
 
-        qnn_op = OpCast if self.is_cast_node(node) else OpConvert
         op = PyQnnManager.PyQnnOpWrapper(
             node.name, QNN_OP_PACKAGE_NAME_QTI_AISW, qnn_op.op_name
         )
