@@ -403,6 +403,10 @@ _portable(
     "max_pool2d_with_indices",
     lambda: (torch.nn.MaxPool2d(2, return_indices=True), (_ramp(-1, 1, (1, 2, 8, 8)),)),
 )
+_portable(
+    "max_pool3d_with_indices",
+    lambda: (torch.nn.MaxPool3d(2, return_indices=True), (_ramp(-1, 1, (1, 2, 4, 4, 4)),)),
+)
 _portable("native_layer_norm", lambda: (torch.nn.LayerNorm(4), (_ramp(-2, 2, (2, 4)),)))
 _portable(
     "native_group_norm", lambda: (torch.nn.GroupNorm(2, 4), (_ramp(-2, 2, (1, 4, 4)),))
