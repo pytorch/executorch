@@ -233,6 +233,12 @@ set_property(TARGET vulkan_backend PROPERTY CXX_STANDARD 17)
 
 # Test targets
 if(EXECUTORCH_BUILD_TESTS)
+  add_executable(vulkan_fp16_staging_test test/float_to_half_staging_test.cpp)
+  target_link_libraries(
+    vulkan_fp16_staging_test PRIVATE vulkan_graph_runtime GTest::gtest_main
+  )
+  target_compile_options(vulkan_fp16_staging_test PRIVATE ${VULKAN_CXX_FLAGS})
+  add_test(NAME vulkan_fp16_staging_test COMMAND vulkan_fp16_staging_test)
   add_subdirectory(test/shared_device)
 endif()
 
