@@ -187,6 +187,11 @@ class ET_EXPERIMENTAL TextTokenGenerator {
 
     should_stop_.store(false, std::memory_order_relaxed);
 
+    // Prefill can already end the reply.
+    if (!ignore_eos_ && eos_ids_->count(cur_token) > 0) {
+      max_new_tokens = 0;
+    }
+
     // Generate our tokens
     while (pos < start_pos + max_new_tokens) {
       // Run the model

@@ -278,7 +278,11 @@ Error MultimodalRunner::generate(
         eos = config.num_eos;
       }
     }
-    auto prefill_result = multimodal_prefiller_->prefill(input, pos_, bos, eos);
+    // Only the last input samples the first generated token.
+    const float temperature =
+        i == inputs.size() - 1 ? config.temperature : 0.0f;
+    auto prefill_result =
+        multimodal_prefiller_->prefill(input, pos_, bos, eos, temperature);
     if (!prefill_result.ok()) {
       return prefill_result.error();
     }

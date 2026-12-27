@@ -234,7 +234,7 @@ allocated KV cache. To change that capacity, configure it during model export.
 
 When setting `config.temperature`, leave the deprecated `temperature` argument
 to `create_text_llm_runner()` at its default of `-1.0f`. An explicit value for
-that argument overrides `config.temperature` during decoding.
+that argument overrides `config.temperature`.
 
 ### Implementation Components
 

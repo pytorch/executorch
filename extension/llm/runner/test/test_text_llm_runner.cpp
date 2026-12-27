@@ -104,6 +104,10 @@ class MockTextPrefiller : public TextPrefiller {
       prefill,
       (std::vector<uint64_t>&, int64_t&),
       ());
+  Result<uint64_t>
+  prefill(std::vector<uint64_t>& prompt_tokens, int64_t& start_pos, float) {
+    return prefill(prompt_tokens, start_pos);
+  }
   MOCK_METHOD(::executorch::runtime::Error, load, (), ());
   MOCK_METHOD(bool, is_loaded, (), ());
 };
@@ -841,6 +845,26 @@ TEST_F(RunnerTest, TextTokenGeneratorProcessorChainMasksMultipleTokens) {
   EXPECT_TRUE(result.ok());
   const std::vector<uint64_t> expected(3, 1);
   EXPECT_EQ(generated_tokens, expected);
+}
+
+TEST_F(RunnerTest, TextTokenGeneratorStopsIfPrefillEndsReply) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  Stats stats;
+  auto generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), &stats);
+
+  std::vector<uint64_t> tokens = {1, 2, 100};
+  auto result =
+      generator->generate(tokens, 3, 3, 0.0f, [](const std::string&) {});
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(*result, 0);
+
+  generator->set_ignore_eos(true);
+  auto ignored =
+      generator->generate(tokens, 3, 3, 0.0f, [](const std::string&) {});
+  ASSERT_TRUE(ignored.ok());
+  EXPECT_EQ(*ignored, 3);
 }
 
 TEST_F(RunnerTest, TextTokenGeneratorRejectsTemperatureOutOfRange) {

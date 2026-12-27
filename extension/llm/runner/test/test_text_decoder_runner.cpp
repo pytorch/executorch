@@ -994,6 +994,158 @@ TEST_P(RunnerFactoryTest, GeneratesExpectedTokens) {
   EXPECT_EQ(generated, fixture.expected_text);
 }
 
+TEST_F(TextDecoderRunnerTest, PrefillAndDecodeSamplersDrawDifferently) {
+  const char* path = std::getenv("ET_FACTORY_PREFILL_DECODE_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  auto runner = executorch::extension::llm::create_text_llm_runner(
+      path, std::make_unique<FixtureTokenizer>());
+  ASSERT_NE(runner, nullptr);
+  std::vector<std::vector<int32_t>> draws;
+  for (auto* decoder :
+       executorch::extension::llm::RunnerFactoryTestAccess::decoders(*runner)) {
+    draws.emplace_back();
+    for (int i = 0; i < 64; ++i) {
+      auto logits = executorch::extension::zeros({1, 3});
+      draws.back().push_back(
+          const_cast<TextDecoderRunner*>(decoder)->logits_to_token(
+              *logits, 1.0f));
+    }
+  }
+  ASSERT_EQ(draws.size(), 2);
+  EXPECT_NE(draws[0], draws[1]);
+}
+
+// With this seed, the first draw picks token 0 and the second one does not.
+std::unique_ptr<executorch::extension::llm::Sampler> make_seeded_sampler() {
+  return std::make_unique<executorch::extension::llm::Sampler>(
+      /*vocab_size=*/3, /*temperature=*/0.0f, /*topp=*/1.0f, /*rng_seed=*/16);
+}
+
+TEST_F(TextDecoderRunnerTest, TextRunnerSamplesFirstTokenWithTemperature) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  struct Case {
+    float config_temperature;
+    float runner_temperature; // Deprecated, -1 means unset.
+    const char* first_token;
+  };
+  // The logits after the prompt {7, 21} are {21, 1, 22}.
+  for (const auto& test_case :
+       {Case{0.0f, -1.0f, "2"},
+        Case{1.0f, -1.0f, "0"},
+        Case{0.0f, 1.0f, "0"},
+        Case{1.0f, 0.0f, "2"}}) {
+    SCOPED_TRACE(test_case.config_temperature);
+    SCOPED_TRACE(test_case.runner_temperature);
+    auto module = std::make_unique<Module>(path);
+    auto io_manager = std::make_unique<IOManager>(*module);
+    auto tokenizer = std::make_unique<FixtureTokenizer>();
+    auto stats = std::make_unique<executorch::extension::llm::Stats>();
+    auto decoder = std::make_unique<TextDecoderRunner>(
+        module.get(), io_manager.get(), "forward", make_seeded_sampler());
+    auto prefiller =
+        std::make_unique<executorch::extension::llm::TextPrefiller>(
+            decoder.get(),
+            /*use_kv_cache=*/true,
+            /*enable_parallel_prefill=*/false);
+    auto generator =
+        std::make_unique<executorch::extension::llm::TextTokenGenerator>(
+            tokenizer.get(),
+            decoder.get(),
+            /*use_kv_cache=*/true,
+            std::make_unique<std::unordered_set<uint64_t>>(),
+            stats.get());
+    executorch::extension::llm::TextLLMRunner runner(
+        {{"get_max_seq_len", 4}, {"get_max_context_len", 32}},
+        std::move(tokenizer),
+        std::move(module),
+        std::move(decoder),
+        std::move(prefiller),
+        std::move(io_manager),
+        std::move(generator),
+        std::move(stats),
+        test_case.runner_temperature);
+
+    executorch::extension::llm::GenerationConfig config;
+    config.echo = false;
+    config.max_new_tokens = 1;
+    config.temperature = test_case.config_temperature;
+    std::string generated;
+    ASSERT_EQ(
+        runner.generate(
+            "prompt",
+            config,
+            [&](const std::string& token) { generated += token; }),
+        Error::Ok);
+    EXPECT_EQ(generated, test_case.first_token);
+  }
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalRunnerSamplesOnlyLastInput) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  // The logits after the last input are {15, 17, 1}.
+  for (const auto& [temperature, first_token] :
+       {std::pair{0.0f, "1"}, std::pair{1.0f, "0"}}) {
+    SCOPED_TRACE(temperature);
+    auto module = std::make_unique<Module>(path);
+    auto io_manager = std::make_unique<IOManager>(*module);
+    auto tokenizer = std::make_unique<FixtureTokenizer>();
+    auto stats = std::make_unique<executorch::extension::llm::Stats>();
+    auto decoder =
+        std::make_unique<executorch::extension::llm::MultimodalDecoderRunner>(
+            module.get(), io_manager.get(), "forward", make_seeded_sampler());
+    auto prefiller =
+        std::make_unique<executorch::extension::llm::MultimodalPrefiller>(
+            module.get(), decoder.get(), tokenizer.get(), io_manager.get());
+    auto generator =
+        std::make_unique<executorch::extension::llm::TextTokenGenerator>(
+            tokenizer.get(),
+            decoder.get(),
+            /*use_kv_cache=*/true,
+            std::make_unique<std::unordered_set<uint64_t>>(),
+            stats.get());
+    executorch::extension::llm::MultimodalRunner runner(
+        {{"get_max_context_len", 32}},
+        std::move(tokenizer),
+        std::move(module),
+        std::move(decoder),
+        std::move(prefiller),
+        std::move(io_manager),
+        std::move(generator),
+        std::move(stats));
+
+    const std::vector<executorch::extension::llm::MultimodalInput> inputs{
+        executorch::extension::llm::make_token_input(std::vector<uint64_t>{7}),
+        executorch::extension::llm::make_token_input(
+            std::vector<uint64_t>{14})};
+    // prefill() takes no temperature and stays greedy.
+    auto prefill_token = runner.prefill(inputs);
+    ASSERT_TRUE(prefill_token.ok());
+    EXPECT_EQ(*prefill_token, 1);
+    runner.reset();
+
+    executorch::extension::llm::GenerationConfig config;
+    config.echo = false;
+    config.max_new_tokens = 1;
+    config.temperature = temperature;
+    std::string generated;
+    ASSERT_EQ(
+        runner.generate(
+            inputs,
+            config,
+            [&](const std::string& token) { generated += token; }),
+        Error::Ok);
+    EXPECT_EQ(generated, first_token);
+  }
+}
+
 TEST_F(TextDecoderRunnerTest, UnpaddedTokenInputsAreNotCopied) {
   for (const char* fixture : {"ET_STATIC_INT32_PATH", "ET_STATIC_INT64_PATH"}) {
     const char* path = std::getenv(fixture);

@@ -10,6 +10,7 @@
 // Implementation of helper utilities for creating and configuring LLM runners
 
 #include <algorithm>
+#include <random>
 
 #include <executorch/extension/llm/runner/image_prefiller.h>
 #include <executorch/extension/llm/runner/llm_runner_helper.h>
@@ -318,7 +319,10 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
         module.get(),
         io_manager.get(),
         kDecodeMethod,
-        std::make_unique<Sampler>(vocab_size, init_temp),
+        // The default seed is the time. With it, both samplers would draw the
+        // same random numbers for the first two tokens of a reply.
+        std::make_unique<Sampler>(
+            vocab_size, init_temp, kTopp, std::random_device{}()),
         stats.get(),
         /*enable_dynamic_shape=*/true,
         /*use_model_token_dtype=*/true);
