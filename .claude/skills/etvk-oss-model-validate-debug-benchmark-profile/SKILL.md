@@ -1,4 +1,5 @@
 ---
+oncalls: ['ai_infra_mobile_platform']
 name: etvk-oss-model-validate-debug-benchmark-profile
 description: >
   Use when exporting a model to the ExecuTorch Vulkan backend, or running an
