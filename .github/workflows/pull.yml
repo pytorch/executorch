@@ -1535,6 +1535,11 @@ jobs:
         # no device, but they do need the package importable, which this job already arranges.
         pytest -xvs backends/qualcomm/tests/test_import_side_effects.py
 
+        # Last, because build.sh also replaces the adaptor the tests above use.
+        # Rerunning it after the editable install must keep the quantized kernels.
+        PYTHON_EXECUTABLE=python bash backends/qualcomm/scripts/build.sh --skip_linux_android --release --no_clean --job_number $(( $(nproc) - 1 ))
+        python -c "import executorch.kernels.quantized; from executorch.extension.pybindings import portable_lib; assert 'quantized_decomposed::quantize_per_tensor.out' in portable_lib._get_operator_names()"
+
   test-qnn-delegate-linux:
     needs: [docker-image, changed-files]
     if: |
