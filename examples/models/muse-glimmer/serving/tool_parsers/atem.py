@@ -40,8 +40,8 @@ _PARAMETER_END_RE = re.compile(
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
 _ORPHAN_BODY_RE = re.compile(
-    r"<\|message\|>(?=\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>"
-    r"|(?P<partial></atem:[a-z_]*|<atem:p[a-z_]*)\Z))"
+    r"\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>"
+    r"|(?P<partial></atem:[a-z_]*|<atem:p[a-z_]*)\s*(?=\Z|<\|eo[mt]\|>))"
 )
 _ORPHAN_TAGS = (
     "<atem:parameter",
@@ -141,25 +141,20 @@ class _Syntax:
         return self.wrapper_ends.get(start)
 
 
-def _reject_orphan_bodies(text, parameters, tools, *, cutoff):
-    # A cutoff can remove the end of a tag, but not its opener. Don't reject
-    # ambiguous prefixes such as '<atem:' that could still open a valid call.
-    starts = {
-        match.end()
-        for match in _ORPHAN_BODY_RE.finditer(text)
-        if (partial := match.group("partial")) is None
-        or (cutoff and any(tag.startswith(partial) for tag in _ORPHAN_TAGS))
-    }
-    if not starts:
+def _reject_orphan_bodies(text, parameters, tools):
+    if "<atem:p" not in text and "</atem:" not in text:
         return
     declared = (
         set(tools) | {wire_tool_name(name) for name in tools}
     ) - RESERVED_RECIPIENTS
-    if any(
-        header.end() in starts and header.group(1) in declared
-        for header in recipient_headers(text, parameters)
-    ):
-        raise ToolOutputError("Missing ATEM invocation opener in tool message")
+    for header in recipient_headers(text, parameters):
+        if header.group(1) not in declared:
+            continue
+        match = _ORPHAN_BODY_RE.match(text, header.end())
+        if match is not None:
+            partial = match.group("partial")
+            if partial is None or any(tag.startswith(partial) for tag in _ORPHAN_TAGS):
+                raise ToolOutputError("Missing ATEM invocation opener in tool message")
 
 
 def _tool_blocks(text, syntax=None):
@@ -259,12 +254,7 @@ class AtemToolCallDetector:
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         if tools:
-            _reject_orphan_bodies(
-                text,
-                syntax.parameters,
-                tools,
-                cutoff=finish_reason == "length" or truncated,
-            )
+            _reject_orphan_bodies(text, syntax.parameters, tools)
         try:
             for start, end, header in _tool_blocks(text, syntax):
                 normal.append(text[offset:header])

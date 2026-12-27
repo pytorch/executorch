@@ -70,9 +70,9 @@ _TOOLS = {
 }
 
 
-def _parse(text, tools=_TOOLS):
+def _parse(text, tools=_TOOLS, **kwargs):
     return AtemToolCallDetector().detect_and_parse(
-        text, {name: ToolSchema(schema) for name, schema in tools.items()}
+        text, {name: ToolSchema(schema) for name, schema in tools.items()}, **kwargs
     )
 
 
@@ -196,7 +196,8 @@ def test_cutoff_cannot_explain_a_missing_tool_message_opener(cutoff):
         )
 
 
-@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("ending", ["", _EOM, " \n" + _EOT])
 @pytest.mark.parametrize(
     "tag,first",
     [
@@ -206,13 +207,11 @@ def test_cutoff_cannot_explain_a_missing_tool_message_opener(cutoff):
         ("</atem:function_calls>", "</atem:"),
     ],
 )
-def test_cutoff_inside_identifiable_orphan_tag(tag, first, cutoff):
+def test_identifiable_orphan_tag_at_message_end(tag, first, ending, finish):
     header = f" to=add.add{_MESSAGE}\n  "
     for end in range(len(first), len(tag) + 1):
         with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
-            AtemToolCallDetector().detect_and_parse(
-                header + tag[:end], {"add": ToolSchema({})}, **cutoff
-            )
+            _parse(header + tag[:end] + ending, finish_reason=finish)
 
 
 @pytest.mark.parametrize(
@@ -225,7 +224,10 @@ def test_cutoff_inside_identifiable_orphan_tag(tag, first, cutoff):
         ("user", "</atem:invo", "length"),
         ("self", "<atem:par", "length"),
         ("unknown", "</atem:invo", "length"),
-        ("add", "</atem:invo", "stop"),
+        ("add", "<atem:" + _EOM, "stop"),
+        ("add", "</atem:unknown" + _EOT, "stop"),
+        ("add", "</atem:invo is an example" + _EOM, "stop"),
+        ("user", "<atem:par" + _EOM, "stop"),
     ],
 )
 def test_partial_orphan_check_only_rejects_identifiable_tool_fragments(
@@ -247,8 +249,9 @@ def test_possible_call_opener_at_cutoff_is_not_an_orphan(fragment):
     assert not parsed.calls
 
 
-def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message():
-    literal = f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}</atem:invoke>"
+@pytest.mark.parametrize("orphan", ["</atem:invoke>", "<atem:par" + _EOM])
+def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message(orphan):
+    literal = f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{orphan}"
     result = _parse(_atem("get_weather", [("city", literal)]))
     assert json.loads(result.calls[0].arguments) == {"city": literal}
 

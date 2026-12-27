@@ -22,6 +22,7 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import 
 )
 from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (  # noqa: E402
     _atem,
+    _MESSAGE,
 )
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (  # noqa: E402
     client_for,
@@ -213,10 +214,20 @@ def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan, cutoff):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
-@pytest.mark.parametrize("cutoff", ["length", "matched-stop"])
+@pytest.mark.parametrize("cutoff", ["stop", "length", "matched-stop", "legacy-stop"])
 @pytest.mark.parametrize("orphan", ["<atem:par", "</atem:invo"])
 def test_partial_orphan_after_valid_call_rejects_whole_turn(stream, cutoff, orphan):
     _assert_orphan_rejected(stream, True, orphan, cutoff)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("terminator", ["<|eom|>", "<|eot|>"])
+def test_partial_orphan_before_message_end_rejects_whole_turn(
+    stream, finish, terminator
+):
+    orphan = "</atem:invo \n" + terminator + " to=user" + _MESSAGE + "Done"
+    _assert_orphan_rejected(stream, True, orphan, finish)
 
 
 def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
@@ -229,7 +240,7 @@ def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
             + "<|eom|><|start|>assistant"
             + raw
         )
-    client, serving = client_for(raw)
+    client, serving = client_for(raw + "STOP" if cutoff == "matched-stop" else raw)
     output = serving._runtime._outputs[0]
     output["gen_ids"] = [41, 42]
     body = request({"properties": {"q": {"type": "string"}}}, stream)
@@ -239,7 +250,7 @@ def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
     elif cutoff in ("matched-stop", "legacy-stop"):
         body["stop"] = "STOP"
         if cutoff == "matched-stop":
-            output["matched_stop"] = "STOP"
+            output.update(matched_stop="", finish_reason="length")
     response = client.post("/v1/chat/completions", json=body)
 
     if stream:
