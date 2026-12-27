@@ -69,7 +69,5 @@ target_compile_definitions(
   vulkan_conv2d_wmma_family_test
   PRIVATE CONV2D_WMMA_FAMILY_TEST_GLSL_DIR="${VULKAN_OPS_PATH}/glsl"
 )
-target_link_libraries(
-  vulkan_conv2d_wmma_family_test PRIVATE GTest::gtest_main
-)
+target_link_libraries(vulkan_conv2d_wmma_family_test PRIVATE GTest::gtest_main)
 add_test(vulkan_conv2d_wmma_family_test vulkan_conv2d_wmma_family_test)
