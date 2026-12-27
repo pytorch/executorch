@@ -581,6 +581,20 @@ class TestVulkanDynamic(unittest.TestCase):
                 )
                 self._run(edge, model, inputs, atol=0, rtol=0)
 
+    def test_inputs_that_no_op_reads(self):
+        class Copies(torch.nn.Module):
+            def forward(self, x, *others):
+                return x + 1, *(y.detach() for y in others)
+
+        x = torch.randn(1, 3000, 1, 8)
+        inputs = (x, x[0] > 0, x[0, :3], torch.randn(1, 70000), x[None, :, :3])
+        edge = self._lower(Copies(), inputs)
+        (graph,) = _vulkan_graphs(edge)
+        # The default texture holds at most 4 dims, 2048 layers and 65536 columns
+        _, *types = [graph.values[i].value.storage_type.name for i in graph.input_ids]
+        self.assertEqual(types, ["TEXTURE_3D", "DEFAULT_STORAGE", "BUFFER", "BUFFER"])
+        self._run(edge, Copies(), [inputs], atol=0, rtol=0)
+
     def test_scalar_types_before_conv_and_view(self):
         class ScalarTypes(torch.nn.Module):
             def __init__(self):
