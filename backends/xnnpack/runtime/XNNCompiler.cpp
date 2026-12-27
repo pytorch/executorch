@@ -247,6 +247,11 @@ Result<const uint8_t*> getConstantDataPtr(
             InvalidProgram,
             "Named key is null");
         const std::string& data_name = constant_data_offset->named_key()->str();
+        ET_CHECK_OR_RETURN_ERROR(
+            named_data_map != nullptr,
+            NotFound,
+            "Constant %s is in a .ptd file, but no .ptd data was provided",
+            data_name.c_str());
         if (use_weight_cache) {
           Result<const uint8_t*> data_ptr =
               weights_cache->load_unpacked_data(data_name);

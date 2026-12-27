@@ -380,6 +380,36 @@ TEST(XNNCompilerTest, FreesPackedWeightsButNotSharedBias) {
   }
 }
 
+TEST(XNNCompilerTest, MissingNamedConstantIsNotFound) {
+  runtime::runtime_init();
+  const std::vector<uint8_t> payload = buildSharedBiasGraph();
+  const FreeCountingDataMap empty_map({});
+  const std::array<const runtime::NamedDataMap*, 2> maps{nullptr, &empty_map};
+  for (const runtime::NamedDataMap* data_map : maps) {
+    SCOPED_TRACE(data_map ? "empty data map" : "no data map");
+    for (bool use_weight_cache : {false, true}) {
+      SCOPED_TRACE(use_weight_cache ? "weight cache" : "no weight cache");
+      XNNWeightsCache weights_cache;
+      ASSERT_EQ(
+          weights_cache.initialize_for_runtime(
+              /*runtime_allocator=*/nullptr, data_map),
+          Error::Ok);
+
+      XNNExecutor executor(/*workspace=*/nullptr);
+      EXPECT_EQ(
+          XNNCompiler::compileModel(
+              payload.data(),
+              payload.size(),
+              &executor,
+              use_weight_cache ? &weights_cache : nullptr,
+              /*workspace=*/nullptr,
+              data_map,
+              XNNCompilerOptions{.use_weight_cache = use_weight_cache}),
+          Error::NotFound);
+    }
+  }
+}
+
 } // namespace executorch::backends::xnnpack::delegate
 
 TEST(XNNExecutorTest, ArgumentWithTooManyDimensions) {

@@ -409,8 +409,12 @@ Result<const uint8_t*> XNNWeightsCache::load_unpacked_data(
     const std::string& name) {
   Result<FreeableBuffer> named_data = named_data_map_->get_data(name.c_str());
   if (!named_data.ok()) {
-    ET_LOG(Error, "Failed to load constant data for key %s", name.c_str());
-    return Error::InvalidExternalData;
+    ET_LOG(
+        Error,
+        "Failed to load constant data for key %s. Error code: %u",
+        name.c_str(),
+        static_cast<uint32_t>(named_data.error()));
+    return named_data.error();
   }
   const uint8_t* data_pointer =
       static_cast<const uint8_t*>(named_data.get().data());
