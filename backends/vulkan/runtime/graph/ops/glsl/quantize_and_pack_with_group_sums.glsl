@@ -91,12 +91,18 @@ void main() {
 
   const int num_groups = K4 / K4_per_group;;
 
-  if (group_idx >= num_groups || m4 >= M4) {
+  // Uniform across the work group, whose local size along y is 1.
+  if (m4 >= M4) {
     return;
   }
 
+  // One work group covers NUM_GROUPS_PER_WG groups, and the last one may cover
+  // fewer. Do not return early for the unused groups: every invocation has to
+  // reach the barrier() calls below. They skip the loop and the final write.
+  const bool in_bounds = group_idx < num_groups;
+
   const int start_k4 = group_idx * K4_per_group + worker_id;
-  const int end_k4 = (group_idx + 1) * K4_per_group;
+  const int end_k4 = in_bounds ? (group_idx + 1) * K4_per_group : start_k4;
 
   Int8InputScales input_scales;
   Int8InputZeroPoints input_zps;
@@ -142,7 +148,7 @@ void main() {
     barrier();
   }
 
-  if (worker_id == 0) {
+  if (in_bounds && worker_id == 0) {
     t_int8_input_sums[group_idx * M4 + m4] = shared_sums[group_offset][0];
   }
 }
