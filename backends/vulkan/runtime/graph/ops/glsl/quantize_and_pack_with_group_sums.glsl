@@ -104,6 +104,16 @@ void main() {
 
   // row of the input tensor to start loading from
   const int m = mul_4(m4);
+  // The last block has fewer than 4 rows if M is not a multiple of 4. The
+  // missing rows are loaded as 0. They have no scale either: use that of the
+  // first row, so that the quantization does not divide by 0.
+  const bool dont_check_bounds = (M - m) >= TILE_M;
+  if (!dont_check_bounds) {
+    input_scales.data[0] =
+        mix(input_scales.data[0].xxxx,
+            input_scales.data[0],
+            lessThan(ivec4(m, m + 1, m + 2, m + 3), ivec4(M)));
+  }
 
   FPInputTile in_tile;
   Int8InputBlock packed_block;
@@ -112,7 +122,11 @@ void main() {
   const int packed_ones = 0x01010101;
 
   for (int k4 = start_k4; k4 < end_k4; k4 += NUM_WORKERS_PER_GROUP) {
-    load_input_tile_no_checks(in_tile, k4, m, K4, M);
+    if (dont_check_bounds) {
+      load_input_tile_no_checks(in_tile, k4, m, K4, M);
+    } else {
+      load_input_tile_with_checks(in_tile, k4, m, K4, M);
+    }
     quantize_and_pack(packed_block, in_tile, input_scales, input_zps);
 
     // Sum the quantized values in the block
