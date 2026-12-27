@@ -6,9 +6,13 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string_view>
+#include <vector>
 
 #include <executorch/backends/native/runtime/api/Tensor.h>
 
@@ -17,6 +21,23 @@ namespace ptn {
 namespace detail {
 class SessionImpl;
 } // namespace detail
+
+// The method ran and produced a different shape from the caller's output view.
+class OutputShapeMismatch final : public std::runtime_error {
+ public:
+  OutputShapeMismatch(size_t output_index, std::vector<int64_t> actual_sizes);
+
+  size_t output_index() const {
+    return output_index_;
+  }
+  std::span<const int64_t> actual_sizes() const {
+    return actual_sizes_;
+  }
+
+ private:
+  size_t output_index_;
+  std::vector<int64_t> actual_sizes_;
+};
 
 // Mutable execution state for one Model. Methods share persistent state within
 // a Session, while separate Sessions remain isolated. Not thread-safe or
@@ -37,8 +58,13 @@ class Session final {
 
   bool is_prepared(std::string_view method_name) const;
 
-  // Throws on validation or engine failure. Outputs are copied only after
-  // every engine read succeeds.
+  // Each view carries its actual shape: a dynamic dimension may take any size
+  // within the method's bounds, with contiguous strides for that shape.
+  // Invalid views throw std::invalid_argument before execution. Inputs whose
+  // shape changed are resized first. If a dynamic output's actual shape differs
+  // from its view, run throws OutputShapeMismatch after execution, with the
+  // session's state advanced. Engine errors propagate. Outputs are copied only
+  // after all shape checks and engine reads succeed.
   void run(
       std::string_view method_name,
       std::span<const ConstTensorView> inputs,
