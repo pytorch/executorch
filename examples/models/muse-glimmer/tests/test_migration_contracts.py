@@ -131,42 +131,45 @@ def test_length_truncation_never_emits_incomplete_call_set(stream, prefix):
     assert serving._transcript._turns["truncated"][0]["ids"] is None
 
 
-_EDIT_HEADER = "<|start|>assistant to=edit.edit<|message|>"
-_NEXT_EDIT = "<|eom|>" + _EDIT_HEADER
+_EDIT_RECIPIENT = "<|start|>assistant to=edit.edit"
+_EDIT_HEADER = _EDIT_RECIPIENT + "<|message|>"
+_GOOD_EDIT = _EDIT_HEADER + _atem("edit.edit", [])
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("finish_reason", ["length", "stop"])
 @pytest.mark.parametrize(
-    "first_call,tail",
+    "tail",
     [
-        (False, _EDIT_HEADER + "<atem:function_ca"),
-        (False, _EDIT_HEADER + "<atem:inv"),
-        (True, _NEXT_EDIT + "<atem:function_ca"),
-        (True, _NEXT_EDIT + "<atem:inv"),
-        (True, "\n<atem:function_ca"),
-        (True, "<atem:inv"),
-        (True, "<|eom|><|start|>assistant to=other<|message|><atem:inv"),
-        (True, _NEXT_EDIT),
-        (True, _NEXT_EDIT + " \n"),
+        _EDIT_RECIPIENT,
+        _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT,
+        _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT + " constrain=json<|mess",
+        _EDIT_HEADER + "<atem:function_ca",
+        _EDIT_HEADER + "<atem:inv",
+        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:function_ca",
+        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:inv",
+        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER,
+        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + " \n",
+        _GOOD_EDIT + "\n<atem:function_ca",
+        _GOOD_EDIT + "<atem:inv",
+        _GOOD_EDIT + "<|eom|><|start|>assistant to=other<|message|><atem:inv",
     ],
 )
-def test_cutoff_at_tool_opener_is_not_replayable(
-    stream, finish_reason, first_call, tail
-):
+def test_cutoff_at_tool_opener_is_not_replayable(stream, finish_reason, tail):
     raw = (
         " to=self<|message|>Need to edit.<|eom|>"
-        "<|start|>assistant to=user<|message|>Editing now.<|eom|>"
+        "<|start|>assistant to=user<|message|>Editing now.<|eom|>" + tail
     )
-    if first_call:
-        raw += _EDIT_HEADER + _atem("edit.edit", [])
-    client, serving = client_for(raw + tail)
-    output = serving._runtime._outputs[0]
-    output.update(finish_reason=finish_reason, gen_ids=[41, 42])
     body = request({}, stream)
     body["session_id"] = "partial-opener"
     if finish_reason == "stop":
-        body["stop"] = output["matched_stop"] = "STOP"
+        body["stop"] = "STOP"
+        raw += "STOP discarded"
+    client, serving = client_for(raw)
+    # Only a control-plane match can override the worker's length finish.
+    serving._runtime._outputs[0].update(
+        finish_reason="length", matched_stop="", gen_ids=[41, 42]
+    )
 
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200
@@ -176,6 +179,22 @@ def test_cutoff_at_tool_opener_is_not_replayable(
     assert message["content"] == "Editing now."
     assert message["reasoning_content"] == "Need to edit."
     assert serving._transcript._turns["partial-opener"][0]["ids"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("example", ["", "Example:\n```\n<|eom|>" + _EDIT_RECIPIENT])
+def test_cutoff_without_a_new_tool_header_keeps_completed_call(stream, example):
+    raw = _GOOD_EDIT + "<|eom|>"
+    if example:
+        raw += " to=user<|message|>" + example
+    client, serving = client_for(raw)
+    serving._runtime._outputs[0]["finish_reason"] = "length"
+    response = client.post("/v1/chat/completions", json=request({}, stream))
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "tool_calls"
+    assert [c["function"]["name"] for c in message["tool_calls"]] == ["edit"]
+    assert (message.get("content") or "") == example
 
 
 @pytest.mark.parametrize("stream", [False, True])

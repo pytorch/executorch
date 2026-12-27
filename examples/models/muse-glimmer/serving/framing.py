@@ -7,6 +7,9 @@
 
 import re
 from bisect import bisect_left
+from itertools import chain
+
+import regex
 
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
@@ -151,12 +154,44 @@ def clean_body(text):
     return "".join(text[start:end] for start, end in body_spans(text))
 
 
-def recipient_headers(text, protected_spans=()):
+_HEADER_PREFIX_RE = regex.compile(HEADER_RE.pattern)
+
+
+def unfinished_tool_header(text):
+    """A pending header at the start of the turn or after a message terminator."""
+    start = 0
+    for terminator in CONTROLS[-2:]:
+        offset = text.rfind(terminator)
+        if offset >= 0:
+            start = max(start, offset + len(terminator))
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start == len(text):
+        return None  # A bare terminator does not promise another call.
+    match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
+    if match is None or not match.partial:
+        return None
+    # At EOF inside the recipient its capture is not closed yet. Don't infer
+    # a tool from an ambiguous bare 'to=' or a prefix of a reserved channel.
+    name = match.group(1)
+    if name is None:
+        name = text[start:].partition("to=")[2]
+        if not name:
+            return match if text.startswith(CONTROLS[0], start) else None
+        if any(reserved.startswith(name) for reserved in RESERVED_RECIPIENTS):
+            return None
+    return match if name not in RESERVED_RECIPIENTS else None
+
+
+def recipient_headers(text, protected_spans=(), *, trailing=None):
     visible = _masked_text(text, protected_spans)
     previous = None
     scanned = 0
     fences = FenceTracker()
-    for header in HEADER_RE.finditer(visible):
+    headers = HEADER_RE.finditer(visible)
+    if trailing is not None:
+        headers = chain(headers, (trailing,))
+    for header in headers:
         fences.scan(visible, scanned, header.start())
         scanned = header.end()
         if fences.in_fence:

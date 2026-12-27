@@ -692,7 +692,10 @@ def test_length_cut_in_any_opening_tag_prefix(opener, recipient):
         f" to=user{_MESSAGE} ",
         f" to=self{_MESSAGE}",
         f"Answer mentioning {_MESSAGE}",
+        f"Answer mentioning {_MESSAGE}\n",
         f" to=add{_MESSAGE}Still normal text",
+        f" to=user{_MESSAGE}For example: {_START}assistant to=edit.edit",
+        "Plain text ending in to=",
         "Plain text ending in <",
         f"```xml\n{_START}assistant to=add{_MESSAGE}<atem:funct",
         f" to=user{_MESSAGE}Literal: {_START}assistant to=add{_MESSAGE}<atem:funct",
@@ -725,6 +728,26 @@ def test_cutoff_prefix_uses_the_same_placement_rules_as_a_full_opener(layout, cu
             assert result.normal_text == expected.normal_text
 
 
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        f"{_EOM}{_START}assistant to=user{_MESSAGE}",
+        "\n```xml\n",
+        f"{_EOM}{_START}assistant to=add{_MESSAGE}For example: ",
+    ],
+)
+def test_cutoff_keeps_earlier_call_when_next_opener_is_literal(cutoff, tail):
+    prefix = _atem("add", [("a", "1")]) + tail
+    for opener in ("<atem:function_calls>", "<atem:invoke"):
+        full = _parse(prefix + opener, **cutoff)
+        assert not full.incomplete and [c.name for c in full.calls] == ["add"]
+        for end in range(1, len(opener)):
+            partial = _parse(prefix + opener[:end], **cutoff)
+            assert not partial.incomplete and partial.calls == full.calls
+            assert partial.normal_text.endswith(opener[:end])
+
+
 @pytest.mark.parametrize("tail", ["", "\n  "])
 def test_cutoff_after_tool_header_does_not_commit_earlier_call(tail):
     header = f"{_START}assistant to=add{_MESSAGE}"
@@ -733,10 +756,37 @@ def test_cutoff_after_tool_header_does_not_commit_earlier_call(tail):
     assert result.incomplete and not result.calls and not result.normal_text
 
 
-def test_length_cut_does_not_hide_an_earlier_invalid_call():
-    text = (
-        _atem("undefined", []) + f"{_EOM}{_START}assistant to=add{_MESSAGE}<atem:func"
-    )
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        _START,
+        f"{_START}assistant",
+        " to=edit.edit",
+        f"{_START}assistant to=edit.edit constrain=json",
+    ],
+)
+def test_cutoff_in_unfinished_next_header_withholds_the_set(suffix):
+    raw = _atem("add", []) + _EOM + suffix
+    result = _parse(raw, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
+
+
+@pytest.mark.parametrize(
+    "tail", ["", " to=u", " to=self", " to=commentary", " to=edit!"]
+)
+def test_cutoff_does_not_guess_a_tool_from_ambiguous_bare_text(tail):
+    result = _parse(_atem("add", []) + _EOM + tail, finish_reason="length")
+    assert not result.incomplete and [call.name for call in result.calls] == ["add"]
+
+
+def test_cutoff_inside_tool_header_with_no_schemas_is_still_incomplete():
+    result = _parse(" to=edit", {}, finish_reason="length")
+    assert result.incomplete and not result.normal_text and not result.calls
+
+
+@pytest.mark.parametrize("tail", ["", _MESSAGE + "<atem:func"])
+def test_length_cut_does_not_hide_an_earlier_invalid_call(tail):
+    text = _atem("undefined", []) + f"{_EOM}{_START}assistant to=add" + tail
     with pytest.raises(ToolOutputError, match="undefined tool"):
         _parse(text, finish_reason="length")
 
