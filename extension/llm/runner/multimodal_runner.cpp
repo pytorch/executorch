@@ -278,9 +278,12 @@ Error MultimodalRunner::generate(
         eos = config.num_eos;
       }
     }
-    // Only the last input samples the first generated token.
-    const float temperature =
-        i == inputs.size() - 1 ? config.temperature : 0.0f;
+    // Only the last input samples the first generated token. Logit processors
+    // don't run on it, so sampling it could pick one that they ban.
+    const float temperature = i == inputs.size() - 1 &&
+            text_token_generator_->num_logit_processors() == 0
+        ? config.temperature
+        : 0.0f;
     auto prefill_result =
         multimodal_prefiller_->prefill(input, pos_, bos, eos, temperature);
     if (!prefill_result.ok()) {
@@ -326,8 +329,8 @@ Error MultimodalRunner::generate(
       "Max new tokens %d is less than or equal to 0",
       max_new_tokens);
 
-  // Set ignore_eos based on config
-  text_token_generator_->set_ignore_eos(config.ignore_eos);
+  // Set ignore_eos based on config. A warmup must reach the decode step.
+  text_token_generator_->set_ignore_eos(config.ignore_eos, config.warming);
 
   // Generate tokens using the text token generator
   std::vector<uint64_t> prompt_tokens = {prefill_next_token};

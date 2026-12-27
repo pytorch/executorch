@@ -191,8 +191,13 @@ Error TextLLMRunner::generate(
     // Prefill first
     // Here feed all tokens to the model and get the next predicted token
     // after the prompt. After that we will enter generate loop.
-    auto prefill_res =
-        text_prefiller_->prefill(prompt_tokens, pos_, resolved_temp);
+    // Logit processors don't run on this token, so sampling it could pick one
+    // that they ban.
+    auto prefill_res = text_prefiller_->prefill(
+        prompt_tokens,
+        pos_,
+        text_token_generator_->num_logit_processors() > 0 ? 0.0f
+                                                          : resolved_temp);
     ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
     cur_token = prefill_res.get();
     prefill_next_token_.reset();
@@ -246,8 +251,8 @@ Error TextLLMRunner::generate(
   // start the main loop
   prompt_tokens.push_back(cur_token);
 
-  // Set ignore_eos based on config
-  text_token_generator_->set_ignore_eos(config.ignore_eos);
+  // Set ignore_eos based on config. A warmup must reach the decode step.
+  text_token_generator_->set_ignore_eos(config.ignore_eos, config.warming);
 
   // Generate max_new_tokens - 1 because prefill already generated 1 token.
   auto generate_result = text_token_generator_->generate(

@@ -329,11 +329,12 @@ TEST_F(RunnerTest, WarmupCallsGenerateWithWarmingFlag) {
             std::vector<uint64_t>{1, 2, 3});
       });
 
-  // Set up expectations for the text prefiller
+  // Only an end token from prefill is ignored, a later one stops the warmup
   ON_CALL(*text_prefiller, prefill(_, _))
       .WillByDefault([&](std::vector<uint64_t>&, int64_t&) {
-        return (Result<uint64_t>(4));
+        return (Result<uint64_t>(100));
       });
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(1);
 
   // Set up expectations for load methods
   ON_CALL(*text_prefiller, is_loaded()).WillByDefault(Return(true));
@@ -341,8 +342,13 @@ TEST_F(RunnerTest, WarmupCallsGenerateWithWarmingFlag) {
   std::unique_ptr<executorch::llm::Stats> stats =
       std::make_unique<executorch::llm::Stats>();
   // Create a TextTokenGenerator
-  auto text_token_generator = createTextTokenGenerator(
-      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto text_token_generator = std::make_unique<TextTokenGenerator>(
+      tokenizer.get(),
+      text_decoder_runner.get(),
+      /*use_kv_cache=*/true,
+      std::make_unique<std::unordered_set<uint64_t>>(
+          std::unordered_set<uint64_t>{0, 1, 2, 3, 100}),
+      stats.get());
 
   // Create a Runner with our mocked components
   auto module = std::make_unique<MockModule>();

@@ -1017,6 +1017,16 @@ TEST_F(TextDecoderRunnerTest, PrefillAndDecodeSamplersDrawDifferently) {
   EXPECT_NE(draws[0], draws[1]);
 }
 
+class BanTokenZero : public executorch::extension::llm::LogitProcessor {
+ public:
+  Error process(executorch::aten::Tensor logits) override {
+    auto* data = logits.mutable_data_ptr<float>();
+    data[logits.numel() - logits.size(logits.dim() - 1)] =
+        -std::numeric_limits<float>::infinity();
+    return Error::Ok;
+  }
+};
+
 // With this seed, the first draw picks token 0 and the second one does not.
 std::unique_ptr<executorch::extension::llm::Sampler> make_seeded_sampler() {
   return std::make_unique<executorch::extension::llm::Sampler>(
@@ -1031,16 +1041,19 @@ TEST_F(TextDecoderRunnerTest, TextRunnerSamplesFirstTokenWithTemperature) {
   struct Case {
     float config_temperature;
     float runner_temperature; // Deprecated, -1 means unset.
+    bool ban_token_zero;
     const char* first_token;
   };
   // The logits after the prompt {7, 21} are {21, 1, 22}.
   for (const auto& test_case :
-       {Case{0.0f, -1.0f, "2"},
-        Case{1.0f, -1.0f, "0"},
-        Case{0.0f, 1.0f, "0"},
-        Case{1.0f, 0.0f, "2"}}) {
+       {Case{0.0f, -1.0f, false, "2"},
+        Case{1.0f, -1.0f, false, "0"},
+        Case{0.0f, 1.0f, false, "0"},
+        Case{1.0f, 0.0f, false, "2"},
+        Case{1.0f, -1.0f, true, "2"}}) {
     SCOPED_TRACE(test_case.config_temperature);
     SCOPED_TRACE(test_case.runner_temperature);
+    SCOPED_TRACE(test_case.ban_token_zero);
     auto module = std::make_unique<Module>(path);
     auto io_manager = std::make_unique<IOManager>(*module);
     auto tokenizer = std::make_unique<FixtureTokenizer>();
@@ -1059,6 +1072,9 @@ TEST_F(TextDecoderRunnerTest, TextRunnerSamplesFirstTokenWithTemperature) {
             /*use_kv_cache=*/true,
             std::make_unique<std::unordered_set<uint64_t>>(),
             stats.get());
+    if (test_case.ban_token_zero) {
+      generator->add_logit_processor(std::make_shared<BanTokenZero>());
+    }
     executorch::extension::llm::TextLLMRunner runner(
         {{"get_max_seq_len", 4}, {"get_max_context_len", 32}},
         std::move(tokenizer),
@@ -1091,9 +1107,12 @@ TEST_F(TextDecoderRunnerTest, MultimodalRunnerSamplesOnlyLastInput) {
     GTEST_SKIP() << "Generate the typed token fixtures";
   }
   // The logits after the last input are {15, 17, 1}.
-  for (const auto& [temperature, first_token] :
-       {std::pair{0.0f, "1"}, std::pair{1.0f, "0"}}) {
+  for (const auto& [temperature, ban_token_zero, first_token] :
+       {std::tuple{0.0f, false, "1"},
+        std::tuple{1.0f, false, "0"},
+        std::tuple{1.0f, true, "1"}}) {
     SCOPED_TRACE(temperature);
+    SCOPED_TRACE(ban_token_zero);
     auto module = std::make_unique<Module>(path);
     auto io_manager = std::make_unique<IOManager>(*module);
     auto tokenizer = std::make_unique<FixtureTokenizer>();
@@ -1109,8 +1128,12 @@ TEST_F(TextDecoderRunnerTest, MultimodalRunnerSamplesOnlyLastInput) {
             tokenizer.get(),
             decoder.get(),
             /*use_kv_cache=*/true,
-            std::make_unique<std::unordered_set<uint64_t>>(),
+            std::make_unique<std::unordered_set<uint64_t>>(
+                std::unordered_set<uint64_t>{0, 1}),
             stats.get());
+    if (ban_token_zero) {
+      generator->add_logit_processor(std::make_shared<BanTokenZero>());
+    }
     executorch::extension::llm::MultimodalRunner runner(
         {{"get_max_context_len", 32}},
         std::move(tokenizer),
@@ -1143,6 +1166,17 @@ TEST_F(TextDecoderRunnerTest, MultimodalRunnerSamplesOnlyLastInput) {
             [&](const std::string& token) { generated += token; }),
         Error::Ok);
     EXPECT_EQ(generated, first_token);
+
+    // A warmup run decodes even if prefill returns an end token.
+    runner.reset();
+    config.max_new_tokens = 2;
+    config.warming = true;
+    int num_tokens = 0;
+    ASSERT_EQ(
+        runner.generate(
+            inputs, config, [&](const std::string&) { ++num_tokens; }),
+        Error::Ok);
+    EXPECT_EQ(num_tokens, 2);
   }
 }
 

@@ -40,8 +40,10 @@ class ET_EXPERIMENTAL TextTokenGenerator {
         use_kv_cache_(use_kv_cache),
         stats_(stats) {}
 
-  void set_ignore_eos(bool ignore_eos) {
+  /// `ignore_prefill_eos` ignores only an end token that prefill returned.
+  void set_ignore_eos(bool ignore_eos, bool ignore_prefill_eos = false) {
     ignore_eos_ = ignore_eos;
+    ignore_prefill_eos_ = ignore_prefill_eos;
   }
 
   void add_logit_processor(std::shared_ptr<LogitProcessor> processor) {
@@ -188,7 +190,8 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     should_stop_.store(false, std::memory_order_relaxed);
 
     // Prefill can already end the reply.
-    if (!ignore_eos_ && eos_ids_->count(cur_token) > 0) {
+    if (!ignore_eos_ && !ignore_prefill_eos_ &&
+        eos_ids_->count(cur_token) > 0) {
       max_new_tokens = 0;
     }
 
@@ -262,6 +265,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   std::unique_ptr<std::unordered_set<uint64_t>> eos_ids_;
   bool use_kv_cache_;
   bool ignore_eos_ = false;
+  bool ignore_prefill_eos_ = false;
 
   std::vector<std::shared_ptr<LogitProcessor>> logit_processors_;
 
