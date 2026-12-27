@@ -766,6 +766,13 @@ class ServingChat:
     ):
         return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
 
+    def _parse_tool_turn(self, req, finish_reason, raw_text, context, request_stopped):
+        """Return reasoning and the tool parse from the same bounded turn."""
+        reasoning, text = self._split_reasoning(raw_text)
+        return reasoning, self._parse_tools(
+            req, text, finish_reason, raw_text, context, request_stopped
+        )
+
     def _preamble_for_parser(self, preamble: Optional[str]) -> str:
         """Return any prompt-prefilled channel framing that response parsers
         should consume before newly generated text."""
@@ -821,12 +828,11 @@ class ServingChat:
         prefix = self._preamble_for_parser(preamble)
         if prefix:
             raw_text = prefix + raw_text
-        reasoning, text = self._split_reasoning(raw_text)
         tool_calls = None
         if self._tools_active(req):
             try:
-                parsed = self._parse_tools(
-                    req, text, finish_reason, raw_text, context, request_stopped
+                reasoning, parsed = self._parse_tool_turn(
+                    req, finish_reason, raw_text, context, request_stopped
                 )
             except APIError as error:
                 if error.code == _INVALID_TOOL_OUTPUT:
@@ -836,6 +842,8 @@ class ServingChat:
             if parsed.calls:
                 tool_calls = [self._to_openai_tool_call(c) for c in parsed.calls]
             text = parsed.normal_text
+        else:
+            reasoning, text = self._split_reasoning(raw_text)
         if not self._return_reasoning(req):
             reasoning = None
         return (

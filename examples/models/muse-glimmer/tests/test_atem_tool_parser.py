@@ -772,6 +772,40 @@ def test_cutoff_in_unfinished_next_header_withholds_the_set(suffix):
 
 
 @pytest.mark.parametrize(
+    "name", ["user_lookup", "self_service", "comment", "commentary_tool"]
+)
+def test_started_tool_header_withholds_calls_at_every_cut(name):
+    first = _atem("add", [("a", "1")]) + _EOM
+    wire_name = f"{name}.{name}"
+    header = f"{_START}assistant to={wire_name} constrain=json{_MESSAGE}"
+    tools = {**_TOOLS, name: {}}
+    for end in range(len(_START), len(header) + 1):
+        tail = header[:end]
+        result = _parse(first + tail, tools, finish_reason="length")
+        assert result.incomplete and not result.calls and not result.normal_text, tail
+
+    resolved = _parse(
+        first + header + _atem(wire_name, []), tools, finish_reason="length"
+    )
+    assert not resolved.incomplete and not resolved.normal_text
+    assert [
+        (c.tool_index, c.name, json.loads(c.arguments)) for c in resolved.calls
+    ] == [
+        (0, "add", {"a": 1}),
+        (1, name, {}),
+    ]
+
+
+@pytest.mark.parametrize("name", ["user", "self", "commentary"])
+@pytest.mark.parametrize("separator", [" constrain=json", _MESSAGE[:4]])
+def test_delimited_reserved_recipient_does_not_start_a_tool(name, separator):
+    raw = _atem("add", []) + f"{_EOM}{_START}assistant to={name}{separator}"
+    result = _parse(raw, finish_reason="length")
+    assert not result.incomplete and not result.normal_text
+    assert [c.name for c in result.calls] == ["add"]
+
+
+@pytest.mark.parametrize(
     "tail", ["", " to=u", " to=self", " to=commentary", " to=edit!"]
 )
 def test_cutoff_does_not_guess_a_tool_from_ambiguous_bare_text(tail):

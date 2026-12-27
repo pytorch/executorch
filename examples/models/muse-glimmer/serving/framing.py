@@ -7,6 +7,7 @@
 
 import re
 from bisect import bisect_left
+from dataclasses import dataclass
 from itertools import chain
 
 import regex
@@ -14,17 +15,20 @@ import regex
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
 RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
-# Match str.isspace() in both re and the incremental regex matcher. The
-# Unicode White_Space property omits Python's four ASCII information separators.
+# Python's str.isspace() includes four ASCII separators that regex's \s omits.
+# Keep complete and partial matches on the same header grammar.
 WHITESPACE = r"[\s\x1c-\x1f]"
 HEADER_RE = re.compile(
     rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
     rf"(?: constrain={IDENT})?<\|message\|>"
 )
-ASSISTANT_HEADER = "<|start|>assistant"
-CONTROLS = tuple(
-    f"<|{name}|>"
-    for name in ("start", "message", "channel", "constrain", "end", "eom", "eot")
+START_CONTROL = "<|start|>"
+ASSISTANT_HEADER = START_CONTROL + "assistant"
+TERMINATORS = ("<|eom|>", "<|eot|>")
+CONTROLS = (
+    START_CONTROL,
+    *(f"<|{name}|>" for name in ("message", "channel", "constrain", "end")),
+    *TERMINATORS,
 )
 TERMINATORS = CONTROLS[-2:]
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
@@ -157,10 +161,18 @@ def clean_body(text):
 _HEADER_PREFIX_RE = regex.compile(HEADER_RE.pattern)
 
 
-def unfinished_tool_header(text):
-    """A pending header at the start of the turn or after a message terminator."""
+@dataclass(frozen=True)
+class PendingHeader:
+    start: int
+    withhold_calls: bool
+
+
+def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
+    """Find unfinished framing; an ambiguous bare recipient does not imply a tool."""
+    if protected_spans and protected_spans[-1][1] == len(text):
+        return None
     start = 0
-    for terminator in CONTROLS[-2:]:
+    for terminator in TERMINATORS:
         offset = text.rfind(terminator)
         if offset >= 0:
             start = max(start, offset + len(terminator))
@@ -171,16 +183,24 @@ def unfinished_tool_header(text):
     match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
     if match is None or not match.partial:
         return None
-    # At EOF inside the recipient its capture is not closed yet. Don't infer
-    # a tool from an ambiguous bare 'to=' or a prefix of a reserved channel.
+    explicit = text.startswith(START_CONTROL, start)
+    if not explicit and not text.startswith("to=", start):
+        return None  # Bare "t" and "to" could be ordinary prose.
+
+    # group(1) is unset until a delimiter closes the name. After START even
+    # "user" can still become "user_lookup". A bare ambiguous prefix alone
+    # is not enough to revoke an earlier call, but its framing isn't replayable.
     name = match.group(1)
-    if name is None:
-        name = text[start:].partition("to=")[2]
-        if not name:
-            return match if text.startswith(CONTROLS[0], start) else None
-        if any(reserved.startswith(name) for reserved in RESERVED_RECIPIENTS):
-            return None
-    return match if name not in RESERVED_RECIPIENTS else None
+    withhold_calls = name not in RESERVED_RECIPIENTS
+    if name is None and not explicit:
+        prefix = text[start + len("to=") :]
+        withhold_calls = bool(prefix) and not any(
+            reserved.startswith(prefix) for reserved in RESERVED_RECIPIENTS
+        )
+    for header in recipient_headers(text, protected_spans, trailing=match):
+        if header is match:
+            return PendingHeader(start, withhold_calls)
+    return None
 
 
 def recipient_headers(text, protected_spans=(), *, trailing=None):
