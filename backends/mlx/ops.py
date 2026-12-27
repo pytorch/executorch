@@ -2513,11 +2513,6 @@ def _constant_mask_as_positions(
             "is lowered"
         )
     value = P.ep.constants[target]
-    if not value.any():
-        raise NotImplementedError(
-            "aten.index.Tensor: an all-false mask selects nothing, and the MLX "
-            "runtime cannot write an empty output"
-        )
     return [
         (
             axis + i,

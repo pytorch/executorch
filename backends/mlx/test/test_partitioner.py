@@ -1455,14 +1455,13 @@ class TestMLXPartitionerBoolIndex(unittest.TestCase):
     """The MLX runtime gathers only with integer indices."""
 
     class ConstantMask(nn.Module):
-        def __init__(self, mask, persistent=None, axis=0, scale=True):
+        def __init__(self, mask, persistent=None, axis=0):
             super().__init__()
             if persistent is None:
                 self.mask = mask
             else:
                 self.register_buffer("mask", mask, persistent=persistent)
             self.axis = axis
-            self.scale = scale
 
         def forward(self, x):
             y = (x + 1)[(slice(None),) * self.axis + (self.mask,)]
@@ -1471,7 +1470,7 @@ class TestMLXPartitionerBoolIndex(unittest.TestCase):
                 # mask selects, which exir spec propagation rejects, so keep it
                 # in the delegate.
                 y = y.sum(self.axis)
-            return y * 2 if self.scale else y
+            return y * 2
 
     def test_constant_mask_becomes_positions(self):
         mask = torch.tensor([1, 0, 1, 1, 0, 1, 0, 1]) == 1
@@ -1481,6 +1480,14 @@ class TestMLXPartitionerBoolIndex(unittest.TestCase):
             "3d": (self.ConstantMask(mask.reshape(2, 2, 2)), (2, 2, 2, 5)),
             "buffer": (self.ConstantMask(mask, persistent=False), (8, 16)),
             "axis_1": (self.ConstantMask(mask.reshape(2, 4), axis=1), (3, 2, 4, 5)),
+            "all_false_1d": (
+                self.ConstantMask(torch.zeros(8, dtype=torch.bool)),
+                (8, 16),
+            ),
+            "all_false_2d": (
+                self.ConstantMask(torch.zeros(1, 8, dtype=torch.bool)),
+                (1, 8, 16),
+            ),
         }
         for name, (model, shape) in cases.items():
             with self.subTest(name):
@@ -1521,15 +1528,11 @@ class TestMLXPartitionerBoolIndex(unittest.TestCase):
 
         mask = torch.tensor([[1, 0, 1, 1, 0, 1, 0, 1]]) == 1
         x = torch.randn(1, 8, 16)
-        # An all-false mask gives an empty result, so it is the graph output
-        # here: an MLX op after it would have to write an empty output too.
-        all_false = self.ConstantMask(torch.zeros(1, 8, dtype=torch.bool), scale=False)
         cases = {
             "computed_mask": (ComputedMask(), (x,), 2),
             "mask_input": (MaskInput(), (x, mask), 2),
             "mask_with_index": (MaskWithIndex(mask), (x, torch.tensor([3])), 2),
             "persistent_buffer": (self.ConstantMask(mask, persistent=True), (x,), 2),
-            "all_false": (all_false, (x,), 1),
         }
         for name, (model, inputs, expected) in cases.items():
             with self.subTest(name):
@@ -1550,10 +1553,6 @@ class TestMLXPartitionerBoolIndex(unittest.TestCase):
             "persistent_buffer": (
                 self.ConstantMask(mask, persistent=True),
                 "only a constant boolean mask",
-            ),
-            "all_false": (
-                self.ConstantMask(torch.zeros(8, dtype=torch.bool)),
-                "all-false",
             ),
         }
         for name, (model, reason) in cases.items():
