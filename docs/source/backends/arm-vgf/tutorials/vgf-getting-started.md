@@ -5,9 +5,9 @@
 
 :::{grid-item-card}  Tutorials we recommend you complete before this:
 :class-card: card-prerequisites
-* [Introduction to ExecuTorch](intro-how-it-works.md)
-* [Getting Started](getting-started.md)
-* [Building ExecuTorch with CMake](using-executorch-building-from-source.md)
+* [Introduction to ExecuTorch](/intro-how-it-works.md)
+* [Getting Started](/getting-started.md)
+* [Building ExecuTorch with CMake](/using-executorch-building-from-source.md)
 :::
 
 :::{grid-item-card}  What you will learn in this tutorial:
@@ -201,7 +201,7 @@ cmake --build cmake-out --target executor_runner
 
 The block diagram below demonstrates, at the high level, how the various build artifacts are generated and are linked together to generate the final bare-metal executable.
 
-![](arm-delegate-runtime-build.svg)
+![](/arm-delegate-runtime-build.svg)
 
 
 ### Deploying and running on device
