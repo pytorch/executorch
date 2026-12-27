@@ -141,3 +141,87 @@ TEST_F(OpSplitWithSizesCopyOutTest, NonDefaultDimOrderDies) {
           1,
           executorch::aten::TensorList(outs.data(), outs.size())));
 }
+
+TEST_F(OpSplitWithSizesCopyOutTest, EmptySplit) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  executorch::aten::Tensor self = tf.make({4}, {1, 2, 3, 4});
+  std::vector<executorch::aten::Tensor> outs = {
+      tf.zeros({2}), tf.zeros({0}), tf.zeros({2})};
+  const std::vector<int64_t> split_sizes = {2, 0, 2};
+
+  op_split_with_sizes_copy_out(
+      self,
+      executorch::aten::ArrayRef<int64_t>(
+          split_sizes.data(), split_sizes.size()),
+      0,
+      executorch::aten::TensorList(outs.data(), outs.size()));
+  EXPECT_TENSOR_EQ(outs[0], tf.make({2}, {1, 2}));
+  EXPECT_TENSOR_EQ(outs[2], tf.make({2}, {3, 4}));
+}
+
+TEST_F(OpSplitWithSizesCopyOutTest, SplitSizesMustFitTheDim) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  executorch::aten::Tensor self = tf.make({4}, {1, 2, 3, 4});
+  std::vector<executorch::aten::Tensor> outs = {tf.zeros({3}), tf.zeros({2})};
+  // Each split size fits the dim on its own; together they do not.
+  const std::vector<int64_t> split_sizes = {3, 2};
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_split_with_sizes_copy_out(
+          self,
+          executorch::aten::ArrayRef<int64_t>(
+              split_sizes.data(), split_sizes.size()),
+          0,
+          executorch::aten::TensorList(outs.data(), outs.size())));
+}
+
+TEST_F(OpSplitWithSizesCopyOutTest, DimOutOfRange) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  executorch::aten::Tensor self = tf.make({2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+  std::vector<executorch::aten::Tensor> outs = {
+      tf.zeros({2, 2}), tf.zeros({2, 2})};
+  const std::vector<int64_t> split_sizes = {2, 2};
+
+  // Normalizing -3 once leaves it negative on a two-dim tensor.
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_split_with_sizes_copy_out(
+          self,
+          executorch::aten::ArrayRef<int64_t>(
+              split_sizes.data(), split_sizes.size()),
+          -3,
+          executorch::aten::TensorList(outs.data(), outs.size())));
+}
+
+TEST_F(OpSplitWithSizesCopyOutTest, WrappingSplitSizes) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "The ATen target runs ATen's kernel, not this check");
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  executorch::aten::Tensor self = tf.make({4}, {1, 2, 3, 4});
+
+  // These split sizes sum to 2^64 + 4, so an unchecked int64 sum wraps back
+  // to the dim size of 4. Narrowed to 32-bit SizesType they are
+  // {0, 0, 0, 3, 1}, which is what the outputs below are shaped for, while
+  // the copy itself would run the full int64 counts.
+  const int64_t huge = int64_t{1} << 62;
+  const int64_t wrap = int64_t{1} << 32;
+  const std::vector<int64_t> split_sizes = {
+      huge, huge, huge, huge - wrap + 3, wrap + 1};
+  std::vector<executorch::aten::Tensor> outs = {
+      tf.zeros({0}), tf.zeros({0}), tf.zeros({0}), tf.zeros({3}), tf.zeros({1})};
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_split_with_sizes_copy_out(
+          self,
+          executorch::aten::ArrayRef<int64_t>(
+              split_sizes.data(), split_sizes.size()),
+          0,
+          executorch::aten::TensorList(outs.data(), outs.size())));
+}

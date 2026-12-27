@@ -449,6 +449,10 @@ bool check_split_with_sizes_copy_args(
     int64_t dim,
     TensorList out) {
   ET_LOG_AND_RETURN_IF_FALSE(tensor_has_rank_greater_or_equal_to(in, 1));
+  // Callers normalize a negative dim once, and tensor_has_dim still accepts
+  // one that stayed negative, which in.size(dim) below aborts on.
+  ET_CHECK_OR_RETURN_FALSE(
+      dim >= 0, "dim must not be negative, but got %" PRId64, dim);
   ET_LOG_AND_RETURN_IF_FALSE(tensor_has_dim(in, dim));
 
   ET_CHECK_OR_RETURN_FALSE(
@@ -457,6 +461,7 @@ bool check_split_with_sizes_copy_args(
       split_sizes.size(),
       out.size());
 
+  const int64_t dim_size = in.size(dim);
   int64_t sum = 0;
   for (const auto i : c10::irange(split_sizes.size())) {
     ET_CHECK_OR_RETURN_FALSE(
@@ -464,14 +469,22 @@ bool check_split_with_sizes_copy_args(
         "All split sizes must be non negative; split_sizes[%zu] = %" PRId64,
         i,
         split_sizes[i]);
+    // Checked before the add, so the running sum can never wrap.
+    ET_CHECK_OR_RETURN_FALSE(
+        split_sizes[i] <= dim_size - sum,
+        "Split sizes must not sum to more than input size at given dim; "
+        "split_sizes[%zu] = %" PRId64 ", sum so far = %" PRId64
+        ", dim_size = %" PRId64,
+        i,
+        split_sizes[i],
+        sum,
+        dim_size);
     sum += split_sizes[i];
   }
-
-  const ssize_t dim_size = in.size(dim);
   ET_CHECK_OR_RETURN_FALSE(
       sum == dim_size,
       "Sum of split sizes does not match input size at given dim; sum = %" PRId64
-      ", dim_size = %zd",
+      ", dim_size = %" PRId64,
       sum,
       dim_size);
 
