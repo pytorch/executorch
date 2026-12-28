@@ -292,10 +292,20 @@ Error TextLLMRunner::generate(
 }
 
 void TextLLMRunner::add_pending_token(std::vector<uint64_t>& tokens) const {
-  if (pending_token_.has_value() && !tokens.empty() &&
-      tokens.front() != *pending_token_) {
-    tokens.insert(tokens.begin(), *pending_token_);
+  if (!pending_token_.has_value() || tokens.empty()) {
+    return;
   }
+  const uint64_t token = *pending_token_;
+  if (tokens.front() == token) {
+    // Apps may already send the end token. It is not always in the EOS ids, so
+    // check for any special token. For other tokens the match is a coincidence.
+    auto text = tokenizer_->decode(token, token, /*skip_special_tokens=*/true);
+    if (text_token_generator_->is_eos(token) ||
+        (text.ok() && text.get().empty())) {
+      return;
+    }
+  }
+  tokens.insert(tokens.begin(), token);
 }
 
 Result<uint64_t> TextLLMRunner::prefill_tokens(std::vector<uint64_t>& tokens) {

@@ -144,6 +144,10 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     return last_token_;
   }
 
+  bool is_eos(uint64_t token) const {
+    return eos_ids_->find(token) != eos_ids_->end();
+  }
+
  private:
   template <typename Token>
   ::executorch::runtime::Result<int64_t> generate_impl(
@@ -247,7 +251,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       }
 
       // data-dependent terminating condition: we have n_eos_ number of EOS
-      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
+      if (!ignore_eos_ && is_eos(cur_token)) {
         printf("\n");
         ET_LOG(Info, "\nReached to the end of generation");
         break;

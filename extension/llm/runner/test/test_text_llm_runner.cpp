@@ -758,7 +758,6 @@ TEST_F(RunnerTest, MultiTurnWithSeqLenRespectsPos) {
   GenerationConfig config1;
   config1.max_new_tokens = 5; // prefill generates 1, loop generates 4
   config1.echo = false;
-  config1.temperature = 0.0f; // the last token is 3, not 1 like the prompt
   Error err1 = runner.generate("first turn", config1);
   EXPECT_EQ(err1, Error::Ok);
 
@@ -784,7 +783,7 @@ TEST_F(RunnerTest, MultiTurnWithSeqLenRespectsPos) {
 // Runs a TextLLMRunner with a real prefiller and token generator on a decoder
 // that records the token at each cache position. Each character is a token. The
 // decoder predicts the character after the last one, and 'd' is EOS, so the
-// reply to "1a" is "bcd".
+// reply to "1a" is "bcd". 'c' is a special token that is not in the EOS ids.
 class MultiTurnRunnerTest : public RunnerTest {
  protected:
   std::unique_ptr<TextLLMRunner> createRunner(
@@ -796,6 +795,11 @@ class MultiTurnRunnerTest : public RunnerTest {
         .WillByDefault([](const std::string& prompt, int8_t, int8_t) {
           return ::tokenizers::Result<std::vector<uint64_t>>(
               std::vector<uint64_t>(prompt.begin(), prompt.end()));
+        });
+    ON_CALL(*tokenizer, decode)
+        .WillByDefault([](uint64_t, uint64_t token, bool skip_special_tokens) {
+          return ::tokenizers::Result<std::string>(
+              skip_special_tokens && token == 'c' ? "" : "token");
         });
 
     auto decoder = createMockTextDecoderRunner();
@@ -835,7 +839,8 @@ class MultiTurnRunnerTest : public RunnerTest {
     return std::make_unique<TextLLMRunner>(
         std::unordered_map<std::string, int64_t>{
             {"get_max_seq_len", max_seq_len},
-            {"get_max_context_len", max_context_len}},
+            {"get_max_context_len", max_context_len},
+            {"get_is_ring_only", 0}},
         std::move(tokenizer),
         std::move(module),
         std::move(decoder),
@@ -875,7 +880,7 @@ TEST_F(MultiTurnRunnerTest, NextPromptFollowsEosOfPreviousReply) {
   EXPECT_EQ(num_prompt_tokens_, 3);
 }
 
-TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithLastTokenIsUnchanged) {
+TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithEosIsUnchanged) {
   auto runner = createRunner();
   ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
   ASSERT_EQ(generate(*runner, "d2a", 10), Error::Ok);
@@ -884,6 +889,22 @@ TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithLastTokenIsUnchanged) {
   ASSERT_TRUE(runner->prefill("d").ok());
   ASSERT_TRUE(runner->prefill("d3").ok());
   EXPECT_EQ(cache_, "1abcd2abcdd3");
+}
+
+TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithSpecialTokenIsUnchanged) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 2), Error::Ok);
+  ASSERT_EQ(generate(*runner, "c2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abc2a");
+}
+
+TEST_F(MultiTurnRunnerTest, NextPromptThatStartsWithOtherLastToken) {
+  auto runner = createRunner();
+  ASSERT_EQ(generate(*runner, "1a", 1), Error::Ok);
+  ASSERT_EQ(generate(*runner, "b2a", 1), Error::Ok);
+  EXPECT_EQ(cache_, "1abb2a");
+  ASSERT_TRUE(runner->prefill("b3").ok());
+  EXPECT_EQ(cache_, "1abb2abb3");
 }
 
 TEST_F(MultiTurnRunnerTest, NextPromptFollowsReplyOfOneToken) {
