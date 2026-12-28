@@ -5977,27 +5977,30 @@ TEST_P(CudaColumnStorageTest, GrowthCapBoundsSpareButNotRequiredWidth) {
   ASSERT_NE(ptr, nullptr);
   auto* control = ptr->as<cache::BatchControl>();
   auto* kv = ptr->as<cu::CudaKVCache>();
-  kv->set_max_growth_columns(3);
+  kv->set_max_growth_columns(4);
   auto fake = storage_container();
   auto handle = make_handle(fake);
   ASSERT_TRUE(kv->note_handle(&handle).get());
-  // Geometric growth from two columns aims for three, then five; the
-  // cap holds the second admission at three, its required width.
+  // The first owner fits the initial two columns (owner plus scratch)
+  // without growth; the second grows geometrically to three. The third
+  // would aim for five, and the cap holds it at four, its required width.
   ASSERT_EQ(control->seq_new().value_or(-1), 0);
-  EXPECT_EQ(kv->metrics().physical_columns, 3);
+  EXPECT_EQ(kv->metrics().physical_columns, 2);
   ASSERT_EQ(control->seq_new().value_or(-1), 1);
   EXPECT_EQ(kv->metrics().physical_columns, 3);
-  // A third owner requires four columns, past the cap: growth follows
-  // the requirement, not the cap.
   ASSERT_EQ(control->seq_new().value_or(-1), 2);
   EXPECT_EQ(kv->metrics().physical_columns, 4);
-  ASSERT_EQ(step(*ptr, handle, {0, 1, 2}), Error::Ok);
-  EXPECT_EQ(kv->metrics().physical_columns, 4);
-  // Lifting the cap restores geometric growth (four columns aim for
-  // seven on the next admission that needs another owner column).
-  kv->set_max_growth_columns(std::numeric_limits<int>::max());
+  // A fourth owner requires five columns, past the cap: growth follows
+  // the requirement, not the cap.
   ASSERT_EQ(control->seq_new().value_or(-1), 3);
-  EXPECT_EQ(kv->metrics().physical_columns, 7);
+  EXPECT_EQ(kv->metrics().physical_columns, 5);
+  ASSERT_EQ(step(*ptr, handle, {0, 1, 2, 3}), Error::Ok);
+  EXPECT_EQ(kv->metrics().physical_columns, 5);
+  // Lifting the cap restores geometric growth (five columns aim for
+  // nine on the next admission that needs another owner column).
+  kv->set_max_growth_columns(std::numeric_limits<int>::max());
+  ASSERT_EQ(control->seq_new().value_or(-1), 4);
+  EXPECT_EQ(kv->metrics().physical_columns, 9);
   kv->forget_handle(&handle);
 }
 
