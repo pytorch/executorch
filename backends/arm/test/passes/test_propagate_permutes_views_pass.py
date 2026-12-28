@@ -1314,6 +1314,48 @@ def test_up_pass_counts_only_reusable_slice_permutations(sibling: str) -> None:
     assert blocked == (sibling != "full")
 
 
+@pytest.mark.parametrize(
+    "width, extra_user, hoist",
+    [
+        (6, False, True),  # Both slices feed multiple users in the same layout.
+        (8, False, False),  # A full transpose would double the volume.
+        (6, True, False),  # Another consumer needs the original layout.
+    ],
+)
+def test_up_pass_shares_matching_slice_fanouts(
+    width: int, extra_user: bool, hoist: bool
+) -> None:
+    """Check placement and values when both slice permutations fan out."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(10 * width, dtype=torch.float32).reshape(2, 5, width)
+    x.meta["val"] = data
+    outputs = []
+    expected = []
+    for start in (0, 2):
+        part = graph.call_function(SLICE, args=(x, 2, start, start + 2))
+        part.meta["val"] = data[:, :, start : start + 2].contiguous()
+        permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+        value = part.meta["val"].transpose(1, 2).contiguous()
+        permute.meta["val"] = value
+        neg = graph.call_function(NEG, args=(permute,))
+        neg.meta["val"] = -value
+        outputs.extend((permute, neg))
+        expected.extend((value, -value))
+    if extra_user:
+        outputs.append(x)
+        expected.append(data)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == (1 if hoist else 2)
+    target = "x" if hoist else SLICE
+    assert all(n.all_input_nodes[0].target == target for n in permutes)
+
+
 def test_up_pass_hoists_matching_transform_chain_across_slice_fanout() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")

@@ -12,6 +12,9 @@ from typing import Any
 import torch
 from executorch.backends.arm._passes.tosa_lowering_utils import rescale_parameters
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.transforms.canonicalize_view_copy_permute_pass import (
+    CanonicalizeViewCopyPermutePass,
+)
 from executorch.backends.transforms.fuse_duplicate_users_pass import (
     build_node_signature,
     DO_NOT_FUSE_DUPLICATE_META_KEY,
@@ -202,8 +205,16 @@ class PropagateViewCopyPermuteUpPass(TosaPropagationOverrides, _UpPass, ArmPass)
         if signature is None or permute.meta.get(DO_NOT_FUSE_DUPLICATE_META_KEY):
             return 2 * local <= full
 
+        # A permutation that only moves singleton axes is a reshape. Let
+        # the shared pass decide when to merge these across an output cat.
+        dims = self._dim_arg(permute.args[1])
+        is_reshape = CanonicalizeViewCopyPermutePass._is_singleton_permutation
+        if isinstance(dims, Sequence) and is_reshape(part.meta["val"].shape, dims):
+            return False
+
         total = local
         matched = False
+        shared_branches = int(len(permute.users) > 1)
         for user in source.users:
             if user is part:
                 continue
@@ -234,12 +245,14 @@ class PropagateViewCopyPermuteUpPass(TosaPropagationOverrides, _UpPass, ArmPass)
                 continue
             matched = True
             total += size
+            shared_branches += int(len(candidate.users) > 1)
 
-        if matched:
+        if matched and shared_branches != len(source.users):
             # On a tie, hoist to remove duplicate operators at no extra volume.
             return total < full
-        # Keep the existing threshold for an isolated permutation.
-        return 2 * local <= full
+        # Apply the 50% threshold to a single permutation, or to the group
+        # when every slice feeds multiple consumers in the same layout.
+        return 2 * total <= full
 
 
 class PropagateViewCopyPermuteDownPass(TosaPropagationOverrides, _DownPass, ArmPass):
