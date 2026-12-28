@@ -66,9 +66,9 @@ class To(NodeVisitor):
         output_tensor = self.get_tensor(node, node)
         _, out_qconfs = self.get_quant_encoding_conf(node, node)
         out_dtype = self.get_data_type(output_tensor, out_qconfs)
-        is_qparam_castable = lambda o1, o2, s1, s2, diff: (
-            abs(s1 - s2) < self.epsilon and abs(o1 - o2) == diff
-        )
+
+        def is_qparam_castable(o1, o2, s1, s2, diff):
+            return abs(s1 - s2) < self.epsilon and abs(o1 - o2) == diff
 
         if {inp_dtype, out_dtype} == self.sufixed_8:
             return is_qparam_castable(
