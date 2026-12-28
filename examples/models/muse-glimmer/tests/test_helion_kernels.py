@@ -57,7 +57,10 @@ TARGETS = tuple(
     )
 )
 #: The other chips of a target chip's GPU generation that run its chains.
-ALSO_RUNS_ON = {"Apple M4 Max": ("Apple M4 Pro", "Apple M4")}
+ALSO_RUNS_ON = {
+    "Apple M5 Max": ("Apple M5 Ultra", "Apple M5 Pro", "Apple M5"),
+    "Apple M4 Max": ("Apple M4 Pro", "Apple M4"),
+}
 #: A 4-bit chain's absolute tolerance against the codec reference, over the
 #: test's values (|K|, |V| < 1): BF16's rounding of P in P.V.
 ATOL_Q4 = 2e-3
