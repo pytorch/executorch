@@ -241,14 +241,18 @@ void conv2d_backward_impl(
                       int64_t weight_idx = calculate_linear_index(
                           weight_coord, weight.strides().data(), 4);
 
-                      // Gradient with respect to the input if required
+                      // Gradient with respect to the input if required. The
+                      // gradients carry their own layout, so they take their
+                      // own strides rather than the operand's.
                       if (output_mask[0]) {
-                        grad_input_data[in_idx] +=
+                        grad_input_data[calculate_linear_index(
+                            in_coord, grad_input.strides().data(), 4)] +=
                             grad_output_data[out_idx] * weight_data[weight_idx];
                       }
                       // Gradient with respect to the weight if required
                       if (output_mask[1]) {
-                        grad_weight_data[weight_idx] +=
+                        grad_weight_data[calculate_linear_index(
+                            weight_coord, grad_weight.strides().data(), 4)] +=
                             grad_output_data[out_idx] * input_data[in_idx];
                       }
                     }
