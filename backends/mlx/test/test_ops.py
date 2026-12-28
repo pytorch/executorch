@@ -6213,6 +6213,8 @@ _MEAN_CONFIGS = _REDUCTION_CONFIGS_6 + [
     {"shape": (8, 4, 1, 32), "dim": -2, "keepdim": False, "dtype": torch.bfloat16},
     {"shape": (8, 4, 1, 32), "dim": 2, "keepdim": True, "dtype": torch.float16},
     {"shape": (8, 4, 4, 32), "dim": 2, "keepdim": False, "dtype": torch.bfloat16},
+    {"shape": (8, 4, 3, 32), "dim": 2, "keepdim": True, "dtype": torch.float16},
+    {"shape": (4, 8), "dim": None, "keepdim": False, "dtype": torch.bfloat16},
 ]
 
 _PROD_CONFIGS = [

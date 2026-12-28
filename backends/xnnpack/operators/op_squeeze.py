@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast, Dict
+from typing import Dict
 
 import torch
 from executorch.backends.xnnpack.operators.node_visitor import (
@@ -77,18 +77,3 @@ class SqueezeDimsVisitor(_SqueezeReshapeVisitor):
 @register_node_visitor
 class UnsqueezeVisitor(_SqueezeReshapeVisitor):
     target = "aten.unsqueeze_copy.default"
-
-    def define_node(
-        self,
-        node: torch.fx.Node,
-        xnn_graph: XNNGraph,
-        vals_to_ids: Dict[torch.fx.Node, int],
-        debug_handle: int,
-    ) -> None:
-
-        dim = cast(int, node.args[1])
-        check_or_raise(
-            dim == -1 or dim == len(node.args[0].meta["val"].shape),
-            "XNNPACK currently only supports unsqueezing in last dimension",
-        )
-        super().define_node(node, xnn_graph, vals_to_ids, debug_handle)

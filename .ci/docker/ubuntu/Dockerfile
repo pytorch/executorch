@@ -123,6 +123,15 @@ ARG QNN_SDK
 
 ARG MEDIATEK_SDK
 
+# Cache the CIFAR-10 dataset the NXP jobs load through torchvision.
+ARG NXP_SDK
+ENV NXP_DATASET_CACHE=/opt/nxp-dataset-cache
+COPY ./common/install_nxp_datasets.sh install_nxp_datasets.sh
+RUN if [ -n "${NXP_SDK}" ]; then \
+    bash ./install_nxp_datasets.sh || echo "NXP dataset cache not populated"; \
+    fi
+RUN rm install_nxp_datasets.sh
+
 ARG CUDA_WINDOWS_CROSS_COMPILE
 ARG CUDA_VERSION
 COPY ./common/install_cuda.sh install_cuda.sh

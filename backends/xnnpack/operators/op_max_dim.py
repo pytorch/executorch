@@ -7,22 +7,32 @@
 from typing import cast, Dict
 
 import torch
+from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass import (
+    ChannelsLastTaggedReshapePass,
+)
 from executorch.backends.xnnpack.operators.node_visitor import (
     get_tensor_value,
     NodeVisitor,
+    PERM_NCHW_TO_NHWC,
     register_node_visitor,
 )
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     XNNArgMaxPooling2d,
     XNNGraph,
-    XNNMaxPooling2d,
+    XNNStaticMax,
     XNode,
 )
 from executorch.backends.xnnpack.utils.utils import check_or_raise, get_input_node
+from executorch.backends.xnnpack.utils.xnnpack_constants import XNN_FLAG_KEEP_DIMS
 
 
 @register_node_visitor
 class MaxDim(NodeVisitor):
+    """
+    max.dim without its indices, lowered to a static max reduction. With
+    keepdim it follows the layout of its input.
+    """
+
     target = "aten.amax.default"
 
     def __init__(self, *args) -> None:
@@ -35,60 +45,27 @@ class MaxDim(NodeVisitor):
         vals_to_ids: Dict[torch.fx.Node, int],
         debug_handle: int,
     ) -> None:
+        self.define_nodes_tensor_inputs_outputs(node, xnn_graph, vals_to_ids)
+        input_node = get_input_node(node, 0)
 
+        is_nhwc = node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False)
         check_or_raise(
-            len(node.args) == 3,
-            "amax.default only supports keep_dim == True",
+            input_node.meta.get(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False)
+            == is_nhwc,
+            "Internal layout error: ChannelsLastTaggedReshapePass gave max.dim an "
+            "input whose layout differs from its output",
         )
-
-        dim_val = cast(int, node.args[1])
-        check_or_raise(
-            dim_val == 2 or dim_val == 3,
-            "amax.default only supports dim == 2 or dim == 3",
-        )
-
-        input_id = vals_to_ids[get_input_node(node, 0)]
-
-        self.define_nodes_tensor_inputs_outputs(
-            node, xnn_graph, vals_to_ids, convert_to_nhwc=True
-        )
-
-        output_id = vals_to_ids[node]
-
-        input_shape = get_tensor_value(xnn_graph.xvalues[input_id]).dims
-        check_or_raise(
-            len(input_shape) == 4, "Require input to max.dim be 4 dimensional"
-        )
-
-        # This is in NHWC
-        pooling_height = 1
-        pooling_width = 1
-        stride_height = 1
-        stride_width = 1
-        if dim_val == 2:
-            pooling_height = input_shape[1]
-            pooling_width = 1
-            stride_height = input_shape[1]
-        elif dim_val == 3:
-            pooling_height = 1
-            pooling_width = input_shape[2]
-            stride_width = input_shape[2]
+        dim = cast(int, node.args[1]) % input_node.meta["val"].dim()
+        if is_nhwc:
+            dim = PERM_NCHW_TO_NHWC.index(dim)
+        keepdim = len(node.args) > 2 and bool(node.args[2])
 
         ser_node = XNode(
-            xnode_union=XNNMaxPooling2d(
-                padding_top=0,
-                padding_right=0,
-                padding_bottom=0,
-                padding_left=0,
-                pooling_height=pooling_height,
-                pooling_width=pooling_width,
-                stride_height=stride_height,
-                stride_width=stride_width,
-                dilation_height=1,
-                dilation_width=1,
-                input_id=input_id,
-                output_id=output_id,
-                flags=0,
+            xnode_union=XNNStaticMax(
+                reduction_axes=[dim],
+                input_id=vals_to_ids[input_node],
+                output_id=vals_to_ids[node],
+                flags=XNN_FLAG_KEEP_DIMS if keepdim else 0,
             ),
             debug_handle=debug_handle,
         )

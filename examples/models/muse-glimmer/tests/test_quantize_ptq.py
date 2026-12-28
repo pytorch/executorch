@@ -295,7 +295,11 @@ def _tiny_mmproj(root):
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    load = functools.partial(checkpoint_loader.load_mmproj_vision_model, config=config)
+    original = checkpoint_loader.load_mmproj_vision_model
+
+    def load(path, *args, **kwargs):
+        return original(path, *args, **{**kwargs, "config": config})
+
     with mock.patch.object(
         checkpoint_loader, "load_mmproj_vision_model", side_effect=load
     ):
