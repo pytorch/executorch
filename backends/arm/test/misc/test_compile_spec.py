@@ -633,9 +633,11 @@ def test_dump_debug_info_empty_list_clears_selection(extended_debug_spec):
     assert not spec.debug_modes
 
 
-def test_debug_modes_require_artifact_path(extended_debug_spec):
-    spec = extended_debug_spec
-    spec.dump_debug_info(spec.DebugMode.EXTRA)
+@mark.parametrize("debug_mode", list(TosaCompileSpec.DebugMode))
+@mark.parametrize("artifact_path", [None, ""])
+def test_debug_modes_require_artifact_path(debug_mode, artifact_path):
+    spec = TosaCompileSpec("TOSA-1.0+INT").dump_intermediate_artifacts_to(artifact_path)
+    spec.dump_debug_info(debug_mode)
 
     with raises(ValueError, match="dump_intermediate_artifacts_to"):
         spec._to_list()

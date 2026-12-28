@@ -20,7 +20,13 @@ from executorch.backends.arm.quantizer import (
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
+from executorch.backends.arm.tosa.specification import (
+    TosaLoweringContext,
+    TosaSpecification,
+)
 from executorch.backends.test.harness.stages import StageType
+from executorch.backends.transforms.utils import get_constant
+from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]  # Input x
@@ -141,6 +147,60 @@ def test_insert_table_ops_preserves_single_op_constant_names_and_order() -> None
         if node.op == "placeholder" and node.name in expected_names
     ] == expected_names[::-1]
     ep.validate()
+
+
+@common.parametrize("keep_divisor", {"unused": False, "still_used": True})
+def test_insert_floor_div_tables_with_shared_constant(keep_divisor: bool) -> None:
+    class SharedDivisor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("divisor", torch.tensor([3], dtype=torch.int8))
+
+        def forward(self, x, y):
+            quotients = (
+                torch.div(x, self.divisor, rounding_mode="floor"),
+                torch.div(y, self.divisor, rounding_mode="floor"),
+            )
+            if keep_divisor:
+                return (*quotients, x + y + self.divisor)
+            return quotients
+
+    model = SharedDivisor()
+    inputs = (
+        torch.arange(-4, 4, dtype=torch.int8),
+        torch.arange(-2, 6, dtype=torch.int8),
+    )
+    ep = to_edge(torch.export.export(model, inputs)).exported_program()
+    first, second = ep.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.div.Tensor_mode
+    )
+    divisor = first.args[1]
+    assert isinstance(divisor, torch.fx.Node)
+    assert second.args[1] is divisor
+    assert ep.graph_signature.inputs_to_buffers[divisor.name] == "divisor"
+
+    qargs = QuantArgs(scale=1.0, zp=0, qmin=-128, qmax=127, dtype=torch.int8)
+    for division in (first, second):
+        division.meta["input_qparams"] = {0: qargs}
+        division.meta["output_qparams"] = {0: qargs}
+
+    InsertTableOpsPass(ep)(ep.graph_module)
+    assert first.target == second.target == exir_ops.backend.tosa.TABLE.default
+    assert ("divisor" in ep.state_dict) == keep_divisor
+    assert ("divisor" in ep.graph_signature.inputs_to_buffers.values()) == keep_divisor
+    if keep_divisor:
+        (consumer,) = divisor.users
+        assert consumer.target == exir_ops.edge.aten.add.Tensor
+
+    codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8)
+    expected = torch.div(codes, 3, rounding_mode="floor")
+    for division in (first, second):
+        table = division.args[1]
+        assert isinstance(table, torch.fx.Node)
+        torch.testing.assert_close(get_constant(ep, table), expected, atol=0, rtol=0)
+
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+INT")):
+        ep.validate()
 
 
 def test_generate_8bit_table_domain_covers_full_int8_range() -> None:

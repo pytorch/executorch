@@ -166,8 +166,10 @@ struct GgmlContextState {
   std::vector<std::weak_ptr<const ggml_detail::GraphInstance>> reserved;
   // The graph the scheduler holds an allocation for, or null.
   const ggml_cgraph* allocated = nullptr;
-  // Bytes of the scheduler's compute buffers, and how often they grew.
+  // Bytes of the scheduler's compute buffers, the most they have held, and
+  // how often they grew.
   size_t compute_buffer_bytes = 0;
+  size_t compute_buffer_peak_bytes = 0;
   size_t compute_buffer_allocations = 0;
 };
 

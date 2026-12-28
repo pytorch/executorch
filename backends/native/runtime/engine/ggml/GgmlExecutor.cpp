@@ -122,6 +122,12 @@ void scale_slices(void* data, size_t count, const std::vector<float>& scales) {
 // the range moves.
 constexpr int64_t kKeyExtentBucket = 256;
 
+// Device memory an off-graph KV-cache growth leaves free beyond the largest
+// compute buffers this context has held: the scratch GPU backends allocate per
+// op outside those buffers, which ggml does not report and which aborts the
+// process when it cannot be allocated.
+constexpr size_t kKvGrowthSlackBytes = size_t{512} << 20;
+
 struct KeyCompare {
   std::string compare; // le or lt
   bool key_lhs = true;
@@ -761,6 +767,8 @@ class GgmlExecutable final : public EngineExecutable,
       ++state_.compute_buffer_allocations;
     }
     state_.compute_buffer_bytes = bytes;
+    state_.compute_buffer_peak_bytes =
+        std::max(state_.compute_buffer_peak_bytes, bytes);
   }
 
   void run(const GraphInstance& instance) {
@@ -3129,7 +3137,11 @@ class GgmlExecutable final : public EngineExecutable,
   }
 
   void bind_offgraph(int64_t rows) {
-    kv_cache_.pool().reserve(primary_backend_, static_cast<int>(rows));
+    kv_cache_.pool().reserve(
+        primary_backend_,
+        static_cast<int>(rows),
+        {.headroom_bytes =
+             state_.compute_buffer_peak_bytes + kKvGrowthSlackBytes});
     if (offgraph_storage_) {
       return;
     }

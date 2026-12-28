@@ -105,24 +105,20 @@ def test_inference_dtype_is_result_metadata_not_an_attribute():
 def test_unused_tuple_result_retains_its_logical_type():
     graph = torch.fx.Graph()
     source = graph.placeholder("source")
-    producer = graph.call_function(
-        exir_ops.backend.tosa.CAST_TO_BLOCK_SCALED.default,
-        (source, 32),
-        {"output_dtype": "FP4E2M1"},
-    )
+    producer = graph.call_function(torch.ops.aten.max.dim, (source, 1))
     with FakeTensorMode():
         producer.meta["val"] = (
-            torch.empty((1, 16), dtype=torch.uint8),
-            torch.empty((1, 1), dtype=torch.float8_e8m0fnu),
+            torch.empty(2, dtype=torch.int32),
+            torch.empty(2, dtype=torch.int64),
         )
-    producer.meta[TOSA_OUTPUT_DTYPES_META] = (TosaSpecialDtype.FP4E2M1, None)
-    scale = graph.call_function(operator.getitem, (producer, 1))
+    producer.meta[TOSA_OUTPUT_DTYPES_META] = (TosaSpecialDtype.INT48, None)
+    indices = graph.call_function(operator.getitem, (producer, 1))
     infos = output_infos(producer)
-    assert infos[0].dtype == TosaSpecialDtype.FP4E2M1
-    assert infos[0].shape == (1, 32)
-    assert tensor_info(scale) == infos[1]
-    payload = graph.call_function(operator.getitem, (producer, 0))
-    assert tensor_info(payload) == infos[0]
+    assert infos[0].dtype == TosaSpecialDtype.INT48
+    assert infos[0].shape == (2,)
+    assert tensor_info(indices) == infos[1]
+    values = graph.call_function(operator.getitem, (producer, 0))
+    assert tensor_info(values) == infos[0]
 
 
 @pytest.mark.parametrize(

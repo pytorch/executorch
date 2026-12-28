@@ -49,6 +49,7 @@
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/backends/native/runtime/deserialize/ZipReader.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
@@ -5474,6 +5475,48 @@ TEST(GgmlEngineTest, PackedQ4_1CachesStopAtOneConversion) {
   EXPECT_NO_THROW(on_cpu(emulated.pool()));
 }
 
+// A device without a free-memory report, such as the CPU, grows its K/V
+// storage whatever headroom is asked for.
+TEST(GgmlEngineTest, KvGrowthWithoutADeviceMemoryReportIsNotChecked) {
+  GgmlCellCache cells(
+      kv::CacheGeometry{{kv::LayerGeometry{.n_kv_heads = 2, .head_dim = 64}}},
+      kv::CacheConfig{
+          .capacity = 64,
+          .kv_dtype = static_cast<int>(ScalarType::Float),
+          .initial_capacity = 16});
+  GgmlKvPool& pool = cells.pool();
+  ggml_backend_ptr cpu(
+      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+  ASSERT_NE(cpu, nullptr);
+  const GgmlKvGrowthLimit limit{
+      .headroom_bytes = std::numeric_limits<size_t>::max()};
+
+  pool.reserve(cpu.get(), 16, limit);
+  pool.reserve(cpu.get(), 17, limit);
+  EXPECT_EQ(pool.storage()->rows, 32);
+}
+
+// A growth takes the doubling if it fits, else the most rows in multiples of
+// 64 that fit, else exactly the rows asked for; storage here takes 1,000
+// bytes a row, padded to 4,096.
+TEST(GgmlEngineTest, KvGrowthFitsTheLargestStepThatLeavesRoom) {
+  const auto bytes = [](int rows) {
+    return (static_cast<size_t>(rows) * 1000 + 4095) / 4096 * 4096;
+  };
+  const auto fit = [&](int least, int most, size_t room) {
+    return fit_kv_growth_rows(least, most, 64, room, bytes);
+  };
+
+  EXPECT_EQ(fit(129, 256, bytes(256)), 256);
+  EXPECT_EQ(fit(129, 256, bytes(200)), 192);
+  // The padding gives 191 rows' room to 192.
+  EXPECT_EQ(fit(129, 256, bytes(191)), 192);
+  EXPECT_EQ(fit(129, 256, bytes(192) - 1), 129);
+  EXPECT_EQ(fit(1000, 2048, bytes(1024)), 1024);
+  EXPECT_EQ(fit(1000, 2048, bytes(1024) - 1), 1000);
+  EXPECT_EQ(fit(1000, 2048, bytes(1000) - 1), std::nullopt);
+}
+
 // Only where attention converts packed K/V: GPU flash attention reads the
 // blocks, so a GPU context with it on serves any capacity; one with it off,
 // or with F32 attention K/V for testing, converts like the CPU.
@@ -7467,32 +7510,30 @@ TEST(GgmlEngineTest, CpuConstantsOfAPackageInMemoryAreCopied) {
   const std::vector<uint8_t> program = make_embedding_program();
   const std::vector<float> table = iota_floats(20, 0.5f);
   auto host = GgmlEngineHost::create();
-  // The table's bytes end its safetensors member, the archive's first, so
-  // padding the header moves them to an address its tensors could read.
-  std::shared_ptr<const Package> package;
-  for (size_t pad = 0; pad < 64 && !package; ++pad) {
-    std::string header = float_constants_header({{"table", "5,4", table}});
-    header.append(pad, ' ');
-    std::vector<uint8_t> safetensors =
-        testing::make_safetensors(header, kTableBytes);
-    std::ranges::copy(bytes_of(table), safetensors.end() - kTableBytes);
-    const size_t offset =
-        30 + std::strlen(kSafeTensorsEntry) + safetensors.size() - kTableBytes;
-    std::vector<uint8_t> zip = testing::make_zip({
-        {kSafeTensorsEntry, std::move(safetensors)},
-        {kProgramEntry, program},
-    });
-    if (reinterpret_cast<uintptr_t>(zip.data() + offset) % 32 == 0) {
-      package = std::make_shared<const Package>(
-          Package::load(OwnedBytes::from_vector(std::move(zip))));
-    }
-  }
-  ASSERT_NE(package, nullptr);
+  const auto zip = testing::make_zip({
+      {kSafeTensorsEntry,
+       testing::float_constants_safetensors({{"table", "5,4", table}})},
+      {kProgramEntry, program},
+  });
+  const auto member = ZipReader::open(zip).member_bytes(kSafeTensorsEntry);
+  ASSERT_TRUE(member.has_value());
+  const size_t table_offset = member->last(kTableBytes).data() - zip.data();
+
+  constexpr size_t kAlignment = 32;
+  std::vector<uint8_t> storage(zip.size() + kAlignment - 1);
+  const size_t misalignment =
+      reinterpret_cast<uintptr_t>(storage.data() + table_offset) % kAlignment;
+  const size_t padding = (kAlignment - misalignment) % kAlignment;
+  std::ranges::copy(zip, storage.data() + padding);
+  auto owner = std::make_shared<const OwnedBytes>(
+      OwnedBytes::from_vector(std::move(storage)));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::view(owner, owner->span().subspan(padding, zip.size()))));
+  const auto constant = package->view_constant("table");
+  ASSERT_TRUE(constant.has_value());
+  ASSERT_FALSE(constant->is_mapped());
   ASSERT_EQ(
-      reinterpret_cast<uintptr_t>(
-          package->view_constant("table")->span().data()) %
-          32,
-      0);
+      reinterpret_cast<uintptr_t>(constant->span().data()) % kAlignment, 0);
   auto context =
       host->create_ggml_context(load_program(program), std::move(package));
   EXPECT_EQ(

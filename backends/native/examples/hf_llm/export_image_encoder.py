@@ -28,7 +28,7 @@ unless ``--allow_geometry_mismatch`` asks for a PTN only tests run.
 """
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 import torch
@@ -44,6 +44,7 @@ from executorch.exir.native import to_native
 from executorch.extension.llm.export.image_encoder import (
     export_image_encoder as export_program,
     IMAGE_ENCODERS,
+    POSITION_ORDERS,
 )
 from huggingface_hub import ModelInfo
 from transformers import AutoConfig, PretrainedConfig
@@ -67,7 +68,6 @@ _HOST_GEOMETRY = {
 }
 
 VISION_ANNOTATIONS = {"vision": {"version": "0.1", "methods": {"vision_encoder": {}}}}
-_POSITION_ORDERS = ("hw", "wh")
 
 
 def host_geometry_mismatches(config: PretrainedConfig) -> list[str]:
@@ -83,8 +83,11 @@ def host_geometry_mismatches(config: PretrainedConfig) -> list[str]:
     ]
 
 
-def build_image_encoder(config: PretrainedConfig) -> nn.Module:
-    """The image encoder for ``config``, its parameters on the meta device."""
+def build_image_encoder(
+    config: PretrainedConfig, position_order: str = "wh"
+) -> nn.Module:
+    """The image encoder for ``config``, reading its position table in
+    ``position_order``, its parameters on the meta device."""
     if config.model_type not in IMAGE_ENCODERS:
         raise NotImplementedError(
             f"no image encoder for model type {config.model_type!r}"
@@ -92,7 +95,7 @@ def build_image_encoder(config: PretrainedConfig) -> nn.Module:
     auto_class, encoder = IMAGE_ENCODERS[config.model_type]
     with _parameters_on_meta():
         model = auto_class.from_config(config, dtype=torch.float32)
-    return encoder(model).eval()
+    return encoder(model, position_order=position_order).eval()
 
 
 def vision_metadata(encoder: nn.Module) -> dict[str, int | bool | str]:
@@ -101,9 +104,9 @@ def vision_metadata(encoder: nn.Module) -> dict[str, int | bool | str]:
     merge, order = encoder.merge, encoder.position_order
     if not isinstance(merge, int) or isinstance(merge, bool) or merge < 1:
         raise ValueError(f"spatial merge size {merge!r} must be an int >= 1")
-    if order not in _POSITION_ORDERS:
+    if order not in POSITION_ORDERS:
         raise ValueError(
-            f"position order {order!r} must be one of {list(_POSITION_ORDERS)}"
+            f"position order {order!r} must be one of {list(POSITION_ORDERS)}"
         )
     return {
         "vision.spatial_merge_size": merge,
@@ -118,11 +121,14 @@ def export_ptn(
     output: str,
     max_patches: int,
     metadata: Mapping[str, str],
+    accept_projector_types: Collection[str] = (),
 ) -> None:
-    """Loads the mmproj at ``mmproj`` into ``encoder``, exports it for images
-    of up to ``max_patches`` patches and writes the PTN to ``output``."""
+    """Loads the mmproj at ``mmproj`` into ``encoder``, accepting the projector
+    types ``accept_projector_types`` names as ``load_mmproj`` does, exports it
+    for images of up to ``max_patches`` patches and writes the PTN to
+    ``output``."""
     # The load checks the mmproj's merge size against the encoder's.
-    load_mmproj(encoder, mmproj)
+    load_mmproj(encoder, mmproj, accept_projector_types)
     vision = vision_metadata(encoder)
     program = export_program(encoder, max_patches)
     to_native({"vision_encoder": program}, metadata={**metadata, **vision}).save(
@@ -160,6 +166,24 @@ def main(
         "Native host computes: a PTN the host cannot serve, for tests that "
         "compute the geometry themselves.",
     )
+    parser.add_argument(
+        "--vision_position_order",
+        choices=POSITION_ORDERS,
+        default="wh",
+        help="The order in which the encoder reads its position table: hw at "
+        "(height, width), wh at (width, height). The PTN records it as "
+        "vision.position_order.",
+    )
+    parser.add_argument(
+        "--mmproj_projector_type",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Also load an mmproj whose projector type is NAME, not the "
+        "model's own, if its tensors are the model's names and shapes; only "
+        "for a file known to keep the model's converter layout, which the "
+        "shape checks cannot verify. Repeatable.",
+    )
     args = parser.parse_args()
     output, mmproj = Path(args.output), Path(args.mmproj)
     if output.resolve() == mmproj.resolve() or (
@@ -177,7 +201,7 @@ def main(
         args.model, provenance.get("general.source.revision")
     )
     try:
-        encoder = build_image_encoder(config)
+        encoder = build_image_encoder(config, args.vision_position_order)
         encoder.check_bound(args.max_patches)
     except (NotImplementedError, ValueError) as error:
         parser.error(str(error))
@@ -193,7 +217,14 @@ def main(
             args.mmproj, published=gguf_published, endpoint=gguf_endpoint
         )
     )
-    export_ptn(encoder, args.mmproj, args.output, args.max_patches, provenance)
+    export_ptn(
+        encoder,
+        args.mmproj,
+        args.output,
+        args.max_patches,
+        provenance,
+        args.mmproj_projector_type,
+    )
 
 
 if __name__ == "__main__":

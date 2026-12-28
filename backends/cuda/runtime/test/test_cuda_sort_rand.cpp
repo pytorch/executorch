@@ -28,6 +28,7 @@
 #include <executorch/backends/cuda/runtime/shims/memory.h>
 #include <executorch/backends/cuda/runtime/shims/rand.h>
 #include <executorch/backends/cuda/runtime/shims/sort.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/platform/platform.h>
 
@@ -38,9 +39,68 @@ using executorch::backends::cuda::aoti_torch_delete_tensor_object;
 using executorch::backends::cuda::aoti_torch_empty_strided;
 using executorch::backends::cuda::clearCurrentCUDAStream;
 using executorch::backends::cuda::setCurrentCUDAStream;
+using executorch::extension::cuda::CudaAllocator;
 using executorch::runtime::Error;
 using Tensor = executorch::backends::aoti::slim::SlimTensor;
 namespace slim_c10 = executorch::backends::aoti::slim::c10;
+
+namespace {
+uint64_t pool_attribute(cudaMemPool_t pool, cudaMemPoolAttr attribute) {
+  uint64_t value = 0;
+  EXPECT_EQ(cudaMemPoolGetAttribute(pool, attribute, &value), cudaSuccess);
+  return value;
+}
+
+// Resets the pool's high watermark of used memory to its current use.
+void reset_used_high(cudaMemPool_t pool) {
+  uint64_t zero = 0;
+  EXPECT_EQ(
+      cudaMemPoolSetAttribute(pool, cudaMemPoolAttrUsedMemHigh, &zero),
+      cudaSuccess);
+}
+
+// Rows of `cols` values with many ties, so only a stable sort gives the
+// expected indices.
+std::vector<float> rows_with_ties(int64_t rows, int64_t cols) {
+  std::vector<float> input(rows * cols);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>((i * 7919) % 13) - 6.0f;
+  }
+  return input;
+}
+
+// Checks a stable descending sort of every row against a host sort.
+void expect_rows_sorted_descending(
+    const std::vector<float>& input,
+    const std::vector<float>& values,
+    const std::vector<int64_t>& indices,
+    int64_t rows,
+    int64_t cols) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const float* row = input.data() + r * cols;
+    std::vector<int64_t> expected_indices(cols);
+    std::iota(expected_indices.begin(), expected_indices.end(), 0);
+    std::stable_sort(
+        expected_indices.begin(),
+        expected_indices.end(),
+        [&](int64_t a, int64_t b) { return row[a] > row[b]; });
+    std::vector<float> expected(cols);
+    for (int64_t i = 0; i < cols; ++i) {
+      expected[i] = row[expected_indices[i]];
+    }
+    ASSERT_EQ(
+        std::vector<float>(
+            values.begin() + r * cols, values.begin() + (r + 1) * cols),
+        expected)
+        << "row " << r;
+    ASSERT_EQ(
+        std::vector<int64_t>(
+            indices.begin() + r * cols, indices.begin() + (r + 1) * cols),
+        expected_indices)
+        << "indices of row " << r;
+  }
+}
+} // namespace
 
 class CudaSortRandTest : public testing::Test {
  protected:
@@ -151,6 +211,133 @@ TEST_F(CudaSortRandTest, SortMatchesHost) {
     EXPECT_EQ(aoti_torch_delete_tensor_object(values), Error::Ok);
     EXPECT_EQ(aoti_torch_delete_tensor_object(indices), Error::Ok);
   }
+  EXPECT_EQ(aoti_torch_delete_tensor_object(self), Error::Ok);
+}
+
+// Sampling sorts every row of the vocabulary on each decode step, and thrust
+// allocates and frees temporary storage for every row. That storage comes from
+// the allocator's retaining pool: the device default pool returns its memory at
+// each synchronization and maps it again on the next allocation, which took up
+// to hundreds of milliseconds per call on WSL. Two rounds with a
+// synchronization between them, so the second one runs on memory the pool kept.
+TEST_F(CudaSortRandTest, SortScratchComesFromTheRetainingPool) {
+  if (!CudaAllocator::memory_pools_supported(0)) {
+    GTEST_SKIP() << "needs memory pools";
+  }
+  constexpr int64_t kRows = 8;
+  constexpr int64_t kCols = 4096;
+  const std::vector<float> input = rows_with_ties(kRows, kCols);
+  Tensor* self = float_tensor({kRows, kCols});
+  ASSERT_NE(self, nullptr);
+  ASSERT_EQ(
+      cudaMemcpy(
+          self->data_ptr(),
+          input.data(),
+          input.size() * sizeof(float),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  // A copy from pageable memory can still be in flight when cudaMemcpy
+  // returns, and the sort runs on a non-blocking stream.
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  cudaMemPool_t owned = CudaAllocator::pool_for_device(0);
+  ASSERT_NE(owned, nullptr);
+  cudaMemPool_t default_pool = nullptr;
+  ASSERT_EQ(cudaDeviceGetDefaultMemPool(&default_pool, 0), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(setCurrentCUDAStream(stream, 0), Error::Ok);
+
+  uint64_t reserved_after_first = 0;
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    const uint64_t default_used =
+        pool_attribute(default_pool, cudaMemPoolAttrUsedMemCurrent);
+    reset_used_high(default_pool);
+    reset_used_high(owned);
+    int32_t stable = 1;
+    Tensor* values = nullptr;
+    Tensor* indices = nullptr;
+    ASSERT_EQ(
+        aoti_torch_cuda_sort_stable(
+            self, &stable, 1, /*descending=*/1, &values, &indices),
+        Error::Ok);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(
+        pool_attribute(default_pool, cudaMemPoolAttrUsedMemHigh), default_used)
+        << "thrust's scratch came from the device default pool";
+    // The outputs are still live and the scratch is freed, so only the scratch
+    // lifts the high watermark above the current use.
+    EXPECT_GT(
+        pool_attribute(owned, cudaMemPoolAttrUsedMemHigh),
+        pool_attribute(owned, cudaMemPoolAttrUsedMemCurrent))
+        << "thrust's scratch did not come from the allocator's pool";
+    expect_rows_sorted_descending(
+        input, to_host<float>(values), to_host<int64_t>(indices), kRows, kCols);
+    EXPECT_EQ(aoti_torch_delete_tensor_object(values), Error::Ok);
+    EXPECT_EQ(aoti_torch_delete_tensor_object(indices), Error::Ok);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    const uint64_t reserved =
+        pool_attribute(owned, cudaMemPoolAttrReservedMemCurrent);
+    if (round == 0) {
+      reserved_after_first = reserved;
+    } else {
+      EXPECT_LE(reserved, reserved_after_first)
+          << "the pool did not keep the first round's memory";
+    }
+  }
+  clearCurrentCUDAStream(0);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(self), Error::Ok);
+}
+
+// A sort recorded into a CUDA graph allocates and frees its scratch inside the
+// graph, and a launch of the graph sorts.
+TEST_F(CudaSortRandTest, SortRecordsIntoACudaGraph) {
+  if (!CudaAllocator::memory_pools_supported(0)) {
+    GTEST_SKIP() << "CUDA graphs need memory pools";
+  }
+  constexpr int64_t kRows = 4;
+  constexpr int64_t kCols = 1024;
+  const std::vector<float> input = rows_with_ties(kRows, kCols);
+  Tensor* self = float_tensor({kRows, kCols});
+  ASSERT_NE(self, nullptr);
+  ASSERT_EQ(
+      cudaMemcpy(
+          self->data_ptr(),
+          input.data(),
+          input.size() * sizeof(float),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(setCurrentCUDAStream(stream, 0), Error::Ok);
+  ASSERT_EQ(
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
+      cudaSuccess);
+  int32_t stable = 1;
+  Tensor* values = nullptr;
+  Tensor* indices = nullptr;
+  const Error sorted = aoti_torch_cuda_sort_stable(
+      self, &stable, 1, /*descending=*/1, &values, &indices);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(sorted, Error::Ok);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  expect_rows_sorted_descending(
+      input, to_host<float>(values), to_host<int64_t>(indices), kRows, kCols);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(values), Error::Ok);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(indices), Error::Ok);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  clearCurrentCUDAStream(0);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
   EXPECT_EQ(aoti_torch_delete_tensor_object(self), Error::Ok);
 }
 

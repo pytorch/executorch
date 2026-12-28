@@ -235,6 +235,9 @@ if(MUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE)
   endif()
 endif()
 
+option(MUSE_GLIMMER_USE_FFMPEG "Decode MP4 with FFmpeg in the batching runner"
+       OFF
+)
 option(MUSE_GLIMMER_BUILD_BATCHING
        "Build the batching runner and worker (MLX, CUDA or native)" OFF
 )
@@ -282,6 +285,42 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     muse_glimmer_batching_preparation PUBLIC extension_module extension_tensor
                                              tokenizers::tokenizers
   )
+  if(MUSE_GLIMMER_USE_FFMPEG)
+    find_path(FFMPEG_INCLUDE_DIR libavformat/avformat.h REQUIRED)
+    target_sources(
+      muse_glimmer_batching_preparation
+      PRIVATE runtime/engine/muse_glimmer_video_ffmpeg.cpp
+    )
+    target_include_directories(
+      muse_glimmer_batching_preparation PRIVATE ${FFMPEG_INCLUDE_DIR}
+    )
+    foreach(lib IN ITEMS avformat avcodec swscale avutil)
+      find_library(FFMPEG_${lib}_LIBRARY NAMES ${lib} REQUIRED)
+      target_link_libraries(
+        muse_glimmer_batching_preparation PRIVATE ${FFMPEG_${lib}_LIBRARY}
+      )
+    endforeach()
+  elseif(APPLE AND _batching_backend STREQUAL "mlx")
+    enable_language(OBJCXX)
+    target_sources(
+      muse_glimmer_batching_preparation
+      PRIVATE runtime/engine/muse_glimmer_video.mm
+    )
+    set_source_files_properties(
+      runtime/engine/muse_glimmer_video.mm PROPERTIES COMPILE_FLAGS
+                                                      "-fobjc-arc"
+    )
+    target_link_libraries(
+      muse_glimmer_batching_preparation
+      PUBLIC "-framework AVFoundation" "-framework CoreMedia"
+             "-framework CoreVideo" "-framework Foundation"
+    )
+  endif()
+  if(MUSE_GLIMMER_USE_FFMPEG OR (APPLE AND _batching_backend STREQUAL "mlx"))
+    target_compile_definitions(
+      muse_glimmer_batching_preparation PUBLIC MUSE_GLIMMER_VIDEO
+    )
+  endif()
   if(_batching_backend STREQUAL "cuda")
     # The vision runtime copies device-resident outputs back to the host.
     target_link_libraries(muse_glimmer_batching_preparation PUBLIC CUDA::cudart)
@@ -444,21 +483,31 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       add_test(NAME muse_glimmer_${_test} COMMAND ${_test}_test)
     endforeach()
     add_executable(muse_glimmer_batching_test tests/batching_runtime_test.cpp)
+    if(MUSE_GLIMMER_USE_FFMPEG)
+      target_compile_definitions(
+        muse_glimmer_batching_test PRIVATE MUSE_GLIMMER_FFMPEG
+      )
+    elseif(APPLE AND _batching_backend STREQUAL "mlx")
+      target_compile_definitions(
+        muse_glimmer_batching_test PRIVATE MUSE_GLIMMER_AVFOUNDATION
+      )
+    endif()
     target_link_libraries(
       muse_glimmer_batching_test PRIVATE muse_glimmer_batching_preparation
                                          extension_llm_serving Threads::Threads
     )
     add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test)
+    add_executable(
+      muse_glimmer_vision_pos_emb_test tests/vision_pos_emb_parity_test.cpp
+    )
+    target_link_libraries(
+      muse_glimmer_vision_pos_emb_test PRIVATE muse_glimmer_batching_preparation
+                                               GTest::gtest_main
+    )
+    add_test(NAME muse_glimmer_vision_pos_emb
+             COMMAND muse_glimmer_vision_pos_emb_test
+    )
     if(_native_ggml)
-      # Keep GoogleTest on the simple-regex ABI; the tokenizer's regex.h shadows
-      # the POSIX header in its consumers.
-      if(NOT TARGET GTest::gtest_main)
-        add_subdirectory(
-          ${EXECUTORCH_ROOT}/third-party/googletest
-          ${CMAKE_CURRENT_BINARY_DIR}/batching_googletest EXCLUDE_FROM_ALL
-        )
-        target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
-      endif()
       add_executable(
         muse_glimmer_native_vision_inputs_test
         tests/test_native_vision_inputs.cpp

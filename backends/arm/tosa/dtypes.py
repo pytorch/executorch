@@ -15,9 +15,6 @@ TOSA_OUTPUT_DTYPES_META = "tosa_output_dtypes"
 class TosaSpecialDtype(Enum):
     """Special TOSA dtypes not natively expressed in PyTorch."""
 
-    FP4E2M1 = "FP4E2M1"
-    FP6E2M3 = "FP6E2M3"
-    FP6E3M2 = "FP6E3M2"
     INT48 = "INT48"
     INT4 = "INT4"
     SHAPE = "SHAPE"

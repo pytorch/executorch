@@ -65,6 +65,25 @@ class InsertDataLayoutCastsPass(ArmOpTargetedPass):
         torch.int32: torch.float32,
     }
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        spec = get_context_spec()
+        if spec.support_float() and spec.support_integer():
+            return False
+        args = node.args[0] if node.target in self._concat_ops else node.args[:1]
+        if not isinstance(args, (list, tuple)):
+            return True
+        for arg in args:
+            value = self._tensor_value(arg)
+            if value is None:
+                return True
+            if value.dtype != torch.bool and not (
+                spec.support_float()
+                if value.dtype.is_floating_point
+                else spec.support_integer()
+            ):
+                return True
+        return False
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)

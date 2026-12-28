@@ -683,7 +683,7 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
   const bool has_vision = names.count("vision_encoder") != 0;
   const auto hidden =
       static_cast<std::int32_t>(target.embeddings_hidden_size());
-  std::int64_t max_soft_tokens = 0;
+  muse_glimmer_abi::VisionCapabilities vision;
   if (has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         hidden > 0,
@@ -691,14 +691,14 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
         "Muse Glimmer CUDA: vision needs %s",
         cb::kEmbeddingsMethod);
     ET_ASSIGN_OR_RETURN(
-        soft_tokens,
+        capabilities,
         muse_glimmer_abi::check_vision_abi(
             target.module(),
             hidden,
             aten::ScalarType::BFloat16,
             config.max_vision_patches,
             ::executorch::backends::cuda::kCudaBackendId));
-    max_soft_tokens = soft_tokens;
+    vision = capabilities;
   }
   auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
       MuseGlimmerPreparationSpec{
@@ -708,9 +708,13 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
           static_cast<std::int32_t>(target.preferred_batch_tokens()),
           target.vocab_size(),
           has_vision,
-          max_soft_tokens,
+          vision.max_soft_tokens,
           config.image_limits,
-          config.bos_id});
+          config.bos_id,
+          kMuseGlimmerImagePatchTokenId,
+          kMuseGlimmerImageStartTokenId,
+          kMuseGlimmerImageEndTokenId,
+          vision.has_video});
   if (!has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         config.pos_embed_path.empty(),

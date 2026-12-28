@@ -256,6 +256,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
       batching::BatchOutput& out,
       speculative::TapLease& lease) override {
     ++*clock_;
+    if (out_of_memory) {
+      out.refused = true;
+      return false;
+    }
     const bool untapped = untapped_run == ++runs;
     std::vector<batching::Token> rows;
     std::vector<speculative::TapRow> map;
@@ -304,6 +308,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
       const std::vector<speculative::VerifyOwner>& owners,
       speculative::VerifyResult& out) override {
     ++*clock_;
+    if (out_of_memory) {
+      out.refused = true;
+      return false;
+    }
     if (refuse_verify) {
       ++refused_verifies;
       return false;
@@ -503,6 +511,9 @@ class ToyTarget : public speculative::SpeculativeTarget {
   std::set<batching::SessionId> stuck;
   // Refuses every verify before writing anything.
   bool refuse_verify = false;
+  // Refuses every run and verify before writing anything, reporting it
+  // refused, as a target short of device memory does.
+  bool out_of_memory = false;
   // Refuses every verify after filling its result, lease included.
   bool fail_after_writing = false;
   // Leases one map entry fewer than the verify's tap rows.
@@ -1295,6 +1306,53 @@ TEST(SpeculativeExecutorTest, RefusedVerifyDecodesTheGroupPlain) {
   EXPECT_GT(spec.target->refused_verifies, 0);
   EXPECT_GT(spec.target->verify_calls(), verified);
   EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+}
+
+// A target short of device memory refuses before running anything. When
+// that is the batch's first call on the target, a prefill or a verify and its
+// plain retry, execute reports the batch refused; the sessions then continue
+// as if it had not been sent.
+TEST(SpeculativeExecutorTest, TargetOutOfMemoryRefusesTheBatch) {
+  Spec spec;
+  ToyTarget baseline;
+  Stream a = open(*spec.executor);
+  Stream b = open(*spec.executor);
+  Stream ba = open(baseline.executor());
+  Stream bb = open(baseline.executor());
+  ASSERT_TRUE(turn(*spec.executor, {&a}, {tokens(4)}, 1));
+  ASSERT_TRUE(turn(baseline.executor(), {&ba}, {tokens(4)}, 1));
+
+  spec.target->out_of_memory = true;
+  batching::BatchOutput decode;
+  EXPECT_FALSE(spec.executor->execute({{input_for(a, {*a.pending})}}, decode));
+  EXPECT_TRUE(decode.refused);
+  batching::BatchOutput prefill;
+  EXPECT_FALSE(
+      spec.executor->execute({{input_for(b, tokens(5, 20))}}, prefill));
+  EXPECT_TRUE(prefill.refused);
+  spec.target->out_of_memory = false;
+
+  ASSERT_TRUE(turn(*spec.executor, {&a, &b}, {{}, tokens(5, 20)}, 4));
+  ASSERT_TRUE(turn(baseline.executor(), {&ba, &bb}, {{}, tokens(5, 20)}, 4));
+  EXPECT_EQ(a.out, ba.out);
+  EXPECT_EQ(b.out, bb.out);
+}
+
+// A batch that rewinds a session truncates it before the target runs, so a
+// target refusal then fails the batch without reporting it refused.
+TEST(SpeculativeExecutorTest, TargetOutOfMemoryAfterARewindIsNotRefused) {
+  Spec spec;
+  Stream a = open(*spec.executor);
+  ASSERT_TRUE(turn(*spec.executor, {&a}, {tokens(4)}, 1));
+  ASSERT_EQ(spec.target->frontier(a.sid), 4);
+
+  spec.target->out_of_memory = true;
+  Stream rewound = a;
+  rewound.position = 2;
+  batching::BatchOutput out;
+  EXPECT_FALSE(
+      spec.executor->execute({{input_for(rewound, tokens(3, 9))}}, out));
+  EXPECT_FALSE(out.refused);
 }
 
 TEST(SpeculativeExecutorTest, DrafterWithoutTapsGetsNoTapRows) {

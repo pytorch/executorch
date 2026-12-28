@@ -95,14 +95,28 @@ TEST(NativeVisionEncoder, RefusesAVisionPtnWithoutItsContract) {
       {{.merge = "3"}, "the host preprocessor merges 2 x 2 patches"},
       {{.projection = "false"}, "rows without the projector are unsupported"},
       {{.projection = "1"}, "is not a boolean"},
-      {{.order = "\"hw\""}, "unsupported until the hw tap path"},
-      {{.order = "\"ij\""}, "vision.position_order must be hw or wh"},
+      {{.order = "\"yx\""},
+       "vision.position_order must be \"wh\" or \"hw\", not \"yx\""},
       {{.order = "2"}, "is not a string"},
   };
   for (const auto& [contract, message] : cases) {
     SCOPED_TRACE(message);
     expect_refused(fixture.write(digest, {}, contract), 4096, message);
   }
+}
+
+// The encoder takes the position order its package records.
+TEST(NativeVisionEncoder, ReadsTheRecordedPositionOrder) {
+  runtime::runtime_init();
+  const std::string digest(64, 'a');
+  const VisionFixture fixture;
+  const auto order = [&](const std::string& value) {
+    return NativeVisionEncoder(
+               fixture.write(digest, {}, {.order = value}), 4096)
+        .position_order();
+  };
+  EXPECT_EQ(order("\"hw\""), PositionOrder::kHeightWidth);
+  EXPECT_EQ(order("\"wh\""), PositionOrder::kWidthHeight);
 }
 
 // An initialized encoder runs vision_encoder on an image's inputs and returns

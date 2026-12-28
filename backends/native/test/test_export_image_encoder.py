@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import gguf
 import numpy as np
 import torch
 
@@ -48,6 +49,7 @@ if _HAS_MUSE_GLIMMER:
         encoder_inputs,
         image,
         load_encoder,
+        mmproj_metadata,
         mmproj_tensors,
         reference_model,
         run_vision,
@@ -107,11 +109,11 @@ class ExportImageEncoderTest(unittest.TestCase):
         self.assertEqual(value.meta.sizes[0], Dim(1, 1))
         self.assertEqual(value.meta.sizes[2], Dim(hidden, hidden))
 
-    def _export_with_cli(self, root, reference, maximum):
+    def _export_with_cli(self, root, reference, maximum, extra=(), metadata=None):
         """Runs the CLI on a local model directory; returns the PTN, its
         mmproj and the encoder it exported."""
         source, model = root / "mmproj.gguf", root / "model"
-        write_mmproj(source, reference)
+        write_mmproj(source, reference, metadata=metadata)
         reference.config.save_pretrained(str(model))
         output = root / f"vision{maximum}.ptn"
         argv = [
@@ -125,6 +127,7 @@ class ExportImageEncoderTest(unittest.TestCase):
             str(output),
             "--max_patches",
             str(maximum),
+            *extra,
         ]
         with (
             patch.object(sys, "argv", argv),
@@ -147,6 +150,63 @@ class ExportImageEncoderTest(unittest.TestCase):
     def test_cli_refuses_a_model_type_without_an_image_encoder(self):
         config = copy.deepcopy(reference_model().config)
         config.model_type = "other"
+        for extra in ((), ("--vision_position_order", "hw")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                argv = [
+                    "export_image_encoder",
+                    "--mmproj",
+                    str(Path(tmp, "vision.gguf")),
+                    "--model",
+                    tmp,
+                    "--output",
+                    str(Path(tmp, "vision.ptn")),
+                    *extra,
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(
+                        export_image_encoder,
+                        "resolve_hf_source",
+                        return_value=(None, {}),
+                    ),
+                    patch.object(AutoConfig, "from_pretrained", return_value=config),
+                    patch.object(export_image_encoder, "load_mmproj") as load,
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    main()
+                self.assertEqual(raised.exception.code, 2)
+                load.assert_not_called()
+
+    def test_cli_records_the_position_order(self):
+        cases = (
+            ((), "wh"),
+            (("--vision_position_order", "wh"), "wh"),
+            (("--vision_position_order", "hw"), "hw"),
+        )
+        for extra, order in cases:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                reference = reference_model()
+                output, source, encoder = self._export_with_cli(
+                    Path(tmp), reference, 8, extra
+                )
+                self.assertEqual(encoder.position_order, order)
+                model = Path(tmp) / "model"
+                self.assertEqual(
+                    read_metadata(str(output)),
+                    {
+                        "general.source.gguf.sha256": hashlib.sha256(
+                            source.read_bytes()
+                        ).hexdigest(),
+                        "general.source.config_json.sha256": hashlib.sha256(
+                            (model / "config.json").read_bytes()
+                        ).hexdigest(),
+                        **config_identity(model),
+                        **_vision_metadata(reference),
+                        "vision.position_order": order,
+                    },
+                )
+
+    def test_cli_refuses_an_unknown_position_order_before_loading(self):
         with tempfile.TemporaryDirectory() as tmp:
             argv = [
                 "export_image_encoder",
@@ -156,18 +216,18 @@ class ExportImageEncoderTest(unittest.TestCase):
                 tmp,
                 "--output",
                 str(Path(tmp, "vision.ptn")),
+                "--vision_position_order",
+                "yx",
             ]
             with (
                 patch.object(sys, "argv", argv),
-                patch.object(
-                    export_image_encoder, "resolve_hf_source", return_value=(None, {})
-                ),
-                patch.object(AutoConfig, "from_pretrained", return_value=config),
+                patch.object(export_image_encoder, "resolve_hf_source") as resolve,
                 patch.object(export_image_encoder, "load_mmproj") as load,
                 self.assertRaises(SystemExit) as raised,
             ):
                 main()
         self.assertEqual(raised.exception.code, 2)
+        resolve.assert_not_called()
         load.assert_not_called()
 
     def test_cli_refuses_a_geometry_the_native_host_does_not_compute(self):
@@ -331,12 +391,31 @@ class ExportImageEncoderTest(unittest.TestCase):
             )
             torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-6)
 
+    def test_cli_loads_another_projector_type_only_when_named(self):
+        reference = reference_model()
+        metadata = mmproj_metadata(reference) | {
+            "clip.projector_type": "other_projector"
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(
+                ValueError, "projector 'other_projector' .*--mmproj_projector_type"
+            ):
+                self._export_with_cli(Path(tmp), reference, 8, metadata=metadata)
+            output, _, _ = self._export_with_cli(
+                Path(tmp),
+                reference,
+                8,
+                ("--mmproj_projector_type", "other_projector"),
+                metadata,
+            )
+            self.assertTrue(output.exists())
+
     def test_cli_records_the_mmproj_it_loaded(self):
         reference = reference_model()
         real_load = export_image_encoder.load_mmproj
 
-        def load_then_replace(encoder, path):
-            real_load(encoder, path)
+        def load_then_replace(encoder, path, accept_projector_types):
+            real_load(encoder, path, accept_projector_types)
             Path(path).write_bytes(b"replaced while exporting")
 
         with (
@@ -441,10 +520,17 @@ class ExportImageEncoderTest(unittest.TestCase):
 
     def test_cli_refuses_an_unknown_position_order_before_writing(self):
         reference = reference_model()
-        encoder_class = type(build_image_encoder(reference.config))
+
+        def build(*args, **kwargs):
+            encoder = build_image_encoder(*args, **kwargs)
+            encoder.position_order = "yx"
+            return encoder
+
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(encoder_class, "position_order", "ij"),
+            patch.object(
+                export_image_encoder, "build_image_encoder", side_effect=build
+            ),
             patch.object(export_image_encoder, "export_program") as exported,
         ):
             root = Path(tmp)
@@ -524,12 +610,26 @@ class ExportImageEncoderTest(unittest.TestCase):
 
     @unittest.skipUnless(_RUNNER, "needs the native ggml runner")
     def test_packed_mmproj_ptn_matches_dequantized_hf_control(self):
+        self._check_packed_ptn_matches_dequantized_control({})
+
+    @unittest.skipUnless(_RUNNER, "needs the native ggml runner")
+    def test_q4_1_mmproj_ptn_matches_dequantized_hf_control(self):
+        q4_1 = gguf.GGMLQuantizationType.Q4_1
+        self._check_packed_ptn_matches_dequantized_control(
+            {
+                f"v.blk.{i}.{role}.weight": q4_1
+                for i in range(4)
+                for role in ("attn_q", "attn_k", "attn_out", "ffn_up")
+            }
+        )
+
+    def _check_packed_ptn_matches_dequantized_control(self, quant_types):
         reference = reference_model()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "mmproj.gguf"
-            raw = write_mmproj(source, reference, packed=True)
-            eager = dequantized_reference(reference, raw)
+            raw = write_mmproj(source, reference, packed=True, quant_types=quant_types)
+            eager = dequantized_reference(reference, raw, quant_types)
             encoder = load_encoder(source, reference)
             patches, grid = image(reference, (6, 8), 3)
             inputs = encoder_inputs(encoder, patches, grid)

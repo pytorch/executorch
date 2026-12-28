@@ -294,12 +294,23 @@ if(EXECUTORCH_BUILD_VGF)
   endif()
 
   if(TARGET VGF::vgf)
+    set(VGF_FROM_PACKAGE ON)
+    get_target_property(LIBVGF_STATIC VGF::vgf LOCATION)
     add_library(vgf ALIAS VGF::vgf)
   else()
+    set(VGF_FROM_PACKAGE OFF)
     add_library(vgf STATIC IMPORTED)
     set_property(TARGET vgf PROPERTY IMPORTED_LOCATION "${LIBVGF_STATIC}")
     target_include_directories(vgf INTERFACE "${LIBVGF_PATH}/include/")
   endif()
+
+  configure_file(
+    ${CMAKE_CURRENT_LIST_DIR}/vgf-dependencies.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/vgf-dependencies.cmake @ONLY
+  )
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/vgf-dependencies.cmake
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
+  )
 
   # Add backend delegate for VGF
   set(_vgf_backend_sources

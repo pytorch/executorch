@@ -157,6 +157,12 @@ TEST(PackageTest, LeavesPaddingOutOfItsConstants) {
   EXPECT_FALSE(package.constant_info("__padding__.0"));
 }
 
+TEST(PackageTest, RejectsStringMetadataInProgramWeights) {
+  const TempPackage file(
+      make_safetensors(R"({"__metadata__":{"format":"pt"}})", ""), {}, "{}");
+  EXPECT_THROW(Package::load(file.path()), std::runtime_error);
+}
+
 TEST(PackageTest, RefusesAnAliasKeyNamingPadding) {
   const TempPackage file({}, {}, R"({"__padding__.0":"weight"})");
   EXPECT_THROW(Package::load(file.path()), std::runtime_error);

@@ -29,13 +29,8 @@ _dtype_extensions = {
     torch.bfloat16: "bf16",
     torch.float8_e4m3fn: "fp8e4m3",
     torch.float8_e5m2: "fp8e5m2",
-    torch.float8_e8m0fnu: "mxfp",
-    torch.float4_e2m1fn_x2: "mxfp",
     torch.int64: "int64",
     TosaSpecialDtype.INT4: "int4",
-    TosaSpecialDtype.FP4E2M1: "mxfp",
-    TosaSpecialDtype.FP6E2M3: "mxfp",
-    TosaSpecialDtype.FP6E3M2: "mxfp",
 }
 
 
@@ -102,10 +97,4 @@ def validate_tosa_node_types(node: torch.fx.Node, spec: TosaSpecification) -> No
                 raise ValueError(f"{spec} does not support {dtype}")
             extension = _dtype_extensions.get(dtype)
             if extension is not None and not spec.support_extension(extension):
-                if extension in (
-                    "bf16",
-                    "fp8e4m3",
-                    "fp8e5m2",
-                ) and spec.support_extension("mxfp"):
-                    continue
                 raise ValueError(f"{spec} does not support {dtype}")

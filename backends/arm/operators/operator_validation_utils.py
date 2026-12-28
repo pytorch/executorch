@@ -46,10 +46,6 @@ def supported_data_layout_dtypes(
     ):
         if tosa_spec.support_extension(extension):
             supported_dtypes.append(dtype)
-    if include_mxfp and tosa_spec.support_extension("mxfp"):
-        for dtype in (ts.DType.FP8E4M3, ts.DType.FP8E5M2):
-            if dtype not in supported_dtypes:
-                supported_dtypes.append(dtype)
     if include_mxfp and tosa_spec.support_extension("mx_common"):
         supported_dtypes.extend(
             dtype

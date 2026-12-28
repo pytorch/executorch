@@ -716,7 +716,8 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         """Check for an upstream layout barrier before reusing an end permute.
 
         A matched repeat_interleave is one rank-preserving unit, even though
-        its merging view is not permutable on its own.
+        its merging view is not permutable on its own. A single-user sink view
+        is not a barrier when its shape can be remapped to the region's layout.
         """
         seen: set[torch.fx.Node] = set()
         stack = [node]
@@ -731,6 +732,12 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 continue
             val = current.meta.get("val")
             if isinstance(val, torch.Tensor) and val.numel() == 1:
+                continue
+            if (
+                self._is_permutation_sink_view(current)
+                and len(current.users) == 1
+                and self._remapped_sink_shape(current, start_permute) is not None
+            ):
                 continue
             if self._is_constant(current):
                 continue
@@ -772,12 +779,6 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             if isinstance(val, torch.Tensor) and val.numel() == 1:
                 continue
             if self._find_existing_end_permute(inp, end_permute) is not None:
-                continue
-            if (
-                self._is_permutation_sink_view(inp)
-                and len(inp.users) == 1
-                and self._remapped_sink_shape(inp, start_permute) is not None
-            ):
                 continue
             if not self._upstream_reaches_permutes(inp, start_permute):
                 return True

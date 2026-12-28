@@ -411,7 +411,7 @@ def test_mx_metadata_takes_precedence_over_scalar_dtype():
     value = _quantize(torch.ones(2, 32), "f4e2m1")
     graph = _Graph()
     node = graph.input("weight", value, constant=True)
-    node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.FP4E2M1
+    node.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT4
     arg = TosaArg(node, _SPEC)
     assert arg.dtype == map_dtype(value.mx_type)
     assert arg.shape == (2, 32)

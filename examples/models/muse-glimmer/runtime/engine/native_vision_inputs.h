@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <executorch/examples/models/muse-glimmer/runtime/engine/muse_glimmer_vision_runtime.h>
@@ -16,6 +17,14 @@ namespace executorch::extension::llm {
 
 // Cap a request's dense host mask at 64 MiB independently of the PTN bounds.
 inline constexpr size_t kNativeDenseMaskMaxPatches = 4096;
+
+// The order in which the encoder reads the position table: kWidthHeight at
+// (width, height), kHeightWidth at (height, width).
+enum class PositionOrder { kWidthHeight, kHeightWidth };
+
+// A vision PTN's vision.position_order, "wh" or "hw". Throws
+// std::invalid_argument naming any other value.
+PositionOrder parse_position_order(const std::string& value);
 
 struct NativeVisionInputs {
   size_t count = 0;
@@ -31,12 +40,13 @@ struct NativeVisionInputs {
 };
 
 // The encoder inputs for `image` at `grid`, whose patches merge in
-// `merge` x `merge` blocks into its grid.soft_tokens rows; throws
-// std::invalid_argument for a merge other than 2.
+// `merge` x `merge` blocks into its grid.soft_tokens rows, with position-table
+// taps in `order`; throws std::invalid_argument for a merge other than 2.
 NativeVisionInputs make_native_vision_inputs(
     const MuseGlimmerRGBImage& image,
     const MuseGlimmerImageGrid& grid,
     size_t max_patches,
-    int64_t merge);
+    int64_t merge,
+    PositionOrder order);
 
 } // namespace executorch::extension::llm

@@ -447,6 +447,16 @@ def _ops_except_casts(ep: torch.export.ExportedProgram) -> collections.Counter:
     )
 
 
+def _write_gguf(path: str, context_length: int | None = None) -> None:
+    writer = gguf.GGUFWriter(path, "llama")
+    if context_length:
+        writer.add_context_length(context_length)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
 def _tiny_muse_glimmer_dir(path: str) -> PreTrainedModel | None:
     """Saves a 4-layer Muse Glimmer config, window 3 on the first three layers,
     to `path` and returns the model, or None where transformers has none."""
@@ -1090,6 +1100,66 @@ class ExportHfLlmTest(unittest.TestCase):
                     wrapper._reference.config.layers,
                     [LayerPolicy.ring(w) if w else LayerPolicy.flat() for w in windows],
                 )
+
+    def test_offgraph_metadata_declares_a_given_context_length(self) -> None:
+        with self.assertLogs(export_hf_llm.logger, "INFO") as logs:
+            wrapper = OffGraphLastTokenLM(_tiny(), 32, max_context_len=1 << 20)
+        self.assertEqual(wrapper.metadata()["get_max_context_len"], 1 << 20)
+        self.assertIn("max_position_embeddings is 64", "\n".join(logs.output))
+        self.assertEqual(
+            OffGraphLastTokenLM(_tiny(), 32).metadata()["get_max_context_len"], 64
+        )
+
+    def test_gguf_context_length_reads_the_architecture_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for length in (None, 1 << 20):
+                with self.subTest(length=length):
+                    path = str(Path(directory) / f"{length}.gguf")
+                    _write_gguf(path, context_length=length)
+                    self.assertEqual(export_hf_llm.gguf_context_length(path), length)
+
+    def test_main_declares_the_gguf_context_length_unless_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "model.gguf")
+            _write_gguf(path, context_length=1 << 20)
+            for flags, expected in (
+                (["--gguf", path], 1 << 20),
+                (["--gguf", path, "--context_length", "4096"], 4096),
+                (["--context_length", "4096"], 4096),
+                ([], None),
+            ):
+                argv = ["export_hf_llm", "--model", "config", "--offgraph_cache"]
+                with (
+                    self.subTest(flags=flags),
+                    mock.patch.object(sys, "argv", argv + flags),
+                    mock.patch.object(
+                        export_hf_llm, "resolve_hf_source", return_value=(None, {})
+                    ),
+                    mock.patch.object(export_hf_llm, "_load"),
+                    mock.patch.object(export_hf_llm, "load_gguf"),
+                    mock.patch.object(
+                        export_hf_llm,
+                        "OffGraphLastTokenLM",
+                        side_effect=RuntimeError("wrapped"),
+                    ) as wrapper,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "wrapped"):
+                        export_hf_llm.main()
+                self.assertEqual(wrapper.call_args.kwargs["max_context_len"], expected)
+
+    def test_context_length_needs_an_offgraph_cache_and_a_positive_count(
+        self,
+    ) -> None:
+        for flags in (
+            ["--context_length", "4096"],
+            ["--offgraph_cache", "--context_length", "-1"],
+        ):
+            argv = ["export_hf_llm", "--model", "unused", *flags]
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", argv):
+                with mock.patch.object(export_hf_llm, "_load") as load:
+                    with self.assertRaises(SystemExit):
+                        export_hf_llm.main()
+                load.assert_not_called()
 
     def test_offgraph_cache_rejects_other_attention_layer_types(self) -> None:
         model = _tiny()
@@ -1925,6 +1995,9 @@ class ExportHfLlmTest(unittest.TestCase):
                     ) as provenance,
                     mock.patch.object(export_hf_llm, "_load"),
                     mock.patch.object(export_hf_llm, "load_gguf"),
+                    mock.patch.object(
+                        export_hf_llm, "gguf_context_length", return_value=None
+                    ),
                     mock.patch.object(
                         export_hf_llm,
                         "OffGraphLastTokenLM" if offgraph else "LastTokenLM",

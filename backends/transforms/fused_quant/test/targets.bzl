@@ -103,6 +103,19 @@ def define_common_targets():
     )
 
     runtime.python_test(
+        name = "test_remove_nop_upsample",
+        srcs = ["test_remove_nop_upsample.py"],
+        deps = [
+            "//executorch/exir/dialects/fused_quant:ops",
+            ":test_helpers",
+            "//executorch/backends/transforms/fused_quant:remove_nop_upsample",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_to_channels_last",
         srcs = ["test_to_channels_last.py"],
         deps = [

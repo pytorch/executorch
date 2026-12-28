@@ -29,20 +29,56 @@ class ET_EXPERIMENTAL TextDecoderRunner {
       std::string method_name = "forward",
       std::unique_ptr<Sampler> sampler = nullptr,
       Stats* stats = nullptr,
-      bool enable_dynamic_shape = true);
+      bool enable_dynamic_shape = true,
+      bool use_model_token_dtype = false);
 
   virtual ~TextDecoderRunner() = default;
 
   /**
    * Run LLM text decoder with inputs to generate next token.
-   * @param input The input to the LLM Module.
+   * @param input Nonnegative INT32 or INT64 token IDs. The model's first input
+   * must be an INT32 or INT64 token tensor. Matching dtypes reuse storage
+   * unless a short static input needs padding; conversion checks the range.
+   * The caller's tensor is not modified.
    * @param start_pos The starting position in KV cache of the input in the LLM
    * Module.
    * @return The output of the LLM Module. This will be a tensor of logits.
+   * @note Calls on one runner must be serialized. Borrowed INT32 position
+   * storage can be overwritten by the next step or decode call.
    */
   virtual ::executorch::runtime::Result<executorch::aten::Tensor> step(
       TensorPtr& input,
       int64_t start_pos);
+
+  /**
+   * Dtype for token storage passed by prefill and generation to step().
+   * Defaults to legacy INT64, including for subclasses overriding step().
+   * Set use_model_token_dtype at construction to use the model's token dtype.
+   * Subclasses may override this storage preference. It does not restrict
+   * which INT32/INT64 input dtype step() accepts.
+   * For INT32 decode, model-typed storage avoids a narrowing allocation and
+   * copy in step(). This is a storage optimization, not a correctness
+   * requirement: step() independently validates and converts its input.
+   */
+  virtual ::executorch::runtime::Result<executorch::aten::ScalarType>
+  token_input_scalar_type() const;
+
+  /**
+   * Token dtype declared by the model, independent of caller storage.
+   * Legacy runners fall back to INT64 if token metadata is unavailable or
+   * non-integer. Model-typed storage requires valid integer token metadata.
+   * Overrides guide prefill/generation buffer allocation and range validation;
+   * built-in execution still casts to the method's actual input dtype. The
+   * legacy fallback supports custom step() implementations, not non-token
+   * inputs to the built-in step().
+   */
+  virtual ::executorch::runtime::Result<aten::ScalarType>
+  model_token_input_scalar_type() const;
+
+  /** Validate nonnegative token IDs and cast to the model dtype. */
+  ::executorch::runtime::Result<TensorPtr> prepare_token_input(
+      const TensorPtr& tokens,
+      aten::ScalarType model_dtype) const;
 
   /**
    * Load the Module for text decode purpose.
@@ -116,6 +152,9 @@ class ET_EXPERIMENTAL TextDecoderRunner {
   }
 
  protected:
+  runtime::Result<aten::ScalarType> get_model_token_input_scalar_type(
+      const char* method_name) const;
+
   /**
    * Note: TextDecoderRunner does not own the Module or IOManager instance. It
    * is expected that the outer class (likely Runner) manages the lifecycle of
@@ -129,6 +168,8 @@ class ET_EXPERIMENTAL TextDecoderRunner {
   std::unique_ptr<Sampler> sampler_;
   Stats* stats_;
   bool enable_dynamic_shape_;
+  bool use_model_token_dtype_;
+  std::vector<int32_t> cache_positions_int32_;
   TensorPtr last_logits_;
 };
 

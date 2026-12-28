@@ -43,7 +43,56 @@ fbcode_target(_kind = runtime.cxx_test,
         "KVCACHE_INPUT_POS": "$(location fbcode//executorch/test/models:exported_programs[ModuleKVCacheInputPos.pte])",
         "NO_KVCACHE": "$(location fbcode//executorch/test/models:exported_programs[ModuleNoKVCache.pte])",
         "STATIC_NO_KVCACHE": "$(location fbcode//executorch/test/models:exported_programs[ModuleStaticNoKVCache.pte])",
+        "ET_STATIC_INT32_PATH": "$(location :token_fixtures[static_int32.pte])",
+        "ET_STATIC_INT64_PATH": "$(location :token_fixtures[static_int64.pte])",
+        "ET_KV_INT32_PATH": "$(location :token_fixtures[kv_int32.pte])",
+        "ET_KV_INT64_PATH": "$(location :token_fixtures[kv_int64.pte])",
+        "ET_CACHE_POSITION_INT32_PATH": "$(location :token_fixtures[cache_position_int32.pte])",
+        "ET_CACHE_POSITION_INT64_PATH": "$(location :token_fixtures[cache_position_int64.pte])",
+        "ET_MULTIMODAL_INT32_PATH": "$(location :token_fixtures[multimodal_int32.pte])",
+        "ET_MULTIMODAL_INT64_PATH": "$(location :token_fixtures[multimodal_int64.pte])",
+        "ET_MULTIMODAL_VECTOR_INT32_PATH": "$(location :token_fixtures[multimodal_vector_int32.pte])",
+        "ET_MULTIMODAL_VECTOR_INT64_PATH": "$(location :token_fixtures[multimodal_vector_int64.pte])",
+        "ET_FACTORY_PREFILL_DECODE_INT32_PATH": "$(location :token_fixtures[factory_prefill_decode_int32.pte])",
     }
+)
+
+fbcode_target(_kind = runtime.python_library,
+    name = "export_token_runner_models_lib",
+    srcs = ["export_token_runner_models.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir:lib",
+    ],
+    visibility = [],
+)
+
+fbcode_target(_kind = runtime.python_binary,
+    name = "export_token_runner_models",
+    main_module = "executorch.extension.llm.runner.test.export_token_runner_models",
+    par_style = "xar",
+    deps = [":export_token_runner_models_lib"],
+    visibility = [],
+)
+
+fbcode_target(_kind = runtime.genrule,
+    name = "token_fixtures",
+    cmd = "$(exe :export_token_runner_models) --outdir $OUT",
+    outs = {
+        "static_int32.pte": ["static_int32.pte"],
+        "static_int64.pte": ["static_int64.pte"],
+        "kv_int32.pte": ["kv_int32.pte"],
+        "kv_int64.pte": ["kv_int64.pte"],
+        "cache_position_int32.pte": ["cache_position_int32.pte"],
+        "cache_position_int64.pte": ["cache_position_int64.pte"],
+        "multimodal_int32.pte": ["multimodal_int32.pte"],
+        "multimodal_int64.pte": ["multimodal_int64.pte"],
+        "multimodal_vector_int32.pte": ["multimodal_vector_int32.pte"],
+        "multimodal_vector_int64.pte": ["multimodal_vector_int64.pte"],
+        "factory_prefill_decode_int32.pte": ["factory_prefill_decode_int32.pte"],
+    },
+    default_outs = ["."],
+    env = {"PYTORCH_DISABLE_JUSTKNOBS": "1"},
 )
 
 fbcode_target(_kind = runtime.python_library,

@@ -11,6 +11,7 @@ fbcode_target(
     base_module = "executorch.examples.models.muse_glimmer",
     deps = [
         "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/loaders:convert_hf_checkpoint",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
         "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//executorch/extension/llm/export:nvfp4",

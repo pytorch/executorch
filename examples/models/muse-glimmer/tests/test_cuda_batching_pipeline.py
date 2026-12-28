@@ -668,15 +668,18 @@ class BatchingExportTest(unittest.TestCase):
             mmproj = os.path.join(ckpt_dir, "mmproj.gguf")
             build_mmproj_gguf(mmproj)
             vision, pos_table, _ = load_mmproj_vision_model(
-                mmproj, config=_mmproj_vision_config(), backend="cuda"
+                mmproj,
+                config=replace(_mmproj_vision_config(), pos_emb_ij=True),
+                backend="cuda",
             )
             program = export_cuda_batching(
                 model,
                 config,
                 out_dir,
                 max_step_tokens=self.MAX_STEP,
-                forward_sizes=self.FORWARD_SIZES,
+                forward_sizes=(1, 4),
                 max_cells=self.MAX_CELLS,
+                device_sampling=False,
                 vision_model=vision,
                 pos_embed_table=pos_table,
                 max_vision_patches=64,
@@ -686,6 +689,7 @@ class BatchingExportTest(unittest.TestCase):
             self.assertLessEqual(
                 {"forward_from_embeddings", "embed_text", "vision_encoder"}, methods
             )
+            self.assertNotIn("draft_forward", methods)
             embeddings = program.exported_program("forward_from_embeddings")
             lowered = get_lowered_submodules(embeddings.graph_module)
             self.assertEqual(len(lowered), 1)
@@ -715,8 +719,11 @@ class BatchingExportTest(unittest.TestCase):
             loaded = Runtime.get().load_program(
                 os.path.join(out_dir, "model.pte"), verification=Verification.Minimal
             )
+            # Without a draft the target returns only its logits.
+            self.assertEqual(loaded.metadata("forward_1").num_outputs(), 1)
             meta = loaded.metadata("forward_from_embeddings")
             self.assertEqual(meta.num_inputs(), 3)
+            self.assertEqual(meta.num_outputs(), 1)
             self.assertEqual(
                 meta.input_tensor_meta(0).sizes(), (1, self.MAX_STEP, TINY_CONFIG.dim)
             )
@@ -726,6 +733,9 @@ class BatchingExportTest(unittest.TestCase):
             self.assertEqual(
                 loaded.load_method("get_vision_hidden_size").execute([])[0],
                 TINY_CONFIG.dim,
+            )
+            self.assertEqual(
+                loaded.load_method("get_vision_pos_emb_ij").execute([])[0], True
             )
 
     def test_exports_forward_methods_over_a_cell_cache(self) -> None:

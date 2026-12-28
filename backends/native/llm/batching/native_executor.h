@@ -265,7 +265,8 @@ class NativeExecutor final
           executorch::extension::llm::batching::speculative::VerifyOwner>&
           owners,
       std::vector<float>& logits,
-      executorch::extension::llm::batching::speculative::VerifyResult& out);
+      executorch::extension::llm::batching::speculative::VerifyResult& out,
+      bool& refused);
   bool run_impl(
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out,

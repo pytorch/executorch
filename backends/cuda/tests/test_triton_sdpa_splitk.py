@@ -13,6 +13,7 @@ expanded KV heads in float32.
 import importlib
 import itertools
 import math
+import os
 import unittest
 from unittest import mock
 
@@ -85,6 +86,11 @@ FLOAT32_LOG_MIN_SUBNORMAL = math.log(2**-149)
 
 HEAD_DIMS_POW2 = [64, 128, 256]
 
+# Every combination of the largest sweep. Without it, the sweep covers each head
+# layout, head dim and length, but not their full product: every distinct shape
+# compiles and times all of the kernel's tiles.
+_EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
+
 GQA_CONFIGS = [
     (6, 3, "gqa_2x"),
     (8, 2, "gqa_4x"),
@@ -118,6 +124,8 @@ class TestTritonSdpaSplitK(unittest.TestCase):
             HEAD_DIMS_POW2,
             LK_LENGTHS,
         ):
+            if not (_EXHAUSTIVE or Lk == 512 or (label, D) == ("gqa_4x", 128)):
+                continue
             with self.subTest(label=label, D=D, Lk=Lk):
                 B, Lq = 1, 1
                 torch.manual_seed(42)

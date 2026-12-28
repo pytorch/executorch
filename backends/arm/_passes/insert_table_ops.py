@@ -256,6 +256,7 @@ class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
     _passes_required_after: Set[Type[ExportPass]] = set()
     quantize_op = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
     dequantize_op = exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
+    floor_div = exir_ops.edge.aten.div.Tensor_mode
 
     arithmetic_ops = {
         exir_ops.edge.aten.add.Tensor,
@@ -271,7 +272,7 @@ class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
         super().__init__(
             exported_program,
             exir_ops.backend.tosa.TABLE.default,
-            set(TableOps.included_ops()),
+            {*TableOps.included_ops(), self.floor_div},
             self.arithmetic_ops,
             quantize_op=self.quantize_op,
             dequantize_op=self.dequantize_op,
@@ -295,6 +296,9 @@ class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
         self.table_ops = TableOps(exported_program)
 
     def _evaluate_node(self, node: Node, args: list, kwargs: dict) -> torch.Tensor:
+        if node.target == self.floor_div:
+            # DecomposeDivTensorModePass preserves table-eligible floor divisions.
+            return torch.floor_divide(*args)
         if node in self.table_ops:
             if node.meta.get("input_qparams"):
                 self._validate_pow_log_positive_lower_bound(

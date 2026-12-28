@@ -120,11 +120,13 @@ class WorkerError(RuntimeError):
         *,
         admitted: Optional[bool] = None,
         context_overflow=None,
+        reason: Optional[str] = None,
     ):
         super().__init__(message)
         self.code = code
         self.admitted = admitted
         self.context_overflow = context_overflow
+        self.reason = reason
 
 
 def _decode_worker_json(line: str) -> dict:

@@ -14,6 +14,7 @@ import transformers
 from executorch.extension.llm.export.image_encoder import (
     export_image_encoder,
     IMAGE_ENCODERS,
+    MuseGlimmerImageEncoder,
 )
 from executorch.extension.llm.export.image_encoder.attention import (
     segment_attention_forward,
@@ -37,7 +38,7 @@ _HF_READS_TABLE_AT_WH = tuple(
 ) >= (5, 24)
 
 
-def _config():
+def _config(pos_side=4):
     return MuseGlimmerConfig(
         text_config={
             "vocab_size": 128,
@@ -53,8 +54,8 @@ def _config():
             "intermediate_size": 64,
             "num_hidden_layers": 4,
             "num_attention_heads": 4,
-            "pos_emb_height": 4,
-            "pos_emb_width": 4,
+            "pos_emb_height": pos_side,
+            "pos_emb_width": pos_side,
             "patch_size": 2,
         },
         projector_hidden_size=32,
@@ -72,18 +73,19 @@ def _model(config=None):
 
 
 @contextlib.contextmanager
-def _reference_positions():
-    """Makes Transformers before 5.24 read the position table at (w, h)."""
-    if _HF_READS_TABLE_AT_WH:
+def _reference_positions(order="wh"):
+    """Makes Transformers read the position table at (w, h) for "wh", as the
+    reference model does, or at (h, w) for "hw"."""
+    if _HF_READS_TABLE_AT_WH == (order == "wh"):
         yield
         return
     original = modeling.get_vision_interpolation_indices_and_weights
 
-    def at_wh(grid_thw, *args, **kwargs):
+    def swapped(grid_thw, *args, **kwargs):
         return original(grid_thw[:, [0, 2, 1]], *args, **kwargs)
 
     with mock.patch.object(
-        modeling, "get_vision_interpolation_indices_and_weights", side_effect=at_wh
+        modeling, "get_vision_interpolation_indices_and_weights", side_effect=swapped
     ):
         yield
 
@@ -95,9 +97,9 @@ def _features(reference, patches, grid):
         ).pooler_output[0]
 
 
-def _expected(reference, patches, grid):
+def _expected(reference, patches, grid, order="wh"):
     """Transformers' rows for one image, as an encoder returns them."""
-    with _reference_positions():
+    with _reference_positions(order):
         return _features(reference, patches, grid)[None]
 
 
@@ -113,6 +115,34 @@ def _sampled_positions(table, side, h, w):
         grid, coords.reshape(1, 1, -1, 2), mode="bilinear", align_corners=False
     )
     return sampled[0, :, 0].T
+
+
+def _sampled_positions_hw(table, side, h, w):
+    """Position embeddings that read the table at (h, w) for an h x w patch
+    grid: the table resampled with grid_sample, zero padded, patch (r, c) at
+    x = c and y = r."""
+    grid = table.view(side, side, -1).permute(2, 0, 1)[None]
+    ys = torch.linspace(-1 + 1 / h, 1 - 1 / h, h)
+    xs = torch.linspace(-1 + 1 / w, 1 - 1 / w, w)
+    yx = torch.cartesian_prod(ys, xs)
+    sampled = F.grid_sample(
+        grid,
+        yx[:, [1, 0]].reshape(1, 1, -1, 2),
+        mode="bilinear",
+        align_corners=False,
+        padding_mode="zeros",
+    )
+    return sampled[0, :, 0].T
+
+
+def _tapped_positions(encoder, grid):
+    embedder = encoder.vision_tower.patch_embedder
+    table = embedder.position_embedding_table.weight.detach()
+    geometry = encoder.geometry(*grid)
+    positions = (
+        table[geometry["interp_indices"]] * geometry["interp_weights"][:, :, None]
+    ).sum(1)
+    return positions, _sampled_positions_hw(table, embedder.num_grid_per_side, *grid)
 
 
 class SegmentAttentionTest(unittest.TestCase):
@@ -424,3 +454,50 @@ class MuseGlimmerImageEncoderTest(unittest.TestCase):
         self.assertNotEqual(
             config.vision_config._attn_implementation, "flash_segment_mask"
         )
+
+
+@unittest.skipUnless(_HAS_MUSE_GLIMMER, "needs Transformers 5.16 or later")
+class MuseGlimmerPositionOrderTest(unittest.TestCase):
+    # Non-square grids, two of them wider than the 32-wide table, whose edge
+    # taps fall outside it and read zero.
+    _GRIDS = ((4, 6), (6, 4), (2, 8), (2, 34), (36, 4))
+
+    def setUp(self) -> None:
+        config = _config(pos_side=32)
+        self.reference = _model(config)
+        self.encoder = MuseGlimmerImageEncoder(_model(config), "hw").eval()
+        self.encoder_wh = MuseGlimmerImageEncoder(_model(config), "wh").eval()
+
+    def test_height_width_taps_read_the_table_at_height_then_width(self) -> None:
+        for grid in self._GRIDS + ((4, 4),):
+            with self.subTest(grid=grid):
+                torch.testing.assert_close(*_tapped_positions(self.encoder, grid))
+
+    def test_width_height_taps_do_not(self) -> None:
+        for grid in self._GRIDS:
+            with self.subTest(grid=grid), self.assertRaises(AssertionError):
+                torch.testing.assert_close(*_tapped_positions(self.encoder_wh, grid))
+
+    def test_matches_get_image_features_reading_height_then_width(self) -> None:
+        for i, grid in enumerate(((6, 8), (8, 6), (2, 34))):
+            with self.subTest(grid=grid), torch.no_grad():
+                generator = torch.Generator().manual_seed(i)
+                patches = torch.randn(
+                    grid[0] * grid[1], self.encoder.patch_dim, generator=generator
+                )
+                torch.testing.assert_close(
+                    self.encoder(patches, **self.encoder.geometry(*grid)),
+                    _expected(self.reference, patches, grid, "hw"),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_takes_its_position_order(self) -> None:
+        self.assertEqual(self.encoder.position_order, "hw")
+        self.assertEqual(self.encoder_wh.position_order, "wh")
+        default = MuseGlimmerImageEncoder(_model(_config(pos_side=32)))
+        self.assertEqual(default.position_order, "wh")
+
+    def test_refuses_an_unknown_position_order_by_name(self) -> None:
+        with self.assertRaisesRegex(ValueError, "'yx'"):
+            MuseGlimmerImageEncoder(_model(_config(pos_side=32)), "yx")

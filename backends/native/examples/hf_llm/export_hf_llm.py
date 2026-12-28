@@ -49,6 +49,7 @@ from executorch.backends.native.examples.hf_llm.annotations import (
 from executorch.backends.native.examples.hf_llm.gguf_hf import (
     check_config_tensors,
     gguf_architecture,
+    gguf_context_length,
     gguf_to_hf,
 )
 from executorch.backends.native.examples.hf_llm.hf_utils import (
@@ -799,7 +800,13 @@ class OffGraphLastTokenLM(nn.Module):
     # token count.
     tokens_per_call = 0
 
-    def __init__(self, model: nn.Module, capacity: int, selected: bool = False) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        capacity: int,
+        selected: bool = False,
+        max_context_len: int | None = None,
+    ) -> None:
         super().__init__()
         self.model = model
         self.selected = selected
@@ -816,10 +823,17 @@ class OffGraphLastTokenLM(nn.Module):
             or config.hidden_size // config.num_attention_heads
         )
         self._kv_heads = config.num_key_value_heads
-        # The longest context the model supports, else the reference cache's.
-        self._max_context_len = (
-            getattr(config, "max_position_embeddings", None) or capacity
-        )
+        # The longest context the model supports: the caller's, else
+        # config.json's, else the reference cache's.
+        configured = getattr(config, "max_position_embeddings", None)
+        if max_context_len and configured and max_context_len != configured:
+            logger.info(
+                "declaring a %d-token context; config.json's "
+                "max_position_embeddings is %d",
+                max_context_len,
+                configured,
+            )
+        self._max_context_len = max_context_len or configured or capacity
         self._reference = SequenceReferenceCache(
             CacheConfig(
                 n_layers=config.num_hidden_layers,
@@ -1156,7 +1170,7 @@ def golden_samples(
     return SampleSet(samples, source="eager/cpu", tol=tol)
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args() -> argparse.Namespace:  # noqa: C901
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--model", required=True, help="Hugging Face model directory or hub ID."
@@ -1198,6 +1212,15 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Export attention as kvcache::update_and_attend with no KV cache in "
         "the graph; the runner owns the cache and sets its capacity and dtype.",
+    )
+    parser.add_argument(
+        "--context_length",
+        type=int,
+        default=0,
+        help="With --offgraph_cache, the longest context the package declares "
+        "(get_max_context_len). Default: the GGUF's <architecture>."
+        "context_length with --gguf, else config.json's "
+        "max_position_embeddings.",
     )
     parser.add_argument(
         "--gdn_op",
@@ -1265,6 +1288,8 @@ def _parse_args() -> argparse.Namespace:
             "--offgraph_cache leaves the KV cache to the runner; it excludes "
             "--max_context_length and --kv_cache_dtype"
         )
+    if args.context_length < 0 or (args.context_length and not args.offgraph_cache):
+        parser.error("--context_length takes a positive count and --offgraph_cache")
     if args.max_seq_length < 7:
         parser.error(
             "--max_seq_length must be at least 7: the example prompt has 6 tokens"
@@ -1484,8 +1509,20 @@ def main(  # noqa: C901
     )
     with rules:
         if args.offgraph_cache:
+            context_length = args.context_length or (
+                gguf_context_length(args.gguf) if args.gguf else None
+            )
+            if context_length:
+                logger.info(
+                    "context length %s, from %s",
+                    context_length,
+                    "--context_length" if args.context_length else "the GGUF",
+                )
             wrapper = OffGraphLastTokenLM(
-                model, cache_len, selected=args.logits_to_keep == "selected"
+                model,
+                cache_len,
+                selected=args.logits_to_keep == "selected",
+                max_context_len=context_length,
             ).eval()
         else:
             kv_cache_dtype = (

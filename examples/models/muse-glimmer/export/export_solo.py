@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -43,6 +44,7 @@ from executorch.examples.models.muse_glimmer.model.model import (
     materialize_runtime_buffers,
     MuseGlimmerConfig,
     MuseGlimmerModel,
+    RMSNormNoWeight,
 )
 
 # Smallest CUDA chunk that runs the dynamic ``prefill`` method (shorter tails
@@ -58,6 +60,7 @@ def load_prequantized_model(
     prequantized_dir: str,
     max_seq_len: int | None = 16384,
     backend: str = "cuda",
+    activation_dtype: torch.dtype = torch.bfloat16,
     *,
     defer_runtime_buffers: bool = False,
 ) -> tuple[MuseGlimmerModel, MuseGlimmerConfig]:
@@ -70,6 +73,7 @@ def load_prequantized_model(
         prequantized_dir,
         max_seq_len,
         backend,
+        activation_dtype,
         defer_runtime_buffers=defer_runtime_buffers,
     )
 
@@ -79,6 +83,7 @@ def load_and_quantize(
     recipe_name: str,
     max_seq_len: int | None = 16384,
     backend: str = "cuda",
+    activation_dtype: torch.dtype = torch.bfloat16,
     *,
     defer_runtime_buffers: bool = False,
 ) -> tuple[MuseGlimmerModel, MuseGlimmerConfig]:
@@ -96,6 +101,7 @@ def load_and_quantize(
         recipe,
         max_seq_len,
         backend,
+        activation_dtype,
         defer_runtime_buffers=defer_runtime_buffers,
     )
 
@@ -161,6 +167,10 @@ def export_and_lower(  # noqa: C901
         raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
+    if vision_model is not None and vision_model.config.enable_video:
+        common.validate_video_vision_export(
+            backend, use_offgraph_kv_cache, max_vision_patches
+        )
     _check_kv_cache_dtype(
         kv_cache_dtype, backend, use_offgraph_kv_cache, use_turboquant
     )
@@ -171,6 +181,10 @@ def export_and_lower(  # noqa: C901
             )
         if not 1 <= max_prefill_chunk <= config.max_seq_len:
             raise ValueError("max_prefill_chunk must be within [1, max_seq_len]")
+    if config.fp32_norm_gains and activation_dtype != torch.bfloat16:
+        raise ValueError(
+            "A checkpoint with FP32 norm gains requires bfloat16 activations"
+        )
     torchao_checkpoint = common.has_torchao_8da4w_weights(model)
     if torchao_checkpoint:
         common.validate_torchao_export(
@@ -247,6 +261,7 @@ def _solo_constant_methods(
     has_vision: bool,
     max_vision_patches: int,
     use_offgraph_kv_cache: bool = False,
+    vision_pos_emb_ij: bool = False,
 ) -> dict[str, object]:
     """Constant methods baked into the .pte and read back by the runners.
 
@@ -295,6 +310,9 @@ def _solo_constant_methods(
     if has_vision:
         constant_methods["get_vision_hidden_size"] = config.dim
         constant_methods["get_max_vision_patches"] = int(max_vision_patches)
+        # Absent means the legacy xy position grid, so older exports keep it.
+        if vision_pos_emb_ij:
+            constant_methods["get_vision_pos_emb_ij"] = True
     return constant_methods
 
 
@@ -386,10 +404,12 @@ def embeddings_step_forward(
     taps = None
     if hasattr(model, "_dflash_target_layer_ids"):
         sliding_mask, global_mask = model._build_masks(input_pos)
+        if model.config.residual_fp32:
+            x = x.float()
         tapped = []
         for i, layer in enumerate(model.layers):
             if i in model._dflash_target_layer_ids:
-                tapped.append(x)
+                tapped.append(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
             x = layer(x, input_pos, sliding_mask, global_mask)
         taps = torch.cat(tapped, dim=-1)
     else:
@@ -560,28 +580,8 @@ def export_cuda_batching(  # noqa: C901
 
     Returns the ExecutorchProgramManager so callers can inspect it.
     """
-    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
-    import torch._inductor.config as inductor_config
-    from executorch.backends.cuda.cuda_backend import CudaBackend
-    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-    from executorch.backends.cuda.passes.lower_offgraph_kv import (
-        OFFGRAPH_KV_COMPILE_SPEC,
-        offgraph_kv_layer_dtypes,
-        OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
-        parse_offgraph_kv_manifest,
-    )
     from executorch.examples.models.muse_glimmer.model.vision_tower import (
         MuseGlimmerVisionEncoder,
-    )
-    from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
-        enable_offgraph_kv_cache,
-        nvfp4_kv_layer_dtypes,
-        offgraph_kv_cache_geometry,
-        q4_gs32_zpf16_kv_layer_dtypes,
-        replace_8da4w_weights_for_cuda,
-    )
-    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
-        install_nvfp4_gate_up_epilogues,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -606,49 +606,41 @@ def export_cuda_batching(  # noqa: C901
         raise ValueError(_HELION_Q4_GEMM_ERROR)
     if helion_capability is not None and not helion_attention:
         raise ValueError(_HELION_CAPABILITY_ERROR)
-    # The Helion method's swaps: on, unless helion_capability names another GPU
-    # than the export GPU.
-    helion_swaps = helion_attention
-    if helion_capability is not None:
-        from executorch.backends.cuda.helion import helion_attention_swap
-
-        export_gpu = helion_attention_swap.plan_capability()
-        helion_swaps = export_gpu == tuple(helion_capability)
-        if not helion_swaps:
-            print(
-                f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
-                f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
-                f"the export GPU's plan capability is {export_gpu})"
-            )
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     if kv_cache_dtype not in common.KV_CACHE_DTYPES:
         raise ValueError(
             f"kv_cache_dtype must be one of {common.KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
         )
-    layer_kv_dtypes = None
-    if kv_cache_dtype == "q4_gs32_zpf16":
-        if not sequence_layout:
+    if not sequence_layout:
+        if kv_cache_dtype == "q4_gs32_zpf16":
             # The cell layout gives every layer the whole pool, so the BF16
             # sliding-window layers would keep every token too.
             raise ValueError(
                 "the q4_gs32_zpf16 KV cache needs kv_layout='sequence': the cell "
                 "layout keeps the full history of the BF16 sliding-window layers too"
             )
-        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
-    if kv_cache_dtype == "nvfp4":
-        if not sequence_layout:
+        if kv_cache_dtype == "nvfp4":
             raise NotImplementedError(
                 "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
                 f"(batched-sequence), not {kv_layout!r}"
             )
-        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
-            check_nvfp4_kv_cache_supported,
-        )
 
-        check_nvfp4_kv_cache_supported(model)
+    # The CUDA cache helpers import Triton. Check the model before loading them.
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        for layer in model.layers:
+            attn = layer.self_attn
+            if not attn.is_sliding and attn.use_rope:
+                raise ValueError(
+                    "The q4_gs32_zpf16 KV cache requires NoPE full-attention layers"
+                )
+    elif kv_cache_dtype == "nvfp4":
+        for layer in model.layers:
+            attn = layer.self_attn
+            if not attn.is_sliding and not isinstance(attn.k_norm, RMSNormNoWeight):
+                raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
         common.check_nvfp4_kv_columns(model)
-        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
+
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -661,6 +653,8 @@ def export_cuda_batching(  # noqa: C901
                 f"the vision projection outputs {width} features, but the "
                 f"decoder's dim is {config.dim}"
             )
+    vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
+
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -683,6 +677,49 @@ def export_cuda_batching(  # noqa: C901
         )
     if max_step_tokens >= config.max_seq_len:
         raise ValueError("max_step_tokens must be below the model's context")
+
+    # Validate inputs before importing GPU modules that require Triton.
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+    import torch._inductor.config as inductor_config
+    from executorch.backends.cuda.cuda_backend import CudaBackend
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        OFFGRAPH_KV_COMPILE_SPEC,
+        offgraph_kv_layer_dtypes,
+        OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
+        parse_offgraph_kv_manifest,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+        enable_offgraph_kv_cache,
+        nvfp4_kv_layer_dtypes,
+        offgraph_kv_cache_geometry,
+        q4_gs32_zpf16_kv_layer_dtypes,
+        replace_8da4w_weights_for_cuda,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
+        install_nvfp4_gate_up_epilogues,
+    )
+
+    # The Helion method's swaps: on, unless helion_capability names another GPU
+    # than the export GPU.
+    helion_swaps = helion_attention
+    if helion_capability is not None:
+        from executorch.backends.cuda.helion import helion_attention_swap
+
+        export_gpu = helion_attention_swap.plan_capability()
+        helion_swaps = export_gpu == tuple(helion_capability)
+        if not helion_swaps:
+            print(
+                f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
+                f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
+                f"the export GPU's plan capability is {export_gpu})"
+            )
+
+    layer_kv_dtypes = None
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
+    elif kv_cache_dtype == "nvfp4":
+        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
 
     inductor_config.coordinate_descent_tuning = False
     inductor_config.aot_inductor.compile_wrapper_opt_level = "O0"
@@ -898,6 +935,7 @@ def export_cuda_batching(  # noqa: C901
         mutable_buffer_metadata=None,
         has_vision=has_vision,
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
     constant_methods.update(geometry)
     constant_methods.update(write_max_context_len(config.max_seq_len))
@@ -1030,6 +1068,7 @@ def _export_cuda(
     )
 
     has_vision = vision_model is not None
+    vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
     programs: dict[str, "torch.export.ExportedProgram"] = {}
 
     if sample:
@@ -1114,6 +1153,7 @@ def _export_cuda(
         mutable_buffer_metadata=mutable_buffer_metadata,
         has_vision=bool(has_vision),
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
     constant_methods["get_min_prefill_chunk"] = _CUDA_MIN_PREFILL_CHUNK
     constant_methods["use_sampling"] = sample
@@ -1234,6 +1274,7 @@ def _export_mlx(
         common.transform_torchao_model_for_mlx(model)
 
     has_vision = vision_model is not None
+    vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
     max_prefill = max_prefill_chunk
     # Trace dynamic axes with an example >= 2 to avoid specializing them to 1.
     # min=1 still admits decode; a width-one artifact is deliberately static.
@@ -1251,9 +1292,11 @@ def _export_mlx(
     materialize_runtime_buffers(model, dtype=activation_dtype)
 
     # The TorchAO target keeps its checkpoint metadata, FP32 norm gains and
-    # FP32 runtime constants (including RoPE and logit scaling). Other formats
-    # need matching activation and weight-scale dtypes for MLX matmul and SDPA.
-    if not torchao_checkpoint:
+    # FP32 runtime constants (including RoPE and logit scaling), and so does a
+    # checkpoint with FP32 norm gains (Muse Glimmer 1.5). Other formats need
+    # matching activation and weight-scale dtypes for MLX matmul and SDPA.
+    keep_precision = torchao_checkpoint or config.fp32_norm_gains
+    if not keep_precision:
         model.to(activation_dtype)
     mutable_buffer_metadata = (
         None if use_offgraph_kv_cache else common.mutable_buffer_metadata(model)
@@ -1304,9 +1347,14 @@ def _export_mlx(
         )
 
     if has_vision:
-        if use_offgraph_kv_cache:
+        if use_offgraph_kv_cache and not (
+            vision_model.config.enable_video
+            and activation_dtype == torch.float16
+            and vision_model.conv1_linear.weight.dtype == activation_dtype
+        ):
             # API callers can supply a tower loaded in a different dtype.
             # Batching image embeddings must match embed_text and the decoder.
+            # A matching tower may keep its FP16 overflow-prone weight in FP32.
             vision_model.to(activation_dtype)
         programs["vision_encoder"] = common.export_vision_encoder(
             vision_model, pos_embed_table, max_vision_patches
@@ -1325,6 +1373,7 @@ def _export_mlx(
         has_vision=bool(has_vision),
         max_vision_patches=max_vision_patches,
         use_offgraph_kv_cache=use_offgraph_kv_cache,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
     constant_methods["use_sampling"] = False
 
@@ -1335,7 +1384,7 @@ def _export_mlx(
     et_prog = to_edge_transform_and_lower(
         programs,
         transform_passes=get_default_passes(
-            allow_lossy_rms_norm_weight_casts=not torchao_checkpoint
+            allow_lossy_rms_norm_weight_casts=not keep_precision
         ),
         partitioner={name: [MLXPartitioner()] for name in programs},
         compile_config=EdgeCompileConfig(
@@ -1508,7 +1557,32 @@ def _validate_offgraph_prefill(
         )
 
 
-def main() -> None:
+def _load_vision_encoder(
+    args, activation_dtype: torch.dtype, *, vision_video: bool = False
+) -> tuple:
+    """The vision encoder and positional table for --mmproj."""
+    if args.mmproj:
+        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+            load_mmproj_vision_model,
+        )
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
+        )
+
+        vision_model, pos_embed_table, _ = load_mmproj_vision_model(
+            args.mmproj,
+            config=MuseGlimmerVisionConfig(
+                pos_emb_ij=args.vision_pos_emb_ij or vision_video,
+                enable_video=vision_video,
+            ),
+            backend=args.backend,
+            activation_dtype=activation_dtype,
+        )
+        return vision_model, pos_embed_table
+    return None, None
+
+
+def main() -> None:  # noqa: C901
     from executorch.examples.models.muse_glimmer.loaders.quantize_and_save import (
         RECIPE_NAMES,
     )
@@ -1528,8 +1602,9 @@ def main() -> None:
     src.add_argument(
         "--torchao",
         metavar="DIR",
-        help="8da4w or NVFP4 directory as written by _quantize_ptq.py (model.pt "
-        "and params.json). Requires BF16 activations. 8da4w requires "
+        help="8da4w or NVFP4 directory as written by _quantize_ptq.py, or by "
+        "loaders/convert_hf_checkpoint.py from the official INT4 checkpoint "
+        "(model.pt and params.json). Requires BF16 activations. 8da4w requires "
         "--use-offgraph-kv-cache; NVFP4 requires --backend cuda, takes the "
         "in-graph or the off-graph KV cache, and --mmproj needs the off-graph "
         "cache.",
@@ -1680,6 +1755,17 @@ def main() -> None:
         "take image input. Omit to export the text-only (TITO) model.",
     )
     parser.add_argument(
+        "--vision-video",
+        action="store_true",
+        help="Share vision_encoder across images and Glimmer 1.5 video (off-graph MLX or CUDA).",
+    )
+    parser.add_argument(
+        "--vision-pos-emb-ij",
+        action="store_true",
+        help="The mmproj encoder samples its position grid with ij coordinates "
+        "(Muse Glimmer 1.5); the default is the 1.0 xy grid.",
+    )
+    parser.add_argument(
         "--max-vision-patches",
         type=int,
         default=16384,
@@ -1698,6 +1784,16 @@ def main() -> None:
     add_nvfp4_attn_act_argument(parser)
     args = parser.parse_args()
     _validate_nvfp4_args(parser, args)
+
+    if args.vision_video:
+        if not args.mmproj:
+            parser.error("--vision-video requires --mmproj")
+        try:
+            common.validate_video_vision_export(
+                args.backend, args.use_offgraph_kv_cache, args.max_vision_patches
+            )
+        except ValueError as error:
+            parser.error(str(error))
     common.validate_kv_cache_dtype_cli(parser, args)
     _validate_offgraph_prefill(parser, args)
 
@@ -1766,6 +1862,7 @@ def main() -> None:
             args.prequantized,
             max_seq_len=max_seq_len,
             backend=args.backend,
+            activation_dtype=activation_dtype,
             **loader_kwargs,
         )
     else:
@@ -1774,23 +1871,15 @@ def main() -> None:
             args.quant_recipe,
             max_seq_len=max_seq_len,
             backend=args.backend,
+            activation_dtype=activation_dtype,
             **loader_kwargs,
         )
 
     _validate_offgraph_prefill(parser, args, config.max_seq_len)
 
-    vision_model = None
-    pos_embed_table = None
-    if args.mmproj:
-        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
-            load_mmproj_vision_model,
-        )
-
-        vision_model, pos_embed_table, _ = load_mmproj_vision_model(
-            args.mmproj,
-            backend=args.backend,
-            activation_dtype=activation_dtype,
-        )
+    vision_model, pos_embed_table = _load_vision_encoder(
+        args, activation_dtype, vision_video=args.vision_video
+    )
 
     export_and_lower(
         model,

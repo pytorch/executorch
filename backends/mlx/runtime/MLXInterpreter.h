@@ -2107,12 +2107,25 @@ inline void exec_sum(const SumNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_mean(const MeanNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  std::vector<int> axes(n.axes.begin(), n.axes.end());
-  if (axes.empty()) {
-    st.set_tensor(n.out, mean(x, n.keepdims, s));
-  } else {
-    st.set_tensor(n.out, mean(x, axes, n.keepdims, s));
+  const bool promote = x.dtype() == float16 || x.dtype() == bfloat16;
+  if (n.axes.size() == 1 && (promote || x.dtype() == float32)) {
+    const int axis =
+        normalize_axis(n.axes.front(), static_cast<int>(x.ndim()), "mean");
+    if (x.shape(axis) == 1) {
+      // A floating-point singleton mean can use the input storage directly.
+      st.set_tensor(n.out, n.keepdims ? x : squeeze(x, axis, s));
+      return;
+    }
   }
+  // MLX sums in the input dtype. Match eager by rounding only the final mean.
+  const auto input = promote ? astype(x, float32, s) : x;
+  std::vector<int> axes(n.axes.begin(), n.axes.end());
+  auto out = axes.empty() ? mean(input, n.keepdims, s)
+                          : mean(input, axes, n.keepdims, s);
+  if (promote) {
+    out = astype(out, x.dtype(), s);
+  }
+  st.set_tensor(n.out, std::move(out));
 }
 
 inline void exec_var(const VarNode& n, ExecutionState& st, StreamOrDevice s) {

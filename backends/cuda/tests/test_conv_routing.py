@@ -28,6 +28,20 @@ from executorch.backends.cuda.tests.routing_test_utils import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 _PASS_LOGGER = "executorch.backends.cuda.triton.replacement_pass"
 
 
@@ -250,7 +264,7 @@ class ConvRoutingTest(_PassTest):
                     if n.op == "call_function" and "conv" in str(n.target)
                 )
                 val = conv.meta["val"]
-                with val.fake_mode:
+                with get_fake_mode(val):
                     conv.meta["val"] = torch.empty_strided(
                         size, strides, dtype=val.dtype, device=val.device
                     )

@@ -42,9 +42,24 @@ an error. The three relevant limits are independent:
   lower than the exported limit. Exporting the full context does not allocate that
   full KV capacity at runtime.
 
+### MLX target sampling
+
+For MLX batching, sampled requests with no active top-k or top-p now use
+Gumbel-max instead of inverse-CDF sampling, even when drafting is disabled.
+Both methods sample from the same target distribution, `softmax(logits / T)`,
+but the same seed can produce a different continuation than before.
+
+Gumbel noise is keyed by request seed, token position, and token ID. With
+identical target logits, the same seed and sampling settings give the same
+continuation regardless of batching, prefill chunking, or whether or how many
+draft tokens are proposed. Greedy target decoding and sampling with active
+top-k or top-p keep their existing paths.
+
 The DFlash exporter accepts `--backend mlx --use-offgraph-kv-cache`.
-Serve that artifact with `--dflash`. Draft proposals are always greedy;
-temperature, top-p, and top-k apply only to the target distribution.
+Serve that artifact with `--dflash`. MLX verification accepts a proposal when
+it equals the target's draw at that position. For unfiltered sampled requests,
+DFlash2 adds the same Gumbel noise to its tempered draft scores. Original
+DFlash always proposes greedily, as DFlash2 does for greedy or filtered requests.
 Set `--dflash-n-draft N` at startup to propose N tokens. On MLX, original DFlash uses
 block size N+1; DFlash2 keeps its trained block size as described below.
 Omitted or zero uses the exported maximum minus one; larger values are rejected.
@@ -95,10 +110,10 @@ It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
 Each proposal is conditioned on the previously selected candidate. MLX walks
 these rows on the host. CUDA keeps both outputs on device and passes them to
 the exported `dflash2_sample` method. Only the selected token IDs return
-to the host to construct the target verification step. MLX always uses greedy
-draft proposals and applies the request's sampling policy during verification.
-CUDA couples the DFlash2 proposals of unfiltered sampled requests to the
-target, as described for CUDA DFlash below.
+to the host to construct the target verification step. Both backends apply the
+request's sampling policy during verification, and both couple the DFlash2
+proposals of unfiltered sampled requests to the target's draws: MLX as
+described above, CUDA as described for CUDA DFlash below.
 CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
 above the unary cutoff appear in token-ID order, followed by candidates at the
 cutoff in token-ID order. A conditional-score tie selects the first maximum in
@@ -308,10 +323,10 @@ server remains single-image.
   in context positions, which count toward `--max-context`;
   `--max-vision-patches 4096` limits it to 1024. Lower caps reduce vision
   compute and memory at the cost of image detail.
-- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
-  history, this budget applies to the sum of compressed JPEG/PNG file sizes after
-  base64 decoding. The worker also bounds total decoded pixels; all image and
-  text positions together must fit the model context.
+- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). It bounds the
+  combined JPEG, PNG and MP4 files after base64 decoding. The worker counts
+  images and both resized frames in each sampled pair against a shared 16 Mi-pixel
+  budget. Visual embeddings, timestamps and text must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
@@ -382,6 +397,11 @@ only when clients trust each other.
 - Opt-in snapshots can also reuse mixed prefixes across requests. Existing
   policies remain: equal, shorter, mismatched, or dirty named histories replay;
   snapshots leave at least one fresh prompt position to execute.
+- On Native GPU devices, a reused prefix leaves a smaller step than a cold
+  prefill (a full hit executes the last prompt position alone), and the GPU
+  backend can pick other kernels for it, so greedy output can differ from a cold
+  run near ties. For evaluations that compare outputs exactly, set
+  `--prefix-cache-entries 0` and omit `session_id` so every prompt prefills cold.
 - Omitting an earlier image changes the supplied context; serving does not
   implicitly retain omitted image or text history.
 - Metadata, options, and prompt preparation are validated before context
@@ -398,11 +418,19 @@ execution, MLX cache/sequence state, packing, sampling, and embedding
 materialization. The worker reuses the shared batching, serving, and multiplexed
 transport infrastructure.
 
-CPU source decoding and model preparation run after admission on the control
-thread. The source adapter produces ordered `PromptInput` segments; the
-runtime-owned MG model preparer tokenizes text, expands image rows, and supplies
-prepared backing and prefix identity. Image identity hashes decoded RGB,
-dimensions, and the computed vision grid within one immutable model runtime.
+After admission, the control thread builds ordered `PromptInput` segments.
+For a prompt containing video, one background thread per video-capable
+runtime handles model preparation, including MP4 decode, resizing, timestamp
+text and prefix identity. Video prompts share the existing request and
+pending-operation limits. They run one at a time, and a later operation on
+the same session waits for preparation to finish. A close or reset cancels
+earlier preparation and waits for terminal delivery. Unrelated text and image
+requests can progress while a video decodes, subject to admission capacity.
+
+The control thread still handles text-only and image-only preparation,
+session state and cache decisions. Tokenizer encode calls are serialized.
+Image identity hashes decoded RGB, dimensions and the computed vision grid.
+Video identity also includes the second frame of each pair.
 
 Vision encoding, text embeddings, and decoder calls run on the engine thread,
 so vision encoding delays other co-batched requests. Prepared image inputs are
@@ -443,7 +471,9 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo \
 pool; `--logits` samples on the host instead. Add `--mmproj` for images: the
 token forwards are unchanged, and the artifact gains `vision_encoder`,
 `embed_text` and a dynamic `forward_from_embeddings` over the same cache, which
-runs only the prefill steps that carry an image.
+runs the prefill steps that carry visual embeddings. For inline MP4 and mixed
+requests, see [Glimmer 1.5 video](README.md#serve-glimmer-15-video-on-mlx-or-cuda)
+for the shared export and optional FFmpeg build.
 
 Build with `make muse-glimmer-batching-cuda` on Linux, then serve:
 
@@ -639,9 +669,14 @@ two exports, even to a field the vision PTN does not use, makes the launcher
 refuse the pair.
 Native encodes at most 4096 patches an image, whatever the vision PTN's bound
 and `--max-vision-patches` allow, and logs its limit at startup.
-Native accepts one image per prompt. Prefix reuse is not enabled for Native
-image prompts. The launcher verifies the exact files; callers launching the
-worker directly must verify the base, vision and tokenizer hashes themselves.
+Native accepts one image per prompt, and image prompts reuse prefixes as text
+prompts do ([Session Behavior](#session-behavior)): a named session whose next
+request extends its history continues from its resident KV, and opt-in
+snapshots (`--prefix-cache-entries`) let other requests reuse a matching prefix.
+This reuses KV, not vision embeddings: a request whose text before the image
+differs starts a new prefix and encodes the same image again. The launcher
+verifies the exact files; callers launching the worker directly must verify the
+base, vision and tokenizer hashes themselves.
 
 Sessions are sequences of the engine's cell cache: a batch puts several in one
 forward, and prefix snapshots clone a session's cells rather than copy them.

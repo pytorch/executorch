@@ -27,6 +27,10 @@ except ImportError:  # Transformers before 5.16
 
 _LAYER_KINDS = frozenset({"full_attention", "window_attention"})
 
+# The orders in which an encoder reads the position table: "hw" at (height,
+# width), "wh" at (width, height).
+POSITION_ORDERS = ("hw", "wh")
+
 
 class MuseGlimmerImageEncoder(nn.Module):
     """Muse Glimmer's vision tower, adapter, projection and norm, under their
@@ -37,14 +41,19 @@ class MuseGlimmerImageEncoder(nn.Module):
     Sets segment attention on its own copy of the vision config, so the config
     object and other models built from it keep their attention; the wrapped
     model's own ``get_image_features``, which shares these modules, raises
-    afterwards instead of attending across windows."""
+    afterwards instead of attending across windows.
 
-    # Rotary positions and position-table taps take a patch's width index
-    # first, as the reference model's grid_sample does.
-    position_order = "wh"
+    ``position_order`` is the order in which patch (h, w) reads the position
+    table: "hw" at (h, w), "wh" at (w, h). Rotary positions always take the
+    width index first, as the reference model's grid_sample does."""
 
-    def __init__(self, model: PreTrainedModel) -> None:
+    def __init__(self, model: PreTrainedModel, position_order: str = "wh") -> None:
         super().__init__()
+        if position_order not in POSITION_ORDERS:
+            raise ValueError(
+                f"position_order must be 'hw' or 'wh', not {position_order!r}"
+            )
+        self.position_order = position_order
         if get_vision_pixel_shuffle_index is None:
             raise NotImplementedError(
                 "Muse Glimmer's vision helpers need Transformers 5.16 or later; "
@@ -91,11 +100,12 @@ class MuseGlimmerImageEncoder(nn.Module):
             grid, tower.spatial_merge_size, tower.window_size, tower.patch_size
         )
         positions = vision_utils.get_vision_position_ids(grid, tower.spatial_merge_size)
-        # Patch (h, w) reads the position table at (w, h), as the reference
-        # model's grid_sample does (width first) and Transformers 5.24 and
-        # later do; Transformers before 5.24 read it at (h, w).
+        # "wh" reads the position table at (w, h), as the reference model's
+        # grid_sample does (width first) and Transformers 5.24 and later do;
+        # "hw" reads it at (h, w), as Transformers before 5.24 do.
+        table_grid = torch.tensor([[1, w, h]]) if self.position_order == "wh" else grid
         indices, weights = vision_utils.get_vision_interpolation_indices_and_weights(
-            torch.tensor([[1, w, h]]),
+            table_grid,
             num_grid_per_side=embedder.num_grid_per_side,
             mode=embedder.interpolation_mode,
             align_corners=embedder.interpolation_align_corners,

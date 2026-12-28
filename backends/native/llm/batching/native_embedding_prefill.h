@@ -33,10 +33,14 @@ class NativeEmbeddingPrefill final {
   explicit NativeEmbeddingPrefill(size_t width);
 
   NativePreparedPrefill provider() const;
+  // `identity`, when given, must cover every token's position; inputs and
+  // their suffix views then report it (sliced) for prefix reuse.
   executorch::extension::llm::batching::PreparedInputPtr make_input(
       std::vector<executorch::extension::llm::batching::Token> tokens,
       std::optional<executorch::extension::llm::batching::Token> seed,
-      FillRows fill_rows) const;
+      FillRows fill_rows,
+      executorch::extension::llm::batching::PrefixIdentityPtr identity =
+          nullptr) const;
 
  private:
   struct Input;

@@ -44,6 +44,7 @@ import torch
 import torch.nn as nn
 from executorch.extension.llm.export.image_encoder.muse_glimmer import (
     MuseGlimmerImageEncoder,
+    POSITION_ORDERS,
 )
 from torch.export import export, ExportedProgram
 from transformers import AutoModelForImageTextToText
@@ -66,4 +67,9 @@ def export_image_encoder(encoder: nn.Module, max_patches: int) -> ExportedProgra
         )
 
 
-__all__ = ["IMAGE_ENCODERS", "MuseGlimmerImageEncoder", "export_image_encoder"]
+__all__ = [
+    "IMAGE_ENCODERS",
+    "MuseGlimmerImageEncoder",
+    "POSITION_ORDERS",
+    "export_image_encoder",
+]

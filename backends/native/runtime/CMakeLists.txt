@@ -83,7 +83,7 @@ if(EXECUTORCH_BUILD_NATIVE)
   add_library(native_engine engine/Engine.cpp)
   target_link_libraries(native_engine PUBLIC native_runtime)
 
-  add_library(native_api api/Model.cpp)
+  add_library(native_api api/Model.cpp api/SafeTensors.cpp)
   target_link_libraries(native_api PUBLIC native_engine)
 
   list(

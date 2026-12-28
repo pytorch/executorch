@@ -16,7 +16,7 @@ blocks; float tensors load as float32, as the text loader loads them.
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
 import gguf
@@ -94,7 +94,10 @@ _MUSE_GLIMMER_VISION_BLOCK = {
 }
 _BLOCK_KEY = re.compile(r"^v\.blk\.(\d+)\.([a-z0-9_]+)\.(weight|bias)$")
 # Kept as float, as the converter keeps them.
-_UNPACKED = ("v.patch_embd.weight", "v.position_embd.weight")
+_UNPACKED = ("v.patch_embd.weight", "v.patch_embd.weight.1", "v.position_embd.weight")
+# A patch kernel stored as one 4-D plane per temporal slot names the second
+# slot's plane this.
+_MUSE_GLIMMER_VISION_PLANES = {"v.patch_embd.weight.1": "v.patch_embd.weight"}
 
 
 def _muse_glimmer_vision_parameter(name: str) -> str | None:
@@ -105,6 +108,29 @@ def _muse_glimmer_vision_parameter(name: str) -> str | None:
         block = _MUSE_GLIMMER_VISION_BLOCK[match[2]]
         return f"vision_tower.layers.{int(match[1])}.{block}.{match[3]}"
     return None
+
+
+def _muse_glimmer_vision_merge(
+    name: str, planes: dict[str, torch.Tensor], config: PretrainedConfig
+) -> torch.Tensor:
+    if name not in planes:
+        raise ValueError(f"mmproj tensors {sorted(planes)} lack {name!r}")
+    if len(planes) == 1:
+        return planes[name]
+    vc = config.vision_config
+    if vc.patch_temporal != 2:
+        raise ValueError(
+            "a two-plane mmproj patch kernel needs patch_temporal 2 in the config"
+        )
+    for plane, value in planes.items():
+        if tuple(value.shape) != (vc.hidden_size, 3, vc.patch_size, vc.patch_size):
+            raise ValueError(
+                f"mmproj patch plane {plane!r} shape disagrees with HF config"
+            )
+    # The flat kernel holds the slots outermost: [W0, W1].
+    return torch.cat(
+        (planes[name].flatten(1), planes["v.patch_embd.weight.1"].flatten(1)), dim=1
+    )
 
 
 def _muse_glimmer_vision_convert(
@@ -138,14 +164,25 @@ def _muse_glimmer_vision_convert(
 
 @dataclass(frozen=True)
 class _MmprojFormat:
-    """A model type's mmproj: the projector type the file must name (in
-    clip.projector_type, or clip.vision.projector_type), each GGUF name's
-    parameter (None for an unsupported tensor), the weight changes the
-    converter made, and the check of the file's metadata against the model's
-    config."""
+    """A model type's mmproj: the projector type its converter names (in
+    clip.vision.projector_type, else clip.projector_type) and the other names
+    of that layout, each GGUF name's parameter (None for an unsupported
+    tensor), the tensors stored as several planes (``planes`` maps each later
+    plane to its tensor's name; ``merge`` joins a tensor's planes, which share
+    a dtype), the converter's weight changes to undo, and the check of the
+    file's metadata against the model's config. Loading checks that metadata
+    and that the tensors are exactly the model's: each maps to its own
+    parameter with that parameter's shape and none is missing. It assumes the
+    converter's layout, such as its Q/K row order and folded or split patch
+    kernel, which keep shapes and so go unchecked. A file naming another
+    projector type is loaded, on the same assumption, only when the caller
+    accepts that type."""
 
     projector: str
+    aliases: tuple[str, ...]
     parameter: Callable[[str], str | None]
+    planes: Mapping[str, str]
+    merge: Callable[[str, dict[str, torch.Tensor], PretrainedConfig], torch.Tensor]
     convert: Callable[[str, torch.Tensor, PretrainedConfig], torch.Tensor]
     check: Callable[[gguf.GGUFReader, PretrainedConfig], None]
 
@@ -153,15 +190,20 @@ class _MmprojFormat:
 # By Hugging Face model type, as IMAGE_ENCODERS.
 _MMPROJ_FORMATS = {
     "muse_glimmer": _MmprojFormat(
-        "muse-glimmer",
-        _muse_glimmer_vision_parameter,
-        _muse_glimmer_vision_convert,
-        _check_muse_glimmer_vision_metadata,
+        projector="muse-glimmer",
+        aliases=("muse-glimmer-1.5",),
+        parameter=_muse_glimmer_vision_parameter,
+        planes=_MUSE_GLIMMER_VISION_PLANES,
+        merge=_muse_glimmer_vision_merge,
+        convert=_muse_glimmer_vision_convert,
+        check=_check_muse_glimmer_vision_metadata,
     ),
 }
 
 
-def _mmproj_format(reader: gguf.GGUFReader, config: PretrainedConfig) -> _MmprojFormat:
+def _mmproj_format(
+    reader: gguf.GGUFReader, config: PretrainedConfig
+) -> tuple[_MmprojFormat, str]:
     entry = _MMPROJ_FORMATS.get(config.model_type)
     if entry is None:
         raise NotImplementedError(f"no mmproj table for {config.model_type!r}")
@@ -169,17 +211,14 @@ def _mmproj_format(reader: gguf.GGUFReader, config: PretrainedConfig) -> _Mmproj
         raise ValueError("mmproj must have general.architecture='clip'")
     if _value(reader, "clip.has_vision_encoder") is not True:
         raise ValueError("mmproj must have clip.has_vision_encoder=true")
-    field = reader.get_field("clip.projector_type") or reader.get_field(
-        "clip.vision.projector_type"
+    field = reader.get_field("clip.vision.projector_type") or reader.get_field(
+        "clip.projector_type"
     )
     kind = field.contents() if field is not None else None
-    if kind != entry.projector:
-        raise ValueError(
-            f"mmproj projector {kind!r} is not {config.model_type}'s "
-            f"{entry.projector!r}"
-        )
+    if not isinstance(kind, str) or not kind:
+        raise ValueError(f"mmproj projector {kind!r} is not a projector type")
     entry.check(reader, config)
-    return entry
+    return entry, kind
 
 
 def _weight(name: str, value: torch.Tensor) -> torch.Tensor:
@@ -190,15 +229,42 @@ def _weight(name: str, value: torch.Tensor) -> torch.Tensor:
     return value.float()
 
 
-def load_mmproj(encoder: nn.Module, path: str) -> None:
+def load_mmproj(
+    encoder: nn.Module, path: str, accept_projector_types: Collection[str] = ()
+) -> None:
     """Assign every parameter of ``encoder``, an image encoder (see
     ``executorch.extension.llm.export.image_encoder``), from the mmproj at
-    ``path``."""
+    ``path``. A file naming a projector type other than the model's loads only
+    when ``accept_projector_types`` names it."""
+    if isinstance(accept_projector_types, str):
+        raise TypeError("accept_projector_types takes a collection of names")
     config = encoder.config
-    entry = _mmproj_format(gguf.GGUFReader(path), config)
+    entry, kind = _mmproj_format(gguf.GGUFReader(path), config)
+    own = kind == entry.projector or kind in entry.aliases
+    if not own and kind not in accept_projector_types:
+        raise ValueError(
+            f"mmproj projector {kind!r} is not {config.model_type}'s "
+            f"{entry.projector!r} and may store its tensors in another layout; "
+            "name it in accept_projector_types (--mmproj_projector_type) to "
+            "load it"
+        )
+    try:
+        _assign_all(encoder, entry, path)
+    except ValueError as error:
+        if own:
+            raise
+        raise ValueError(
+            f"{error} (mmproj projector {kind!r}, accepted for "
+            f"{config.model_type}'s {entry.projector!r})"
+        ) from error
+    assert_all_materialized(encoder)
+
+
+def _assign_all(encoder: nn.Module, entry: _MmprojFormat, path: str) -> None:
     expected = dict(encoder.named_parameters())
     loaded: set[str] = set()
-    for name, value in iter_gguf(path):
+
+    def assign(name: str, value: torch.Tensor) -> None:
         fqn = entry.parameter(name)
         if fqn is None:
             raise ValueError(f"unsupported mmproj tensor {name!r}")
@@ -206,12 +272,25 @@ def load_mmproj(encoder: nn.Module, path: str) -> None:
             raise ValueError(f"mmproj tensor {name!r} names no HF parameter")
         if fqn in loaded:
             raise ValueError(f"multiple mmproj tensors name {fqn!r}")
-        value = entry.convert(name, _weight(name, value), config)
+        value = entry.convert(name, _weight(name, value), encoder.config)
         if tuple(value.shape) != tuple(expected[fqn].shape):
             raise ValueError(f"mmproj tensor {name!r} shape disagrees with {fqn!r}")
         assign_one(encoder, fqn, value)
         loaded.add(fqn)
+
+    split = set(entry.planes.values())
+    planes: dict[str, dict[str, torch.Tensor]] = {}
+    for name, value in iter_gguf(path):
+        tensor = entry.planes.get(name, name)
+        if tensor in split:
+            planes.setdefault(tensor, {})[name] = value
+        else:
+            assign(name, value)
+    for tensor, parts in planes.items():
+        if len({part.dtype for part in parts.values()}) > 1:
+            raise ValueError(f"mmproj planes of {tensor!r} differ in dtype")
+        parts = {plane: _weight(plane, part) for plane, part in parts.items()}
+        assign(tensor, entry.merge(tensor, parts, encoder.config))
     missing = set(expected) - loaded
     if missing:
         raise ValueError(f"mmproj missing HF parameters: {sorted(missing)}")
-    assert_all_materialized(encoder)

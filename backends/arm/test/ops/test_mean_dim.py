@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
+
 import pytest
 import torch
 from executorch.backends.arm.ethosu import EthosUCompileSpec
@@ -556,3 +558,35 @@ def test_mean_dim_a16w8_u85_INT_xfail(test_data):
         a16w8_quantization=True,
     )
     pipeline.run()
+
+
+class DynamicMean(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.mean((2, 3), keepdim=True)
+
+
+@pytest.mark.xfail(
+    os.environ.get("TEST_RUNTIME_IS_NOT_OSS") == "1",
+    raises=FileNotFoundError,
+    reason="infer_shapes from tosa-tools is not available internally",
+)
+def test_mean_dim_tosa_FP_dyn_shape():
+    from torch.export import Dim
+
+    model = DynamicMean().eval()
+    example = torch.randn(1, 3, 224, 224)
+    dynamic_shapes = (
+        {
+            2: Dim("height", min=1, max=16) * 16,
+            3: Dim("width", min=1, max=16) * 16,
+        },
+    )
+    TosaPipelineFP[input_t](
+        model,
+        (example,),
+        [],
+        [],
+        dynamic_shapes=dynamic_shapes,
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
+    ).run()

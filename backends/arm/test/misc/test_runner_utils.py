@@ -76,28 +76,26 @@ def test_find_infer_shapes_binary_uses_path(monkeypatch) -> None:
     assert runner_utils._find_infer_shapes_binary() == "/tools/infer_shapes"
 
 
+@pytest.mark.parametrize("relative_bin", ["bin", "tosa_tools/bin"])
 def test_find_infer_shapes_binary_uses_site_packages(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, relative_bin: str
 ) -> None:
-    binary = tmp_path / "bin" / "infer_shapes"
-    binary.parent.mkdir()
+    binary = tmp_path / relative_bin / "infer_shapes"
+    binary.parent.mkdir(parents=True)
     binary.write_text("")
     binary.chmod(0o755)
-    monkeypatch.setattr(
-        runner_utils.shutil,
-        "which",
-        lambda name, path=None: str(binary) if path else None,
-    )
+    monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
 
     assert runner_utils._find_infer_shapes_binary() == str(binary)
 
 
+@pytest.mark.parametrize("relative_bin", ["bin", "tosa_tools/bin"])
 def test_find_infer_shapes_binary_uses_windows_executable(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, relative_bin: str
 ) -> None:
-    binary = tmp_path / "bin" / "infer_shapes.exe"
-    binary.parent.mkdir()
+    binary = tmp_path / relative_bin / "infer_shapes.exe"
+    binary.parent.mkdir(parents=True)
     binary.write_text("")
     monkeypatch.setattr(
         runner_utils.shutil,

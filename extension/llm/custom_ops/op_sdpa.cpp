@@ -146,6 +146,20 @@ bool validate_cache_quant_params_args(
         t_zero_points.size(i));
     ;
   }
+  // The kernel reads one scale and zero point per row, both at the zero
+  // points' strides. It reads a size-1 dim only at index 0, whatever its
+  // stride.
+  ET_CHECK_OR_RETURN_FALSE(
+      t.dim() > 0 && t_scales.size(t.dim() - 1) == 1 &&
+          t_zero_points.size(t.dim() - 1) == 1,
+      "Scales and zero points must hold one value per row");
+  for (int64_t i = 0, e = t_scales.dim(); i < e; ++i) {
+    ET_CHECK_OR_RETURN_FALSE(
+        t_scales.size(i) == 1 ||
+            t_scales.strides()[i] == t_zero_points.strides()[i],
+        "Scales and zero points must have the same strides at dim %" PRId64,
+        i);
+  }
 
   return true;
 }
@@ -460,21 +474,15 @@ Tensor& custom_sdpa_out_impl(
       output,
       "Invalid arguments");
 
-  int64_t seq_len = q.size(1);
-  SeqDim seq_dim{SeqDim::TWO};
-  if (!is_seq_at_dim_2) {
-    seq_dim = SeqDim::ONE;
-  }
+  const SeqDim seq_dim = is_seq_at_dim_2 ? SeqDim::TWO : SeqDim::ONE;
+  const int64_t seq_len = q.size(seq_dim == SeqDim::TWO ? 2 : 1);
 
   if (q.scalar_type() == ScalarType::Char) {
-    if (seq_dim == SeqDim::TWO) {
-      seq_len = q.size(2);
-    }
     ET_KERNEL_CHECK_MSG(
         ctx,
         q_scales.has_value() && q_zero_points.has_value() &&
             k_scales.has_value() && k_zero_points.has_value() &&
-            q_scales.has_value() && q_zero_points.has_value(),
+            v_scales.has_value() && v_zero_points.has_value(),
         InvalidArgument,
         output,
         "If q is quantized, k and v must be quantized as well");
@@ -499,18 +507,73 @@ Tensor& custom_sdpa_out_impl(
         InvalidArgument,
         output,
         "Invalid arguments for quantized value");
+    // The kernel aborts unless these strides match.
+    ET_KERNEL_CHECK_MSG(
+        ctx,
+        v_zero_points.value().strides()[2] ==
+                k_zero_points.value().strides()[2] &&
+            v_zero_points.value().strides()[2] ==
+                q_zero_points.value().strides()[2],
+        InvalidArgument,
+        output,
+        "Quantization parameters must have the same stride at dim 2");
   }
 
   ET_CHECK_MSG(q.dim() == 4, "query must be a 4D tensor");
 
+  const int64_t head_dim = seq_dim == SeqDim::ONE ? 2 : 1;
+  const int64_t position_dim = seq_dim == SeqDim::ONE ? 1 : 2;
+  const int64_t positions = v.size(position_dim);
+  // Without a mask the kernel attends to the first start_pos + seq_len keys,
+  // and aborts if v holds fewer.
+  ET_KERNEL_CHECK_MSG(
+      ctx,
+      attn_mask.has_value() ||
+          (start_pos >= 0 && seq_len <= positions &&
+           start_pos <= positions - seq_len),
+      InvalidArgument,
+      output,
+      "Without a mask, start_pos + seq_len must not exceed the key positions");
   const int64_t num_keys_for_causal_attention =
       attn_mask.has_value() ? -1 : start_pos + seq_len;
+
+  // The kernel takes the batch from q, the KV heads from k and the key
+  // positions from v (capped at the causal key count), and reads k and v, and
+  // their quantization parameters, at each of them.
+  const int64_t positions_read =
+      attn_mask.has_value() ? positions : start_pos + seq_len;
+  ET_KERNEL_CHECK_MSG(
+      ctx,
+      k.size(0) >= q.size(0) && v.size(0) >= q.size(0) &&
+          v.size(head_dim) >= k.size(head_dim) &&
+          k.size(position_dim) >= positions_read,
+      InvalidArgument,
+      output,
+      "Key and value must hold every batch, head and position the kernel reads");
+  // The kernel aborts on these otherwise.
+  ET_KERNEL_CHECK_MSG(
+      ctx,
+      k.size(head_dim) > 0 && q.size(head_dim) % k.size(head_dim) == 0,
+      InvalidArgument,
+      output,
+      "The query heads must be a multiple of the key and value heads");
+  ET_KERNEL_CHECK_MSG(
+      ctx,
+      !attn_mask.has_value() || attn_mask.value().numel() == 0 ||
+          (attn_mask.value().size(0) == seq_len &&
+           attn_mask.value().size(1) == positions),
+      InvalidArgument,
+      output,
+      "attn_mask must be [seq_len, key positions]");
 
   ET_KERNEL_CHECK(
       ctx,
       resize_tensor(output, q.sizes()) == Error::Ok,
       InvalidArgument,
       output);
+  if (output.numel() == 0) {
+    return output;
+  }
 
   // TODO(task): replace the template param selection logic
   // with whatever apprpriately makes more sense for

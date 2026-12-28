@@ -85,21 +85,30 @@ struct TerminalOutcome {
   FinishReason reason;
   std::vector<Token> tokens;
   std::string error_message;
+  bool resource_exhausted = false;
 
   static TerminalOutcome stopped(std::vector<Token> tokens = {}) {
-    return {FinishReason::StopToken, std::move(tokens), {}};
+    return {FinishReason::StopToken, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome limit_reached(std::vector<Token> tokens = {}) {
-    return {FinishReason::NewTokenLimit, std::move(tokens), {}};
+    return {FinishReason::NewTokenLimit, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome cancelled() {
-    return {FinishReason::Cancelled, {}, {}};
+    return {FinishReason::Cancelled, {}, {}, false};
   }
 
   static TerminalOutcome failed(std::string error_message) {
-    return {FinishReason::Failed, {}, std::move(error_message)};
+    return {FinishReason::Failed, {}, std::move(error_message), false};
+  }
+
+  static TerminalOutcome refused(std::string error_message) {
+    return {FinishReason::Failed, {}, std::move(error_message), true};
+  }
+
+  GenerationUpdate update() {
+    return {std::move(tokens), reason, error_message, resource_exhausted};
   }
 };
 
@@ -199,10 +208,7 @@ void finalize_terminal(
   if (!completion) {
     return;
   }
-  auto callback_result = invoke_callback(
-      on_update,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = invoke_callback(on_update, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }
@@ -1263,6 +1269,19 @@ bool RunnerImpl::execute_one_batch_() {
   if (!is_running_()) {
     return true; // discard an in-flight result after the stop boundary
   }
+  if (!ok && out.refused) {
+    // Nothing ran, so the sessions keep their committed state.
+    std::unordered_set<SessionId> refused_sessions;
+    for (const Input& in : batch.inputs) {
+      if (refused_sessions.insert(in.sid).second) {
+        complete_active_generation_(
+            in.sid,
+            TerminalOutcome::refused(
+                "not enough device memory to run this step"));
+      }
+    }
+    return true;
+  }
   const bool answered = batch_answered(ok, batch, out);
   // Succeeding without answering every input is a broken executor rather than
   // a failed forward, so trip in debug instead of quietly ending generations.
@@ -1983,10 +2002,7 @@ FinishReason RunnerImpl::deliver_claimed_terminal_(
     const Generation& generation,
     TerminalCompletion completion,
     TerminalOutcome outcome) {
-  auto callback_result = dispatch_update_(
-      generation,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = dispatch_update_(generation, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }

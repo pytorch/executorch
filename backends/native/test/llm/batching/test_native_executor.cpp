@@ -195,8 +195,11 @@ std::weak_ptr<FaultingVerifyCache>& rollback_test_cache() {
 // the verify's finish.
 class FaultingVerifyExecutable final : public ptn::EngineExecutable {
  public:
-  FaultingVerifyExecutable(FaultingVerifyCache& cache, const VerifyFault& fault)
-      : cache_(cache), fault_(fault) {}
+  FaultingVerifyExecutable(
+      FaultingVerifyCache& cache,
+      const VerifyFault& fault,
+      std::optional<int> device_rows)
+      : cache_(cache), fault_(fault), device_rows_(device_rows) {}
 
   size_t num_inputs() const override {
     return 3;
@@ -225,6 +228,12 @@ class FaultingVerifyExecutable final : public ptn::EngineExecutable {
     }
   }
   void execute() override {
+    if (device_rows_ &&
+        std::any_of(positions_.begin(), positions_.end(), [&](int32_t p) {
+          return p >= *device_rows_;
+        })) {
+      throw ptn::ResourceExhausted("test device has no room to grow");
+    }
     // A verify's rows fit one step, far below int's range.
     if (!cache_.place_step(
             0, positions_.data(), static_cast<int>(positions_.size()))) {
@@ -253,6 +262,7 @@ class FaultingVerifyExecutable final : public ptn::EngineExecutable {
  private:
   FaultingVerifyCache& cache_;
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
   std::vector<int32_t> positions_;
 };
 
@@ -262,25 +272,35 @@ class FaultingVerifyContext final : public ptn::EngineContext {
       std::shared_ptr<const ptn::Program> program,
       std::shared_ptr<const ptn::Package> package,
       std::shared_ptr<FaultingVerifyCache> cache,
-      const VerifyFault& fault)
+      const VerifyFault& fault,
+      std::optional<int> device_rows)
       : EngineContext(std::move(program), std::move(package)),
         cache_(std::move(cache)),
-        fault_(fault) {}
+        fault_(fault),
+        device_rows_(device_rows) {}
 
  protected:
   std::unique_ptr<ptn::EngineExecutable> compile_method(
       const ptn::Method&) override {
-    return std::make_unique<FaultingVerifyExecutable>(*cache_, fault_);
+    return std::make_unique<FaultingVerifyExecutable>(
+        *cache_, fault_, device_rows_);
   }
 
  private:
   std::shared_ptr<FaultingVerifyCache> cache_;
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
 };
 
+// A step reaching position `device_rows` or past it throws ResourceExhausted
+// before placing cells, as an engine refuses a KV-cache growth the device has
+// no room for.
 class FaultingVerifyHost final : public ptn::EngineHost {
  public:
-  explicit FaultingVerifyHost(const VerifyFault& fault) : fault_(fault) {}
+  explicit FaultingVerifyHost(
+      const VerifyFault& fault,
+      std::optional<int> device_rows = std::nullopt)
+      : fault_(fault), device_rows_(device_rows) {}
   const std::string& name() const override {
     static const std::string name = "verify-fault-test";
     return name;
@@ -307,12 +327,45 @@ class FaultingVerifyHost final : public ptn::EngineHost {
         std::move(program),
         std::move(package),
         std::static_pointer_cast<FaultingVerifyCache>(std::move(cache)),
-        fault_);
+        fault_,
+        device_rows_);
   }
 
  private:
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
 };
+
+// An executor over the fault-test engine whose device has room for
+// `device_rows` rows: a step reaching past them is refused before it runs.
+std::unique_ptr<ptn::NativeExecutor> executor_with_device_rows(
+    int device_rows,
+    int max_session_tokens = 64) {
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "device-rows-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        return std::make_shared<FaultingVerifyCache>(geometry, cfg);
+      });
+  EXPECT_EQ(registered, executorch::runtime::Error::Ok);
+  static const VerifyFault kNoFault = VerifyFault::None;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host =
+           [device_rows] {
+             return std::make_unique<FaultingVerifyHost>(kNoFault, device_rows);
+           },
+       .cache_backend_id = "device-rows-test",
+       .max_sessions = 4,
+       .max_session_tokens = max_session_tokens});
+  if (!created.ok()) {
+    ADD_FAILURE() << "creating the executor failed";
+    return nullptr;
+  }
+  auto executor = std::move(created.get());
+  EXPECT_TRUE(executor->initialize());
+  return executor;
+}
 
 class DtypeTestContext final : public ptn::EngineContext {
  public:
@@ -2472,6 +2525,85 @@ TEST_F(NativeExecutorTest, RefusedBatchLeavesTheSession) {
     got.push_back(step({input(session, {got.back()}, length + i)})[0]);
   }
   EXPECT_EQ(got, want);
+}
+
+// A batch the device has no room for is refused before it runs: the session
+// keeps its frontier and then serves a batch that fits.
+TEST_F(NativeExecutorTest, RefusesAGrowthWithoutHeadroomAndKeepsTheSession) {
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(8, 3), 0)}}, out));
+  EXPECT_TRUE(out.refused);
+  EXPECT_EQ(executor->frontier(*session), 0);
+
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(4, 3), 0)}}, out));
+  EXPECT_FALSE(out.refused);
+  EXPECT_TRUE(out.outputs.at(0).has_value());
+  EXPECT_EQ(executor->frontier(*session), 4);
+}
+
+// Once one forward of a batch has run, the cache has moved, so a refusal of a
+// later forward fails the batch without reporting it refused.
+TEST_F(NativeExecutorTest, ReportsARefusalOnlyBeforeTheFirstForward) {
+  const int width = static_cast<int>(executor_->preferred_batch_tokens());
+  auto executor = executor_with_device_rows(/*device_rows=*/width, 4 * width);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(2 * width, 3), 0)}}, out));
+  EXPECT_FALSE(out.refused);
+}
+
+// A batch that rewinds a session has truncated it by the time the device
+// refuses its forward, so the failure is not reported as refused.
+TEST_F(NativeExecutorTest, RefusalAfterARewindIsNotReportedRefused) {
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(4, 3), 0)}}, out));
+  ASSERT_EQ(executor->frontier(*session), 4);
+
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(3, 9), 2)}}, out));
+  EXPECT_FALSE(out.refused);
+}
+
+// A verify the device has no room for is refused before it runs, its owner
+// left at its frontier; a verify that fits runs.
+TEST_F(NativeExecutorTest, RefusesAVerifyThatWouldGrowWithoutHeadroom) {
+  namespace spec = batching::speculative;
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(3, 3), 0)}}, out));
+  ASSERT_EQ(executor->frontier(*session), 3);
+
+  spec::VerifyResult result;
+  EXPECT_FALSE(executor->verify({{*session, 5, {6, 7}, {}}}, result));
+  EXPECT_TRUE(result.refused);
+  EXPECT_EQ(executor->frontier(*session), 3);
+
+  ASSERT_TRUE(executor->verify({{*session, 5, {}, {}}}, result));
+  EXPECT_FALSE(result.refused);
+  ASSERT_TRUE(executor->commit(*session, {0}));
+  EXPECT_EQ(executor->frontier(*session), 4);
 }
 
 // A clone of a prefix diverges from its source, and continues after the source
