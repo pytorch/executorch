@@ -40,3 +40,38 @@ target_include_directories(
           ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/cpuinfo/include
           ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/pthreadpool/include
 )
+
+if(EXECUTORCH_BUILD_EXTENSION_MODULE AND EXECUTORCH_BUILD_EXTENSION_TENSOR)
+  set(_add_pte "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddLarge.pte")
+  set(_sub_pte "${CMAKE_CURRENT_BINARY_DIR}/ModuleSubLarge.pte")
+  add_custom_command(
+    OUTPUT "${_add_pte}" "${_sub_pte}"
+    COMMAND
+      ${PYTHON_EXECUTABLE} -m test.models.export_delegated_program --modules
+      ModuleAddLarge,ModuleSubLarge --backend_id XnnpackBackend --outdir
+      "${CMAKE_CURRENT_BINARY_DIR}"
+    DEPENDS "${EXECUTORCH_ROOT}/test/models/export_delegated_program.py"
+    WORKING_DIRECTORY "${EXECUTORCH_ROOT}"
+    VERBATIM
+  )
+  add_custom_target(
+    xnnpack_workspace_models DEPENDS "${_add_pte}" "${_sub_pte}"
+  )
+  et_cxx_test(
+    xnnpack_workspace_sharing_test
+    SOURCES
+    runtime/test_workspace_sharing.cpp
+    EXTRA_LIBS
+    extension_module_static
+    extension_tensor
+    xnnpack_backend
+    XNNPACK
+    xnnpack-microkernels-prod
+  )
+  add_dependencies(xnnpack_workspace_sharing_test xnnpack_workspace_models)
+  set_property(
+    TEST xnnpack_workspace_sharing_test
+    PROPERTY ENVIRONMENT "ET_XNNPACK_GENERATED_ADD_LARGE_PTE_PATH=${_add_pte}"
+             "ET_XNNPACK_GENERATED_SUB_LARGE_PTE_PATH=${_sub_pte}"
+  )
+endif()
