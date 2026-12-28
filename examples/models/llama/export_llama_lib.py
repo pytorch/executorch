@@ -32,14 +32,9 @@ from executorch.examples.models.llama.hf_download import (
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
-from executorch.extension.llm.export.builder import DType, LLMEdgeManager
-from executorch.extension.llm.export.config.llm_config import LlmConfig
-from executorch.extension.llm.export.config.model_identity import (
-    LEGACY_MODEL_CLASS_TO_FAMILY,
-    MODEL_SPECS,
-    ModelFamily,
-)
-from executorch.extension.llm.export.partitioner_lib import (
+from executorch.extension.export_util.cuda_partitioner import get_cuda_partitioner
+from executorch.extension.export_util.mlx_partitioner import get_mlx_lowering_factories
+from executorch.extension.export_util.partitioner import (  # noqa: F401
     get_coreml_partitioner,
     get_openvino_partitioner,
     get_qnn_partitioner,
@@ -47,7 +42,15 @@ from executorch.extension.llm.export.partitioner_lib import (
     get_tosa_partitioner,
     get_vgf_partitioner,
     get_vulkan_partitioner,
-    get_xnnpack_partitioner,
+    get_xnnpack_partitioner as get_xnnpack_partitioner,
+    get_xnnpack_partitioners,
+)
+from executorch.extension.llm.export.builder import DType, LLMEdgeManager
+from executorch.extension.llm.export.config.llm_config import LlmConfig
+from executorch.extension.llm.export.config.model_identity import (
+    LEGACY_MODEL_CLASS_TO_FAMILY,
+    MODEL_SPECS,
+    ModelFamily,
 )
 from executorch.extension.llm.export.quantizer_lib import (
     get_coreml_quantizer,
@@ -1401,21 +1404,9 @@ def _to_edge_and_lower_llama_xnnpack(
     gen_tag_fn: Optional[Callable[[torch.fx.Node], Optional[str]]] = None,
     enable_bf16: bool = False,
 ) -> LLMEdgeManager:  # noqa: C901
-    partitioners = []
-
-    # Order matters here, dynamic quantization should be applied first when both xnnpack and xnnpack_extended_ops are enabled
-    partitioners.append(
-        get_xnnpack_partitioner(
-            dynamic_quant_only_partitioner=True, enable_bf16=enable_bf16
-        )
+    partitioners = get_xnnpack_partitioners(
+        extended_ops=xnnpack_extended_ops, enable_bf16=enable_bf16
     )
-
-    if xnnpack_extended_ops:
-        partitioners.append(
-            get_xnnpack_partitioner(
-                dynamic_quant_only_partitioner=False, enable_bf16=enable_bf16
-            )
-        )
 
     modelname = (
         f"xnnpack_{modelname}" if xnnpack_extended_ops else f"xnnpack_dq_{modelname}"
@@ -1508,22 +1499,12 @@ def _to_edge_and_lower_llama_cuda(
     cuda_graph_autotune_timing: Optional[bool],
     generate_etrecord: bool,
 ) -> LLMEdgeManager:
-    from executorch.backends.cuda.cuda_backend import (
-        CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
-        CudaBackend,
+    partitioner = get_cuda_partitioner(
+        "forward",
+        max_autotune=max_autotune,
+        autotune_at_compile_time=autotune_at_compile_time,
+        cuda_graph_autotune_timing=cuda_graph_autotune_timing,
     )
-    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-    from executorch.exir.backend.compile_spec_schema import CompileSpec
-
-    specs = [CudaBackend.generate_method_name_compile_spec("forward")]
-    for key, enabled in (
-        ("max_autotune", max_autotune),
-        ("autotune_at_compile_time", autotune_at_compile_time),
-        (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, cuda_graph_autotune_timing),
-    ):
-        if enabled is not None:
-            specs.append(CompileSpec(key, b"ON" if enabled else b"OFF"))
-    partitioner = CudaPartitioner(specs)
     builder_exported.generate_etrecord = generate_etrecord
     # CudaBackend moves the captured CPU graph and its state to the target GPU.
     return builder_exported.to_edge_transform_and_lower([partitioner]).to_executorch(
@@ -1699,14 +1680,9 @@ def _to_edge_and_lower_llama_mlx(
     """
     logging.info("Lowering model using MLX partitioner")
 
-    from executorch.backends.mlx.partitioner import MLXPartitioner
-    from executorch.backends.mlx.passes import get_default_passes
-
-    partitioners = [MLXPartitioner()]
-
+    make_partitioner, make_passes = get_mlx_lowering_factories()
     builder = builder_exported.pt2e_quantize(quantizers).to_edge_transform_and_lower(
-        partitioners,
-        transform_passes=get_default_passes(),
+        [make_partitioner()], transform_passes=make_passes()
     )
 
     if verbose:
@@ -1959,26 +1935,12 @@ def _to_edge_and_lower_llama(  # noqa: C901
 
 def _get_xnnpack_partitioners(llm_config: LlmConfig) -> Optional[List[Partitioner]]:
     """Get XNNPACK partitioners for multimethod export."""
-    partitioners = []
-
-    # Order matters here, dynamic quantization should be applied first when
-    # both xnnpack and xnnpack_extended_ops are enabled.
-    if llm_config.backend.xnnpack.enabled:
-        partitioners.append(
-            get_xnnpack_partitioner(
-                dynamic_quant_only_partitioner=True,
-                enable_bf16=llm_config.backend.xnnpack.enable_bf16,
-            )
-        )
-        if llm_config.backend.xnnpack.extended_ops:
-            partitioners.append(
-                get_xnnpack_partitioner(
-                    dynamic_quant_only_partitioner=False,
-                    enable_bf16=llm_config.backend.xnnpack.enable_bf16,
-                )
-            )
-
-    return partitioners if partitioners else None
+    xnnpack = llm_config.backend.xnnpack
+    if not xnnpack.enabled:
+        return None
+    return get_xnnpack_partitioners(
+        extended_ops=xnnpack.extended_ops, enable_bf16=xnnpack.enable_bf16
+    )
 
 
 def _get_output_filename(

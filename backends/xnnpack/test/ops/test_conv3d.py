@@ -11,13 +11,16 @@ import torch
 import torch.nn.functional as F
 from executorch.backends.xnnpack import XnnpackPartitioner
 from executorch.backends.xnnpack.partition.config.gemm_configs import ConvolutionConfig
-from executorch.backends.xnnpack.test.tester import Tester
+from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
+    get_symmetric_quantization_config,
+)
+from executorch.backends.xnnpack.test.tester import Quantize, Tester
 from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_graphs,
     xnnpack_node_types,
 )
 from executorch.backends.xnnpack.utils.configs import get_transform_passes
-from executorch.backends.xnnpack.utils.utils import conv3d_to_linear_rejection_reason
+from executorch.backends.xnnpack.utils.utils import conv3d_rejection_reason
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
@@ -253,15 +256,227 @@ class TestConv3d(unittest.TestCase):
         self.assertEqual(xnode["xnode_union_type"], "XNNFullyConnected")
         self.assertEqual(xnode["debug_handle"], 73557)
 
+    def test_depth_covering_kernels_lower(self):
+        class OneValueArgs(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(6, 4, 1, 3, 3))
+
+            def forward(self, x):
+                return torch.ops.aten.convolution.default(
+                    x, self.w, None, [2], [0], [2], False, [0], 1
+                )
+
+        x = torch.randn(2, 4, 3, 7, 9)
+        # Conv2d runs in NHWC between layout transposes.
+        conv = ["XNNStaticTranspose", "XNNConv2d", "XNNStaticTranspose"]
+        for model, sample, dtype, xnodes in (
+            (
+                torch.nn.Conv3d(
+                    4, 6, 3, stride=(2, 2, 1), padding=(0, 1, 2), dilation=(1, 2, 1)
+                ),
+                x,
+                torch.float32,
+                conv,
+            ),
+            (torch.nn.Conv3d(4, 6, 3, padding=(0, 1, 1)), x, torch.bfloat16, conv),
+            (
+                torch.nn.Sequential(
+                    torch.nn.Conv3d(4, 6, (3, 2, 2), groups=2), torch.nn.ReLU()
+                ),
+                x,
+                torch.float16,
+                conv,
+            ),
+            (torch.nn.Conv3d(4, 6, (3, 7, 9), groups=2), x, torch.float32, conv),
+            (
+                torch.nn.Conv3d(4, 6, (3, 7, 9), padding=(0, 1, 1)),
+                x,
+                torch.float32,
+                conv,
+            ),
+            (
+                torch.nn.Conv3d(4, 6, (1, 7, 9), dilation=(2, 1, 1)),
+                x[:, :, :1].contiguous(),
+                torch.float32,
+                conv,
+            ),
+            (
+                torch.nn.Conv3d(4, 4, (1, 3, 3), groups=4, dilation=(2, 1, 1)),
+                x[:, :, :1].contiguous(),
+                torch.float32,
+                ["XNNStaticTranspose", "XNNDepthwiseConv2d", "XNNStaticTranspose"],
+            ),
+            (OneValueArgs(), x[:, :, :1].contiguous(), torch.float32, conv),
+        ):
+            with self.subTest(model=model, dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
+                model = model.to(dtype)
+                inputs = (sample.to(dtype),)
+                edge = self.lower(
+                    torch.export.export(model, inputs),
+                    enable_bf16=dtype == torch.bfloat16,
+                )
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                self.assertEqual(
+                    [node["xnode_union_type"] for node in graph["xnodes"]],
+                    ["XNNStaticReshape", *xnodes, "XNNStaticReshape"],
+                )
+                program = edge.to_executorch()
+                self.assertFalse(program.executorch_program.execution_plan[0].operators)
+                (actual,) = Tester.execute_from_file(program.buffer, inputs)
+                tol = 1e-5 if dtype == torch.float32 else 0.01
+                torch.testing.assert_close(actual, model(*inputs), atol=tol, rtol=tol)
+
+    def test_conv2d_of_viewed_input(self):
+        class Frames(torch.nn.Module):
+            def __init__(self, channels, before=None):
+                super().__init__()
+                self.before = before or torch.nn.Identity()
+                self.conv = torch.nn.Conv3d(4, channels, 3, padding=(0, 1, 1))
+
+            def forward(self, x):
+                x = self.before(x)
+                return self.conv(x.view(2, 4, 3, 16, 16)).flatten(1, 2)
+
+        x = torch.randn(2, 12, 16, 16)
+        nhwc = x.to(memory_format=torch.channels_last)
+        # The program expects contiguous results also after a channels-last
+        # input. With 16 channels only the values tell the layouts apart.
+        for model, sample in (
+            (Frames(6), x),
+            (Frames(16), nhwc),
+            (Frames(6, torch.nn.Conv2d(12, 12, 1)), nhwc),
+        ):
+            with self.subTest(model=model):
+                edge = self.lower(torch.export.export(model, (sample,)))
+                program = edge.to_executorch()
+                self.assertFalse(program.executorch_program.execution_plan[0].operators)
+                (actual,) = Tester.execute_from_file(program.buffer, (sample,))
+                torch.testing.assert_close(actual, model(sample))
+
+    def test_filter_shared_by_linear_and_conv2d(self):
+        class TwoSizes(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 6, (2, 3, 3))
+
+            def forward(self, x, y):
+                return self.conv(x), self.conv(y)
+
+        model = TwoSizes()
+        inputs = (torch.randn(2, 4, 2, 3, 3), torch.randn(2, 4, 2, 7, 7))
+        edge = self.lower(torch.export.export(model, inputs))
+        (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+        types = [node["xnode_union_type"] for node in graph["xnodes"]]
+        self.assertIn("XNNFullyConnected", types)
+        self.assertIn("XNNConv2d", types)
+        self.assert_no_unused_constants(graph)
+        program = edge.to_executorch()
+        self.assertFalse(program.executorch_program.execution_plan[0].operators)
+        actual = Tester.execute_from_file(program.buffer, inputs)
+        torch.testing.assert_close(tuple(actual), model(*inputs))
+
+    def test_shared_filter_with_clashing_name(self):
+        class TwoSizes(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(6, 4, 2, 3, 3))
+                self.weight_flat = torch.nn.Parameter(torch.randn(6))
+
+            def forward(self, x, y):
+                return tuple(F.conv3d(v, self.weight, self.weight_flat) for v in (x, y))
+
+        model = TwoSizes()
+        inputs = (torch.randn(2, 4, 2, 3, 3), torch.randn(2, 4, 2, 7, 7))
+        program = self.lower(torch.export.export(model, inputs)).to_executorch()
+        actual = Tester.execute_from_file(program.buffer, inputs)
+        torch.testing.assert_close(tuple(actual), model(*inputs))
+
+    def test_computed_hardtanh_bound(self):
+        class Clamp(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 6, (3, 2, 2))
+
+            def forward(self, x, low):
+                return torch.ops.aten.hardtanh.default(self.conv(x), low.item(), 2.0)
+
+        model = Clamp()
+        inputs = (torch.randn(2, 4, 3, 7, 9), torch.tensor(-0.5))
+        program = self.lower(torch.export.export(model, inputs)).to_executorch()
+        (actual,) = Tester.execute_from_file(program.buffer, inputs)
+        torch.testing.assert_close(actual, model(*inputs))
+
+    def test_dynamically_quantized_linear_after_view(self):
+        class Patches(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 16, 3, padding=(0, 1, 1))
+                self.linear = torch.nn.Linear(16, 8)
+
+            def forward(self, x):
+                return self.linear(self.conv(x).flatten(1, 2).permute(0, 2, 3, 1))
+
+        config = get_symmetric_quantization_config(is_per_channel=True, is_dynamic=True)
+        (
+            Tester(Patches(), (torch.randn(2, 4, 3, 8, 8),))
+            .quantize(Quantize(quantization_config=config))
+            .export()
+            .to_edge_transform_and_lower()
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(atol=5e-2)
+        )
+
+    def test_channels_last_projection(self):
+        model = torch.nn.Sequential(
+            torch.nn.Conv3d(2, 6, (2, 3, 4)), torch.nn.Flatten()
+        )
+        x = torch.randn(5, 2, 2, 3, 4).to(memory_format=torch.channels_last_3d)
+        program = self.lower(torch.export.export(model, (x,))).to_executorch()
+        self.assertFalse(program.executorch_program.execution_plan[0].operators)
+        (actual,) = Tester.execute_from_file(program.buffer, (x,))
+        torch.testing.assert_close(actual, model(x))
+
+    def test_dynamic_batch_stays_portable(self):
+        model = torch.nn.Conv3d(4, 6, 3, padding=(0, 1, 1))
+        ep = torch.export.export(
+            model,
+            (torch.randn(7, 4, 3, 7, 9),),
+            dynamic_shapes=({0: torch.export.Dim("n", min=2, max=12)},),
+        )
+        program = self.lower(ep).to_executorch()
+        (operator,) = program.executorch_program.execution_plan[0].operators
+        self.assertEqual(operator.name, "aten::convolution")
+        for n in (3, 12):
+            sample = torch.randn(n, 4, 3, 7, 9)
+            (actual,) = Tester.execute_from_file(program.buffer, (sample,))
+            torch.testing.assert_close(actual, model(sample))
+
     def test_unsupported_projections(self):
         x = torch.randn(3, 2, 2, 3, 4)
         for model, sample in (
-            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial volume.
-            (torch.nn.Conv3d(2, 6, (2, 3, 4), groups=2), x),
-            (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=1), x),
+            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial depth.
+            (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=(1, 0, 0)), x),
+            # Both outputs are channels-last but recorded as contiguous.
             (
-                torch.nn.Conv3d(2, 6, (1, 3, 4), dilation=(2, 1, 1)),
-                x[:, :, :1].contiguous(),
+                torch.nn.Sequential(
+                    torch.nn.Conv3d(2, 6, (2, 1, 1)), torch.nn.Conv3d(6, 6, 1)
+                ),
+                x.to(memory_format=torch.channels_last_3d),
+            ),
+            # Both channels-last and contiguous, because one dim has size 1.
+            (
+                torch.nn.Conv3d(1, 6, (2, 1, 1)),
+                x[:, :1].to(memory_format=torch.channels_last_3d),
+            ),
+            (
+                torch.nn.Conv3d(2, 2, (2, 1, 1), groups=2).to(
+                    memory_format=torch.channels_last_3d
+                ),
+                x,
             ),
             (torch.nn.ConvTranspose3d(2, 2, (2, 3, 4)), x),
             (
@@ -304,7 +519,7 @@ class TestConv3d(unittest.TestCase):
             op="call_function", target=ops.edge.aten.convolution.default
         )
         conv.args[2].meta["val"] = conv.args[2].meta["val"].bfloat16()
-        self.assertIn("input dtype", conv3d_to_linear_rejection_reason(conv, program))
+        self.assertIn("input dtype", conv3d_rejection_reason(conv, program))
         self.assertFalse(
             ConvolutionConfig(enable_bf16=True).check_constraints(conv, program)
         )
@@ -405,9 +620,7 @@ class TestConv3d(unittest.TestCase):
         (conv,) = program.graph.find_nodes(
             op="call_function", target=ops.edge.aten.convolution.default
         )
-        self.assertIn(
-            "mutated buffer", conv3d_to_linear_rejection_reason(conv, program)
-        )
+        self.assertIn("mutated buffer", conv3d_rejection_reason(conv, program))
         edge = self.lower(torch.export.export(model, inputs))
         self.assertEqual(
             xnnpack_node_types(edge.exported_program().graph_module)[
