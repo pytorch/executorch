@@ -15,8 +15,8 @@ import regex
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
 RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
-# Python's str.isspace() includes four ASCII separators that regex's \s omits.
-# Keep complete and partial matches on the same header grammar.
+# The third-party `regex` module omits four ASCII separators from \s
+# that Python's `re` includes. Use the same grammar for partial/full headers.
 WHITESPACE = r"[\s\x1c-\x1f]"
 HEADER_RE = re.compile(
     rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
@@ -167,8 +167,14 @@ class PendingHeader:
     withhold_calls: bool
 
 
-def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
-    """Find unfinished framing; an ambiguous bare recipient does not imply a tool."""
+def pending_recipient_header(
+    text, protected_spans, *, final=True
+) -> PendingHeader | None:
+    """At a message boundary, a complete START or `to=` introduces a header.
+
+    During generation even shorter prefixes must wait: they may still become
+    framing. At EOF they are not enough evidence to discard literal text.
+    """
     if protected_spans and protected_spans[-1][1] == len(text):
         return None
     start = 0
@@ -183,20 +189,13 @@ def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
     match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
     if match is None or not match.partial:
         return None
-    explicit = text.startswith(START_CONTROL, start)
-    if not explicit and not text.startswith("to=", start):
+    if final and not text.startswith((START_CONTROL, "to="), start):
         return None  # Bare "t" and "to" could be ordinary prose.
 
-    # group(1) is unset until a delimiter closes the name. After START even
-    # "user" can still become "user_lookup". A bare ambiguous prefix alone
-    # is not enough to revoke an earlier call, but its framing isn't replayable.
-    name = match.group(1)
-    withhold_calls = name not in RESERVED_RECIPIENTS
-    if name is None and not explicit:
-        prefix = text[start + len("to=") :]
-        withhold_calls = bool(prefix) and not any(
-            reserved.startswith(prefix) for reserved in RESERVED_RECIPIENTS
-        )
+    # The name is undelimited until group(1) closes. In either wire form
+    # `user` can still grow into `user_lookup`; only a delimited reserved
+    # name rules out another tool call.
+    withhold_calls = match.group(1) not in RESERVED_RECIPIENTS
     for header in recipient_headers(text, protected_spans, trailing=match):
         if header is match:
             return PendingHeader(start, withhold_calls)

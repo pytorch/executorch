@@ -46,6 +46,7 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     clean_body,
     CONTROLS,
     HEADER_RE,
+    pending_recipient_header,
     recipient_bodies,
     wire_tool_name,
 )
@@ -107,10 +108,12 @@ def _extract_muse_glimmer_reasoning(text: str) -> tuple[str | None, str]:
     return "\n".join(reasoning) or None, "\n\n".join(visible)
 
 
-def _muse_glimmer_visible_spans(text: str) -> list[tuple[int, int]]:
-    """The raw spans `_extract_muse_glimmer_reasoning` takes the visible
-    content from: text before the first header and every non-`self` body."""
+def _muse_glimmer_visible_spans(text: str, *, final=True) -> list[tuple[int, int]]:
+    """Stop-eligible source ranges: visible bodies, never a pending header."""
     protected = parameter_value_spans(text)
+    pending = pending_recipient_header(text, protected, final=final)
+    if pending is not None:
+        text = text[: pending.start]
     bodies = list(recipient_bodies(text, protected))
     if not bodies:
         return list(body_spans(text, protected_spans=protected))

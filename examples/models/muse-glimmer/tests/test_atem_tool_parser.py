@@ -774,12 +774,14 @@ def test_cutoff_in_unfinished_next_header_withholds_the_set(suffix):
 @pytest.mark.parametrize(
     "name", ["user_lookup", "self_service", "comment", "commentary_tool"]
 )
-def test_started_tool_header_withholds_calls_at_every_cut(name):
+@pytest.mark.parametrize("prefix", [_START + "assistant", ""], ids=["started", "bare"])
+def test_tool_header_withholds_calls_at_every_cut(name, prefix):
     first = _atem("add", [("a", "1")]) + _EOM
     wire_name = f"{name}.{name}"
-    header = f"{_START}assistant to={wire_name} constrain=json{_MESSAGE}"
+    header = f"{prefix} to={wire_name} constrain=json{_MESSAGE}"
     tools = {**_TOOLS, name: {}}
-    for end in range(len(_START), len(header) + 1):
+    first_cut = len(_START) if prefix else len(" to=")
+    for end in range(first_cut, len(header) + 1):
         tail = header[:end]
         result = _parse(first + tail, tools, finish_reason="length")
         assert result.incomplete and not result.calls and not result.normal_text, tail
@@ -798,19 +800,19 @@ def test_started_tool_header_withholds_calls_at_every_cut(name):
 
 @pytest.mark.parametrize("name", ["user", "self", "commentary"])
 @pytest.mark.parametrize("separator", [" constrain=json", _MESSAGE[:4]])
-def test_delimited_reserved_recipient_does_not_start_a_tool(name, separator):
-    raw = _atem("add", []) + f"{_EOM}{_START}assistant to={name}{separator}"
+@pytest.mark.parametrize("prefix", [_START + "assistant", ""], ids=["started", "bare"])
+def test_delimited_reserved_recipient_does_not_start_a_tool(name, separator, prefix):
+    raw = _atem("add", []) + f"{_EOM}{prefix} to={name}{separator}"
     result = _parse(raw, finish_reason="length")
     assert not result.incomplete and not result.normal_text
     assert [c.name for c in result.calls] == ["add"]
 
 
-@pytest.mark.parametrize(
-    "tail", ["", " to=u", " to=self", " to=commentary", " to=edit!"]
-)
-def test_cutoff_does_not_guess_a_tool_from_ambiguous_bare_text(tail):
+@pytest.mark.parametrize("tail", ["", " t", " to", " to=edit!", "Use to=u"])
+def test_cutoff_without_a_viable_header_keeps_earlier_call(tail):
     result = _parse(_atem("add", []) + _EOM + tail, finish_reason="length")
     assert not result.incomplete and [call.name for call in result.calls] == ["add"]
+    assert result.normal_text == tail.strip()
 
 
 def test_cutoff_inside_tool_header_with_no_schemas_is_still_incomplete():

@@ -136,11 +136,8 @@ class _Syntax:
                 )
             self._active = None
 
-    def mark_cutoff(self):
+    def mark_partial_opener(self):
         text = self.text
-        pending = pending_recipient_header(text, self.parameters)
-        if pending is not None:
-            return pending
         # An EOF marker represents an empty body only if the framing scan
         # confirms an adjacent recipient header outside quoted text.
         if text.rstrip().endswith("<|message|>"):
@@ -301,7 +298,9 @@ class AtemToolCallDetector:
         budget = ToolOutputBudget()
         cutoff = finish_reason == "length" or truncated
         syntax = _Syntax(text)
-        pending = syntax.mark_cutoff() if cutoff else None
+        pending = pending_recipient_header(text, syntax.parameters) if cutoff else None
+        if cutoff and pending is None:
+            syntax.mark_partial_opener()
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
@@ -310,8 +309,7 @@ class AtemToolCallDetector:
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
                 terminator = _TERMINATOR_RE.match(text, offset)
-                if terminator:
-                    offset = terminator.end()
+                offset = terminator.end() if terminator else offset
                 if end is None:
                     raise IncompleteToolOutputError("Incomplete ATEM tool call")
                 if start in syntax.nested_wrappers:
@@ -335,11 +333,11 @@ class AtemToolCallDetector:
         if pending is not None and pending.withhold_calls:
             calls = []
             incomplete = True
-        end = pending.start if pending is not None else None
-        normal.append(text[offset:end])
+        pending_start = pending.start if pending is not None else None
+        normal.append(text[offset:pending_start])
         normal_text = "".join(normal)
         return AtemParseResult(
-            pending_header_start=end,
+            pending_header_start=pending_start,
             normal_text=normal_text.strip() if calls or incomplete else normal_text,
             calls=calls,
             incomplete=incomplete,

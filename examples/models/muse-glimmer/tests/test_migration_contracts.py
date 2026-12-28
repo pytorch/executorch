@@ -136,8 +136,10 @@ _EDIT_HEADER = _EDIT_RECIPIENT + "<|message|>"
 _GOOD_EDIT = _EDIT_HEADER + _atem("edit.edit", [])
 
 
-def _cutoff_response(raw, stream, *, stop=None):
-    client, serving = client_for(raw, split=1)
+def _cutoff_response(raw, stream, *, stop=None, split=1, expect_cancel=False):
+    from unittest.mock import patch
+
+    client, serving = client_for(raw, split)
     # Only a real request-stop match can override the worker's length finish.
     serving._runtime._outputs[0].update(
         finish_reason="length", matched_stop="", gen_ids=[41, 42]
@@ -147,42 +149,50 @@ def _cutoff_response(raw, stream, *, stop=None):
         {"type": "function", "function": {"name": "user_lookup", "parameters": {}}}
     )
     body.update(session_id="cutoff", stop=stop)
-    response = client.post("/v1/chat/completions", json=body)
+    with patch.object(serving._runtime, "stop") as cancel:
+        response = client.post("/v1/chat/completions", json=body)
+    assert cancel.called == expect_cancel
     assert response.status_code == 200
     message, finish = response_message(response, stream)
     return message, finish, serving._transcript._turns["cutoff"][0]["ids"]
 
 
+_UNFINISHED_HEADERS = [
+    _GOOD_EDIT + "<|eom|><|start|>assistant to=user",
+    _EDIT_RECIPIENT,
+    _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT,
+    _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT + " constrain=json<|mess",
+]
+_TOOL_BODY_CUTS = [
+    _EDIT_HEADER + "<atem:function_ca",
+    _EDIT_HEADER + "<atem:inv",
+    _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:function_ca",
+    _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:inv",
+    _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER,
+    _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + " \n",
+    _GOOD_EDIT + "\n<atem:function_ca",
+    _GOOD_EDIT + "<atem:inv",
+    _GOOD_EDIT + "<|eom|><|start|>assistant to=other<|message|><atem:inv",
+]
+
+
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("finish_reason", ["length", "stop"])
 @pytest.mark.parametrize(
-    "tail",
-    [
-        _GOOD_EDIT + "<|eom|><|start|>assistant to=user",
-        _EDIT_RECIPIENT,
-        _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT,
-        _GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT + " constrain=json<|mess",
-        _EDIT_HEADER + "<atem:function_ca",
-        _EDIT_HEADER + "<atem:inv",
-        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:function_ca",
-        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + "<atem:inv",
-        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER,
-        _GOOD_EDIT + "<|eom|>" + _EDIT_HEADER + " \n",
-        _GOOD_EDIT + "\n<atem:function_ca",
-        _GOOD_EDIT + "<atem:inv",
-        _GOOD_EDIT + "<|eom|><|start|>assistant to=other<|message|><atem:inv",
-    ],
+    "tail,stop",
+    [(tail, None) for tail in _UNFINISHED_HEADERS]
+    + [(tail, stop) for tail in _TOOL_BODY_CUTS for stop in (None, "STOP")],
 )
-def test_cutoff_at_tool_opener_is_not_replayable(stream, finish_reason, tail):
+def test_cutoff_at_tool_opener_is_not_replayable(stream, tail, stop):
     raw = (
         " to=self<|message|>Need to edit.<|eom|>"
         "<|start|>assistant to=user<|message|>Editing now.<|eom|>" + tail
     )
-    stop = "STOP" if finish_reason == "stop" else None
     if stop:
         raw += stop + " discarded"
-    message, finish, ids = _cutoff_response(raw, stream, stop=stop)
-    assert finish == finish_reason
+    message, finish, ids = _cutoff_response(
+        raw, stream, stop=stop, expect_cancel=bool(stop)
+    )
+    assert finish == ("stop" if stop else "length")
     assert not message.get("tool_calls")
     assert message["content"] == "Editing now."
     assert message["reasoning_content"] == "Need to edit."
@@ -214,7 +224,9 @@ def test_cutoff_without_a_new_tool_header_keeps_completed_call(stream, example):
 def test_pending_tool_directly_after_reasoning(stream, tail, finish_reason):
     thought = "Need STOP to edit."
     raw = f" to=self<|message|>{thought}<|eom|>" + tail
-    message, finish, ids = _cutoff_response(raw, stream, stop="STOP")
+    message, finish, ids = _cutoff_response(
+        raw, stream, stop="STOP", expect_cancel=finish_reason == "stop"
+    )
     assert finish == finish_reason
     assert message["reasoning_content"] == thought
     assert not message.get("content") and not message.get("tool_calls")
@@ -226,18 +238,93 @@ def test_pending_tool_directly_after_reasoning(stream, tail, finish_reason):
     "raw,names",
     [
         (" to=", []),
-        (_GOOD_EDIT + "<|eom|> to=u", ["edit"]),
+        (_GOOD_EDIT + "<|eom|> to=u", []),
         (_GOOD_EDIT + "<|eom|><|start|>assistant to=user<|me", ["edit"]),
     ],
     ids=["bare-introducer", "bare-reserved-prefix", "delimited-reserved"],
 )
-def test_hidden_header_keeps_prior_calls_but_not_replay(stream, raw, names):
+def test_unfinished_recipient_hides_framing_and_suppresses_replay(stream, raw, names):
     message, finish, ids = _cutoff_response(raw, stream)
     assert finish == ("tool_calls" if names else "length")
     calls = message.get("tool_calls") or []
     assert [c["function"]["name"] for c in calls] == names
     assert not message.get("content") and not message.get("reasoning_content")
     assert ids is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [1, 10000])
+@pytest.mark.parametrize(
+    "tail,stop,names",
+    [
+        (_GOOD_EDIT, "assistant", ["edit"]),
+        (
+            _GOOD_EDIT
+            + "<|eom|> to=user_lookup.user_lookup<|message|>"
+            + _atem("user_lookup.user_lookup", []),
+            "to",
+            ["edit", "user_lookup"],
+        ),
+        (_EDIT_RECIPIENT, "to=", []),
+        (_GOOD_EDIT + "<|eom|>" + _EDIT_RECIPIENT, "assistant", []),
+        (_GOOD_EDIT + "<|eom|> to=user_lookup", "user_lookup", []),
+    ],
+    ids=[
+        "complete-call",
+        "complete-pair",
+        "pending-after-user",
+        "pending-after-call",
+        "bare-after-call",
+    ],
+)
+def test_request_stop_in_recipient_header_does_not_cancel(
+    stream, split, tail, stop, names
+):
+    raw = " to=self<|message|>Think.<|eom|> to=user<|message|>Ready.<|eom|>" + tail
+    message, finish, ids = _cutoff_response(raw, stream, stop=stop, split=split)
+    assert message["reasoning_content"] == "Think."
+    assert message["content"] == "Ready."
+    calls = message.get("tool_calls") or []
+    assert [
+        (c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls
+    ] == [(name, {}) for name in names]
+    assert finish == ("tool_calls" if names else "length")
+    assert ids == ([41, 42] if names else None)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [1, 10000])
+def test_request_stop_in_literal_recipient_text_still_cancels(stream, split):
+    raw = " to=user<|message|>Example: `to=user_lookup` is literal."
+    message, finish, _ = _cutoff_response(
+        raw, stream, stop="user_lookup", split=split, expect_cancel=True
+    )
+    assert message["content"] == "Example: `to="
+    assert not message.get("reasoning_content") and not message.get("tool_calls")
+    assert finish == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [1, 10000])
+@pytest.mark.parametrize("tail,stop", [(" to", "to"), (" to=not@literal", "not")])
+def test_stop_in_disqualified_header_is_applied_at_finalization(
+    stream, split, tail, stop
+):
+    raw = " to=user<|message|>Ready.<|eom|>" + tail
+    if "@" in tail:
+        # The name ceased to be framing. No subsequent reasoning may be emitted.
+        raw += "<|eom|> to=self<|message|>Later."
+    client, serving = client_for(raw, split)
+    serving._runtime._outputs[0].update(
+        finish_reason="length", matched_stop="", gen_ids=[41, 42]
+    )
+    body = dict(request({}, stream), stop=stop, session_id="late-stop")
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "stop" and message["content"] == "Ready."
+    assert not message.get("reasoning_content") and not message.get("tool_calls")
+    assert serving._transcript._turns["late-stop"][0]["ids"] is None
 
 
 @pytest.mark.parametrize("stream", [False, True])

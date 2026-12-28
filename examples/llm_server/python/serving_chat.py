@@ -761,16 +761,11 @@ class ServingChat:
                 break
         return text, stopped
 
-    def _parse_tools(
-        self, req, text, finish_reason, raw_text, context, request_stopped
-    ):
-        return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
-
     def _parse_tool_turn(self, req, finish_reason, raw_text, context, request_stopped):
-        """Return reasoning and the tool parse from the same bounded turn."""
+        """A model adapter may bound reasoning and tool parsing at the same offset."""
         reasoning, text = self._split_reasoning(raw_text)
-        return reasoning, self._parse_tools(
-            req, text, finish_reason, raw_text, context, request_stopped
+        return reasoning, self._tool_detector_cls().detect_and_parse(
+            text, self._tool_schemas(req)
         )
 
     def _preamble_for_parser(self, preamble: Optional[str]) -> str:
