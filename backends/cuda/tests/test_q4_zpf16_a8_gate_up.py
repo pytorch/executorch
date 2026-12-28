@@ -24,6 +24,7 @@ from executorch.backends.cuda.tests.q4_zpf16_test_utils import (
     q4_zpf16_a8_exact,
     random_q4_zpf16_weight,
     shifted_activations,
+    SWEPT_GROUP_SIZES,
 )
 from executorch.backends.cuda.triton.kernels import (
     q4_zpf16_a8_gated_gemm as gated,
@@ -110,7 +111,7 @@ def pinned(kernel, config, key):
 
 @pytest.mark.parametrize(
     "m, group_size",
-    [(m, 256) for m in (1, 2, 3, 4, 6)] + [(3, gs) for gs in Q4_ZPF16_GROUP_SIZES[:-1]],
+    [(m, 256) for m in (1, 2, 3, 4, 6)] + [(3, gs) for gs in SWEPT_GROUP_SIZES[:-1]],
 )
 def test_gemv_matches_unfused_for_every_split(m, group_size):
     # 11 blocks of 256 along K and 150 output columns: tails everywhere.
@@ -168,7 +169,7 @@ def test_gemv_op_full_fc1_width_and_validation():
 @pytest.mark.parametrize(
     "bucket, group_size",
     [(bucket, 256) for bucket in gated.GATE_UP_BUCKETS]
-    + [(bucket, gs) for bucket in (16, 32) for gs in Q4_ZPF16_GROUP_SIZES[:-1]],
+    + [(bucket, gs) for bucket in (16, 32) for gs in SWEPT_GROUP_SIZES[:-1]],
 )
 def test_small_m_every_config_matches_unfused(bucket, group_size):
     """Every tile of the bucket (its dot is exact and its FP32 epilogue runs
@@ -372,7 +373,7 @@ def test_unsupported_inputs():
         GATE_UP.validate(4, *triple, q.view(torch.int8), s, o)
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 def test_prefill_every_config_matches_unfused(group_size):
     """Every tile (the integer dots are exact, the rank-K/group_size offset
     product and the FP32 epilogue per element do not depend on the tile)
@@ -418,7 +419,7 @@ def test_prefill_op_matches_unfused(m, group_size):
         gated.q4_zpf16_a8_gate_up_prefill(*triple, q[:-1], s[:-1], o[:-1])
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 @pytest.mark.parametrize("name", ["mean_1", "abs", "rms_norm"])
 def test_shifted_activations(name, group_size):
     """Activations with a large mean next to their spread through the prefill
@@ -581,7 +582,7 @@ def test_dynamic_m_epilogue_modes_match_unfused(bucket, swiglu_fp32):
             check_close_to_exact(y, triple, weight, swiglu_fp32)
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 def test_prefill_fp32_epilogue_matches_unfused(group_size):
     """``test_prefill_every_config_matches_unfused`` with the FP32 epilogue,
     and the op at larger M."""

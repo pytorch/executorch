@@ -256,6 +256,10 @@ fbcode_target(
     _kind = python_unittest_remote_gpu,
     name = "torchao_8da4w_cuda_test",
     srcs = ["test_torchao_8da4w_cuda.py"],
+    env = {
+        # Use the compiler defaults on GPU workers without a configuration service.
+        "PYTORCH_DISABLE_JUSTKNOBS": "1",
+    },
     keep_gpu_sections = True,
     remote_execution = re_test_utils.remote_execution(
         platform = "gpu-remote-execution",

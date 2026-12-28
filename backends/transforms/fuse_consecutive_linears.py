@@ -5,33 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
+from executorch.backends.transforms.aten_affine_utils import (
+    get_fp32_parameter,
+    insert_frozen_parameter,
+)
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx import GraphModule, Node
-from torch.fx.node import Argument
-
-
-def _parameter(module: GraphModule, arg: Argument) -> torch.Tensor | None:
-    if not isinstance(arg, Node) or arg.op != "get_attr":
-        return None
-    try:
-        tensor = module.get_parameter(str(arg.target))
-    except AttributeError:
-        return None
-    return tensor if tensor.dtype == torch.float32 else None
-
-
-def _insert_parameter(
-    module: GraphModule, name: str, value: torch.Tensor, reference: FakeTensor
-) -> Node:
-    base = name
-    suffix = 0
-    while hasattr(module, name):
-        suffix += 1
-        name = f"{base}_{suffix}"
-    module.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
-    node = module.graph.get_attr(name)
-    node.meta["val"] = reference.fake_mode.from_tensor(value, static_shapes=True)
-    return node
 
 
 def _linear_args(module: GraphModule, node: Node):
@@ -42,7 +21,9 @@ def _linear_args(module: GraphModule, node: Node):
         return None
     args = bound.kwargs
     x, weight_arg, bias_arg = args["input"], args["weight"], args["bias"]
-    weight, bias = _parameter(module, weight_arg), _parameter(module, bias_arg)
+    weight, bias = get_fp32_parameter(module, weight_arg), get_fp32_parameter(
+        module, bias_arg
+    )
     val = node.meta.get("val")
     if (
         not isinstance(x, Node)
@@ -73,7 +54,7 @@ def _fold_pair(module: GraphModule, last: Node) -> bool:
         return False
 
     with module.graph.inserting_before(last), torch.no_grad():
-        weight = _insert_parameter(
+        weight = insert_frozen_parameter(
             module, f"{last.name}_weight", weight2 @ weight1, val
         )
         bias = bias2_arg
@@ -81,7 +62,9 @@ def _fold_pair(module: GraphModule, last: Node) -> bool:
             folded_bias = weight2 @ bias1
             if bias2 is not None:
                 folded_bias = folded_bias + bias2
-            bias = _insert_parameter(module, f"{last.name}_bias", folded_bias, val)
+            bias = insert_frozen_parameter(
+                module, f"{last.name}_bias", folded_bias, val
+            )
 
     last.args = (x, weight, bias)
     last.kwargs = {}
