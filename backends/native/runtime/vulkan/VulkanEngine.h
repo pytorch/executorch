@@ -69,6 +69,10 @@ class VulkanEngineContext final : public EngineContext {
   // Source-byte accounting across every executable compiled so far.
   size_t unique_constant_bytes() const;
   size_t materialized_constant_bytes() const;
+
+  // Upper bound on logical bytes copied per execution, including cycle
+  // snapshots. Throws std::out_of_range for a method not yet compiled.
+  size_t writeback_bytes(const std::string& method) const;
 };
 
 } // namespace ptn

@@ -54,6 +54,7 @@ axis.
 """
 
 import logging
+from typing import Any
 
 import torch
 from executorch.backends.cadence.aot.quantizer.pattern_utils import (
@@ -65,6 +66,16 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from torch._guards import detect_fake_mode
 from torch.export.exported_program import ExportedProgram
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -239,7 +250,7 @@ def _write_constant(
     )
     if fake_mode is not None:
         node.meta["val"] = fake_mode.from_tensor(value, static_shapes=True)
-        node.meta["val"].constant = value
+        set_fake_constant(node.meta["val"], value)
     else:
         node.meta["val"] = value
     return True

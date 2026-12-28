@@ -646,6 +646,7 @@ def test_split_workspace_exceeds_int32(mode):
 
     if mode == "nvfp4" and not _has_native_fp4_conversion():
         pytest.skip("native FP4 required")
+    torch.cuda.empty_cache()
     if torch.cuda.mem_get_info()[0] < 13 * 1024**3:
         pytest.skip("Large split workspace needs 13 GiB of free VRAM")
     m, n, k, split = 4096, 39936, 2048, 16
@@ -856,6 +857,7 @@ def test_gemv_autotuned_split_k():
 
 def test_w4a16_output_offsets_exceed_int32():
     m, n, k = 32834, 65536, 64
+    torch.cuda.empty_cache()
     if torch.cuda.mem_get_info()[0] < 6 * 1024**3:
         pytest.skip("Needs 6 GiB of free VRAM")
     w = weight(n, k)
@@ -967,6 +969,7 @@ def test_weight_offsets_exceed_int32():
     # The last rows of a 2**31-byte packed weight decode as the same rows
     # packed alone.
     n, k = 2**26 + 32, 64
+    torch.cuda.empty_cache()
     if torch.cuda.mem_get_info()[0] < 12 * 1024**3:
         pytest.skip("Needs 12 GiB of free VRAM")
     w = weight(n, k)

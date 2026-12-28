@@ -96,9 +96,15 @@ def _load_example_inputs(model_input: str | None) -> Any:  # nosec B614
     logger.info(f"Load model input from {model_input}")
 
     if model_input.endswith(".pt"):
-        return torch.load(
-            model_input, weights_only=False
-        )  # nosec B614 trusted artifacts
+        try:
+            return torch.load(model_input, weights_only=True)
+        except Exception as exc:
+            if exc.__class__.__name__ != "UnpicklingError":
+                raise
+            raise RuntimeError(
+                f"Model input '{model_input}' must contain only tensors or "
+                "tensor containers supported by torch.load(weights_only=True)."
+            ) from exc
 
     raise RuntimeError(
         f"Model input data '{model_input}' is not a valid name. Use --model_input "
@@ -183,19 +189,31 @@ def _load_python_module_model(
 
 
 def _load_serialized_model(
-    model_name: str, example_inputs: Any
+    model_name: str,
+    example_inputs: Any,
+    allow_unsafe_serialized_model: bool,
 ) -> Optional[Tuple[torch.nn.Module, Any]]:  # nosec B614
     """Load a serialized Torch model saved via `torch.save`."""
     if not model_name.endswith((".pth", ".pt")):
         return None
 
-    logger.info(f"Load model file {model_name}")
+    if not allow_unsafe_serialized_model:
+        raise RuntimeError(
+            f"Serialized model '{model_name}' requires "
+            "--unsafe-load-serialized-model because torch.load on full model "
+            "artifacts can execute arbitrary code. Prefer a trusted model "
+            "definition from checked-in Python code or examples/models, and "
+            "do not use attacker-controlled Python or pickle artifacts."
+        )
 
-    model = torch.load(model_name, weights_only=False)  # nosec B614 trusted inputs
     if example_inputs is None:
         raise RuntimeError(
             f"Model '{model_name}' requires input data specify --model_input <FILE>.pt"
         )
+
+    logger.info(f"Load model file {model_name}")
+
+    model = torch.load(model_name, weights_only=False)  # nosec B614 trusted inputs
 
     return model, example_inputs
 
@@ -209,7 +227,9 @@ def _apply_replace_quant_nodes(edge, target: str, direct_drive: bool):
 
 
 def get_model_and_inputs_from_name(
-    model_name: str, model_input: str | None
+    model_name: str,
+    model_input: str | None,
+    allow_unsafe_serialized_model: bool = False,
 ) -> Tuple[torch.nn.Module, Any]:
     """Resolve a model name into a model instance and example inputs.
 
@@ -229,19 +249,24 @@ def get_model_and_inputs_from_name(
     """
     example_inputs = _load_example_inputs(model_input)
 
-    loaders = (
+    for loader in (
         _load_internal_model,
         _load_registered_model,
         _load_python_module_model,
-        _load_serialized_model,
-    )
-
-    for loader in loaders:
+    ):
         result = loader(model_name, example_inputs)
         if result is not None:
             model, example_inputs = result
             logger.debug(f"Loaded input: {example_inputs}")
             return model, example_inputs
+
+    result = _load_serialized_model(
+        model_name, example_inputs, allow_unsafe_serialized_model
+    )
+    if result is not None:
+        model, example_inputs = result
+        logger.debug(f"Loaded input: {example_inputs}")
+        return model, example_inputs
 
     raise RuntimeError(
         f"Model '{model_name}' is not a valid name. Use --help for a list of available models."
@@ -270,7 +295,15 @@ def load_calibration_sample(
 ) -> Tuple[torch.Tensor, ...]:
     suffix = Path(path).suffix.lower()
     if suffix in {".pt", ".pth"}:
-        sample = torch.load(path, weights_only=False)  # nosec B614 trusted inputs
+        try:
+            sample = torch.load(path, weights_only=True)
+        except Exception as exc:
+            if exc.__class__.__name__ != "UnpicklingError":
+                raise
+            raise RuntimeError(
+                f"Calibration sample '{path}' must contain only tensors or "
+                "tensor containers supported by torch.load(weights_only=True)."
+            ) from exc
         return as_input_tuple(sample)
     raise ValueError(f"Unsupported calibration file type: {path}")
 
@@ -881,7 +914,9 @@ def export(args: argparse.Namespace) -> None:  # noqa: C901
 
     # Pick model from one of the supported lists
     original_model, example_inputs = get_model_and_inputs_from_name(
-        args.model_name, args.model_input
+        args.model_name,
+        args.model_input,
+        allow_unsafe_serialized_model=args.unsafe_load_serialized_model,
     )
     calibration_samples = load_calibration_samples(
         args.calibration_data, example_inputs

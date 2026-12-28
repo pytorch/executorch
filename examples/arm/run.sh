@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-#
 # Copyright 2023-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
@@ -130,7 +129,9 @@ for arg in "$@"; do
       --visualize_tosa) visualize_tosa=true ;;
       --visualize_pte) visualize_pte=true ;;
       *)
-      ;;
+        printf 'Error: Unknown argument %s. See --help.\n' "$arg" >&2
+        exit 1
+        ;;
     esac
 done
 
