@@ -33,7 +33,7 @@ from executorch.examples.models.mlperf_tiny import (
     MobileNetV1025,
     ResNet8,
 )
-from executorch.examples.nxp.experimental.cifar_net.cifar_net import CifarNetModel
+from executorch.examples.nxp.models.cifar_net.cifar_net import CifarNetModel
 
 
 @pytest.fixture(autouse=True)

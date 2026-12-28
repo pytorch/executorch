@@ -10,7 +10,6 @@ fbcode_target(_kind = runtime.python_library,
     ],
     deps = [
         "//caffe2:torch",
-        "//executorch/exir:lib",
         "//executorch/examples/models:model_base",
         "fbsource//third-party/pypi/numpy:numpy",
         "//pytorch/vision:torchvision",  # @manual

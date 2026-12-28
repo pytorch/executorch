@@ -64,7 +64,7 @@ python -m examples.nxp.aot_neutron_compile --quantize \
 
 Also, we will dump few of the images from the Cifar 10 dataset to a folder: 
 ```bash
-python -m examples.nxp.experimental.cifar_net.cifar_net --store-test-data
+python -c "from executorch.examples.nxp.models.cifar_net.cifar_net import CifarNet; CifarNet().store_test_data()"
 ```
 The destination folder is `./cifar10_test_data`.
 

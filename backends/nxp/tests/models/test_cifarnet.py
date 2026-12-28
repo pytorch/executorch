@@ -23,16 +23,13 @@ from executorch.backends.nxp.tests.nsys_testing import (
     lower_run_compare,
     ReferenceRunner,
 )
-from executorch.examples.nxp.experimental.cifar_net.cifar_net import (
-    CifarNet,
-    store_test_data,
-)
+from executorch.examples.nxp.models.cifar_net.cifar_net import CifarNet
 
 
 @pytest.fixture(scope="module")
 def cifar_test_files(tmp_path_factory):
     dataset_dir = tmp_path_factory.mktemp("cifar10_dataset")
-    store_test_data(dataset_dir)
+    CifarNet().store_test_data(dataset_dir)
     return dataset_dir
 
 
@@ -45,7 +42,7 @@ def test_cifarnet(request, cifar_test_files, channels_last, use_sequencer):
                 test_config.PROJECT_DIR,
                 "examples",
                 "nxp",
-                "experimental",
+                "models",
                 "cifar_net",
                 "cifar_net.pth",
             )

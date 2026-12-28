@@ -14,7 +14,7 @@ from executorch.backends.nxp.tests.executorch_pipeline import (
 )
 from executorch.backends.nxp.tests.simple_models import ConvFCSoftmaxModule
 from executorch.devtools.backend_debug import get_delegation_info
-from executorch.examples.nxp.experimental.cifar_net.cifar_net import CifarNet
+from executorch.examples.nxp.models.cifar_net.cifar_net import CifarNet
 
 
 def test_conv_fc_softmax__to_executorch_program(use_qat):
