@@ -17,6 +17,18 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "glibc_version",
+    srcs = [
+        "utils/__init__.py",
+        "utils/glibc_version.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "coalesced_int4_tensor",
     srcs = [
         "coalesced_int4_tensor.py",
@@ -173,6 +185,7 @@ fbcode_target(
     deps = [
         ":autotune",
         ":cuda_passes",
+        ":glibc_version",
         ":helion_attention_swap",
         ":helion_q4_zpf16_a8_swap",
         ":lower_helion",

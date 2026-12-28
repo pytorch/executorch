@@ -76,6 +76,13 @@ from executorch.backends.cuda.triton.measured_routing import (
 from executorch.backends.cuda.triton.replacement_pass import (
     ReplaceEdgeOpWithTritonOpPass,
 )
+from executorch.backends.cuda.utils.glibc_version import (
+    format_glibc_version,
+    GlibcVersion,
+    MIN_GLIBC_VERSION_COMPILE_SPEC,
+    parse_glibc_version,
+    required_glibc_version,
+)
 from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._warnings import experimental
 from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
@@ -1241,6 +1248,17 @@ SHARE_WEIGHTS_COMPILE_SPEC = "share_weights"
 PORTABLE_X86_64_MARCH = "x86-64-v3"
 
 
+def _min_glibc_version(compile_specs: List[CompileSpec]) -> Optional[GlibcVersion]:
+    """The oldest glibc the program must load on, or None to accept any."""
+    version = None
+    for spec in compile_specs:
+        if spec.key == MIN_GLIBC_VERSION_COMPILE_SPEC:
+            version = parse_glibc_version(spec.value.decode("utf-8"))
+    if version is not None and _target_platform(compile_specs) != "linux":
+        raise ValueError(f"{MIN_GLIBC_VERSION_COMPILE_SPEC} applies only to Linux")
+    return version
+
+
 def _measured_routing_config(
     compile_specs: List[CompileSpec],
 ) -> Optional[MeasuredRoutingConfig]:
@@ -1718,6 +1736,40 @@ class CudaBackend(AotiBackend, BackendDetails):
         return True
 
     @classmethod
+    def _check_glibc_version(
+        cls, result: PreprocessResult, compile_specs: List[CompileSpec]
+    ) -> None:
+        """Report the glibc the compiled library needs, and refuse one newer than
+        the ``min_glibc_version`` compile spec."""
+        so_blob_key = result.processed_bytes.decode("utf-8").split("\n", 1)[0]
+        store = result.data_store_output
+        library = bytes(store.buffers[store.pte_data[so_blob_key].buffer_index])
+        needed = required_glibc_version(library)
+        allowed = _min_glibc_version(compile_specs)
+        try:
+            method_name = cls.method_name_from_compile_specs(compile_specs)
+            program = f"The compiled program for {method_name}"
+        except RuntimeError:
+            program = "The compiled program"
+        if needed is None:
+            if allowed is not None:
+                raise RuntimeError(
+                    f"{program} names no known glibc version, so "
+                    f"{MIN_GLIBC_VERSION_COMPILE_SPEC} cannot be checked"
+                )
+            return
+        logger.info("%s needs glibc %s or newer", program, format_glibc_version(needed))
+        if allowed is not None and needed > allowed:
+            raise RuntimeError(
+                f"{program} needs glibc {format_glibc_version(needed)}, but "
+                f"{MIN_GLIBC_VERSION_COMPILE_SPEC} is "
+                f"{format_glibc_version(allowed)}. It takes on the glibc its C++ "
+                "compiler links against: set CXX to a compiler whose sysroot has "
+                f"glibc {format_glibc_version(allowed)} or older, or export on such "
+                "a system."
+            )
+
+    @classmethod
     def _preprocess_with_weight_collector(
         cls,
         edge_program: Any,
@@ -1740,6 +1792,7 @@ class CudaBackend(AotiBackend, BackendDetails):
             result = super().preprocess(edge_program, compile_specs)
         if capture.artifact is None:
             raise RuntimeError("CUDA AOTI did not return a structured Weights output")
+        cls._check_glibc_version(result, compile_specs)
         target_sm = None
         ptx_compute = 0
         if torch.version.hip is None:
@@ -2064,6 +2117,9 @@ class CudaBackend(AotiBackend, BackendDetails):
         Get AOTI compile options for CUDA backend.
         Options may vary based on platform (Linux vs Windows).
         """
+
+        # An invalid value fails here, before the compile.
+        _min_glibc_version(compile_specs)
 
         # Configure CUDA environment variables based on detected version
 

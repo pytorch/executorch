@@ -21,6 +21,7 @@ from executorch.backends.aoti.aoti_backend import AotiBackend
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.remove_assert_async import RemoveAssertAsyncPass
+from executorch.backends.cuda.tests.glibc_test_utils import library_needing
 from executorch.backends.cuda.tests.routing_test_utils import (
     static_routing_compile_specs,
 )
@@ -29,6 +30,8 @@ from executorch.backends.cuda.triton.replacement_pass import (
 )
 from executorch.examples.models.toy_model import SdpaModule
 from executorch.exir import EdgeCompileConfig, schema, to_edge_transform_and_lower
+from executorch.exir._serialize._named_data_store import NamedDataStore
+from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.passes import replace_complex_with_real_pass
 from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
@@ -550,6 +553,46 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
                 [CompileSpec(key="cuda_include_ptx", value=b"MAYBE")]
             )
 
+    def test_invalid_min_glibc_version_compile_spec(self):
+        with self.assertRaisesRegex(ValueError, "Invalid glibc version"):
+            CudaBackend.get_aoti_compile_options(
+                [CompileSpec(key="min_glibc_version", value=b"new")]
+            )
+        with self.assertRaisesRegex(ValueError, "applies only to Linux"):
+            CudaBackend.get_aoti_compile_options(
+                [
+                    CompileSpec(key="platform", value=b"windows"),
+                    CompileSpec(key="min_glibc_version", value=b"2.34"),
+                ]
+            )
+
+    def test_check_glibc_version(self):
+        def check(library, *specs):
+            store = NamedDataStore()
+            store.add_named_data("so", library)
+            result = PreprocessResult(
+                processed_bytes=b"so\nweights",
+                data_store_output=store.get_named_data_store_output(),
+            )
+            CudaBackend._check_glibc_version(result, list(specs))
+
+        library = library_needing({"libc.so.6": ["GLIBC_2.17", "GLIBC_2.35"]})
+        method = CudaBackend.generate_method_name_compile_spec("encoder")
+        with self.assertLogs("executorch.backends.cuda.cuda_backend", "INFO") as logs:
+            check(library, method)
+            check(library, CompileSpec("min_glibc_version", b"2.35"))
+        self.assertIn("program for encoder needs glibc 2.35 or newer", logs.output[0])
+        self.assertIn("program needs glibc 2.35 or newer", logs.output[1])
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"for encoder needs glibc 2\.35, but min_glibc_version is 2\.34",
+        ):
+            check(library, method, CompileSpec("min_glibc_version", b"2.34"))
+
+        check(b"MZ a Windows DLL", method)
+        with self.assertRaisesRegex(RuntimeError, "cannot be checked"):
+            check(b"not a library", CompileSpec("min_glibc_version", b"2.34"))
+
     def test_invalid_data_name_compile_spec(self):
         for name in (
             "",
@@ -1001,6 +1044,20 @@ class TestCudaExport(unittest.TestCase):
         )
         pt_gnu_stack, pf_x = 0x6474E551, 1
         self.assertFalse(segments[pt_gnu_stack] & pf_x)
+
+    def test_min_glibc_version(self):
+        # The method name spec is optional, so the check must not need it.
+        with self.assertRaisesRegex(
+            RuntimeError, r"needs glibc 2\.\d+(\.\d+)?, but min_glibc_version is 2\.0"
+        ):
+            self._export_to_cuda_with_lower(
+                torch.nn.Linear(4, 4),
+                (torch.randn(2, 4),),
+                [
+                    CompileSpec("measured_routing", b"OFF"),
+                    CompileSpec("min_glibc_version", b"2.0"),
+                ],
+            )
 
     def test_linear(self):
         """Test CUDA export for linear layer."""

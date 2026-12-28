@@ -8,6 +8,27 @@ def define_common_targets(is_fbcode = False):
     if not is_fbcode:
         return
 
+    runtime.python_library(
+        name = "glibc_test_utils",
+        srcs = [
+            "glibc_test_utils.py",
+        ],
+        visibility = [
+            "//executorch/backends/cuda/...",
+        ],
+    )
+
+    python_unittest(
+        name = "test_glibc_version",
+        srcs = [
+            "test_glibc_version.py",
+        ],
+        deps = [
+            ":glibc_test_utils",
+            "//executorch/backends/cuda:glibc_version",
+        ],
+    )
+
     python_unittest(
         name = "test_cpu_count",
         srcs = [
@@ -66,6 +87,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/...",
         ],
         deps = [
+            ":glibc_test_utils",
             ":routing_test_utils",
             "//caffe2:torch",
             "//executorch/backends/cuda:cuda_backend",
