@@ -313,3 +313,38 @@ TEST_F(OpConvolutionBackwardOutTest, GradBiasMustMatchOutputChannels) {
           grad_bias));
 }
 #endif // USE_ATEN_LIB
+
+TEST_F(OpConvolutionBackwardOutTest, NoInputChannels) {
+  TensorFactory<ScalarType::Float> tf;
+
+  // grad_output has no channels either, while weight still names four output
+  // channels. Every gradient is zero, and nothing may read grad_output.
+  auto grad_output = tf.zeros({1, 0, 2, 2});
+  auto input = tf.zeros({1, 0, 2, 2});
+  auto weight = tf.zeros({4, 0, 1, 1});
+  auto grad_input = tf.zeros({1, 0, 2, 2});
+  auto grad_weight = tf.zeros({4, 0, 1, 1});
+  auto grad_bias = tf.full({4}, 7);
+  int64_t bias_sizes[1] = {4};
+  int64_t stride[2] = {1, 1};
+  int64_t padding[2] = {0, 0};
+  int64_t dilation[2] = {1, 1};
+  int64_t output_padding[2] = {0, 0};
+
+  op_convolution_backward_out(
+      grad_output,
+      input,
+      weight,
+      IntArrayRef{bias_sizes, 1},
+      IntArrayRef{stride, 2},
+      IntArrayRef{padding, 2},
+      IntArrayRef{dilation, 2},
+      /*transposed=*/false,
+      IntArrayRef{output_padding, 2},
+      /*groups=*/1,
+      std::array<bool, 3>{true, true, true},
+      grad_input,
+      grad_weight,
+      grad_bias);
+  EXPECT_TENSOR_EQ(grad_bias, tf.zeros({4}));
+}

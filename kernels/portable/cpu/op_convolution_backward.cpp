@@ -160,17 +160,29 @@ void conv2d_backward_impl(
 
   if (output_mask[0]) {
     grad_input_data = grad_input.mutable_data_ptr<CTYPE>();
-    memset(grad_input_data, 0, grad_input.nbytes());
+    if (grad_input.nbytes() > 0) {
+      memset(grad_input_data, 0, grad_input.nbytes());
+    }
   }
 
   if (output_mask[1]) {
     grad_weight_data = grad_weight.mutable_data_ptr<CTYPE>();
-    memset(grad_weight_data, 0, grad_weight.nbytes());
+    if (grad_weight.nbytes() > 0) {
+      memset(grad_weight_data, 0, grad_weight.nbytes());
+    }
   }
 
   if (output_mask[2]) {
     grad_bias_data = grad_bias.mutable_data_ptr<CTYPE>();
-    memset(grad_bias_data, 0, grad_bias.nbytes());
+    if (grad_bias.nbytes() > 0) {
+      memset(grad_bias_data, 0, grad_bias.nbytes());
+    }
+  }
+
+  // Every gradient is a sum over grad_output, and the loops below index it
+  // by weight's channel count, which an input with no channels doesn't have.
+  if (grad_output.numel() == 0) {
+    return;
   }
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
