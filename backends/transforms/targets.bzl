@@ -159,10 +159,38 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "aten_affine_utils",
+        srcs = ["aten_affine_utils.py"],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_library(
         name = "fuse_consecutive_linears",
         srcs = ["fuse_consecutive_linears.py"],
         visibility = ["//executorch/backends/..."],
-        deps = ["//caffe2:torch"],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_depthwise_conv_affine",
+        srcs = ["fuse_depthwise_conv_affine.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_depthwise_conv_affine",
+        srcs = ["test/test_fuse_depthwise_conv_affine.py"],
+        deps = [
+            ":fuse_depthwise_conv_affine",
+            "//caffe2:torch",
+        ],
     )
 
     runtime.python_test(
