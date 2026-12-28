@@ -1330,8 +1330,8 @@ def test_up_pass_shares_matching_slice_fanouts(
     x = graph.placeholder("x")
     data = torch.arange(10 * width, dtype=torch.float32).reshape(2, 5, width)
     x.meta["val"] = data
-    outputs = []
-    expected = []
+    outputs: list[torch.fx.Node] = []
+    expected: list[torch.Tensor] = []
     for start in (0, 2):
         part = graph.call_function(SLICE, args=(x, 2, start, start + 2))
         part.meta["val"] = data[:, :, start : start + 2].contiguous()
