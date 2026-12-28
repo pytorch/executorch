@@ -27,6 +27,10 @@ class DecomposeVgfDepthwiseConv1dPass(ArmOpTargetedPass):
     }
     target_ops = (exir_ops.edge.aten.convolution.default,)
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        value = self._tensor_value(node.args[0])
+        return value is None or value.ndim == 3
+
     def call_operator(self, op, args, kwargs, meta, updated=False):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta, updated)

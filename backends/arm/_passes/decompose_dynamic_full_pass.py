@@ -32,6 +32,9 @@ class DecomposeDynamicFullPass(ArmOpTargetedPass):
             not isinstance(dim, int) for dim in size
         )
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        return self._has_symbolic_extent(node.args[0])
+
     def call_operator(self, op, args, kwargs, meta, updated=False):
         if op not in self.full_targets:
             return super().call_operator(op, args, kwargs, meta, updated)

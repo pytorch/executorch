@@ -25,6 +25,11 @@ def is_colored(node: Node) -> bool:
     return CLAIM_KEY in node.meta
 
 
+def get_claim(node: Node) -> str | None:
+    """The backend that claimed ``node``, or None if no backend has."""
+    return node.meta.get(CLAIM_KEY)
+
+
 def claim(node: Node, backend: str) -> None:
     """Claim ``node`` for ``backend``.
 
@@ -33,6 +38,14 @@ def claim(node: Node, backend: str) -> None:
     place would claim every node sharing that dict too.
     """
     node.meta = {**node.meta, CLAIM_KEY: backend}
+
+
+def release_claim(node: Node) -> None:
+    """Drop the claim on ``node``, without affecting shared metadata."""
+    if CLAIM_KEY in node.meta:
+        meta = node.meta.copy()
+        del meta[CLAIM_KEY]
+        node.meta = meta
 
 
 class ColorerBase(ExportedProgramPassBase):
@@ -116,6 +129,6 @@ class ReleaseClaims(ExportedProgramPassBase):
         modified = False
         for node in exported_program.graph_module.graph.nodes:
             if is_colored(node):
-                del node.meta[CLAIM_KEY]
+                release_claim(node)
                 modified = True
         return ExportedProgramPassResult(exported_program, modified)

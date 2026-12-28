@@ -15,6 +15,7 @@ Test parametrization adapted from FlashAttention (tests/cute/test_flash_attn.py)
 
 import importlib
 import itertools
+import os
 import unittest
 from unittest import mock
 
@@ -78,6 +79,11 @@ MAX_ABS_TOL = 1e-2
 # Test configurations adapted from FlashAttention
 # ---------------------------------------------------------------------------
 
+# Every combination of the largest sweeps. Without it, they cover each head
+# layout, head dim and length, but not their full product: every distinct shape
+# compiles and times all of the kernel's tiles.
+_EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
+
 # Head dimensions: power-of-2 and non-power-of-2
 HEAD_DIMS_POW2 = [64, 128, 256]
 HEAD_DIMS_NON_POW2 = [80, 96]
@@ -123,6 +129,8 @@ class TestTritonSdpa(unittest.TestCase):
         for D, (Lq, Lk) in itertools.product(HEAD_DIMS_POW2, SEQLEN_PAIRS_BASIC):
             if Lq > Lk:
                 continue  # skip invalid causal configs
+            if not (_EXHAUSTIVE or D == 128 or (Lq, Lk) in ((1, 64), (64, 128))):
+                continue
             with self.subTest(D=D, Lq=Lq, Lk=Lk):
                 B, H = 2, 4
                 torch.manual_seed(42)
@@ -222,6 +230,8 @@ class TestTritonSdpa(unittest.TestCase):
         ):
             if H_q == H_kv:
                 continue  # skip MHA, tested above
+            if not (_EXHAUSTIVE or Lk == 512 or (label, D) == ("gqa_4x", 128)):
+                continue
             with self.subTest(label=label, D=D, Lk=Lk):
                 B, Lq = 1, 1
                 torch.manual_seed(42)

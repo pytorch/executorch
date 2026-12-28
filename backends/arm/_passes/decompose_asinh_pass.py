@@ -3,9 +3,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-
+from math import sqrt
 from typing import Set, Type
 
+import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.decompose_sqrt_pass import DecomposeSqrtPass
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
@@ -17,15 +18,14 @@ from executorch.backends.arm._passes.replace_scalar_with_tensor_pass import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
 
-# For MI case
-edge_asinh_op = (exir_ops.edge.aten.asinh.default,)
-
 
 class DecomposeAsinhPass(ArmOpTargetedPass):
-    """Decomposes asinh to supported TOSA-operations.
+    """Compute asinh on the magnitude to avoid cancellation.
 
-    This decomposition is based on the mathematical identity:
-        asinh(x) = log(x + sqrt(x^2 + 1))
+    For a = |x|, let s = max(a, 1). Then a/s = min(a, 1), so both squared terms
+    in the following identity are at most one.
+
+    asinh(a) = log(s) + log(a/s + sqrt((a/s)^2 + (1/s)^2))
 
     """
 
@@ -36,37 +36,44 @@ class DecomposeAsinhPass(ArmOpTargetedPass):
         ReplaceScalarWithTensorByProfilePass,
         MatchArgDtypePass,
     }
-    target_ops = edge_asinh_op
+    target_ops = (exir_ops.edge.aten.asinh.default,)
 
     def call_operator(self, op, args, kwargs, meta):
-        if op not in self.target_ops:
+        if op not in self.target_ops or self._is_quantized_meta(meta):
             return super().call_operator(op, args, kwargs, meta)
 
-        if self._is_quantized_meta(meta):
-            # If quantized, node should be replace by table op
-            return super().call_operator(op, args, kwargs, meta)
-
-        log_op, sqrt_op, mul_op, add_op_scalar, add_op = (
-            exir_ops.edge.aten.log.default,
-            exir_ops.edge.aten.sqrt.default,
-            exir_ops.edge.aten.mul.Tensor,
-            exir_ops.edge.aten.add.Scalar,
-            exir_ops.edge.aten.add.Tensor,
-        )
-
+        aten = exir_ops.edge.aten
+        call = super().call_operator
+        cast = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
         x = args[0]
+        output_dtype = meta["val"].dtype
 
-        # calculate t1 = x^2 + 1
-        x2 = super().call_operator(mul_op, (x, x), {}, meta, True)
-        t1 = super().call_operator(add_op_scalar, (x2, 1.0), {}, meta, True)
+        # Rounding the log argument near one loses precision in FP16 and BF16.
+        if x.data.dtype != torch.float32:
+            x = call(cast, (x,), {"dtype": torch.float32}, meta, True)
 
-        # t2 = sqrt(t1)
-        t2 = super().call_operator(sqrt_op, (t1,), {}, meta, True)
+        abs_x = call(aten.abs.default, (x,), {}, meta, True)
+        scale = call(aten.clamp.default, (abs_x, 1.0, None), {}, meta, True)
+        scaled = call(aten.clamp.default, (abs_x, 0.0, 1.0), {}, meta, True)
+        inv_scale = call(aten.reciprocal.default, (scale,), {}, meta, True)
 
-        # t3 = x + t2
-        t3 = super().call_operator(add_op, (x, t2), {}, meta, True)
+        scaled_sq = call(aten.mul.Tensor, (scaled, scaled), {}, meta, True)
+        inv_sq = call(aten.mul.Tensor, (inv_scale, inv_scale), {}, meta, True)
+        sum_sq = call(aten.add.Tensor, (scaled_sq, inv_sq), {}, meta, True)
+        root = call(aten.sqrt.default, (sum_sq,), {}, meta, True)
+        log_arg = call(aten.add.Tensor, (scaled, root), {}, meta, True)
+        log_scaled = call(aten.log.default, (log_arg,), {}, meta, True)
+        log_scale = call(aten.log.default, (scale,), {}, meta, True)
+        magnitude = call(aten.add.Tensor, (log_scale, log_scaled), {}, meta, True)
 
-        # out = ln(t3)
-        out = super().call_operator(log_op, (t3,), {}, meta, True)
+        positive = call(aten.gt.Scalar, (x, 0.0), {}, meta, True)
+        negative = call(aten.neg.default, (magnitude,), {}, meta, True)
+        signed = call(aten.where.self, (positive, magnitude, negative), {}, meta, True)
 
-        return out
+        # Near zero, 1 + |x| can round to one and asinh(x) rounds to x.
+        cutoff = sqrt(torch.finfo(output_dtype).eps)
+        use_log = call(aten.gt.Scalar, (abs_x, cutoff), {}, meta, True)
+        result = call(aten.where.self, (use_log, signed, x), {}, meta, True)
+        if output_dtype != torch.float32:
+            result = call(cast, (result,), {"dtype": output_dtype}, meta, True)
+        return result

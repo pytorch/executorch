@@ -148,7 +148,7 @@ VoxtralRealtimeRunner::VoxtralRealtimeRunner(
   eos_id_ = tokenizer_->eos_tok();
 
   // Separate .pte that converts raw 16kHz audio waveform to mel spectrogram
-  // (1, 128, T_mel). Exported from extension/audio/mel_spectrogram.py.
+  // (1, 128, T_mel). Exported from extension/audio/frontend/whisper_log_mel.py.
   if (!preprocessor_path.empty()) {
     ET_LOG(Info, "Loading preprocessor from: %s", preprocessor_path.c_str());
     preprocessor_ =

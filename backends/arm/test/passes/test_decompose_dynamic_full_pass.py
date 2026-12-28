@@ -158,6 +158,8 @@ def test_decompose_dynamic_full_leaves_static_full_unchanged() -> None:
 
     result = DecomposeDynamicFullPass()(exported_program.graph_module)
     assert result is not None
+    assert result.graph_module is exported_program.graph_module
+    assert not result.modified
 
     full_nodes = [
         node

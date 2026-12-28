@@ -305,8 +305,9 @@ any buffer size of a full-attention layer (up to MLX's 32-bit limit) or the
 sliding window's ring, where it measured faster than MLX's attention (a full
 layer's starts end near 185K, past the sweep's 128K); the module's docstring
 says how they were chosen. Building the source into the MLX runtime runs those
-kernels in place of the cache's own attention for those calls, on that chip
-and dtype only; exports are unchanged. `m5_max_offgraph_q4.py` pins decode
+kernels in place of the cache's own attention for those calls, on the M5 family
+(Apple M5 Max, Ultra, Pro, and M5) and that dtype only; exports are unchanged.
+`m5_max_offgraph_q4.py` pins decode
 and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
 bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
 `m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
@@ -561,8 +562,10 @@ minus 16 (1048560 for this release).
 #### macOS (MLX)
 
 ```bash
-python -m pip install --no-deps \
-  'helion @ git+https://github.com/pytorch/helion.git@90bede6d53a68e0d348f56514de0903759748db5'
+# Install the Helion commit pinned by this Mac's 8da4w target
+# (m5_max_8da4w.HELION on M5 Max, m4_max_8da4w.HELION on M4 Max):
+HELION=$(python -c "import importlib; from executorch.backends.mlx.helion.tools.generate_cache_kernels import capture_gpu; from executorch.examples.models.muse_glimmer.export.common import helion_8da4w_target; print(importlib.import_module(helion_8da4w_target('auto', capture_gpu())).HELION)")
+python -m pip install --no-deps "helion @ git+https://github.com/pytorch/helion.git@${HELION}"
 
 python -m executorch.examples.models.muse_glimmer.export.export_dflash \
   --target-torchao assets/glimmer-1.5-8da4w \
