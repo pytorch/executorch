@@ -113,6 +113,9 @@ from executorch.backends.transforms.remove_permute_before_mean import (
 from executorch.backends.transforms.remove_permutes_around_elementwise_ops import (
     RemovePermutesAroundElementwiseOps,
 )
+from executorch.backends.transforms.remove_redundant_scatter_gather import (
+    RemoveRedundantScatterGatherPass,
+)
 from executorch.backends.transforms.remove_zero_sized_cat_args import (
     RemoveZeroSizedCatArgsPass,
 )
@@ -324,6 +327,7 @@ def get_optimization_passes(
             SinkConstantCat(),
             *([SplitLinearAtSlices()] if split_linear_at_slices else []),
             RemoveCatFromSliceCopyPass(),
+            RemoveRedundantScatterGatherPass(),
             RemoveZeroSizedCatArgsPass(),
             MoveSliceBeforePermutePass(),
             MoveSliceBeforeViewPass(),

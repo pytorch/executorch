@@ -153,6 +153,9 @@ VULKAN_SDK_VERSION="1.4.321.1"
 # The no-argument default installs SwiftShader so the existing CPU-runner CI is
 # unchanged. Pass "real-gpu" to require a real system ICD.
 case "${1:-swiftshader}" in
+  swiftshader-only)
+    install_swiftshader
+    ;;
   real-gpu)
     # Do not download the LunarG SDK here: its prebuilt glslc cannot run on the
     # old-glibc CUDA image. glslc comes from conda-forge and the loader from the

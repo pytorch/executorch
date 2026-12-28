@@ -25,8 +25,10 @@ from executorch.exir.backend.partitioner import Partitioner, PartitionResult
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.frontends.fused_quant.colorer import (
     claim,
-    CLAIM_KEY,
     ColorerBase,
+    get_claim,
+    is_colored,
+    release_claim,
     ReleaseClaims,
 )
 from torch.export import ExportedProgram
@@ -62,9 +64,9 @@ def _build_relu_add_program() -> ExportedProgram:
 
 def _tagged(program: ExportedProgram) -> dict[str, str]:
     return {
-        node.name: node.meta[CLAIM_KEY]
+        node.name: get_claim(node)
         for node in program.graph_module.graph.nodes
-        if CLAIM_KEY in node.meta
+        if is_colored(node)
     }
 
 
@@ -230,6 +232,19 @@ class ClaimTest(unittest.TestCase):
         claim(first, "toy")
 
         self.assertEqual(_tagged(program), {first.name: "toy"})
+
+    def test_release_claim_does_not_leak_through_shared_meta(self) -> None:
+        program = _build_two_relu_program()
+        first, second = program.graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.fused_quant.relu.default
+        )
+        claim(first, "toy")
+        second.meta = first.meta
+
+        release_claim(first)
+
+        self.assertEqual(_tagged(program), {second.name: "toy"})
+        self.assertIs(first.meta["val"], second.meta["val"])
 
 
 def _build_requantize_edge_program() -> EdgeProgramManager:
