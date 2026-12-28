@@ -435,51 +435,43 @@ inline runtime::Result<bool> requires_offgraph_kv_storage(
   return false;
 }
 
+// Lists the active constants by original FQN. The library keeps the tensors.
+inline runtime::Error list_constants(
+    const CudaDelegateHandle& handle,
+    std::unordered_map<std::string, aoti::AtenTensorHandle>& constants) {
+  ET_CHECK_OR_RETURN_ERROR(
+      handle.extract_constants_map_entries != nullptr,
+      NotSupported,
+      "The AOTI library cannot list its constants; re-export the model with "
+      "torch 2.13 or newer");
+  const aoti::AOTInductorConstantMapEntry* entries = nullptr;
+  size_t count = 0;
+  ET_CHECK_OK_OR_RETURN_ERROR(handle.extract_constants_map_entries(
+      handle.container_handle, &entries, &count, /*use_inactive=*/false));
+  for (size_t i = 0; i < count; ++i) {
+    constants.emplace(entries[i].name, entries[i].handle);
+  }
+  return runtime::Error::Ok;
+}
+
 // Names a constant of the program in host memory, or says that the constants
 // could not be listed, since unknown counts as host memory. Empty when every
 // constant is on the device.
 inline std::string describe_host_constants(const CudaDelegateHandle& handle) {
-  const char* unlisted = "its constants could not be listed";
-  if (handle.extract_constants_map_entries != nullptr) {
-    const aoti::AOTInductorConstantMapEntry* entries = nullptr;
-    size_t count = 0;
-    if (handle.extract_constants_map_entries(
-            handle.container_handle,
-            &entries,
-            &count,
-            /*use_inactive=*/false) != runtime::Error::Ok) {
-      return unlisted;
-    }
-    for (size_t i = 0; i < count; ++i) {
-      if (reinterpret_cast<const aoti::slim::SlimTensor*>(entries[i].handle)
-              ->is_cpu()) {
-        return std::string("constant '") + entries[i].name +
-            "' is in host memory";
-      }
-    }
-    return "";
+  if (handle.extract_constants_map_entries == nullptr) {
+    return "its constants could not be listed (re-export the model with torch "
+           "2.13 or newer)";
   }
-#ifndef _WIN32
-  // A library from torch older than 2.13 has only the map call. On Windows
-  // the MinGW-built library would corrupt the MSVC runtime's map.
-  if (handle.extract_constants_map != nullptr) {
-    std::unordered_map<std::string, aoti::AtenTensorHandle> constants;
-    if (handle.extract_constants_map(
-            handle.container_handle,
-            reinterpret_cast<aoti::AOTInductorConstantMapHandle>(&constants),
-            /*use_inactive=*/false) != runtime::Error::Ok) {
-      return unlisted;
-    }
-    for (const auto& [fqn, tensor] : constants) {
-      if (reinterpret_cast<const aoti::slim::SlimTensor*>(tensor)->is_cpu()) {
-        return "constant '" + fqn + "' is in host memory";
-      }
-    }
-    return "";
+  std::unordered_map<std::string, aoti::AtenTensorHandle> constants;
+  if (list_constants(handle, constants) != runtime::Error::Ok) {
+    return "its constants could not be listed";
   }
-#endif
-  return "its constants could not be listed (re-export the model with torch "
-         "2.13 or newer)";
+  for (const auto& [fqn, tensor] : constants) {
+    if (reinterpret_cast<const aoti::slim::SlimTensor*>(tensor)->is_cpu()) {
+      return "constant '" + fqn + "' is in host memory";
+    }
+  }
+  return "";
 }
 
 } // namespace cuda
