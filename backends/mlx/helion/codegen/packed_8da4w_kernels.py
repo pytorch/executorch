@@ -23,7 +23,12 @@ words, four codes a word, with the group's FP16 scale and offset:
   on the codes decoded through FP16, the words as ``[N, K / 4]`` and the
   coefficients group-major ``[K / G, N]``.
 - ``w4a8_quant``: the per-token INT8 quantization of a BF16 activation, its
-  codes as FP16 with an FP32 row scale."""
+  codes as FP16 with an FP32 row scale.
+- ``w4a8_quant_i8_g256``: per-token INT8 quantization to contiguous int8
+  codes plus per-256-element FP32 activation-code sums.
+- ``w4a8_i8_centered``: stepped Metal 4 NAX MPP GEMM on int8 activation codes
+  and unsigned 4-bit weight codes centered by -8, folding
+  ``((d + 8 * xsum) + xsum * off) * sc`` per 256-element group."""
 
 from __future__ import annotations
 
@@ -212,6 +217,81 @@ def w4a8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             ).to(torch.float16)
         s_out[tile_m] = s
     return xq, s_out
+
+
+def w4a8_quant_i8_g256(
+    x3: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-token INT8 quantization of ``x`` reshaped as ``[M, K // 256, 256]``
+    BF16: returns contiguous int8 codes ``xq3`` ``[M, G, 256]``, FP32 row
+    scales ``s_out`` ``[M]``, and FP32 per-256-group code sums ``xsum``
+    ``[M, G]`` for centered INT8 NAX GEMMs (``w4a8_i8_centered``)."""
+    m, ng, _ = x3.size()
+    bg = hl.register_block_size(1, 32)
+    xq3 = torch.empty([m, ng, 256], dtype=torch.int8, device=x3.device)
+    s_out = torch.empty([m], dtype=torch.float32, device=x3.device)
+    xsum = torch.empty([m, ng], dtype=torch.float32, device=x3.device)
+    for tile_m in hl.tile(m, block_size=1):
+        amax_l = hl.zeros([tile_m, bg, 256], dtype=torch.float32)
+        for tg in hl.tile(ng, block_size=bg):
+            amax_l = torch.maximum(
+                amax_l, torch.abs(x3[tile_m, tg, :].to(torch.float32))
+            )
+        s = (
+            torch.clamp(amax_l.amax(-1).amax(-1) / 127.0, min=2.0**-24)
+            .to(torch.float16)
+            .to(torch.float32)
+        )
+        s3 = s[:, None, None]
+        inv3 = 1.0 / s3
+        for tg in hl.tile(ng, block_size=bg):
+            q = _rint_quotient(x3[tile_m, tg, :].to(torch.float32), s3, inv3)
+            xq3[tile_m, tg, :] = q.to(torch.int8)
+            xsum[tile_m, tg] = q.sum(-1)
+        s_out[tile_m] = s
+    return xq3, s_out, xsum
+
+
+def w4a8_i8_centered(
+    xq: torch.Tensor,
+    s: torch.Tensor,
+    xsum: torch.Tensor,
+    w_u8: torch.Tensor,
+    sc: torch.Tensor,
+    off: torch.Tensor,
+) -> torch.Tensor:
+    """Stepped Metal 4 NAX MPP 8da4w GEMM on contiguous int8 activation codes
+    ``xq`` and unsigned 4-bit weight codes ``w_u8`` centered by -8
+    (``(nib - 8).to(torch.int8)``). Restores the exact unsigned integer dot
+    ``udot = d + 8 * xsum`` before folding per-group FP32 offset and scale
+    ``acc + (udot + xsum * off) * sc`` once per K tile so every FP16 offset
+    (down to ``-2**-24``) and zero-weight group is preserved. Enforces
+    ``block_k == gs`` at compile time."""
+    m, k = xq.size()
+    n = w_u8.size(0)
+    gs = k // sc.size(0)
+    assert k % gs == 0 and xsum.size(1) == sc.size(0)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=xq.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=gs):
+            byte = w_u8[tile_n, tile_k.index // 2].to(torch.int32)
+            nib = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tile_m, tile_k],
+                (nib - 8).to(torch.int8).T,
+                out_dtype=torch.int32,
+            ).to(torch.float32)
+            g = tile_k.begin // gs
+            scg = sc[g, tile_n].to(torch.float32)
+            offg = off[g, tile_n].to(torch.float32)
+            xs = xsum[tile_m, g]
+            udot = d + 8.0 * xs[:, None]
+            acc = acc + (udot + xs[:, None] * offg[None, :]) * scg[None, :]
+        out[tile_m, tile_n] = (acc * s[tile_m].to(torch.float32)[:, None]).to(
+            torch.bfloat16
+        )
+    return out
 
 
 def w4a8_fragq2(
