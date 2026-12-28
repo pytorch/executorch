@@ -178,6 +178,15 @@ def _parse_args(argv=None):
         "can copy history and recapture CUDA graphs.",
     )
     parser.add_argument(
+        "--max-growth-kv-columns",
+        type=int,
+        help="CUDA cap on the physical KV column width (scratch included) "
+        "admission growth aims for; 0 or unset leaves growth uncapped. "
+        "At long context a column is large, so capping at concurrency + "
+        "prefix entries + scratch avoids geometric spare overshoot, at "
+        "the cost of more frequent resizes.",
+    )
+    parser.add_argument(
         "--evict-idle-sessions",
         action="store_true",
         help="Evict least recently used idle sessions when logical session slots are exhausted; "
@@ -407,8 +416,19 @@ def _validate_kv_column_compaction_delay(parser, args):
         )
 
 
+def _validate_max_growth_kv_columns(parser, args):
+    cap = args.max_growth_kv_columns
+    if cap is None:
+        return
+    if args.backend != "cuda":
+        parser.error("--max-growth-kv-columns requires --backend cuda")
+    if not 0 <= cap < _INT32_MAX:
+        parser.error("--max-growth-kv-columns must be nonnegative and below INT32_MAX")
+
+
 def _validate_backend(parser, args):
     _validate_kv_column_compaction_delay(parser, args)
+    _validate_max_growth_kv_columns(parser, args)
     native_options = (args.native_device, args.native_kv_dtype, args.native_cpu_threads)
     if args.backend != "native" and any(o is not None for o in native_options):
         parser.error(
@@ -497,6 +517,7 @@ def _worker_command(args):
         ("dflash_n_draft", args.dflash_n_draft),
         ("max_sessions", args.max_sessions),
         ("kv_column_compaction_delay_ms", args.kv_column_compaction_delay_ms),
+        ("max_growth_kv_columns", args.max_growth_kv_columns),
         ("max_session_tokens", args.max_context),
         ("max_decode_sequences", args.max_decode_sequences),
         ("max_inflight_requests", args.max_inflight_requests),

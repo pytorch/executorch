@@ -144,6 +144,14 @@ struct CudaExecutorConfig {
   // A later burst can regrow columns and recapture CUDA graphs.
   std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
       llm_cache::kDefaultColumnCompactionDelay};
+  // Cap on the physical KV column width (scratch included) admission
+  // growth aims for, for setups where a column is large (long context)
+  // and geometric spare columns overshoot device memory. Zero leaves
+  // growth uncapped; a positive cap never holds growth below the
+  // required width (live owners plus scratch), so admissions still
+  // succeed, they just resize more often. See
+  // CudaKVCache::set_max_growth_columns.
+  int max_growth_kv_columns = 0;
   CudaExecutorOptions options;
 };
 

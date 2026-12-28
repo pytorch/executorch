@@ -383,7 +383,8 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int max_sessions,
       int max_context,
       int hidden_width,
-      int selector_top_k);
+      int selector_top_k,
+      int max_growth_kv_columns);
   bool rewind(State& state, int position);
   // Admits a session's target owner through `admit` so that the draft can
   // match the target's width (admit_first_of_pair).
@@ -444,6 +445,10 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   ::executorch::backends::cuda::CudaKVCache* const draft_kv_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
       max_context_, hidden_width_, selector_top_k_;
+  // User cap on target KV column growth width; zero is uncapped. Pair
+  // admission drives the target's growth limit per admission, so the
+  // cap composes as an upper bound on that limit (admit_target()).
+  int max_growth_kv_columns_;
   batching::Token mask_;
   std::size_t row_bytes_;
   batching::SessionId next_session_ = 1;

@@ -416,6 +416,10 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       InvalidArgument,
       "CudaExecutor: negative compaction delay");
   ET_CHECK_OR_RETURN_ERROR(
+      config.max_growth_kv_columns >= 0,
+      InvalidArgument,
+      "CudaExecutor: negative max growth KV columns");
+  ET_CHECK_OR_RETURN_ERROR(
       module != nullptr, InvalidArgument, "CudaExecutor: no program");
   ET_CHECK_OR_RETURN_ERROR(
       max_sessions > 0 && max_session_tokens >= 0 &&
@@ -742,6 +746,9 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       has_sampler,
       has_argmax,
       config.kv_column_compaction_delay));
+  if (config.max_growth_kv_columns > 0) {
+    executor->set_max_growth_kv_columns(config.max_growth_kv_columns);
+  }
   executor->embeddings_method_ = embeddings_method;
   executor->sampler_keys_ = sampler_inputs == 3;
   executor->helion_wanted_ = helion_wanted;

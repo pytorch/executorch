@@ -598,6 +598,10 @@ TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   config.max_sessions = 1;
   config.max_session_tokens = -1;
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+
+  config.max_session_tokens = 0;
+  config.max_growth_kv_columns = -1;
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
 }
 
 TEST(CudaExecutorConfigTest, SequenceBudgetAboveExportIsRejectedBeforeInit) {

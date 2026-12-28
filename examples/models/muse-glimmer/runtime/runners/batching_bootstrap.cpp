@@ -122,6 +122,13 @@ DEFINE_int64(
     executorch::extension::llm::cache::kDefaultColumnCompactionDelay.count(),
     "CUDA column compaction quiet interval; -1 disables, 0 allows the next idle check");
 DEFINE_int32(
+    max_growth_kv_columns,
+    0,
+    "CUDA cap on the physical KV column width (scratch included) admission "
+    "growth aims for; 0 leaves growth uncapped. A positive cap never holds "
+    "growth below the required width, so admissions resize more often "
+    "instead of overshooting device memory at long context");
+DEFINE_int32(
     max_session_tokens,
     0,
     "Context cap; zero uses model metadata (CUDA: the cell pool shared evenly)");
@@ -209,6 +216,15 @@ create_muse_glimmer_batching_runtime(
            .is_default) {
     throw std::invalid_argument(
         "--kv_column_compaction_delay_ms requires --backend=cuda");
+  }
+  if (FLAGS_max_growth_kv_columns < 0) {
+    throw std::invalid_argument("--max_growth_kv_columns must be nonnegative");
+  }
+  if (FLAGS_backend != "cuda" &&
+      !gflags::GetCommandLineFlagInfoOrDie("max_growth_kv_columns")
+           .is_default) {
+    throw std::invalid_argument(
+        "--max_growth_kv_columns requires --backend=cuda");
   }
   const auto column_compaction_delay =
       detail::kv_column_compaction_delay_from_flags();
@@ -334,6 +350,7 @@ create_muse_glimmer_batching_runtime(
   backend.native_backend_dir = FLAGS_backend_dir;
   backend.offgraph_initial_capacity = offgraph_initial_capacity;
   backend.kv_column_compaction_delay = column_compaction_delay;
+  backend.max_growth_kv_columns = FLAGS_max_growth_kv_columns;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(
