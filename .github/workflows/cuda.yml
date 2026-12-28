@@ -579,6 +579,18 @@ jobs:
           backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
+        # These tests spend most of their time compiling Triton kernels on one CPU
+        # core, so four workers share the GPU. Tests that rank measured times, or
+        # that skip without most of the GPU's memory free, run on their own.
+        ALONE="test_autotune_inputs or test_autotune_launch_params or RealMeasurementTest"
+        ALONE+=" or 64_bit_indexing or exceed_int32 or exceeds_int32 or past_32_bit_offsets"
+        gpu_pytest() {
+          local status=0
+          python -m pytest "$@" -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+          python -m pytest "$@" -k "${ALONE}" -v -rs -o "addopts=" --durations=20 || status=$?
+          return "${status}"
+        }
+
         # Install executorch in editable mode so custom op libs land in-tree
         TIMEFORMAT='CUDA CI: ExecuTorch install: %3R s'
         time bash ./install_executorch.sh
@@ -595,7 +607,7 @@ jobs:
             exit 1
           fi
           TIMEFORMAT='CUDA CI: variable-length SDPA tests: %3R s'
-          time python -m pytest "${ATTENTION_TEST}" -v -o "addopts=" --durations=20
+          time python -m pytest "${ATTENTION_TEST}" -n 4 --dist worksteal -v -o "addopts=" --durations=20
           exit 0
         fi
 
@@ -718,7 +730,7 @@ jobs:
 
         if [ "${SHARD}" = "kernel" ]; then
           TIMEFORMAT='CUDA CI: backend kernel tests: %3R s'
-          time python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
+          time gpu_pytest "${KERNEL_TESTS[@]}"
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
           TIMEFORMAT='CUDA CI: GGUF install: %3R s'
@@ -734,8 +746,7 @@ jobs:
             IGNORES+=("--ignore=${t}")
           done
           TIMEFORMAT='CUDA CI: backend system and pass tests: %3R s'
-          time python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
-            "${IGNORES[@]}"
+          time gpu_pytest backends/cuda/tests backends/cuda/passes/tests "${IGNORES[@]}"
 
           # Run Qwen 3.5 MoE tests (quantize roundtrip + TurboQuant KV cache + sampler)
           TIMEFORMAT='CUDA CI: Qwen 3.5 MoE tests: %3R s'
@@ -781,8 +792,16 @@ jobs:
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
-        export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
+        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        # FFmpeg gets a prefix of its own: the image's conda does not finish
+        # solving it into the base environment within this job's timeout.
+        # Its libraries find their own dependencies at run time, but the linker
+        # looks those up among the image's older ones, hence the flag below.
+        CONDA_TOOLS="${RUNNER_TEMP:-/tmp}/conda_tools"
+        conda create -y -p "${CONDA_TOOLS}/micromamba" --override-channels -c conda-forge micromamba
+        "${CONDA_TOOLS}/micromamba/bin/micromamba" create -y -p "${CONDA_TOOLS}/ffmpeg" \
+          --override-channels -c conda-forge 'ffmpeg=8.0.*'
+        export LD_LIBRARY_PATH="/opt/conda/lib:${CONDA_TOOLS}/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_workload.py' -v
@@ -794,8 +813,9 @@ jobs:
         cmake -S "${PWD}/examples/models/muse-glimmer" \
           -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
           -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
-          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
-          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR="${CONDA_TOOLS}/ffmpeg/include" \
+          -DCMAKE_LIBRARY_PATH="${CONDA_TOOLS}/ffmpeg/lib" \
+          -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
           -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
@@ -815,13 +835,29 @@ jobs:
         # CUDA pipeline (inference, chunked prefill, export).
         pip install gguf safetensors
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        # The exports here and below mostly compile on one CPU core each, so they
+        # run side by side. Each needs an Inductor cache of its own (see
+        # conftest.py); the Triton cache is safe to share.
+        export TRITON_CACHE_DIR="${RUNNER_TEMP:-/tmp}/triton_cache"
+        pids=()
+        background() {
+          TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)" "$@" &
+          pids+=($!)
+        }
+        wait_all() {
+          local pid status=0
+          for pid in "${pids[@]}"; do wait "${pid}" || status=1; done
+          pids=()
+          return "${status}"
+        }
         for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
-          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+          background python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
             --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
             --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
         done
+        wait_all
 
-        python -m pytest -v -o "addopts=" \
+        python -m pytest -n 4 --dist worksteal -v -o "addopts=" --durations=20 \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
@@ -854,17 +890,18 @@ jobs:
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
         export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
         export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
         export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        wait_all
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
@@ -886,11 +923,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: int4
-            tests: backends/cuda/tests/test_int4_quantized_gemm.py
-          # The int4 shard alone takes ~60 min, so the large-M suites go here.
-          - shard: large-int5-int6-int8-graph-timing
+          - shard: int4-int5-int6-int8-graph-timing
             tests: >-
+              backends/cuda/tests/test_int4_quantized_gemm.py
               backends/cuda/tests/test_int4_large_quantized_gemm.py
               backends/cuda/tests/test_int5_quantized_gemm.py
               backends/cuda/tests/test_int6_quantized_gemm.py
@@ -925,7 +960,13 @@ jobs:
         conda install -y -c conda-forge 'libstdcxx-ng>=12'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
-        python -m pytest ${{ matrix.tests }} -v -o "addopts=" --durations=20
+        # Four workers share the GPU, as in unittest-cuda. Tests that rank
+        # measured times run on their own; not every shard has one (exit code 5).
+        ALONE="test_cuda_graph_timing or Int4AutotunePickTest"
+        status=0
+        python -m pytest ${{ matrix.tests }} -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+        python -m pytest ${{ matrix.tests }} -k "${ALONE}" -v -o "addopts=" --durations=20 || test $? -eq 5 || status=1
+        exit "${status}"
 
   unittest-cuda-runtime:
     name: unittest-cuda-runtime
