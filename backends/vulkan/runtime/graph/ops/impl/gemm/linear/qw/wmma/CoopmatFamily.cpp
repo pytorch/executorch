@@ -156,18 +156,21 @@ const std::vector<WmmaRow>& nvidia_rows() {
 // linear_q4gsw_tiled, the fallback for smaller M.
 constexpr int64_t kRadvMinPartialM = 20;
 
-// 4w, texture3d. The 256-row tiles stage the weights half as often, which pays
-// off once K is large; the subgroup grid follows the shape. Buffer IO has no
-// row: after a resize to an unaligned M it would fall back to
+// 4w, texture3d. An M that fills 256-row tiles runs linear_q4gsw_wmma_unrolled,
+// whose variant follows N: from N = 1536 on, all workgroups that run at once
+// share their input rows. Other M, and layers with few tiles, run the 128-row
+// tiles of linear_q4gsw_wmma.
+// Buffer IO has no row: after a resize to an unaligned M it would fall back to
 // linear_q4gsw_tiled, which is slower here than the existing GEMM.
-bool radv_k_from_4096(const WmmaShape& s) {
-  return s.N >= 1024 && s.K >= 4096;
+bool radv_n_4096_to_8192(const WmmaShape& s) {
+  return s.N >= 4096 && s.N <= 8192;
 }
-bool radv_k_from_3072(const WmmaShape& s) {
-  return s.N >= 2048 && s.K >= 3072 && s.K < 4096;
+bool radv_n_1536_to_4095(const WmmaShape& s) {
+  return s.N >= 1536 && s.N < 4096;
 }
-bool radv_wide_small_k(const WmmaShape& s) {
-  return s.N >= 8192 && s.K < 3072;
+// Fewer 256-row tiles leave most of the GPU idle.
+bool radv_from_8_tiles(const WmmaShape& s) {
+  return s.M * s.N >= 8 * 256 * 128;
 }
 bool radv_small_k(const WmmaShape& s) {
   return s.K < 3072;
@@ -178,25 +181,27 @@ bool radv_n_from_1024(const WmmaShape& s) {
 
 const std::vector<WmmaRow>& radv_integrated_rows() {
   static const std::vector<WmmaRow> rows = {
-      // 4w, texture3d: N-major B in shared memory, drain in the A tile.
+      // 4w, texture3d, 256-row tiles.
       {WmmaOp::kQ4gsw,
-       "linear_q4gsw_wmma_t256x128k32g18s32btf32c",
-       {256, 128, 32, 1, 8, 32, 16},
-       kWmmaTex3dTex2d,
-       {61440, 0},
-       radv_k_from_4096},
-      {WmmaOp::kQ4gsw,
-       "linear_q4gsw_wmma_t256x128k32g24s32btf32c",
+       "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl",
        {256, 128, 32, 2, 4, 32, 16},
        kWmmaTex3dTex2d,
        {61440, 0},
-       radv_k_from_3072},
+       radv_n_4096_to_8192},
       {WmmaOp::kQ4gsw,
-       "linear_q4gsw_wmma_t256x128k32g28s32btf32c",
-       {256, 128, 32, 2, 8, 32, 16},
+       "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s",
+       {256, 128, 32, 2, 4, 32, 16},
        kWmmaTex3dTex2d,
        {61440, 0},
-       radv_wide_small_k},
+       radv_n_1536_to_4095},
+      {WmmaOp::kQ4gsw,
+       "linear_q4gsw_wmma_unrolled_t256x128k32g24s32",
+       {256, 128, 32, 2, 4, 32, 16},
+       kWmmaTex3dTex2d,
+       {61440, 0},
+       radv_from_8_tiles},
+      // 4w, texture3d, 128-row tiles: N-major B in shared memory, drain in the
+      // A tile.
       {WmmaOp::kQ4gsw,
        "linear_q4gsw_wmma_t128x128k32g24s32btf32c",
        {128, 128, 32, 2, 4, 32, 16},

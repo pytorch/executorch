@@ -174,15 +174,13 @@ std::string radv_integrated_rule(const WmmaShape& s) {
   if (s.op != WmmaOp::kQ4gsw || s.output != WmmaStorage::kTexture3D) {
     return "";
   }
-  if (s.K >= 4096) {
-    return kQ + "t256x128k32g18s32btf32c";
-  }
-  if (s.K >= 3072) {
-    return kQ +
-        (s.N >= 2048 ? "t256x128k32g24s32btf32c" : "t128x256k32g42s32btf32c");
+  // M a multiple of 256.
+  if (s.N < 1536 || s.N > 8192) {
+    return kQ + "unrolled_t256x128k32g24s32";
   }
   return kQ +
-      (s.N >= 8192 ? "t256x128k32g28s32btf32c" : "t128x128k32g24s32btf32c");
+      (s.N >= 4096 ? "unrolled_t256x128k32g24s32sl"
+                   : "unrolled_t256x128k32g24s32s");
 }
 
 std::string none_rule(const WmmaShape&) {
@@ -448,10 +446,25 @@ TEST(CoopmatFamilyTest, RadvIntegratedRows) {
       {1304, 4096, 4096, "t128x256k32g42s32btf32c"},
       {1304, 3072, 8192, "t128x256k32g42s32btf32c"},
       {1304, 2048, 8192, "t128x128k32g24s32btf32c"},
-      {2047, 4096, 4096, "t256x128k32g18s32btf32c"},
-      // Large K with a narrow N, or an N that is not a multiple of 256.
-      {2048, 4096, 512, "t128x128k32g24s32btf32c"},
-      {2048, 3072, 1920, "t128x128k32g24s32btf32c"},
+      {1304, 4096, 512, "t128x128k32g24s32btf32c"},
+      {1304, 3072, 1920, "t128x128k32g24s32btf32c"},
+      {128, 2048, 2048, "t128x128k32g24s32btf32c"},
+      // M a multiple of 256 after rounding up to 128.
+      {129, 2048, 2048, "unrolled_t256x128k32g24s32s"},
+      {2047, 4096, 4096, "unrolled_t256x128k32g24s32sl"},
+      // The limits of the variants in N.
+      {2048, 2048, 1408, "unrolled_t256x128k32g24s32"},
+      {2048, 2048, 1536, "unrolled_t256x128k32g24s32s"},
+      {2048, 2048, 3968, "unrolled_t256x128k32g24s32s"},
+      {2048, 2048, 4096, "unrolled_t256x128k32g24s32sl"},
+      {2048, 2048, 8192, "unrolled_t256x128k32g24s32sl"},
+      {2048, 2048, 8320, "unrolled_t256x128k32g24s32"},
+      // Fewer than 8 tiles of 256 x 128 keep the 128-row tiles.
+      {256, 2048, 512, "t128x128k32g24s32btf32c"},
+      {256, 4096, 896, "t128x128k32g24s32btf32c"},
+      {512, 2048, 384, "t128x128k32g24s32btf32c"},
+      {256, 2048, 1024, "unrolled_t256x128k32g24s32"},
+      {512, 2048, 512, "unrolled_t256x128k32g24s32"},
       // N not a multiple of the 128-column tile, and M below the limit of the
       // partial tile.
       {2048, 2048, 4160, nullptr},
@@ -890,6 +903,7 @@ std::map<std::string, std::map<std::string, std::string>> family_variants() {
   std::map<std::string, std::map<std::string, std::string>> all;
   for (const char* yaml :
        {"q4gsw/wmma/linear_q4gsw_wmma.yaml",
+        "q4gsw/wmma/linear_q4gsw_wmma_unrolled.yaml",
         "dq8ca_q4gsw/wmma/linear_dq8ca_q4gsw_wmma.yaml"}) {
     const std::string contents = read_file(dir + yaml);
     EXPECT_FALSE(contents.empty()) << "cannot read " << dir << yaml;

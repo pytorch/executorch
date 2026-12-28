@@ -1,0 +1,40 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Variants of the unrolled q4gsw cooperative-matrix linear for AMD integrated
+# GPUs (RADV): subgroup 32, MMA 16x16x16 with fp32 accumulation. As in
+# linear_q4gsw_wmma.yaml, each one is referenced by a row in
+# impl/gemm/linear/qw/wmma/CoopmatFamily.cpp, and the names follow the same
+# scheme, with s (SHARED_INPUT) and l (LATE_A) after the subgroup size.
+
+linear_q4gsw_wmma_unrolled:
+  parameter_names_with_default_values:
+    IO_STORAGE: texture3d
+    WEIGHT_STORAGE: texture2d
+    DTYPE: half
+    MMA_M: 16
+    MMA_N: 16
+    MMA_K: 16
+    WG_TILE_M: 256
+    WG_TILE_N: 128
+    WG_TILE_K: 32
+    SG_GRID_X: 2
+    SG_GRID_Y: 4
+    SUBGROUP_SIZE: 32
+    SHARED_INPUT: false
+    LATE_A: false
+  generate_variant_forall:
+    WEIGHT_STORAGE:
+      - VALUE: texture2d
+    DTYPE:
+      - VALUE: half
+  shader_variants:
+    - NAME: linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d
+      SHARED_INPUT: true
+      LATE_A: true
+    - NAME: linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d
+      SHARED_INPUT: true
+    - NAME: linear_q4gsw_wmma_unrolled_t256x128k32g24s32_texture3d

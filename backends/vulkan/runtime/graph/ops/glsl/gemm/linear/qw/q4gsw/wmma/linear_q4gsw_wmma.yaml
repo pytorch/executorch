@@ -80,33 +80,6 @@ linear_q4gsw_wmma:
       CSH_IN_ASH: true
     # AMD integrated GPUs (RADV): subgroup 32, MMA 16x16x16 with fp32
     # accumulation.
-    - NAME: linear_q4gsw_wmma_t256x128k32g18s32btf32c_texture3d
-      IO_STORAGE: texture3d
-      WG_TILE_M: 256
-      WG_TILE_K: 32
-      SG_GRID_X: 1
-      SG_GRID_Y: 8
-      B_COLMAJOR: true
-      ACC_FP32: true
-      CSH_IN_ASH: true
-    - NAME: linear_q4gsw_wmma_t256x128k32g24s32btf32c_texture3d
-      IO_STORAGE: texture3d
-      WG_TILE_M: 256
-      WG_TILE_K: 32
-      SG_GRID_X: 2
-      SG_GRID_Y: 4
-      B_COLMAJOR: true
-      ACC_FP32: true
-      CSH_IN_ASH: true
-    - NAME: linear_q4gsw_wmma_t256x128k32g28s32btf32c_texture3d
-      IO_STORAGE: texture3d
-      WG_TILE_M: 256
-      WG_TILE_K: 32
-      SG_GRID_X: 2
-      SG_GRID_Y: 8
-      B_COLMAJOR: true
-      ACC_FP32: true
-      CSH_IN_ASH: true
     - NAME: linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d
       IO_STORAGE: texture3d
       WG_TILE_K: 32
