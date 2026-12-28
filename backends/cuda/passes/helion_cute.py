@@ -27,10 +27,12 @@ import functools
 import hashlib
 import importlib
 import inspect
+import itertools
 import shutil
 import subprocess
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -333,6 +335,45 @@ def _hint(size: Any) -> int:
     return int(value)
 
 
+# Device memory left free beside an export's examples: the program being
+# lowered holds its own tensors on the export GPU meanwhile.
+EXAMPLE_HEADROOM_BYTES = 1 << 30
+
+
+def example_bytes(fakes: Sequence[torch.Tensor]) -> int:
+    """Bytes of real examples of ``fakes``' layouts (``_example``): each one's
+    extent, its runtime size at its example value."""
+    total = 0
+    for fake in fakes:
+        shape = tuple(_hint(s) for s in fake.shape)
+        stride = tuple(_hint(s) for s in fake.stride())
+        if 0 not in shape:
+            extent = 1 + sum((n - 1) * s for n, s in zip(shape, stride))
+            total += extent * fake.element_size()
+    return total
+
+
+def free_device_bytes(device: torch.device) -> int | None:
+    """Free bytes on CUDA ``device``, or None for another device."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    return int(torch.cuda.mem_get_info(device)[0])
+
+
+def example_memory_refusal(needed: int, device: torch.device) -> str | None:
+    """Why ``needed`` bytes of examples cannot be backed on ``device`` beside
+    ``EXAMPLE_HEADROOM_BYTES``, or None when they can (or the device is not a
+    CUDA one)."""
+    free = free_device_bytes(device)
+    if free is None or needed + EXAMPLE_HEADROOM_BYTES <= free:
+        return None
+    return (
+        f"{needed / 2**20:.0f} MiB of example operands, more than the "
+        f"{free / 2**20:.0f} MiB free on the export GPU less "
+        f"{EXAMPLE_HEADROOM_BYTES >> 20} MiB of headroom"
+    )
+
+
 def _example(fake: torch.Tensor) -> torch.Tensor:
     """A real tensor with ``fake``'s layout, a runtime size at its example
     value, at the start of its storage; uninitialized, as the host code reads
@@ -416,16 +457,52 @@ def _in_m(value: Any, symbol: Any) -> int | str:
     return int(value)
 
 
+# A number per Python function a kernel wraps, never reused: the export cache
+# keys on it, so two kernels of one source text that bind different module
+# globals, closure cells or defaults never share an export. Weak, so a function
+# keeps no number past its life.
+_KERNEL_TOKENS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_PINNED_KERNEL_TOKENS: dict[int, tuple[Any, int]] = {}
+_NEXT_KERNEL_TOKEN = itertools.count()
+_KERNEL_TOKENS_LOCK = threading.Lock()
+
+
+def _kernel_token(fn: Any) -> int:
+    """``fn``'s number of its own (``_KERNEL_TOKENS``)."""
+    with _KERNEL_TOKENS_LOCK:
+        try:
+            token = _KERNEL_TOKENS.get(fn)
+            if token is None:
+                token = _KERNEL_TOKENS[fn] = next(_NEXT_KERNEL_TOKEN)
+        except TypeError:
+            # not weakly referenceable: held for the process, so its id is
+            # never another function's
+            token = _PINNED_KERNEL_TOKENS.setdefault(
+                id(fn), (fn, next(_NEXT_KERNEL_TOKEN))
+            )[1]
+    return token
+
+
 def _kernel_key(kernel: Any) -> str:
-    """The kernel's source and settings: what, with its configs and the call's
-    layouts and alignments, its export depends on."""
+    """The kernel's implementation and settings: what, with its configs and the
+    call's layouts and alignments, its export depends on. Its source text is
+    not all of its implementation (the function's module globals and closure
+    are not in it), so the key also names the function itself: kernels of one
+    text over different functions never share an export, and a kernel its
+    caller keeps (the attention swap's, one per layer kind) still exports once
+    per layout."""
     try:
         source = kernel.kernel_source()
     except (OSError, TypeError):
         code = kernel.fn.__code__
         source = repr((code.co_filename, code.co_code, code.co_consts))
     return repr(
-        (kernel.name, source, sorted(kernel.settings.to_dict().items(), key=str))
+        (
+            kernel.name,
+            _kernel_token(kernel.fn),
+            source,
+            sorted(kernel.settings.to_dict().items(), key=str),
+        )
     )
 
 
@@ -562,6 +639,17 @@ def export_cute_call(
             or not (exported.library_directory / f"lib{prefix}.a").is_file()
         ):
             with unset_fake_temporarily():
+                # the examples back each argument's whole extent (a storage
+                # view's is its whole pool): refuse before allocating
+                refusal = example_memory_refusal(
+                    example_bytes(fake_arguments), fake_arguments[0].device
+                )
+                if refusal is not None:
+                    raise RuntimeError(
+                        f"Helion CuTe lowering of {kernel.name!r} would allocate "
+                        f"{refusal} for its C export: free memory on the export "
+                        "GPU, or keep the call off Helion"
+                    )
                 examples = tuple(_example(f) for f in fake_arguments)
                 args = (
                     examples if bounds is None else _symbolic(examples, m_dims, bounds)

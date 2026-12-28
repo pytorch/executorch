@@ -162,6 +162,33 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
                 (k_end, k_end + attn.kv_dim, attn.n_kv_heads), prologue.v_cols
             )
 
+    def test_offgraph_nvfp4_store_takes_over_k_norm_and_rope(self):
+        # The NVFP4 store also takes over a rotated K's RoPE: every layer's
+        # K norm is matched, and every RoPE layer's rotation.
+        model = build_random_tiny_model()
+        enable_offgraph_kv_cache(model, 8)
+        materialize_runtime_buffers(model, dtype=torch.bfloat16)
+        tokens = torch.zeros(1, 4, dtype=torch.long)
+        with torch.no_grad():
+            program = torch.export.export(model, (tokens, torch.arange(4)))
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [
+            _store_prologue(n, rope=True)
+            for n in edge.graph.nodes
+            if n.target == target
+        ]
+        self.assertEqual(TINY_CONFIG.n_layers, len(prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            self.assertEqual(TINY_CONFIG.norm_eps, prologue.k_norm_eps)
+            self.assertEqual(layer.self_attn.use_rope, prologue.inv_freq is not None)
+
     def test_offgraph_model_matches_the_in_graph_model(self):
         # Swapping the graph-owned caches for the neutral op must not change
         # what the model computes. The op's reference cache stands in for the

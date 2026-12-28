@@ -188,7 +188,10 @@ class ET_EXPERIMENTAL Executor {
   //
   // false = the batch failed as a whole; there is no partial success. The
   // runner completes every task in it as Failed and poisons their sessions,
-  // because what was written before the failure is unknown.
+  // because what was written before the failure is unknown. An executor that
+  // refused the batch before running any of it, for lack of device memory,
+  // sets out.refused: the runner then fails the tasks without poisoning their
+  // sessions, which keep their committed state.
   virtual bool execute(const BatchInput& batch, BatchOutput& out) = 0;
 };
 

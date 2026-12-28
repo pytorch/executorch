@@ -47,6 +47,10 @@ on:
       - CMakePresets.json
       - tools/cmake/**
       - extension/llm/serving/**
+      - extension/llm/export/image_encoder/**
+      - extension/llm/batching/speculative/**
+      - exir/_serialize/_ptn.py
+      - exir/native/**
       - backends/native/**
       - '!backends/native/**.md'
   workflow_dispatch:
@@ -140,6 +144,10 @@ jobs:
               CMakePresets.json | \
               tools/cmake/* | \
               extension/llm/serving/* | \
+              extension/llm/export/image_encoder/* | \
+              extension/llm/batching/speculative/* | \
+              exir/_serialize/_ptn.py | \
+              exir/native/* | \
               backends/native/*)
                 RUN_NATIVE=true
                 case "$path" in
@@ -148,6 +156,10 @@ jobs:
                   .ci/scripts/test_native_muse_glimmer.py | \
                   examples/models/muse-glimmer/tests/* | \
                   examples/models/muse-glimmer/runtime/test_native_startup.py | \
+                  extension/llm/export/image_encoder/* | \
+                  extension/llm/batching/speculative/* | \
+                  exir/_serialize/_ptn.py | \
+                  exir/native/* | \
                   backends/native/runtime/engine/vulkan/* | \
                   backends/native/test/*)
                     ;;

@@ -82,6 +82,17 @@ def gguf_architecture(path: str) -> str:
     return field.contents()
 
 
+def gguf_context_length(path: str) -> int | None:
+    """Return a GGUF file's ``<architecture>.context_length``, the context its
+    model was trained for, or None when the file records none."""
+    reader = gguf.GGUFReader(path)
+    architecture = reader.get_field("general.architecture")
+    if architecture is None:
+        raise ValueError(f"{path} has no general.architecture")
+    field = reader.get_field(f"{architecture.contents()}.context_length")
+    return None if field is None else int(field.contents())
+
+
 def _restore_rows(rows: torch.Tensor, heads: int) -> torch.Tensor:
     # GGUF row (h, 2 * i + j) holds HF row (h, j * head_dim / 2 + i).
     return (

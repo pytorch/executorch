@@ -10,7 +10,6 @@ def define_common_targets():
         srcs = ["graph_utils.py"],
         visibility = _VISIBILITY,
         deps = [
-            "//executorch/frontends/fused_quant:colorer",
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
@@ -51,6 +50,7 @@ def define_common_targets():
             ":constant_fold",
             ":fold_scalar_mul",
             ":fuse_add_into_linear",
+            ":fuse_cascaded_upsample_nearest",
             ":fuse_mul_into_linear",
             ":graph_utils",
             ":hoist_activations",
@@ -58,6 +58,7 @@ def define_common_targets():
             ":pass_base",
             ":prequantize_embedding",
             ":quant_absorption",
+            ":remove_nop_upsample",
             ":replace_dequant_quant_with_requantize",
             ":replace_sub_constant_with_add",
             ":sink_constant_cat",
@@ -82,6 +83,7 @@ def define_common_targets():
             "//executorch/backends/transforms:remove_alias_copy_op",
             "//executorch/backends/transforms:remove_branched_quant_dequant",
             "//executorch/backends/transforms:remove_cat_from_slice_copy",
+            "//executorch/backends/transforms:remove_redundant_scatter_gather",
             "//executorch/backends/transforms:remove_clone_ops_transform_imported",
             "//executorch/backends/transforms:remove_nop_as_strided_copy_op",
             "//executorch/backends/transforms:remove_nop_expand_op",
@@ -153,6 +155,37 @@ def define_common_targets():
             "//caffe2:torch",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_cascaded_upsample_nearest",
+        srcs = ["optimization_passes/fuse_cascaded_upsample_nearest.py"],
+        visibility = _VISIBILITY,
+        deps = [
+            ":graph_utils",
+            "//executorch/exir/dialects/fused_quant:ops",
+            "//caffe2:torch",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/backends/transforms:utils",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
+        name = "remove_nop_upsample",
+        srcs = ["optimization_passes/remove_nop_upsample.py"],
+        visibility = _VISIBILITY,
+        deps = [
+            ":decompose_fused_quant",
+            ":graph_utils",
+            "//caffe2:torch",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+            "//executorch/exir/dialects/edge:lib",
+            "//executorch/exir/dialects/fused_quant:ops",
         ],
     )
 

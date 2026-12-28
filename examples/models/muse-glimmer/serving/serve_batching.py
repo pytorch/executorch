@@ -4,25 +4,29 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Serve Muse Glimmer text/images with the batching multiplexed worker.
+"""Serve Muse Glimmer text, images and video with the batching multiplexed worker.
 
 Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
-with --mmproj. --backend native serves a .ptn from backends/native's
+with --mmproj and accept MP4 with a decoder and --vision-video.
+--backend native serves a .ptn from backends/native's
 export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
-(text only). DFlash is opt-in and requires a matching export; on --backend
-native it pairs the .ptn with a DFlash or DFlash2 draft .ptn (--dflash-draft).
+(text by default, or one image with a vision PTN exported from the same model).
+DFlash is opt-in and requires a matching export; on --backend native it pairs
+the .ptn with a DFlash or DFlash2 draft .ptn (--dflash-draft).
 The legacy launcher and runners remain separate.
 """
 
 import argparse
 import asyncio
+import json
 import logging
 import math
 import os
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 from executorch.examples.llm_server.python.chat_admission import ChatAdmission
 from executorch.examples.llm_server.python.chat_template import (
@@ -38,6 +42,9 @@ from executorch.examples.llm_server.python.serve import (
     _validate_limits,
 )
 from executorch.examples.llm_server.python.server import build_app
+from executorch.examples.llm_server.python.serving_chat import (
+    add_default_max_tokens_argument,
+)
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.models.muse_glimmer.serving import serve as legacy
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
@@ -49,11 +56,34 @@ from executorch.examples.models.muse_glimmer.serving.stream_parser import (
 )
 
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# Two merged rows of 2 x 2 patches: the smallest image the Native encoder takes.
+_MIN_VISION_PATCHES = 2 * 2 * 2
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
 _INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
+
+
+# The metadata keys that name the model a PTN was exported from, and whether
+# a PTN without them is worth a warning: a local export records no Hub source.
+# The digests cover the exported config.json and a local directory's model,
+# processor and tokenizer files.
+_SOURCE_KEYS = (
+    (("general.source.repo_url", "general.source.revision"), True),
+    (("general.source.config_json.sha256",), False),
+    (("general.source.config.sha256",), False),
+)
+_MAX_PTN_METADATA_BYTES = 64 * 1024 * 1024
+
+logger: logging.Logger = logging.getLogger(__name__)
+
+
+def _add_vision_arguments(parser):
+    parser.add_argument(
+        "--native-vision-ptn",
+        help="Optional Native image encoder PTN, exported from the base's model.",
+    )
 
 
 def _parse_args(argv=None):
@@ -100,6 +130,7 @@ def _parse_args(argv=None):
         type=int,
         help="--backend native: ggml CPU threads; 0 keeps ggml's default.",
     )
+    _add_vision_arguments(parser)
     parser.add_argument("--dflash", action="store_true")
     parser.add_argument(
         "--dflash-n-draft",
@@ -137,6 +168,7 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
+    add_default_max_tokens_argument(parser)
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument(
         "--kv-column-compaction-delay-ms",
@@ -172,7 +204,12 @@ def _parse_args(argv=None):
         default=0,
         help="Transient capture rows; 0 (default): size from session/request limits",
     )
-    parser.add_argument("--max-vision-patches", type=int, default=4096)
+    parser.add_argument(
+        "--max-vision-patches",
+        type=int,
+        default=None,
+        help="Vision patch cap, at most the model's limit (default or 0: that limit)",
+    )
     parser.add_argument(
         "--prefix-checkpoint-prompt-end",
         choices=("initial", "every"),
@@ -240,23 +277,103 @@ def _parse_args(argv=None):
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
     _validate_native_dflash(parser, args)
-    if not 4 <= args.max_vision_patches <= _INT32_MAX:
-        parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
+    args.max_vision_patches = args.max_vision_patches or None
+    if args.max_vision_patches is not None and not (
+        4 <= args.max_vision_patches <= _INT32_MAX
+    ):
+        parser.error(f"--max-vision-patches must be 0 or between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
         parser.error("--max-context must be greater than 1")
+    _validate_image_byte_limits(parser, args)
+    if not (0 <= args.bos_id <= _UINT64_MAX and 0 <= args.eos_id <= _UINT64_MAX):
+        parser.error("BOS and EOS IDs must be uint64 values")
+    if 4 * ((args.max_image_bytes + 2) // 3) + 1024 > args.max_request_bytes:
+        parser.error("--max-request-bytes must fit the base64 image plus JSON framing")
+    _validate_vision_flags(parser, args)
+    _validate_backend(parser, args)
+    _validate_paths(parser, args)
+    _check_vision_provenance(parser, args)
+    return args
+
+
+def _validate_image_byte_limits(parser, args):
     for name, maximum in (
         ("max_image_bytes", _MAX_IMAGE_BYTES),
         ("max_request_bytes", _MAX_REQUEST_BYTES),
     ):
         if not 1 <= getattr(args, name) <= maximum:
             parser.error(f"--{name.replace('_', '-')} must be between 1 and {maximum}")
-    if not (0 <= args.bos_id <= _UINT64_MAX and 0 <= args.eos_id <= _UINT64_MAX):
-        parser.error("BOS and EOS IDs must be uint64 values")
-    if 4 * ((args.max_image_bytes + 2) // 3) + 1024 > args.max_request_bytes:
-        parser.error("--max-request-bytes must fit the base64 image plus JSON framing")
-    _validate_backend(parser, args)
-    _validate_paths(parser, args)
-    return args
+
+
+def _ptn_metadata(path: Path) -> dict:
+    """A PTN's metadata.json, read from its zip directory without hashing; empty
+    for a PTN without one, which the worker loads too."""
+    try:
+        with ZipFile(path) as package:
+            if "metadata.json" not in package.namelist():
+                return {}
+            item = package.getinfo("metadata.json")
+            if item.file_size > _MAX_PTN_METADATA_BYTES:
+                raise ValueError(f"{path}: PTN metadata exceeds 64 MiB")
+            value = json.loads(package.read(item))
+    except (BadZipFile, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{path}: not a PTN or invalid PTN metadata") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: PTN metadata must be an object")
+    return value
+
+
+def _source(metadata: dict, keys: tuple[str, ...]) -> tuple[str, ...] | None:
+    values = tuple(metadata.get(key) for key in keys)
+    if all(isinstance(value, str) and value for value in values):
+        return values
+    return None
+
+
+def _describe(keys: tuple[str, ...], values: tuple[str, ...]) -> str:
+    return " ".join(f"{key}={value}" for key, value in zip(keys, values))
+
+
+def _check_vision_provenance(parser, args):
+    """Refuses a vision PTN whose recorded source differs from the base's; a
+    source either PTN does not record is not compared."""
+    if args.native_vision_ptn is None:
+        return
+    try:
+        base = _ptn_metadata(Path(args.model_path))
+        vision = _ptn_metadata(Path(args.native_vision_ptn))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    for keys, warn in _SOURCE_KEYS:
+        base_source, vision_source = _source(base, keys), _source(vision, keys)
+        if base_source is None or vision_source is None:
+            if not warn:
+                continue
+            logger.warning(
+                "Not comparing the Hub source of the vision PTN and the base: "
+                "%s records no %s",
+                "the base PTN" if base_source is None else "the vision PTN",
+                "/".join(keys),
+            )
+        elif base_source != vision_source:
+            parser.error(
+                f"the base PTN ({_describe(keys, base_source)}) and the vision PTN "
+                f"({_describe(keys, vision_source)}) come from different models: "
+                "export the base and the vision PTN from the same model config and "
+                "revision (any edit to config.json between the two exports changes "
+                "its digest)"
+            )
+
+
+def _validate_vision_flags(parser, args):
+    if args.native_vision_ptn is not None:
+        if args.backend != "native":
+            parser.error("Native vision options require --backend native")
+        if (
+            args.max_vision_patches is not None
+            and args.max_vision_patches < _MIN_VISION_PATCHES
+        ):
+            parser.error(f"Native vision needs at least {_MIN_VISION_PATCHES} patches")
 
 
 def _validate_native_dflash(parser, args):
@@ -316,7 +433,7 @@ def _validate_backend(parser, args):
         if args.dflash and args.dflash_draft is None:
             parser.error("--backend native --dflash requires --dflash-draft")
         if args.pos_embed_path is not None:
-            parser.error("--backend native serves text only; omit --pos-embed-path")
+            parser.error("--backend native does not use --pos-embed-path")
         if args.data_path is not None:
             parser.error(
                 "--backend native reads its weights from the .ptn; omit --data-path"
@@ -348,6 +465,7 @@ def _validate_paths(parser, args):
         "tokenizer_path",
         "pos_embed_path",
         "dflash_draft",
+        "native_vision_ptn",
     ):
         value = getattr(args, name)
         if value is None:
@@ -403,6 +521,7 @@ def _worker_command(args):
         ("kv_quant_impl", args.kv_quant_impl),
         ("native_device", args.native_device),
         ("native_kv_dtype", args.native_kv_dtype),
+        ("native_vision_ptn", getattr(args, "native_vision_ptn", None)),
         ("native_cpu_threads", args.native_cpu_threads),
         ("dflash_draft", args.dflash_draft),
         ("dflash_on_cpu", "true" if args.dflash_on_cpu else None),
@@ -444,11 +563,13 @@ def build_app_from_args(args):
                     template,
                     args.model_id,
                     max_context=args.max_context,
+                    default_max_tokens=args.default_max_tokens,
                     evict_idle_sessions=args.evict_idle_sessions,
                     streaming_preflight_timeout=args.streaming_preflight_timeout,
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
-                    max_images=8,
+                    max_images=1 if getattr(args, "native_vision_ptn", None) else 8,
+                    allow_video=worker.supports_video,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

@@ -109,6 +109,9 @@ class GenerationOptions:
     seed: int = 0
     stop: list[str] = field(default_factory=list)
     ignore_eos: bool = False
+    # max_new_tokens is the server's default cap rather than the client's: a
+    # worker that refuses a cap past the context left clamps this one.
+    max_new_tokens_is_default: bool = False
 
 
 @dataclass
@@ -170,6 +173,7 @@ class _WorkerRequest:
     session_id: Optional[str]
     prompt_segments: Optional[list]
     ignore_eos: bool = False
+    max_new_tokens_is_default: bool = False
 
 
 def _copy_stats(stats: GenStats, s) -> None:
@@ -564,6 +568,7 @@ class SessionRuntime:
         self._worker = worker
         self._native = isinstance(worker, MultiplexedWorkerClient)
         self.supports_ignore_eos = getattr(worker, "supports_ignore_eos", False) is True
+        self.supports_image = getattr(worker, "supports_image", None)
         self.default_stop_strings = getattr(worker, "default_stop_strings", None)
         self.supports_multiplexing = (
             getattr(worker, "supports_multiplexing", False) is True
@@ -868,6 +873,7 @@ class SessionRuntime:
             seed=options.seed,
             stop=list(options.stop),
             ignore_eos=options.ignore_eos,
+            max_new_tokens_is_default=options.max_new_tokens_is_default,
             session_id=session_id,
             prompt_segments=prompt.segments,
         )

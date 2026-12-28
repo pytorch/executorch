@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -443,6 +444,7 @@ TEST(CudaDFlashCuda, DeviceRowsGrowAppendAndTruncate) {
   ASSERT_TRUE(rows.append(borrowed, 1, cudaStreamPerThread));
   EXPECT_EQ(read_rows(rows), std::vector<std::uint8_t>({1, 2, 7, 8}));
   df::DeviceRows moved(std::move(rows));
+  // NOLINTNEXTLINE(bugprone-use-after-move)
   EXPECT_EQ(rows.rows(), 0);
   EXPECT_EQ(read_rows(moved), std::vector<std::uint8_t>({1, 2, 7, 8}));
   EXPECT_FALSE(moved.append(nullptr, 1, cudaStreamPerThread));
@@ -475,3 +477,80 @@ TEST(CudaDFlashCuda, GatherPacksDeviceContextsAndZeroPadding) {
       df::gather_hidden(*plan, 2, device.data(), true, cudaStreamPerThread));
   EXPECT_EQ(read_rows(device), expected);
 }
+
+#if !defined(EXECUTORCH_USE_HIP)
+namespace {
+std::uint64_t pool_attribute(cudaMemPoolAttr attribute) {
+  std::uint64_t value = 0;
+  const auto pool =
+      executorch::extension::cuda::CudaAllocator::pool_for_device(-1);
+  EXPECT_NE(pool, nullptr);
+  if (pool) {
+    EXPECT_EQ(cudaMemPoolGetAttribute(pool, attribute, &value), cudaSuccess);
+  }
+  return value;
+}
+} // namespace
+
+// The rows, staging and snapshot of a session come from the CUDA allocator's
+// retaining pool in stream order, so sessions after the first reuse its memory
+// instead of allocating, and freeing waits for nothing.
+TEST(CudaDFlashCuda, DeviceBuffersReuseTheAllocatorPool) {
+  if (!cuda_available()) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  if (!executorch::extension::cuda::CudaAllocator::memory_pools_supported(-1)) {
+    GTEST_SKIP() << "CUDA memory pools required";
+  }
+  constexpr std::size_t kRows = 256, kRowBytes = 4096,
+                        kBytes = kRows * kRowBytes;
+  void* borrowed = nullptr;
+  ASSERT_EQ(cudaMalloc(&borrowed, kBytes), cudaSuccess);
+  auto taps = from_blob(
+      borrowed,
+      {1, static_cast<int>(kRows), static_cast<int>(kRowBytes)},
+      aten::ScalarType::Byte,
+      aten::Device(aten::DeviceType::CUDA, 0),
+      [](void* data) { (void)cudaFree(data); });
+  const std::vector<std::uint8_t> host(kBytes, 7);
+  cudaStream_t stream;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  {
+    executorch::extension::cuda::CallerStreamGuard guard(stream);
+    std::uint64_t reserved = 0, high = 0, idle = 0;
+    for (int session = 0; session < 4; ++session) {
+      SCOPED_TRACE(::testing::Message() << "session " << session);
+      std::uint64_t used = 0;
+      {
+        df::DeviceRows rows(kRowBytes);
+        df::DeviceStaging staging;
+        df::HiddenSnapshot snapshot;
+        ASSERT_TRUE(rows.append(host.data(), kRows, stream));
+        ASSERT_TRUE(staging.upload({{host.data(), kBytes}}, stream));
+        ASSERT_TRUE(snapshot.begin(kRows, kRowBytes));
+        ASSERT_TRUE(snapshot.capture(*taps, 0, kRows));
+        // Grows the rows to 2 * kRows, freeing the first allocation.
+        ASSERT_TRUE(snapshot.copy_rows(rows, 0, kRows));
+        ASSERT_TRUE(snapshot.fence());
+        used = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+      }
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const auto closed = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+      // Rows of 2 * kRows, the staging and the snapshot.
+      ASSERT_GE(used, closed);
+      EXPECT_GE(used - closed, 4 * kBytes);
+      if (session == 0) {
+        reserved = pool_attribute(cudaMemPoolAttrReservedMemCurrent);
+        high = pool_attribute(cudaMemPoolAttrReservedMemHigh);
+        idle = closed;
+        continue;
+      }
+      EXPECT_EQ(closed, idle);
+      EXPECT_EQ(pool_attribute(cudaMemPoolAttrReservedMemCurrent), reserved);
+      EXPECT_EQ(pool_attribute(cudaMemPoolAttrReservedMemHigh), high);
+    }
+  }
+  ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+#endif // !EXECUTORCH_USE_HIP

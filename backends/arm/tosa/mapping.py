@@ -10,7 +10,6 @@ TOSA serializer types and shapes used during initial compilation.
 """
 
 import operator
-from enum import Enum
 from typing import Any, Sequence
 
 import torch
@@ -30,9 +29,6 @@ MX_DTYPES = {
     TosaMxType(MXFPValueType.FP8E5M2): ts.ScaledDType.BS32_FP8UE8M0_FP8E5M2,
 }
 
-TOSA_CONTROL_FLOW_REGION_NAME_META = "tosa_control_flow_region_name"
-TOSA_CONTROL_FLOW_SOURCE_NODE_META = "tosa_control_flow_source_node"
-TOSA_TENSOR_NAME_META = "tosa_tensor_name"
 
 UNSUPPORTED_DTYPES = (
     torch.float64,
@@ -44,52 +40,23 @@ UNSUPPORTED_DTYPES = (
 )
 
 
-class TosaSpecialDtype(Enum):
-    """Special TOSA dtypes not natively expressed in PyTorch."""
+from executorch.backends.arm.tosa.dtypes import (
+    TOSA_CONTROL_FLOW_REGION_NAME_META as TOSA_CONTROL_FLOW_REGION_NAME_META,
+    TOSA_CONTROL_FLOW_SOURCE_NODE_META as TOSA_CONTROL_FLOW_SOURCE_NODE_META,
+    TOSA_TENSOR_NAME_META,
+    TosaSpecialDtype,
+)
 
-    FP4E2M1 = ts.DType.FP4E2M1
-    FP6E2M3 = ts.DType.FP6E2M3
-    FP6E3M2 = ts.DType.FP6E3M2
-    INT48 = ts.DType.INT48
-    INT4 = ts.DType.INT4
-    SHAPE = ts.DType.SHAPE
-
-    def get_tosa_dtype(self) -> ts.DType:
-        """Return the underlying ``ts.DType`` enumerant.
-
-        Returns:
-            ts.DType: Serializer dtype associated with the enum entry.
-
-        """
-        return self.value
-
-    @staticmethod
-    def meta_key() -> str:
-        """Return the FX ``meta`` key that stores special dtypes.
-
-        Returns:
-            str: Metadata key used to encode :class:`TosaSpecialDtype`.
-
-        """
-        return "tosa_special_dtype"
-
-    def max(self):
-        match self:
-            case self.INT4:
-                return 7
-            case self.INT48:
-                return 2**47 - 1
-            case _:
-                raise ValueError(f"Unrecognized TosaSpecialDtype {self}.")
-
-    def min(self):
-        match self:
-            case self.INT4:
-                return -7
-            case self.INT48:
-                return -(2**47)
-            case _:
-                raise ValueError(f"Unrecognized TosaSpecialDtype {self}.")
+__all__ = [
+    "MX_DTYPES",
+    "TOSA_CONTROL_FLOW_REGION_NAME_META",
+    "TOSA_CONTROL_FLOW_SOURCE_NODE_META",
+    "TOSA_TENSOR_NAME_META",
+    "TosaSpecialDtype",
+    "TosaArg",
+    "map_dtype",
+    "extract_tensor_meta",
+]
 
 
 def map_dtype(data_type: torch.dtype | TosaMxType) -> Any:
@@ -118,8 +85,6 @@ def map_dtype(data_type: torch.dtype | TosaMxType) -> Any:
         torch.bfloat16: ts.DType.BF16,
         torch.float8_e4m3fn: ts.DType.FP8E4M3,
         torch.float8_e5m2: ts.DType.FP8E5M2,
-        torch.float8_e8m0fnu: ts.DType.FP8UE8M0,
-        torch.float4_e2m1fn_x2: ts.DType.FP4E2M1,
         torch.int8: ts.DType.INT8,
         # TOSA uses signless int8; unsigned semantics are expressed via RESCALE.
         torch.uint8: ts.DType.INT8,
@@ -179,8 +144,6 @@ def extract_tensor_meta(meta):
             f"Expected first value in node.meta['val'] to be FakeTensor, got {val.__class__}"
         )
     shape = tuple(val.size())
-    if special_dtype == TosaSpecialDtype.FP4E2M1 and val.dtype == torch.uint8:
-        shape = (*shape[:-1], shape[-1] * 2)
     dtype = map_dtype(val.dtype)
 
     return (dtype, shape)
@@ -220,7 +183,7 @@ class TosaArg:
             if isinstance(output_dtype, ts.DType) and (
                 special_type := argument.meta.get(TosaSpecialDtype.meta_key(), None)
             ):
-                output_dtype = special_type.get_tosa_dtype()
+                output_dtype = ts.DType.__members__[special_type.name]
 
             self.dtype = output_dtype
 
@@ -272,26 +235,9 @@ class TosaArg:
                 if not tosa_spec.support_extension("int64"):
                     return False
             case ts.DType.FP8E4M3:
-                if not (
-                    tosa_spec.support_extension("fp8e4m3")
-                    or tosa_spec.support_extension("mxfp")
-                ):
-                    return False
+                return tosa_spec.support_extension("fp8e4m3")
             case ts.DType.FP8E5M2:
-                if not (
-                    tosa_spec.support_extension("fp8e5m2")
-                    or tosa_spec.support_extension("mxfp")
-                ):
-                    return False
-            case ts.DType.FP4E2M1:
-                if not tosa_spec.support_extension("mxfp"):
-                    return False
-            case ts.DType.FP6E2M3:
-                if not tosa_spec.support_extension("mxfp"):
-                    return False
-            case ts.DType.FP6E3M2:
-                if not tosa_spec.support_extension("mxfp"):
-                    return False
+                return tosa_spec.support_extension("fp8e5m2")
 
         return True
 

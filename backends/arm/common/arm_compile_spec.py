@@ -33,6 +33,8 @@ class ArmCompileSpec(ABC):
 
         JSON = 1
         TOSA = 2
+        PASS_HTML = 3
+        PASS_TEXT = 4
 
     tosa_spec: TosaSpecification
     compiler_flags: list[str] = field(default_factory=list)

@@ -98,9 +98,10 @@ class QnnBackend(BackendDetails):
         backend_type: QnnExecuTorchBackendType,
     ):
         # QNN Delegate Specific Passes
-        graph_module = get_qnn_pass_manager_cls(
+        edge_program = get_qnn_pass_manager_cls(
             backend_type
         )().transform_for_preprocess_pipeline(edge_program, use_mha2sha=use_mha2sha)
+        graph_module = edge_program.graph_module
         assert graph_module is not None
 
         nodes_to_wrappers = defaultdict(dict)

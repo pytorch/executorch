@@ -124,6 +124,101 @@ class StaticAttentionTest(unittest.TestCase):
         for args in itertools.product([False, True], repeat=5):
             test(*args)
 
+    def test_output_gate_and_norm(self):
+        def test(
+            use_attn_o_norm, use_attn_o_gate, split_mha, adopt_hf_rope, use_conv2d
+        ):
+            torch.manual_seed(42)
+            if not (use_attn_o_norm or use_attn_o_gate):
+                return
+            if not split_mha and use_conv2d:
+                return
+
+            config = ModelArgs(
+                dim=64,
+                n_heads=4,
+                n_kv_heads=2,
+                max_seq_len=8,
+                use_qk_norm=True,
+                qk_norm_before_rope=True,
+                qk_norm_affine=False,
+                scale_query_by=3.87,
+                use_attn_o_norm=use_attn_o_norm,
+                use_attn_o_gate=use_attn_o_gate,
+                attention_type="static" if split_mha else "static_mha",
+            )
+            rope = Rope(config)
+            attn_mha = AttentionMHA(config, 0, rope).eval()
+            static_attn = StaticAttention.from_attention_mha(
+                attn_mha, split_mha=split_mha
+            ).eval()
+            if adopt_hf_rope:
+                static_attn.adopt_hf_rope()
+            if use_conv2d:
+                static_attn.linear_to_conv2d()
+
+            x = torch.rand(1, config.max_seq_len, config.dim)
+            freqs_cos, freqs_sin = rope.get_freqs(None, config.max_seq_len)
+            expected, _ = attn_mha(x, freqs_cos, freqs_sin)
+
+            if adopt_hf_rope:
+                config.use_hf_rope = True
+                rope = Rope(config)
+                freqs_cos, freqs_sin = rope.get_freqs(None, config.max_seq_len)
+            mask = torch.triu(
+                torch.full((1, config.max_seq_len, config.max_seq_len), float("-inf")),
+                diagonal=1,
+            )
+            y, _ = static_attn(x, freqs_cos, freqs_sin, masks={0: mask})
+            self.assertTrue(
+                torch.isclose(y, expected, rtol=1e-3, atol=1e-5).all(),
+                f"Failed for use_attn_o_norm={use_attn_o_norm}, "
+                f"use_attn_o_gate={use_attn_o_gate}, split_mha={split_mha}, "
+                f"adopt_hf_rope={adopt_hf_rope}, use_conv2d={use_conv2d}",
+            )
+
+        for args in itertools.product([False, True], repeat=5):
+            test(*args)
+
+    def test_output_transforms_reexport_at_other_length(self):
+        config = ModelArgs(
+            dim=64,
+            n_heads=4,
+            n_kv_heads=2,
+            max_seq_len=8,
+            use_qk_norm=True,
+            qk_norm_before_rope=True,
+            qk_norm_affine=False,
+            use_attn_o_norm=True,
+            use_attn_o_gate=True,
+            attention_type="static",
+        )
+        rope = Rope(config)
+        static_attn = StaticAttention.from_attention_mha(
+            AttentionMHA(config, 0, rope).eval(), split_mha=True
+        ).eval()
+        static_attn.linear_to_conv2d()
+
+        def inputs(seq_len):
+            freqs_cos, freqs_sin = rope.get_freqs(None, seq_len)
+            mask = torch.triu(
+                torch.full((1, seq_len, seq_len), float("-inf")), diagonal=1
+            )
+            x = torch.rand(1, seq_len, config.dim)
+            return (x, freqs_cos, freqs_sin), {"masks": {0: mask}}
+
+        args, kwargs = inputs(config.max_seq_len)
+        gm = torch.export.export(static_attn, args, kwargs).module()
+        args, kwargs = inputs(1)
+        ep = torch.export.export(gm, args, kwargs, strict=True)
+        self.assertTrue(
+            torch.allclose(
+                ep.module()(*args, **kwargs)[0],
+                static_attn(*args, **kwargs)[0],
+                atol=1e-5,
+            )
+        )
+
     def test_with_cache(self):
         config = ModelArgs(
             dim=64,

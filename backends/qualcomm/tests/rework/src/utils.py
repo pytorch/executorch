@@ -367,12 +367,13 @@ class DrawGraph:
     @staticmethod
     def _build_op_wrapper_list(module, inputs):
         delegated_program = capture_program(module, inputs)
-        graph_module = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
+        edge_program = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
             delegated_program.exported_program
         )
+        graph_module = edge_program.graph_module
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program,
+            edge_program,
             enable_tensor_dump=False,
             backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )

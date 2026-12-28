@@ -15,6 +15,7 @@ import executorch.backends.vulkan.utils as utils
 import torch
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
+from torch.fx.operator_schemas import normalize_function
 
 ######################
 ## OpFeatures class ##
@@ -627,7 +628,12 @@ def register_chooseqparams_cpp_ops():
     )
 
 
-@update_features(exir_ops.edge.torchao.choose_qparams_affine.default)
+@update_features(
+    [
+        exir_ops.edge.torchao.choose_qparams_affine.default,
+        exir_ops.edge.et_vk.choose_qparams_affine_for_linear.default,
+    ]
+)
 def register_torchao_choose_qparams_affine():
     return OpFeatures(
         inputs_storage=utils.CONTIGUOUS_ANY,
@@ -1194,6 +1200,28 @@ def register_q8ta_linear_gemv():
 # =============================================================================
 
 
+def check_llm_sdpa_inputs(node: torch.fx.Node) -> bool:
+    target, args = node.target, node.args
+    if target in (
+        torch.ops.higher_order.auto_functionalized,
+        torch.ops.higher_order.auto_functionalized_v2,
+    ):
+        target = args[0]
+        # v2 replaces mutable arguments with base indices and _all_bases.
+        arguments = {
+            arg.name: node.kwargs.get(arg.name, arg.default_value)
+            for arg in target._schema.arguments
+            if arg.alias_info is None
+        }
+        return utils.llm_sdpa_arguments_supported(arguments)
+    normalized = normalize_function(
+        target, args, node.kwargs, normalize_to_only_use_kwargs=True
+    )
+    return normalized is not None and utils.llm_sdpa_arguments_supported(
+        normalized.kwargs
+    )
+
+
 @update_features("llama::sdpa_with_kv_cache")
 def register_sdpa_with_kv_cache():
     return OpFeatures(
@@ -1201,15 +1229,21 @@ def register_sdpa_with_kv_cache():
         inputs_dtypes=utils.FP_T,
         supports_resize=True,
         supports_prepacking=True,
+        are_node_inputs_supported_fn=check_llm_sdpa_inputs,
     )
 
 
-@update_features(
-    [
-        "llama::update_cache",
-        "llama::custom_sdpa",
-    ]
-)
+@update_features("llama::custom_sdpa")
+def register_custom_sdpa():
+    return OpFeatures(
+        inputs_storage=utils.CONTIGUOUS_ANY,
+        inputs_dtypes=utils.FP_T,
+        supports_resize=True,
+        are_node_inputs_supported_fn=check_llm_sdpa_inputs,
+    )
+
+
+@update_features("llama::update_cache")
 def register_sdpa_cpp_ops():
     return OpFeatures(
         inputs_storage=utils.CONTIGUOUS_ANY,

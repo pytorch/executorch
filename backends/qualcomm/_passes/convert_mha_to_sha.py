@@ -23,7 +23,7 @@ from executorch.backends.qualcomm.utils.constants import (
 )
 
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 
@@ -92,7 +92,7 @@ class Sha:
         return f"Sha(axis={self.axis}, heads={self.heads})"
 
 
-class ConvertMhaToSha(ExportPass):
+class ConvertMhaToSha(ExportedProgramPassBase):
     """
     b=batch, e=emb=h*d, h=heads, d=head_size, s=seq_len, p=past, c=s+p
 
@@ -103,13 +103,8 @@ class ConvertMhaToSha(ExportPass):
                                   past_v[bhpd] ──┘
     """
 
-    def __init__(
-        self,
-        edge_program: torch.export.ExportedProgram,
-        verbose=False,
-    ):
+    def __init__(self, verbose=False):
         super().__init__()
-        self.edge_program = edge_program
         self.verbose = verbose
 
     def _nodes(self, graph_module, wanted_sources, node_checker=None):
@@ -598,7 +593,10 @@ class ConvertMhaToSha(ExportPass):
         for remove_node in remove_nodes:
             graph_module.graph.erase_node(remove_node)
 
-    def call(self, graph_module: torch.fx.GraphModule):
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        graph_module = exported_program.graph_module
         modified = False
         softmaxes = self._nodes(
             graph_module,
@@ -619,8 +617,8 @@ class ConvertMhaToSha(ExportPass):
             for node in graph_module.graph.nodes:
                 self._update_requantize_user(node)
             graph_module.graph.eliminate_dead_code()
-            constant_prop_pass(self.edge_program)  # need to fuse sha weights
+            constant_prop_pass(exported_program)  # need to fuse sha weights
         graph_module.recompile()
         graph_module.graph.lint()
 
-        return PassResult(graph_module, modified=modified)
+        return ExportedProgramPassResult(exported_program, modified)

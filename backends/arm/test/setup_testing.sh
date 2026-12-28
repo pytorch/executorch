@@ -53,6 +53,8 @@ ${build_executor_runner} --pte=semihosting --target=ethos-u85-128 --system_confi
 # aten::where.self_out                           - U85 operator-suite aggregate fallback coverage
 
 ops_list_u55=(
+    aten::index_put.out
+    aten::flip.out
     aten::slice_copy.Tensor_out
     aten::permute_copy.out
     aten::convolution.out

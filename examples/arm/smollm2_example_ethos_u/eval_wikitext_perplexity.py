@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
@@ -91,11 +92,28 @@ def build_prompts(
 
 
 def write_prompts(path: Path, prompts: List[str]) -> None:
+    """Write prompts to a newline-delimited UTF-8 file.
+
+    Args:
+        path (Path): Output file.
+        prompts (List[str]): Prompts to write.
+
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(prompts) + "\n", encoding="utf-8")
 
 
 def read_prompts(path: Path, limit: int) -> List[str]:
+    """Read at least the requested number of nonempty prompts.
+
+    Args:
+        path (Path): Input file.
+        limit (int): Number of prompts to return.
+
+    Returns:
+        List[str]: The first ``limit`` prompts.
+
+    """
     lines = path.read_text(encoding="utf-8").splitlines()
     prompts = [line.strip() for line in lines if line.strip()]
     if len(prompts) < limit:
@@ -106,6 +124,16 @@ def read_prompts(path: Path, limit: int) -> List[str]:
 
 
 def token_nll(logits: np.ndarray, target_id: int) -> float:
+    """Compute the negative log likelihood of one target token.
+
+    Args:
+        logits (np.ndarray): Unnormalized vocabulary scores.
+        target_id (int): Token to score.
+
+    Returns:
+        float: Negative log likelihood.
+
+    """
     max_logit = float(np.max(logits))
     shifted = logits - max_logit
     log_denom = max_logit + math.log(float(np.exp(shifted).sum()))
@@ -196,6 +224,20 @@ def eval_prompt_nll_kv(
     max_context_length: int,
     max_tokens_per_prompt: int,
 ) -> Tuple[float, int]:
+    """Score a prompt using sequential KV-cache invocations.
+
+    Args:
+        runner (KvFvpRunnerSession): Fresh KV-cache session.
+        tokenizer (Any): Matching model tokenizer.
+        prompt (str): Prompt to score.
+        prompt_no (int): Prompt identifier for runner profiling.
+        max_context_length (int): Maximum cache positions to use.
+        max_tokens_per_prompt (int): Optional token count cap.
+
+    Returns:
+        Tuple[float, int]: Total negative log likelihood and scored tokens.
+
+    """
     token_ids = tokenizer.encode(prompt, bos=True, eos=False)
     if max_tokens_per_prompt > 0:
         token_ids = token_ids[:max_tokens_per_prompt]
@@ -232,15 +274,18 @@ def eval_model_ppl(
     timeout: int,
     use_kv_cache: bool,
     max_context_length: int,
+    parallel_prompts: int = 1,
 ) -> float:
     """Run FVP for each prompt and return perplexity for one runner."""
     total_nll = 0.0
     total_tokens = 0
     if use_kv_cache:
-        with KvFvpRunnerSession(fvp, runner, pte, timeout) as session:
-            for idx, prompt in enumerate(prompts, start=1):
-                print(f"[eval-kv] {name} prompt {idx}/{len(prompts)}")
-                prompt_nll, prompt_tokens = eval_prompt_nll_kv(
+
+        def score_prompt(item: Tuple[int, str]) -> Tuple[float, int]:
+            idx, prompt = item
+            print(f"[eval-kv] {name} prompt {idx}/{len(prompts)}", flush=True)
+            with KvFvpRunnerSession(fvp, runner, pte, timeout) as session:
+                result = eval_prompt_nll_kv(
                     runner=session,
                     tokenizer=tokenizer,
                     prompt=prompt,
@@ -248,6 +293,17 @@ def eval_model_ppl(
                     max_context_length=max_context_length,
                     max_tokens_per_prompt=max_tokens_per_prompt,
                 )
+            print(
+                f"[eval-kv] {name} finished prompt {idx}/{len(prompts)} "
+                f"({result[1]} tokens)",
+                flush=True,
+            )
+            return result
+
+        with ThreadPoolExecutor(max_workers=parallel_prompts) as executor:
+            for prompt_nll, prompt_tokens in executor.map(
+                score_prompt, enumerate(prompts, start=1)
+            ):
                 total_nll += prompt_nll
                 total_tokens += prompt_tokens
     else:
@@ -270,6 +326,7 @@ def eval_model_ppl(
 
 
 def main() -> None:
+    """Parse CLI arguments and evaluate Wikitext perplexity."""
     parser = argparse.ArgumentParser(
         description="Build Wikitext prompts and compare SmolLM2 Ethos-U perplexity."
     )
@@ -279,12 +336,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--runner-w8a8",
-        required=True,
+        default=None,
         help="Semihosting runner ELF for the w8a8 full-logits export.",
     )
     parser.add_argument(
         "--runner-w8a16",
-        required=True,
+        default=None,
         help="Semihosting runner ELF for the w8a16 full-logits export.",
     )
     parser.add_argument(
@@ -296,6 +353,22 @@ def main() -> None:
         "--pte-w8a16",
         default=None,
         help="Optional external PTE for w8a16. Omit when the runner embeds the PTE.",
+    )
+    parser.add_argument(
+        "--runner-single",
+        default=None,
+        help="Evaluate one runner instead of comparing w8a8 and w8a16.",
+    )
+    parser.add_argument(
+        "--pte-single",
+        default=None,
+        help="Optional external PTE for --runner-single.",
+    )
+    parser.add_argument(
+        "--parallel-prompts",
+        type=int,
+        default=1,
+        help="Number of independent KV prompt sessions to run concurrently.",
     )
     parser.add_argument(
         "--tokenizer",
@@ -372,6 +445,12 @@ def main() -> None:
         help="Rebuild prompts even if --prompts-file already exists.",
     )
     args = parser.parse_args()
+    if args.parallel_prompts < 1:
+        parser.error("--parallel-prompts must be positive")
+    if args.runner_single is None and not (args.runner_w8a8 and args.runner_w8a16):
+        parser.error("provide --runner-single or both comparison runners")
+    if args.runner_single is not None and (args.runner_w8a8 or args.runner_w8a16):
+        parser.error("--runner-single cannot be combined with comparison runners")
 
     tokenizer = get_tokenizer(args.tokenizer)
     pad_id = getattr(tokenizer, "pad_id", getattr(tokenizer, "eos_id", 0))
@@ -391,12 +470,20 @@ def main() -> None:
     print(f"[info] Using first {len(prompts)} prompts from {args.prompts_file}")
 
     max_context_length = args.max_context_length or args.window
+    runners = (
+        {"single": (args.runner_single, args.pte_single)}
+        if args.runner_single is not None
+        else {
+            "w8a8": (args.runner_w8a8, args.pte_w8a8),
+            "w8a16": (args.runner_w8a16, args.pte_w8a16),
+        }
+    )
     results = {
-        "w8a8": eval_model_ppl(
-            name="w8a8",
+        name: eval_model_ppl(
+            name=name,
             fvp=args.fvp,
-            runner=args.runner_w8a8,
-            pte=args.pte_w8a8,
+            runner=runner,
+            pte=pte,
             tokenizer=tokenizer,
             prompts=prompts,
             window=args.window,
@@ -405,21 +492,9 @@ def main() -> None:
             timeout=args.timeout,
             use_kv_cache=args.use_kv_cache,
             max_context_length=max_context_length,
-        ),
-        "w8a16": eval_model_ppl(
-            name="w8a16",
-            fvp=args.fvp,
-            runner=args.runner_w8a16,
-            pte=args.pte_w8a16,
-            tokenizer=tokenizer,
-            prompts=prompts,
-            window=args.window,
-            pad_id=pad_id,
-            max_tokens_per_prompt=args.max_tokens_per_prompt,
-            timeout=args.timeout,
-            use_kv_cache=args.use_kv_cache,
-            max_context_length=max_context_length,
-        ),
+            parallel_prompts=args.parallel_prompts,
+        )
+        for name, (runner, pte) in runners.items()
     }
 
     print("\n=== Perplexity summary ===")

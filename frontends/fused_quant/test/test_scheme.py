@@ -213,12 +213,16 @@ class BuildFusedQuantQuantizerTest(unittest.TestCase):
         self.assertEqual((children[0], children[-1]), (prefix, suffix))
         self.assertTrue(float_scope)
         self.assertTrue(all(isinstance(q, NoopQuantizer) for q in float_scope))
+        observer_free = QuantizationConfig(None, None, None, None)
         for quantizers, config in ((scoped, presets.A16W8), (default, presets.A8W8)):
             for q in quantizers:
                 assert isinstance(q, OpQuantizer)
-                self.assertEqual(
-                    q.config.input_activation, config.input_activation, str(q.op)
-                )
+                if q.op == torch.ops.aten.upsample_nearest2d.vec:
+                    self.assertEqual(q.config, observer_free, str(q.op))
+                else:
+                    self.assertEqual(
+                        q.config.input_activation, config.input_activation, str(q.op)
+                    )
 
     def test_rejects_a_default_quantizer_that_is_not_per_op(self) -> None:
         with self.assertRaisesRegex(TypeError, "_Rewrites"):

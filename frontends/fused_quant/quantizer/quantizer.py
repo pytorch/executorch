@@ -256,6 +256,21 @@ class NoopQuantizer(OpQuantizer):
         return False
 
 
+class UpsampleNearest2dQuantizer(OpQuantizer):
+    """Fuses aten.upsample_nearest2d.vec into fused_quant.upsample_nearest2d
+    without inserting observers in PTQ (and absorbing existing q/dq in both PTQ
+    and QAT, or leaving qparams null when absent)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            torch.ops.aten.upsample_nearest2d.vec,
+            torch.ops.fused_quant.upsample_nearest2d.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+
+
 class MaxPoolQuantizer(OpQuantizer):
     """max_pool2d_with_indices: output 0 (the pooled values, via getitem 0) shares
     the input's observer; the indices output is left unquantized."""
@@ -567,6 +582,7 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.relu.default, fused_quant.relu.default, config),
         MaxPoolQuantizer(config),
         OpQuantizer(aten.avg_pool2d.default, fused_quant.avg_pool2d.default, config),
+        UpsampleNearest2dQuantizer(),
         TransposedConvolutionQuantizer(weighted_config),
         GroupedTransposedConvolutionQuantizer.from_configs(config, weighted_config),
         ConvolutionQuantizer(weighted_config),

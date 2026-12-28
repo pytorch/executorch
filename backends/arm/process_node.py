@@ -81,51 +81,6 @@ def _tensor_to_numpy(
         return tensor.numpy()
 
 
-def _prepare_const_values_for_tosa_dtype(
-    values: np.ndarray, tosa_arg: TosaArg
-) -> np.ndarray:
-    """Normalize constant storage to the expected TOSA serializer dtype."""
-    if tosa_arg.dtype == ts.DType.INT48 and values.dtype != np.int64:
-        return values.astype(np.int64)
-    if tosa_arg.dtype in (ts.DType.FP6E2M3, ts.DType.FP6E3M2):
-        if values.dtype == np.uint8:
-            try:
-                import ml_dtypes  # type: ignore[import-not-found]
-            except ImportError as e:
-                raise RuntimeError(
-                    "ml_dtypes is required to serialize FP6 tensors for TOSA. "
-                    "Have you run setup.sh?"
-                ) from e
-            ml_dtype = {
-                ts.DType.FP6E2M3: ml_dtypes.float6_e2m3fn,
-                ts.DType.FP6E3M2: ml_dtypes.float6_e3m2fn,
-            }[tosa_arg.dtype]
-            return values.view(ml_dtype)
-    return values
-
-
-def _get_const_shape(values: np.ndarray, tosa_arg: TosaArg) -> list[int]:
-    """Return the TOSA logical shape for a serialized constant."""
-    if tosa_arg.dtype == ts.DType.FP4E2M1:
-        return normalize_symint(tosa_arg.shape)
-    return normalize_symint(values.shape)
-
-
-def _is_packed_fp4_const(values: np.ndarray, tosa_arg: TosaArg) -> bool:
-    """FP4 elements are pairwise in each byte of a uint8 tensor.
-
-    This function checks if the given values and TOSA argument represent a
-    packed FP4 constant.
-
-    """
-
-    return (
-        tosa_arg.dtype == ts.DType.FP4E2M1
-        and values.dtype == np.uint8
-        and values.shape[-1] * 2 == tosa_arg.shape[-1]
-    )
-
-
 def _add_const(
     tosa_graph: Any,
     values: np.ndarray | tuple[np.ndarray, np.ndarray],
@@ -135,8 +90,7 @@ def _add_const(
     """Add a graph-owned constant under its exact name.
 
     Parameters, buffers, and lifted constants are referenced by their FX names,
-    so pooling them could leave those names undefined. Preserve packed FP4
-    storage when required.
+    so pooling them could leave those names undefined.
 
     """
     if isinstance(tosa_arg.dtype, ts.ScaledDType):
@@ -153,28 +107,10 @@ def _add_const(
         return
     if isinstance(values, tuple):
         raise ValueError("Scalar constants cannot contain composite storage")
-    if _is_packed_fp4_const(values, tosa_arg):
-        # TOSA FP4 tensors have logical FP4 shape, but constants are stored as
-        # packed bytes (two values per byte). Add the raw bytes as INT8 first
-        # then set TOSA dtype and shape correctly on the tensor metadata.
-        tosa_graph.addUnpooledConst(
-            normalize_symint(values.shape),
-            ts.DType.INT8,
-            values,
-            name=name,
-        )
-        tensor = tosa_graph.currRegion.currBasicBlock.tensors[name]
-        tensor.setDtype(ts.DType.FP4E2M1)
-        for dim, size in enumerate(normalize_symint(tosa_arg.shape)):
-            tensor.SetDimSize(dim, size)
-        return
-
-    prepared_values = _prepare_const_values_for_tosa_dtype(values, tosa_arg)
+    if tosa_arg.dtype == ts.DType.INT48 and values.dtype != np.int64:
+        values = values.astype(np.int64)
     tosa_graph.addUnpooledConst(
-        _get_const_shape(prepared_values, tosa_arg),
-        tosa_arg.dtype,
-        prepared_values,
-        name=name,
+        normalize_symint(values.shape), tosa_arg.dtype, values, name=name
     )
 
 

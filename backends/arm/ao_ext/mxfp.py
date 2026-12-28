@@ -72,7 +72,10 @@ def mxfp_str_to_dtype(dtype: str) -> MXFPDType:
 
 def _match_supported_modules(module: torch.nn.Module, _name: str) -> bool:
     """Default filter function that matches supported modules."""
-    return isinstance(module, (torch.nn.Linear, torch.nn.Conv2d))
+    # Import here to avoid a cycle: mxfp_linear_op imports MXFPOpConfig.
+    from executorch.backends.arm.ao_ext.ops.mxfp_linear_op import Matmul
+
+    return isinstance(module, (torch.nn.Linear, torch.nn.Conv2d, Matmul))
 
 
 # Upper rounding boundaries used by TOSA 1.1 calc_block_scale. The E4M3
@@ -174,12 +177,15 @@ class MXFPOpConfig(AOBaseConfig):
     """Configuration for Arm MXFP source transforms.
 
     Activations use TOSA reference scaling. Precomputed weights use
-    ``weight_scaling_mode``.
+    ``weight_scaling_mode``. Matmul operands default to ``weight_dtype``
+    unless overridden by ``lhs_dtype`` or ``rhs_dtype``.
 
     """
 
     weight_dtype: MXFPDType = torch.float8_e4m3fn
     weight_scaling_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL
+    lhs_dtype: MXFPDType | None = None
+    rhs_dtype: MXFPDType | None = None
 
     # Only block size of 32 is currently supported for now, so we hardcode it here.
     @property
@@ -189,6 +195,9 @@ class MXFPOpConfig(AOBaseConfig):
     def __post_init__(self) -> None:
         if self.weight_dtype not in SUPPORTED_MXFP_DTYPES:
             raise ValueError(f"Unsupported weight_dtype: {self.weight_dtype}")
+        for dtype in (self.lhs_dtype, self.rhs_dtype):
+            if dtype is not None and dtype not in SUPPORTED_MXFP_DTYPES:
+                raise ValueError(f"Unsupported matmul operand dtype: {dtype}")
         if not isinstance(self.weight_scaling_mode, ScaleCalculationMode):
             raise ValueError(
                 f"Unsupported weight_scaling_mode: {self.weight_scaling_mode}"

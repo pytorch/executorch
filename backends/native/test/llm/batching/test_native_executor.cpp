@@ -9,18 +9,23 @@
 // @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
 // @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
 
+#include <executorch/backends/native/llm/batching/native_embedding_prefill.h>
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/backends/native/test/runtime/TestProgram.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -190,8 +195,11 @@ std::weak_ptr<FaultingVerifyCache>& rollback_test_cache() {
 // the verify's finish.
 class FaultingVerifyExecutable final : public ptn::EngineExecutable {
  public:
-  FaultingVerifyExecutable(FaultingVerifyCache& cache, const VerifyFault& fault)
-      : cache_(cache), fault_(fault) {}
+  FaultingVerifyExecutable(
+      FaultingVerifyCache& cache,
+      const VerifyFault& fault,
+      std::optional<int> device_rows)
+      : cache_(cache), fault_(fault), device_rows_(device_rows) {}
 
   size_t num_inputs() const override {
     return 3;
@@ -220,6 +228,12 @@ class FaultingVerifyExecutable final : public ptn::EngineExecutable {
     }
   }
   void execute() override {
+    if (device_rows_ &&
+        std::any_of(positions_.begin(), positions_.end(), [&](int32_t p) {
+          return p >= *device_rows_;
+        })) {
+      throw ptn::ResourceExhausted("test device has no room to grow");
+    }
     // A verify's rows fit one step, far below int's range.
     if (!cache_.place_step(
             0, positions_.data(), static_cast<int>(positions_.size()))) {
@@ -248,6 +262,7 @@ class FaultingVerifyExecutable final : public ptn::EngineExecutable {
  private:
   FaultingVerifyCache& cache_;
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
   std::vector<int32_t> positions_;
 };
 
@@ -257,25 +272,35 @@ class FaultingVerifyContext final : public ptn::EngineContext {
       std::shared_ptr<const ptn::Program> program,
       std::shared_ptr<const ptn::Package> package,
       std::shared_ptr<FaultingVerifyCache> cache,
-      const VerifyFault& fault)
+      const VerifyFault& fault,
+      std::optional<int> device_rows)
       : EngineContext(std::move(program), std::move(package)),
         cache_(std::move(cache)),
-        fault_(fault) {}
+        fault_(fault),
+        device_rows_(device_rows) {}
 
  protected:
   std::unique_ptr<ptn::EngineExecutable> compile_method(
       const ptn::Method&) override {
-    return std::make_unique<FaultingVerifyExecutable>(*cache_, fault_);
+    return std::make_unique<FaultingVerifyExecutable>(
+        *cache_, fault_, device_rows_);
   }
 
  private:
   std::shared_ptr<FaultingVerifyCache> cache_;
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
 };
 
+// A step reaching position `device_rows` or past it throws ResourceExhausted
+// before placing cells, as an engine refuses a KV-cache growth the device has
+// no room for.
 class FaultingVerifyHost final : public ptn::EngineHost {
  public:
-  explicit FaultingVerifyHost(const VerifyFault& fault) : fault_(fault) {}
+  explicit FaultingVerifyHost(
+      const VerifyFault& fault,
+      std::optional<int> device_rows = std::nullopt)
+      : fault_(fault), device_rows_(device_rows) {}
   const std::string& name() const override {
     static const std::string name = "verify-fault-test";
     return name;
@@ -302,12 +327,45 @@ class FaultingVerifyHost final : public ptn::EngineHost {
         std::move(program),
         std::move(package),
         std::static_pointer_cast<FaultingVerifyCache>(std::move(cache)),
-        fault_);
+        fault_,
+        device_rows_);
   }
 
  private:
   const VerifyFault& fault_;
+  std::optional<int> device_rows_;
 };
+
+// An executor over the fault-test engine whose device has room for
+// `device_rows` rows: a step reaching past them is refused before it runs.
+std::unique_ptr<ptn::NativeExecutor> executor_with_device_rows(
+    int device_rows,
+    int max_session_tokens = 64) {
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "device-rows-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        return std::make_shared<FaultingVerifyCache>(geometry, cfg);
+      });
+  EXPECT_EQ(registered, executorch::runtime::Error::Ok);
+  static const VerifyFault kNoFault = VerifyFault::None;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host =
+           [device_rows] {
+             return std::make_unique<FaultingVerifyHost>(kNoFault, device_rows);
+           },
+       .cache_backend_id = "device-rows-test",
+       .max_sessions = 4,
+       .max_session_tokens = max_session_tokens});
+  if (!created.ok()) {
+    ADD_FAILURE() << "creating the executor failed";
+    return nullptr;
+  }
+  auto executor = std::move(created.get());
+  EXPECT_TRUE(executor->initialize());
+  return executor;
+}
 
 class DtypeTestContext final : public ptn::EngineContext {
  public:
@@ -1139,6 +1197,1143 @@ TEST(NativeExecutorCreateTest, ForwardsQuantizedCacheOptions) {
   EXPECT_EQ(refused.error(), Error::Internal);
 }
 
+// The toy package with token_embedding and text_decoder beside forward, or
+// nullptr when the environment names none.
+const char* multimodal_package() {
+  return std::getenv("ET_NATIVE_BATCHING_MULTIMODAL_PTN");
+}
+
+#define SKIP_WITHOUT_MULTIMODAL_PACKAGE()                          \
+  if (multimodal_package() == nullptr) {                           \
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_MULTIMODAL_PTN is unset; " \
+                    "export_toy_llm.py --multimodal writes it";    \
+  }
+
+// Runs the toy package's text_decoder for prepared slices, with a prepared
+// prefill that records each slice it binds and feeds every row an embedding
+// of its packed row.
+ptn::NativeExecutorConfig prepared_config(
+    std::vector<std::pair<size_t, size_t>>& slices,
+    bool taps_on_host = true) {
+  ptn::NativePreparedPrefill prefill{
+      .accepts =
+          [](const batching::PreparedInput& p) {
+            return p.kind() == PreparedStub(1).kind();
+          },
+      .bind_slice =
+          [&slices](
+              ptn::EngineExecutable& executable,
+              size_t embeddings_slot,
+              const batching::BatchInput&,
+              size_t offset,
+              size_t rows) {
+            slices.emplace_back(offset, rows);
+            const int64_t hidden =
+                executable.input_sizes(embeddings_slot).back();
+            std::vector<float> embeddings(rows * hidden);
+            for (size_t row = 0; row < rows; ++row) {
+              for (int64_t c = 0; c < hidden; ++c) {
+                embeddings[row * hidden + c] =
+                    (static_cast<float>(offset + row) + c * 0.01f) / 128.0f;
+              }
+            }
+            executable.resize_input(
+                embeddings_slot, {1, static_cast<int64_t>(rows), hidden});
+            executable.set_input(
+                embeddings_slot,
+                embeddings.data(),
+                embeddings.size(),
+                ptn::ScalarType::Float);
+            return true;
+          }};
+  return {
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 2,
+      .max_session_tokens = 64,
+      .tap_names = {"blk.1.inp"},
+      .taps_on_host = taps_on_host,
+      .prepared_prefill = std::move(prefill)};
+}
+
+// Packages whose text_decoder takes more rows a call than the toy's hidden
+// width, 128: exported with --max_seq_length 129, 130 and 256, ':'-separated.
+TEST_F(NativeExecutorTest, TextDecoderTakesMoreRowsACallThanTheHiddenWidth) {
+  const char* paths = std::getenv("ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS");
+  if (paths == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS is unset; "
+                    "export_toy_llm.py --multimodal --max_seq_length N "
+                    "writes them";
+  }
+  std::vector<size_t> rows;
+  std::stringstream list(paths);
+  for (std::string path; std::getline(list, path, ':');) {
+    SCOPED_TRACE(path);
+    std::vector<std::pair<size_t, size_t>> slices;
+    auto config = prepared_config(slices);
+    config.model_path = path;
+    auto created = ptn::NativeExecutor::create(config);
+    ASSERT_TRUE(created.ok());
+    EXPECT_TRUE((*created)->initialize());
+    rows.push_back((*created)->max_step_rows());
+  }
+  EXPECT_EQ(rows, (std::vector<size_t>{128, 129, 255}));
+}
+
+// The first `rows` rows of `buffer`, read back through a copy `host` runs.
+std::vector<float> read_rows(
+    ptn::EngineHost& host,
+    std::shared_ptr<const ptn::RowsBuffer> buffer,
+    int64_t rows,
+    int64_t width) {
+  ptn::testing::TestProgram program;
+  program.input("x", ptn::testing::fbs::ScalarType::FLOAT, {rows, width});
+  program.call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", 1.0}},
+      ptn::testing::fbs::ScalarType::FLOAT,
+      {rows, width});
+  const auto bytes = program.finish("out");
+  auto context = host.create_context(
+      ptn::testing::load_program(bytes), ptn::testing::make_package(bytes));
+  auto reader = context->compile("forward");
+  reader->read_input_rows(0, std::move(buffer), {{0, rows}});
+  reader->execute();
+  std::vector<float> out(static_cast<size_t>(rows * width));
+  reader->get_output(0, out.data(), out.size(), ptn::ScalarType::Float);
+  return out;
+}
+
+// A prepared input's slice binds its overridden input, and its rows keep
+// their own tap rows beside a raw input's, in host memory or in the rows
+// buffer both methods write.
+TEST_F(NativeExecutorTest, PreparedAndRawSlicesUseDistinctTapRows) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  namespace spec = batching::speculative;
+  std::vector<std::vector<float>> tapped;
+  for (const bool taps_on_host : {true, false}) {
+    SCOPED_TRACE(taps_on_host);
+    std::vector<std::pair<size_t, size_t>> slices;
+    auto created =
+        ptn::NativeExecutor::create(prepared_config(slices, taps_on_host));
+    ASSERT_TRUE(created.ok());
+    executor_ = std::move(created.get());
+    ASSERT_TRUE(executor_->initialize());
+    const auto raw_sid = open();
+    const auto prepared_sid = open();
+    const auto step_rows = executor_->max_step_rows();
+    ASSERT_GT(step_rows, 2);
+    // A step is a few dozen rows.
+    auto raw = input(raw_sid, tokens(static_cast<int>(step_rows) - 2, 3), 0);
+    raw.produce_output = false;
+    batching::Input prepared{
+        .sid = prepared_sid,
+        .produce_output = true,
+        .offset = 1,
+        .size = 5,
+        .payload =
+            batching::PreparedInputPtr(std::make_shared<PreparedStub>(6)),
+        .position = 0};
+    // Append after a one-token prefill, so a prepared view can start at
+    // offset 1.
+    step({input(prepared_sid, {7}, 0)});
+    spec::TargetPlan plan;
+    ASSERT_TRUE(executor_->check({{raw, prepared}}, plan));
+    EXPECT_TRUE(plan.rewinds.empty());
+    EXPECT_EQ(executor_->frontier(raw_sid), 0);
+    EXPECT_EQ(executor_->frontier(prepared_sid), 1);
+    batching::BatchOutput out;
+    spec::TapLease lease;
+    ASSERT_TRUE(executor_->run({{raw, prepared}}, out, lease));
+    EXPECT_EQ(
+        slices, (std::vector<std::pair<size_t, size_t>>{{step_rows - 2, 5}}));
+    ASSERT_EQ(out.outputs.size(), 2);
+    EXPECT_FALSE(out.outputs[0]);
+    EXPECT_TRUE(out.outputs[1]);
+    ASSERT_TRUE(lease.taps);
+    EXPECT_EQ(lease.taps->rows(), step_rows + 3);
+    ASSERT_EQ(lease.map.size(), step_rows + 3);
+    const auto& rows = static_cast<const ptn::NativeTapRows&>(*lease.taps);
+    // The toy's hidden width.
+    const size_t hidden = rows.row_elements();
+    ASSERT_GT(hidden, 0u);
+    EXPECT_EQ(rows.buffer() == nullptr, taps_on_host);
+    tapped.push_back(
+        taps_on_host ? rows.host_rows()
+                     : read_rows(
+                           executor_->engine_host(),
+                           rows.buffer(),
+                           static_cast<int64_t>(step_rows + 3),
+                           static_cast<int64_t>(hidden)));
+    ASSERT_EQ(tapped.back().size(), (step_rows + 3) * hidden);
+    for (size_t r = 0; r < lease.map.size(); ++r) {
+      const bool is_prepared = r >= step_rows - 2;
+      EXPECT_EQ(lease.map[r].input, is_prepared ? 1u : 0u);
+      EXPECT_EQ(lease.map[r].sid, is_prepared ? prepared_sid : raw_sid);
+      EXPECT_EQ(
+          lease.map[r].position, is_prepared ? r - (step_rows - 2) + 1 : r);
+      const auto row = tapped.back().begin() + r * hidden;
+      EXPECT_TRUE(std::any_of(
+          row, row + hidden, [](float x) { return x > 1e-5f || x < -1e-5f; }));
+    }
+  }
+  EXPECT_EQ(tapped[0], tapped[1]);
+}
+
+// Growing the tap rows frees the rows buffer they replace, though the prepared
+// method, which only prepared slices run, last wrote it.
+TEST_F(NativeExecutorTest, GrownTapRowsFreeTheBufferThePreparedMethodWrote) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  namespace spec = batching::speculative;
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto created = ptn::NativeExecutor::create(
+      prepared_config(slices, /*taps_on_host=*/false));
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const auto raw_sid = open();
+  const auto prepared_sid = open();
+  step({input(prepared_sid, {7}, 0)});
+  batching::Input prepared{
+      .sid = prepared_sid,
+      .produce_output = true,
+      .offset = 1,
+      .size = 5,
+      .payload = batching::PreparedInputPtr(std::make_shared<PreparedStub>(6)),
+      .position = 0};
+  batching::BatchOutput out;
+  spec::TapLease lease;
+  ASSERT_TRUE(executor_->run({{prepared}}, out, lease));
+  ASSERT_EQ(slices.size(), 1u);
+  ASSERT_TRUE(lease.taps);
+  const std::weak_ptr<const ptn::RowsBuffer> replaced =
+      static_cast<const ptn::NativeTapRows&>(*lease.taps).buffer();
+  ASSERT_FALSE(replaced.expired());
+  const auto wide = static_cast<int>(executor_->max_step_rows()) + 1;
+  ASSERT_TRUE(
+      executor_->run({{input(raw_sid, tokens(wide, 3), 0)}}, out, lease));
+  ASSERT_TRUE(out.outputs.at(0));
+  lease = {};
+  step({input(raw_sid, {out.outputs[0]->tokens.at(0)}, wide)});
+  EXPECT_TRUE(replaced.expired());
+}
+
+// A prepared slice its provider refuses fails the step before any rewind, so
+// the session keeps its tokens and decodes as if never asked.
+TEST_F(NativeExecutorTest, RefusedPreparedSliceLeavesTheSessionUnrewound) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  namespace spec = batching::speculative;
+  const std::vector<Token> prompt = tokens(6, 5);
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto config = prepared_config(slices);
+  config.prepared_prefill->bind_slice = [](auto&&...) { return false; };
+  auto created = ptn::NativeExecutor::create(std::move(config));
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const std::vector<Token> want = generate_alone(prompt, 3);
+  const auto sid = open();
+  std::vector<Token> got = step({input(sid, prompt, 0)});
+  const auto length = static_cast<batching::Position>(prompt.size());
+  batching::Input prepared{
+      .sid = sid,
+      .produce_output = true,
+      .offset = 0,
+      .size = 2,
+      .payload = batching::PreparedInputPtr(std::make_shared<PreparedStub>(2)),
+      .position = 2};
+  spec::TargetPlan plan;
+  ASSERT_TRUE(executor_->check({{prepared}}, plan));
+  ASSERT_EQ(plan.rewinds.size(), 1u);
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor_->execute({{prepared}}, out));
+  EXPECT_EQ(executor_->frontier(sid), length);
+  for (batching::Position i = 1; i < 3; ++i) {
+    got.push_back(step({input(sid, {got.back()}, length + i - 1)})[0]);
+  }
+  EXPECT_EQ(got, want);
+}
+
+// A prepared slice after a raw one in the same step readies its rows before
+// the raw slice commits: refusing them leaves both sessions as they were.
+TEST_F(NativeExecutorTest, RefusedPreparedSliceAfterARawSliceCommitsNothing) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto config = prepared_config(slices);
+  config.prepared_prefill->prepare_slice = [](auto&&...) { return false; };
+  auto created = ptn::NativeExecutor::create(std::move(config));
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const auto raw_sid = open();
+  const auto prepared_sid = open();
+  step({input(prepared_sid, {7}, 0)});
+  auto raw = input(raw_sid, tokens(4, 3), 0);
+  raw.produce_output = false;
+  batching::Input prepared{
+      .sid = prepared_sid,
+      .produce_output = true,
+      .offset = 1,
+      .size = 3,
+      .payload = batching::PreparedInputPtr(std::make_shared<PreparedStub>(4)),
+      .position = 0};
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor_->execute({{raw, prepared}}, out));
+  EXPECT_TRUE(slices.empty());
+  EXPECT_EQ(executor_->frontier(raw_sid), 0);
+  EXPECT_EQ(executor_->frontier(prepared_sid), 1);
+}
+
+// Prefills `prompt`'s token embeddings, read from a raw run's `decoder.in`
+// tap, through text_decoder's prepared prefill, after a raw
+// first token, and expects the greedy token and verify logits of the
+// raw-token prefill.
+void expect_embeddings_prefill_like_their_tokens(const char* package) {
+  namespace spec = batching::speculative;
+  const std::vector<Token> prompt = {3, 14, 15, 92, 65};
+  const auto make_host = [] { return ptn::GgmlEngineHost::create(); };
+  const auto token_input = [](batching::SessionId sid,
+                              std::vector<Token> tokens) {
+    batching::Input in;
+    in.sid = sid;
+    in.size = tokens.size();
+    in.offset = 0;
+    in.payload = batching::TokenInputPtr(
+        std::make_shared<std::vector<Token>>(std::move(tokens)));
+    in.position = 0;
+    in.produce_output = true;
+    return in;
+  };
+  auto raw_created = ptn::NativeExecutor::create(
+      {.model_path = package,
+       .make_host = make_host,
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 1,
+       .max_session_tokens = 64,
+       .tap_names = {"decoder.in"},
+       .taps_on_host = true});
+  ASSERT_TRUE(raw_created.ok());
+  auto& raw = *raw_created.get();
+  ASSERT_TRUE(raw.initialize());
+  const auto raw_sid = raw.open_session();
+  ASSERT_TRUE(raw_sid);
+  raw.set_sampling(*raw_sid, batching::SamplingParams{}, 0);
+  batching::BatchOutput raw_out;
+  spec::TapLease lease;
+  ASSERT_TRUE(raw.run({{token_input(*raw_sid, prompt)}}, raw_out, lease));
+  ASSERT_TRUE(raw_out.outputs.at(0) && lease.taps);
+  const Token want = raw_out.outputs[0]->tokens.at(0);
+  const std::vector<float> want_prefill(
+      raw.decode_logits_data(), raw.decode_logits_data() + raw.vocab_size());
+  const auto& tapped = static_cast<const ptn::NativeTapRows&>(*lease.taps);
+  const std::vector<float> embeddings = tapped.host_rows();
+  const auto hidden = static_cast<int64_t>(tapped.row_elements());
+  ASSERT_EQ(embeddings.size(), prompt.size() * hidden);
+  spec::VerifyResult want_logits;
+  ASSERT_TRUE(raw.verify({{*raw_sid, want, {11}, {}}}, want_logits));
+
+  std::vector<std::pair<size_t, size_t>> slices;
+  ptn::NativePreparedPrefill prefill{
+      .accepts =
+          [](const batching::PreparedInput& p) {
+            return p.kind() == PreparedStub(1).kind();
+          },
+      .bind_slice =
+          [&](ptn::EngineExecutable& executable,
+              size_t embeddings_slot,
+              const batching::BatchInput&,
+              size_t offset,
+              size_t rows) {
+            slices.emplace_back(offset, rows);
+            // The batch holds only the prepared view, which starts at the
+            // prompt's second token.
+            executable.resize_input(
+                embeddings_slot, {1, static_cast<int64_t>(rows), hidden});
+            executable.set_input(
+                embeddings_slot,
+                embeddings.data() + (1 + offset) * hidden,
+                rows * hidden,
+                ptn::ScalarType::Float);
+            return true;
+          }};
+  auto prepared_created = ptn::NativeExecutor::create(
+      {.model_path = package,
+       .make_host = make_host,
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 1,
+       .max_session_tokens = 64,
+       .prepared_prefill = std::move(prefill)});
+  ASSERT_TRUE(prepared_created.ok());
+  auto& prepared = *prepared_created.get();
+  ASSERT_TRUE(prepared.initialize());
+  const auto sid = prepared.open_session();
+  ASSERT_TRUE(sid);
+  prepared.set_sampling(*sid, batching::SamplingParams{}, 0);
+  batching::BatchOutput first;
+  ASSERT_TRUE(prepared.execute({{token_input(*sid, {prompt[0]})}}, first));
+  batching::Input view{
+      .sid = *sid,
+      .produce_output = true,
+      .offset = 1,
+      .size = prompt.size() - 1,
+      .payload = batching::PreparedInputPtr(
+          std::make_shared<PreparedStub>(prompt.size())),
+      .position = 0};
+  batching::BatchOutput out;
+  ASSERT_TRUE(prepared.execute({{view}}, out));
+  EXPECT_EQ(slices, (std::vector<std::pair<size_t, size_t>>{{0, 4}}));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens.at(0), want);
+  float worst = 0.0f;
+  for (int32_t i = 0; i < prepared.vocab_size(); ++i) {
+    worst = std::max(
+        worst, std::abs(prepared.decode_logits_data()[i] - want_prefill[i]));
+  }
+  EXPECT_LE(worst, 1e-5f);
+  spec::VerifyResult got;
+  ASSERT_TRUE(prepared.verify({{*sid, want, {11}, {}}}, got));
+  ASSERT_EQ(got.logits.size(), 2 * prepared.vocab_size());
+  ASSERT_EQ(got.logits.size(), want_logits.logits.size());
+  worst = 0.0f;
+  for (size_t i = 0; i < got.logits.size(); ++i) {
+    worst = std::max(worst, std::abs(got.logits[i] - want_logits.logits[i]));
+  }
+  EXPECT_LE(worst, 1e-5f);
+}
+
+// text_decoder, fed forward's own decoder.in rows, prefills as forward does.
+TEST_F(NativeExecutorTest, PreparedEmbeddingsPrefillLikeTheirTokens) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  expect_embeddings_prefill_like_their_tokens(multimodal_package());
+}
+
+// Prepared prefills need text_decoder and token_embedding, declared, and
+// every tap a value text_decoder computes: its layer 0 input is its own input.
+TEST_F(NativeExecutorTest, PreparedPrefillsRefuseWhatTextDecoderCannotServe) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto text_only = prepared_config(slices);
+  text_only.model_path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  auto plain = ptn::NativeExecutor::create(std::move(text_only));
+  ASSERT_TRUE(plain.ok());
+  EXPECT_FALSE(plain.get()->initialize());
+  auto layer0 = prepared_config(slices);
+  layer0.tap_names = {"blk.0.inp"};
+  auto input_tap = ptn::NativeExecutor::create(std::move(layer0));
+  ASSERT_TRUE(input_tap.ok());
+  EXPECT_FALSE(input_tap.get()->initialize());
+  auto served = ptn::NativeExecutor::create(prepared_config(slices));
+  ASSERT_TRUE(served.ok());
+  EXPECT_TRUE(served.get()->initialize());
+}
+
+// text_decoder reuses every weight forward loads: compiling it beside forward
+// loads no more constant bytes than forward alone.
+TEST_F(NativeExecutorTest, TextDecoderLoadsNoConstantsBeyondForwards) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const auto counters = [](const ptn::NativeExecutor& executor) {
+    const auto& context =
+        dynamic_cast<const ptn::GgmlEngineContext&>(executor.engine_context());
+    return std::pair{
+        context.materialized_constant_bytes(),
+        context.in_place_constant_bytes()};
+  };
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto plain_config = prepared_config(slices);
+  plain_config.prepared_prefill.reset();
+  auto plain = ptn::NativeExecutor::create(std::move(plain_config));
+  ASSERT_TRUE(plain.ok());
+  ASSERT_TRUE(plain.get()->initialize());
+  auto both = ptn::NativeExecutor::create(prepared_config(slices));
+  ASSERT_TRUE(both.ok());
+  ASSERT_TRUE(both.get()->initialize());
+  EXPECT_GT(counters(*plain.get()).first + counters(*plain.get()).second, 0u);
+  EXPECT_EQ(counters(*both.get()), counters(*plain.get()));
+}
+
+// A suffix of an adapter's prepared input fills only the rows its slice
+// binds, from the original prompt's rows, and prefills as the tokens do.
+TEST_F(NativeExecutorTest, EmbeddingAdapterReadsTheOriginalRowsOfASuffix) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  namespace spec = batching::speculative;
+  const std::vector<Token> prompt = {3, 14, 15, 92, 65};
+  ptn::NativeExecutorConfig config{
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 1,
+      .max_session_tokens = 64,
+      .tap_names = {"decoder.in"},
+      .taps_on_host = true};
+  auto raw = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(raw.ok());
+  ASSERT_TRUE((*raw)->initialize());
+  const auto raw_sid = (*raw)->open_session();
+  ASSERT_TRUE(raw_sid);
+  (*raw)->set_sampling(*raw_sid, batching::SamplingParams{}, 0);
+  batching::BatchOutput raw_out;
+  spec::TapLease lease;
+  ASSERT_TRUE((*raw)->run({{input(*raw_sid, prompt, 0)}}, raw_out, lease));
+  ASSERT_TRUE(lease.taps);
+  ASSERT_TRUE(raw_out.outputs.at(0));
+  const auto& tapped = static_cast<const ptn::NativeTapRows&>(*lease.taps);
+  const size_t width = tapped.row_elements();
+  ASSERT_EQ(tapped.host_rows().size(), prompt.size() * width);
+
+  config.tap_names.clear();
+  ptn::NativeEmbeddingPrefill adapter(width);
+  config.prepared_prefill = adapter.provider();
+  auto prepared = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(prepared.ok());
+  ASSERT_TRUE((*prepared)->initialize());
+  const auto sid = (*prepared)->open_session();
+  ASSERT_TRUE(sid);
+  (*prepared)->set_sampling(*sid, batching::SamplingParams{}, 0);
+  batching::BatchOutput out;
+  ASSERT_TRUE((*prepared)->execute({{input(*sid, {3, 14}, 0)}}, out));
+  std::vector<std::pair<size_t, size_t>> slices;
+  const auto fill =
+      [&](size_t first, size_t rows, executorch::runtime::Span<float> dst) {
+        slices.emplace_back(first, rows);
+        std::copy_n(
+            tapped.host_rows().data() + first * width, dst.size(), dst.data());
+        return true;
+      };
+  const ptn::NativeEmbeddingPrefill other(width);
+  ASSERT_FALSE((*prepared)->accepts(*other.make_input(prompt, 65, fill)));
+  auto full = adapter.make_input(prompt, 65, fill);
+  ASSERT_TRUE(full);
+  ASSERT_TRUE((*prepared)->accepts(*full));
+  auto view = full->suffix(1);
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view->initial_detokenization_token(), 65);
+  EXPECT_FALSE(view->prefix_identity());
+  EXPECT_FALSE(view->suffix(view->size()));
+  batching::Input selected{
+      .sid = *sid,
+      .produce_output = true,
+      .offset = 1,
+      .size = 3,
+      .payload = std::move(view),
+      .position = 1};
+  ASSERT_TRUE((*prepared)->execute({{selected}}, out));
+  EXPECT_EQ(slices, (std::vector<std::pair<size_t, size_t>>{{2, 3}}));
+  EXPECT_EQ((*prepared)->frontier(*sid), 5);
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, raw_out.outputs[0]->tokens);
+}
+
+// token_embedding's rows are forward's decoder.in rows, bit for bit, in each
+// slice of a prompt wider than a step. A text prompt of them decodes as its
+// tokens do; an image prompt replaces the rows on both sides of the slice
+// boundary, and its taps there change.
+TEST_F(NativeExecutorTest, EmbeddingAdapterProjectsTextAcrossAnImageSplit) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  namespace spec = batching::speculative;
+  using executorch::runtime::Span;
+  ptn::NativeExecutorConfig config{
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 2,
+      .max_session_tokens = 64,
+      .tap_names = {"decoder.in", "blk.1.inp"},
+      .taps_on_host = true};
+  auto raw = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(raw.ok());
+  ASSERT_TRUE((*raw)->initialize());
+  const auto raw_sid = (*raw)->open_session();
+  ASSERT_TRUE(raw_sid);
+  (*raw)->set_sampling(*raw_sid, batching::SamplingParams{}, 0);
+  const size_t chunk = (*raw)->preferred_batch_tokens();
+  ASSERT_GT(chunk, 2u);
+  const auto prompt = tokens(static_cast<int>(chunk) + 3, 3);
+  batching::BatchOutput raw_out;
+  spec::TapLease raw_lease;
+  ASSERT_TRUE((*raw)->run({{input(*raw_sid, prompt, 0)}}, raw_out, raw_lease));
+  ASSERT_TRUE(raw_lease.taps);
+  const auto& tapped = static_cast<const ptn::NativeTapRows&>(*raw_lease.taps);
+  const size_t width = tapped.row_elements() / 2;
+  ASSERT_EQ(tapped.row_elements(), width * 2);
+  ASSERT_EQ(tapped.rows(), prompt.size());
+
+  ptn::NativeEmbeddingPrefill adapter(width);
+  config.tap_names = {"blk.1.inp"};
+  config.prepared_prefill = adapter.provider();
+  config.prepare_decoder_embeddings = true;
+  int initialized = 0;
+  config.prepared_prefill->initialize = [&](ptn::EngineHost&) {
+    ++initialized;
+  };
+  auto prepared = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(prepared.ok());
+  auto& exec = **prepared;
+  ASSERT_TRUE(exec.initialize());
+  ASSERT_TRUE(exec.initialize());
+  EXPECT_EQ(initialized, 1);
+  const auto sid = exec.open_session();
+  ASSERT_TRUE(sid);
+  const auto image_sid = exec.open_session();
+  ASSERT_TRUE(image_sid);
+  exec.set_sampling(*sid, batching::SamplingParams{}, 0);
+  exec.set_sampling(*image_sid, batching::SamplingParams{}, 0);
+  const size_t image_first = chunk - 1;
+  const size_t image_end = chunk + 1;
+  std::vector<size_t> image_rows_per_slice;
+  const auto fill = [&](bool image) {
+    return [&, image](size_t first, size_t rows, Span<float> dst) {
+      if (!exec.read_decoder_embeddings({prompt.data() + first, rows}, dst)) {
+        return false;
+      }
+      size_t copied = 0;
+      for (size_t index = first; index < first + rows; ++index) {
+        float* row = dst.data() + (index - first) * width;
+        const float* want = tapped.host_rows().data() + index * width * 2;
+        EXPECT_EQ(std::memcmp(row, want, width * sizeof(float)), 0);
+        if (image && index >= image_first && index < image_end) {
+          std::fill_n(row, width, index == image_first ? 0.25f : -0.5f);
+          ++copied;
+        }
+      }
+      if (image) {
+        image_rows_per_slice.push_back(copied);
+      }
+      return true;
+    };
+  };
+  const auto request = [&](batching::SessionId owner, bool image) {
+    return batching::Input{
+        .sid = owner,
+        .produce_output = true,
+        .offset = 0,
+        .size = prompt.size(),
+        .payload = adapter.make_input(prompt, prompt.back(), fill(image)),
+        .position = 0};
+  };
+  batching::BatchOutput text_out;
+  ASSERT_TRUE(exec.execute({{request(*sid, false)}}, text_out));
+  ASSERT_TRUE(text_out.outputs.at(0));
+  ASSERT_TRUE(raw_out.outputs.at(0));
+  EXPECT_EQ(text_out.outputs[0]->tokens, raw_out.outputs[0]->tokens);
+  batching::BatchOutput image_out;
+  spec::TapLease image_lease;
+  ASSERT_TRUE(exec.run({{request(*image_sid, true)}}, image_out, image_lease));
+  EXPECT_EQ(image_rows_per_slice, (std::vector<size_t>{1, 1}));
+  EXPECT_EQ(exec.frontier(*image_sid), prompt.size());
+  ASSERT_TRUE(image_lease.taps);
+  const auto& rows = static_cast<const ptn::NativeTapRows&>(*image_lease.taps);
+  ASSERT_EQ(rows.host_rows().size(), prompt.size() * width);
+  for (size_t i = image_first; i < image_end; ++i) {
+    const float* want = tapped.host_rows().data() + i * width * 2 + width;
+    EXPECT_NE(
+        std::memcmp(
+            rows.host_rows().data() + i * width, want, width * sizeof(float)),
+        0);
+    EXPECT_EQ(image_lease.map.at(i).position, i);
+  }
+}
+
+// Raw rows beside an adapter's prepared rows in one step decode as they do
+// alone.
+TEST_F(NativeExecutorTest, RawRowsBesideAdapterRowsMatchDecodingAlone) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const std::vector<Token> prompt = {3, 14, 15};
+  const std::vector<Token> image_prompt = tokens(6, 9);
+  ptn::NativeExecutorConfig config{
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 4,
+      .max_session_tokens = 64};
+  auto alone = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(alone.ok());
+  executor_ = std::move(alone.get());
+  ASSERT_TRUE(executor_->initialize());
+  const std::vector<Token> want = generate_alone(prompt, 4);
+
+  auto probe = ptn::NativeExecutor::create(
+      {.model_path = multimodal_package(),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 1,
+       .max_session_tokens = 64,
+       .tap_names = {"decoder.in"},
+       .taps_on_host = true});
+  ASSERT_TRUE(probe.ok());
+  ASSERT_TRUE((*probe)->initialize());
+  const auto probe_sid = (*probe)->open_session();
+  ASSERT_TRUE(probe_sid);
+  (*probe)->set_sampling(*probe_sid, batching::SamplingParams{}, 0);
+  batching::BatchOutput probe_out;
+  batching::speculative::TapLease lease;
+  ASSERT_TRUE((*probe)->run({{input(*probe_sid, {3}, 0)}}, probe_out, lease));
+  ASSERT_TRUE(lease.taps);
+  const size_t width =
+      static_cast<const ptn::NativeTapRows&>(*lease.taps).row_elements();
+
+  ptn::NativeEmbeddingPrefill adapter(width);
+  config.prepared_prefill = adapter.provider();
+  config.prepare_decoder_embeddings = true;
+  auto created = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  ptn::NativeExecutor& exec = *executor_;
+  const auto raw_sid = open();
+  const auto prepared_sid = open();
+  batching::Input prepared{
+      .sid = prepared_sid,
+      .produce_output = true,
+      .offset = 0,
+      .size = image_prompt.size(),
+      .payload = adapter.make_input(
+          image_prompt,
+          image_prompt.back(),
+          [&](size_t first, size_t rows, executorch::runtime::Span<float> dst) {
+            if (!exec.read_decoder_embeddings(
+                    {image_prompt.data() + first, rows}, dst)) {
+              return false;
+            }
+            std::fill_n(dst.data(), width, 0.125f);
+            return true;
+          }),
+      .position = 0};
+  std::vector<Token> got = step({input(raw_sid, prompt, 0), prepared});
+  got.resize(1);
+  for (int i = 1; i < 4; ++i) {
+    got.push_back(step({input(
+        raw_sid,
+        {got.back()},
+        static_cast<batching::Position>(prompt.size()) + i - 1)})[0]);
+  }
+  EXPECT_EQ(got, want);
+}
+
+// An adapter slice whose rows fail to fill, after a raw slice in the same
+// step, fails the step before anything commits: both sessions keep their
+// frontiers and the raw one then decodes as it does alone.
+TEST_F(
+    NativeExecutorTest,
+    RefusedAdapterSliceAfterARawSliceLeavesBothSessions) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const std::vector<Token> prompt = {3, 14, 15};
+  ptn::NativeExecutorConfig config{
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 4,
+      .max_session_tokens = 64};
+  auto alone = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(alone.ok());
+  executor_ = std::move(alone.get());
+  ASSERT_TRUE(executor_->initialize());
+  const std::vector<Token> want = generate_alone(prompt, 3);
+
+  const ptn::NativeEmbeddingPrefill adapter(16);
+  config.prepared_prefill = adapter.provider();
+  config.prepared_prefill->validate = nullptr;
+  auto created = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const auto raw_sid = open();
+  const auto prepared_sid = open();
+  step({input(prepared_sid, {7}, 0)});
+  int fills = 0;
+  batching::Input prepared{
+      .sid = prepared_sid,
+      .produce_output = true,
+      .offset = 0,
+      .size = 4,
+      .payload = adapter.make_input(
+          {8, 9, 10, 11},
+          11,
+          [&](size_t, size_t, executorch::runtime::Span<float>) {
+            ++fills;
+            return false;
+          }),
+      .position = 1};
+  batching::BatchOutput out;
+  EXPECT_FALSE(
+      executor_->execute({{input(raw_sid, prompt, 0), prepared}}, out));
+  EXPECT_EQ(fills, 1);
+  EXPECT_EQ(executor_->frontier(raw_sid), 0);
+  EXPECT_EQ(executor_->frontier(prepared_sid), 1);
+  std::vector<Token> got = step({input(raw_sid, prompt, 0)});
+  for (int i = 1; i < 3; ++i) {
+    got.push_back(step({input(
+        raw_sid,
+        {got.back()},
+        static_cast<batching::Position>(prompt.size()) + i - 1)})[0]);
+  }
+  EXPECT_EQ(got, want);
+}
+
+TEST(NativeEmbeddingPrefillTest, RefusesAZeroWidthAndEmptyInputs) {
+  EXPECT_THROW(ptn::NativeEmbeddingPrefill(0), std::invalid_argument);
+  const ptn::NativeEmbeddingPrefill adapter(4);
+  const auto fill = [](size_t, size_t, executorch::runtime::Span<float>) {
+    return true;
+  };
+  EXPECT_FALSE(adapter.make_input({}, std::nullopt, fill));
+  EXPECT_FALSE(adapter.make_input({3}, std::nullopt, nullptr));
+  EXPECT_TRUE(adapter.make_input({3}, std::nullopt, fill));
+}
+
+// The provider keeps no rows between calls, so copies of it, as copies of a
+// config carry, fill each batch its own rows however their calls interleave.
+TEST(NativeEmbeddingPrefillTest, CopiedProvidersFillEachBatchItsOwnRows) {
+  const ptn::NativeEmbeddingPrefill adapter(1);
+  const auto provider = adapter.provider();
+  EXPECT_FALSE(provider.prepare_slice);
+  EXPECT_FALSE(provider.bind_slice);
+  const auto copy = provider;
+  const auto batch = [&](float base) {
+    return batching::BatchInput{{batching::Input{
+        .sid = 0,
+        .produce_output = false,
+        .offset = 0,
+        .size = 2,
+        .payload = adapter.make_input(
+            {1, 2},
+            std::nullopt,
+            [base](
+                size_t first,
+                size_t rows,
+                executorch::runtime::Span<float> out) {
+              for (size_t r = 0; r < rows; ++r) {
+                out[r] = base + static_cast<float>(first + r);
+              }
+              return true;
+            }),
+        .position = 0}}};
+  };
+  const auto a = batch(10000);
+  const auto b = batch(20000);
+  const auto rows_a = provider.fill_slice(a, 0, 2);
+  const auto rows_b = copy.fill_slice(b, 0, 2);
+  ASSERT_TRUE(rows_a && rows_b);
+  EXPECT_EQ(*rows_a, (std::vector<float>{10000, 10001}));
+  EXPECT_EQ(*rows_b, (std::vector<float>{20000, 20001}));
+  EXPECT_EQ(copy.fill_slice(a, 1, 1), (std::vector<float>{10001}));
+  // Rows past the batch fail the slice.
+  EXPECT_FALSE(provider.fill_slice(a, 1, 2));
+}
+
+// The toy's hidden width (export_toy_llm.py).
+constexpr size_t kToyWidth = 128;
+
+ptn::NativeExecutorConfig adapter_config(
+    const char* package,
+    const ptn::NativeEmbeddingPrefill& adapter) {
+  return {
+      .model_path = package,
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 2,
+      .max_session_tokens = 64,
+      .prepared_prefill = adapter.provider(),
+      .prepare_decoder_embeddings = true};
+}
+
+// The tokens each prompt decodes alone through forward.
+std::vector<std::vector<Token>> decoded_alone(
+    const std::vector<std::vector<Token>>& prompts) {
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = multimodal_package(),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 1,
+       .max_session_tokens = 64});
+  EXPECT_TRUE(created.ok() && (*created)->initialize());
+  std::vector<std::vector<Token>> decoded;
+  for (const auto& prompt : prompts) {
+    auto& exec = **created;
+    const auto sid = exec.open_session();
+    EXPECT_TRUE(sid);
+    exec.set_sampling(*sid, batching::SamplingParams{}, 0);
+    const batching::Input in{
+        .sid = *sid,
+        .produce_output = true,
+        .offset = 0,
+        .size = prompt.size(),
+        .payload = batching::TokenInputPtr(
+            std::make_shared<std::vector<Token>>(prompt)),
+        .position = 0};
+    batching::BatchOutput out;
+    EXPECT_TRUE(exec.execute({{in}}, out));
+    decoded.push_back(
+        out.outputs.at(0) ? out.outputs[0]->tokens : std::vector<Token>{});
+    exec.close_session(*sid);
+  }
+  return decoded;
+}
+
+// A prepared prompt whose rows are token_embedding's, read as each slice
+// asks; `reads` records the rows of each read.
+batching::Input embedded(
+    ptn::NativeExecutor& exec,
+    const ptn::NativeEmbeddingPrefill& adapter,
+    batching::SessionId sid,
+    std::vector<Token> prompt,
+    std::vector<size_t>& reads) {
+  const size_t size = prompt.size();
+  const Token seed = prompt.back();
+  auto ids = std::make_shared<const std::vector<Token>>(prompt);
+  return batching::Input{
+      .sid = sid,
+      .produce_output = true,
+      .offset = 0,
+      .size = size,
+      .payload = adapter.make_input(
+          std::move(prompt),
+          seed,
+          [&exec, &reads, ids](
+              size_t first, size_t rows, executorch::runtime::Span<float> dst) {
+            reads.push_back(rows);
+            return exec.read_decoder_embeddings(
+                {ids->data() + first, rows}, dst);
+          }),
+      .position = 0};
+}
+
+// A slice reads each input's rows at once, so a full slice can read a single
+// row: one prompt's B - 1 rows and another's one, in one decoder call.
+TEST_F(NativeExecutorTest, OneRowEmbeddingReadsFillASlice) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const ptn::NativeEmbeddingPrefill adapter(kToyWidth);
+  auto created = ptn::NativeExecutor::create(
+      adapter_config(multimodal_package(), adapter));
+  ASSERT_TRUE(created.ok());
+  auto& exec = **created;
+  ASSERT_TRUE(exec.initialize());
+  const size_t chunk = exec.preferred_batch_tokens();
+  ASSERT_GT(chunk, 2u);
+  const std::vector<std::vector<Token>> prompts{
+      tokens(static_cast<int>(chunk) - 1, 3), {7}};
+  std::vector<size_t> reads;
+  batching::BatchInput batch;
+  for (const auto& prompt : prompts) {
+    const auto sid = exec.open_session();
+    ASSERT_TRUE(sid);
+    exec.set_sampling(*sid, batching::SamplingParams{}, 0);
+    batch.inputs.push_back(embedded(exec, adapter, *sid, prompt, reads));
+  }
+  batching::BatchOutput out;
+  ASSERT_TRUE(exec.execute(batch, out));
+  EXPECT_EQ(reads, (std::vector<size_t>{chunk - 1, 1}));
+  ASSERT_TRUE(out.outputs.at(0) && out.outputs.at(1));
+  EXPECT_EQ(
+      (std::vector<std::vector<Token>>{
+          out.outputs[0]->tokens, out.outputs[1]->tokens}),
+      decoded_alone(prompts));
+}
+
+// Executors created from copies of one config share no staged rows: their
+// steps, interleaved, each prefill their own prompt over two slices.
+TEST_F(NativeExecutorTest, ExecutorsFromOneConfigPrefillTheirOwnRows) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const ptn::NativeEmbeddingPrefill adapter(kToyWidth);
+  const auto config = adapter_config(multimodal_package(), adapter);
+  auto first = ptn::NativeExecutor::create(config);
+  auto second = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(first.ok() && second.ok());
+  ASSERT_TRUE((*first)->initialize() && (*second)->initialize());
+  const int rows = static_cast<int>((*first)->preferred_batch_tokens()) + 3;
+  const std::vector<std::vector<Token>> prompts{
+      tokens(rows, 3), tokens(rows, 9)};
+  std::vector<size_t> reads;
+  std::vector<std::vector<Token>> got;
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    auto& exec = i == 0 ? **first : **second;
+    const auto sid = exec.open_session();
+    ASSERT_TRUE(sid);
+    exec.set_sampling(*sid, batching::SamplingParams{}, 0);
+    batching::BatchOutput out;
+    ASSERT_TRUE(exec.execute(
+        {{embedded(exec, adapter, *sid, prompts[i], reads)}}, out));
+    ASSERT_TRUE(out.outputs.at(0));
+    got.push_back(out.outputs[0]->tokens);
+  }
+  EXPECT_EQ(got, decoded_alone(prompts));
+}
+
+// A token_embedding that cannot read one row is refused at startup, since a
+// slice can need a one-row read; the package still serves without decoder
+// embeddings. export_toy_llm.py --token_embedding_min_rows 2 writes it.
+TEST_F(NativeExecutorTest, RefusesATokenEmbeddingThatCannotReadOneRow) {
+  const char* package = std::getenv("ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN");
+  if (package == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN is unset";
+  }
+  const ptn::NativeEmbeddingPrefill adapter(kToyWidth);
+  auto refused = ptn::NativeExecutor::create(adapter_config(package, adapter));
+  ASSERT_TRUE(refused.ok());
+  EXPECT_FALSE((*refused)->initialize());
+  auto config = adapter_config(package, adapter);
+  config.prepare_decoder_embeddings = false;
+  auto served = ptn::NativeExecutor::create(std::move(config));
+  ASSERT_TRUE(served.ok());
+  EXPECT_TRUE((*served)->initialize());
+}
+
+// The executor refuses an adapter whose rows are not text_decoder's
+// inputs_embeds width, decoder embeddings without a prepared prefill, and
+// decoder embeddings from a package without token_embedding.
+TEST_F(NativeExecutorTest, RefusesAMismatchedEmbeddingAdapter) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const auto config = [](const char* package,
+                         std::optional<ptn::NativePreparedPrefill> prefill,
+                         bool decoder_embeddings) {
+    return ptn::NativeExecutorConfig{
+        .model_path = package,
+        .make_host = [] { return ptn::GgmlEngineHost::create(); },
+        .cache_backend_id = ptn::kGgmlCacheBackendId,
+        .max_sessions = 1,
+        .max_session_tokens = 16,
+        .prepared_prefill = std::move(prefill),
+        .prepare_decoder_embeddings = decoder_embeddings};
+  };
+  // The toy's rows are wider than one element.
+  const ptn::NativeEmbeddingPrefill narrow(1);
+  auto created = ptn::NativeExecutor::create(
+      config(multimodal_package(), narrow.provider(), false));
+  ASSERT_TRUE(created.ok());
+  EXPECT_FALSE((*created)->initialize());
+  EXPECT_EQ(
+      ptn::NativeExecutor::create(
+          config(multimodal_package(), std::nullopt, true))
+          .error(),
+      executorch::runtime::Error::InvalidArgument);
+  auto text_only = ptn::NativeExecutor::create(
+      config(std::getenv("ET_NATIVE_BATCHING_PTN"), narrow.provider(), true));
+  ASSERT_TRUE(text_only.ok());
+  EXPECT_FALSE((*text_only)->initialize());
+}
+
+// Reading decoder embeddings refuses before initialization, without
+// prepare_decoder_embeddings, no rows, more rows than a step, a destination
+// of another size and a token outside the vocabulary.
+TEST_F(NativeExecutorTest, DecoderEmbeddingsRefuseBadReads) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  ptn::NativeExecutorConfig config{
+      .model_path = multimodal_package(),
+      .make_host = [] { return ptn::GgmlEngineHost::create(); },
+      .cache_backend_id = ptn::kGgmlCacheBackendId,
+      .max_sessions = 1,
+      .max_session_tokens = 64,
+      .tap_names = {"decoder.in"},
+      .taps_on_host = true};
+  auto raw = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(raw.ok());
+  ASSERT_TRUE((*raw)->initialize());
+  const auto sid = (*raw)->open_session();
+  ASSERT_TRUE(sid);
+  (*raw)->set_sampling(*sid, batching::SamplingParams{}, 0);
+  const auto prompt = tokens(2, 3);
+  batching::BatchOutput out;
+  batching::speculative::TapLease lease;
+  ASSERT_TRUE((*raw)->run({{input(*sid, prompt, 0)}}, out, lease));
+  ASSERT_TRUE(lease.taps);
+  const size_t width =
+      static_cast<const ptn::NativeTapRows&>(*lease.taps).row_elements();
+  std::vector<float> row(width);
+  EXPECT_FALSE(
+      (*raw)->read_decoder_embeddings({prompt.data(), 1}, {row.data(), width}));
+
+  ptn::NativeEmbeddingPrefill adapter(width);
+  config.tap_names = {};
+  config.prepared_prefill = adapter.provider();
+  config.prepare_decoder_embeddings = true;
+  auto created = ptn::NativeExecutor::create(config);
+  ASSERT_TRUE(created.ok());
+  auto& exec = **created;
+  EXPECT_FALSE(
+      exec.read_decoder_embeddings({prompt.data(), 1}, {row.data(), width}));
+  ASSERT_TRUE(exec.initialize());
+  EXPECT_TRUE(
+      exec.read_decoder_embeddings({prompt.data(), 1}, {row.data(), width}));
+  EXPECT_FALSE(exec.read_decoder_embeddings(
+      {prompt.data(), size_t{0}}, {row.data(), size_t{0}}));
+  EXPECT_FALSE(exec.read_decoder_embeddings(
+      {prompt.data(), 1}, {row.data(), width - 1}));
+  const std::vector<Token> many(exec.preferred_batch_tokens() + 1, 3);
+  std::vector<float> rows(many.size() * width);
+  EXPECT_FALSE(exec.read_decoder_embeddings(
+      {many.data(), many.size()}, {rows.data(), rows.size()}));
+  const Token unknown = Token{1} << 40;
+  EXPECT_FALSE(
+      exec.read_decoder_embeddings({&unknown, 1}, {row.data(), width}));
+}
+
+// A decoder method's inputs bind by name, in any order; a missing, repeated
+// or unknown input is refused, and so is one with both or neither of tokens
+// and embeddings.
+TEST(NativeInputSlotsTest, BindsByNameAndRefusesUnknownInputs) {
+  // The refusals log.
+  executorch::runtime::runtime_init();
+  const auto slots = [](std::vector<std::string> inputs) {
+    return ptn::native_input_slots({std::move(inputs), {}});
+  };
+  const auto raw = slots({"input_ids", "cache_position", "logits_to_keep"});
+  ASSERT_TRUE(raw);
+  EXPECT_EQ(raw->tokens, 0u);
+  EXPECT_FALSE(raw->embeddings);
+  EXPECT_EQ(raw->positions, 1u);
+  EXPECT_EQ(raw->selector, 2u);
+  const auto rows =
+      slots({"logits_to_keep", "inputs_embeds", "cache_position"});
+  ASSERT_TRUE(rows);
+  EXPECT_FALSE(rows->tokens);
+  EXPECT_EQ(rows->embeddings, 1u);
+  EXPECT_EQ(rows->positions, 2u);
+  EXPECT_EQ(rows->selector, 0u);
+  EXPECT_FALSE(slots({"inputs_embeds", "cache_position"}));
+  EXPECT_FALSE(
+      slots({"inputs_embeds", "cache_position", "logits_to_keep", "mask"}));
+  EXPECT_FALSE(slots(
+      {"input_ids", "inputs_embeds", "cache_position", "logits_to_keep"}));
+  EXPECT_FALSE(slots({"cache_position", "logits_to_keep"}));
+  EXPECT_FALSE(slots(
+      {"inputs_embeds", "inputs_embeds", "cache_position", "logits_to_keep"}));
+}
+
+// Raw rows in a step beside a prepared input decode as they do alone: the
+// prepared method only runs slices of prepared rows.
+TEST_F(NativeExecutorTest, RawRowsBesidePreparedRowsMatchDecodingAlone) {
+  SKIP_WITHOUT_MULTIMODAL_PACKAGE();
+  const std::vector<Token> prompt = {3, 14, 15};
+  std::vector<std::pair<size_t, size_t>> slices;
+  auto created = ptn::NativeExecutor::create(prepared_config(slices));
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  ASSERT_GT(executor_->max_step_rows(), prompt.size() + 5);
+  const std::vector<Token> want = generate_alone(prompt, 4);
+  const auto raw_sid = open();
+  const auto prepared_sid = open();
+  step({input(prepared_sid, {7}, 0)});
+  batching::Input prepared{
+      .sid = prepared_sid,
+      .produce_output = true,
+      .offset = 1,
+      .size = 5,
+      .payload = batching::PreparedInputPtr(std::make_shared<PreparedStub>(6)),
+      .position = 0};
+  std::vector<Token> got = step({input(raw_sid, prompt, 0), prepared});
+  got.resize(1);
+  EXPECT_EQ(slices, (std::vector<std::pair<size_t, size_t>>{{3, 5}}));
+  for (int i = 1; i < 4; ++i) {
+    got.push_back(step({input(
+        raw_sid,
+        {got.back()},
+        static_cast<batching::Position>(prompt.size()) + i - 1)})[0]);
+  }
+  EXPECT_EQ(got, want);
+}
+
 // Two sessions decoded in one batch give each the tokens it gets alone.
 // A step no wider than the widest before it keeps the decode logits storage,
 // and a narrower step samples only its own rows.
@@ -1330,6 +2525,85 @@ TEST_F(NativeExecutorTest, RefusedBatchLeavesTheSession) {
     got.push_back(step({input(session, {got.back()}, length + i)})[0]);
   }
   EXPECT_EQ(got, want);
+}
+
+// A batch the device has no room for is refused before it runs: the session
+// keeps its frontier and then serves a batch that fits.
+TEST_F(NativeExecutorTest, RefusesAGrowthWithoutHeadroomAndKeepsTheSession) {
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(8, 3), 0)}}, out));
+  EXPECT_TRUE(out.refused);
+  EXPECT_EQ(executor->frontier(*session), 0);
+
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(4, 3), 0)}}, out));
+  EXPECT_FALSE(out.refused);
+  EXPECT_TRUE(out.outputs.at(0).has_value());
+  EXPECT_EQ(executor->frontier(*session), 4);
+}
+
+// Once one forward of a batch has run, the cache has moved, so a refusal of a
+// later forward fails the batch without reporting it refused.
+TEST_F(NativeExecutorTest, ReportsARefusalOnlyBeforeTheFirstForward) {
+  const int width = static_cast<int>(executor_->preferred_batch_tokens());
+  auto executor = executor_with_device_rows(/*device_rows=*/width, 4 * width);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(2 * width, 3), 0)}}, out));
+  EXPECT_FALSE(out.refused);
+}
+
+// A batch that rewinds a session has truncated it by the time the device
+// refuses its forward, so the failure is not reported as refused.
+TEST_F(NativeExecutorTest, RefusalAfterARewindIsNotReportedRefused) {
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(4, 3), 0)}}, out));
+  ASSERT_EQ(executor->frontier(*session), 4);
+
+  EXPECT_FALSE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(3, 9), 2)}}, out));
+  EXPECT_FALSE(out.refused);
+}
+
+// A verify the device has no room for is refused before it runs, its owner
+// left at its frontier; a verify that fits runs.
+TEST_F(NativeExecutorTest, RefusesAVerifyThatWouldGrowWithoutHeadroom) {
+  namespace spec = batching::speculative;
+  auto executor = executor_with_device_rows(/*device_rows=*/4);
+  ASSERT_NE(executor, nullptr);
+  const auto session = executor->open_session();
+  ASSERT_TRUE(session.has_value());
+  executor->set_sampling(*session, {}, 0);
+  batching::BatchOutput out;
+  ASSERT_TRUE(executor->execute(
+      batching::BatchInput{{input(*session, tokens(3, 3), 0)}}, out));
+  ASSERT_EQ(executor->frontier(*session), 3);
+
+  spec::VerifyResult result;
+  EXPECT_FALSE(executor->verify({{*session, 5, {6, 7}, {}}}, result));
+  EXPECT_TRUE(result.refused);
+  EXPECT_EQ(executor->frontier(*session), 3);
+
+  ASSERT_TRUE(executor->verify({{*session, 5, {}, {}}}, result));
+  EXPECT_FALSE(result.refused);
+  ASSERT_TRUE(executor->commit(*session, {0}));
+  EXPECT_EQ(executor->frontier(*session), 4);
 }
 
 // A clone of a prefix diverges from its source, and continues after the source

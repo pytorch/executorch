@@ -12,6 +12,7 @@ def define_common_targets():
         srcs = [],
         exported_headers = ["temp_file.h"],
         visibility = [
+            "//executorch/backends/native/runtime/api/...",
             "//executorch/devtools/etdump/tests/...",
             "//executorch/extension/data_loader/test/...",
             "//executorch/extension/flat_tensor/test/...",

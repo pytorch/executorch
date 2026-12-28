@@ -103,17 +103,22 @@ class TokenPreparedInput final : public batching::PreparedInput {
   std::size_t offset_;
 };
 
-// Owned normalized input, an error, or cancellation (monostate).
-using PreparedPromptResult =
-    std::variant<batching::PreparedInputPtr, ServingError, std::monostate>;
+// Leave the normalized source in input for the model preparation worker.
+struct BackgroundPreparation {};
+using PreparedPromptResult = std::variant<
+    batching::PreparedInputPtr,
+    ServingError,
+    std::monostate,
+    BackgroundPreparation>;
 
-// Run on control, outside runtime locks, after admission/options validation.
-// Consumes invoked callbacks before model preparation.
+// Source callbacks run once on control and release captures before selection.
+// A worker resumes with no source callback or selector.
 inline PreparedPromptResult prepare_prompt(
     const PromptPreparationContext& context,
     PromptInput& input,
     std::optional<PromptPreparation>& prepare,
-    const ModelPreparer& model_preparer = {}) {
+    const ModelPreparer& model_preparer = {},
+    const std::function<bool(const PromptInput&)>& prepare_in_background = {}) {
   if (prepare) {
     if (context.cancelled && context.cancelled()) {
       return std::monostate{};
@@ -143,6 +148,9 @@ inline PreparedPromptResult prepare_prompt(
       static_cast<std::size_t>(std::numeric_limits<batching::Position>::max()));
   ModelPreparationResult result;
   if (model_preparer) {
+    if (prepare_in_background && prepare_in_background(input)) {
+      return BackgroundPreparation{};
+    }
     result = model_preparer(context, std::move(input));
   } else {
     std::size_t num_tokens = 0;

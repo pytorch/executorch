@@ -77,9 +77,10 @@ def test_packed_modules_export_nvfp4_ops():
         str(node.target): node for node in ep.graph.nodes if node.op == "call_function"
     }
     assert "triton.nvfp4_embedding.default" in nodes
-    # The static activation scale reaches the op as a lifted constant.
-    prefill = nodes["triton.nvfp4_nvfp4_gemm.default"]
-    assert isinstance(prefill.args[4], torch.fx.Node)
+    # The static activation scale reaches the NVFP4-activation op (the 64-row
+    # bucket for M = 37) as a lifted constant.
+    (linear,) = [n for t, n in nodes.items() if t.startswith("triton.nvfp4_nvfp4_")]
+    assert isinstance(linear.args[4], torch.fx.Node)
     assert len([t for t in nodes if t.startswith("triton.nvfp4_")]) == 2
 
 

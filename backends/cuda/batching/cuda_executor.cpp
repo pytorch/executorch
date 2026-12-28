@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
@@ -51,6 +53,12 @@ using llm_batching::Token;
 namespace metadata = ::executorch::extension::llm;
 
 namespace {
+
+// The compute capabilities forward_others_helion's attention kernels are built
+// for in a program that does not record its own
+// (get_helion_attention_capability): one exported before the record, when SM120
+// was the only plan device. An SM89 export records its capability.
+constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}};
 
 const char* storage_name(llm_cache::KVStorage storage) {
   const auto traits = llm_cache::kv_storage_traits(storage);
@@ -269,6 +277,59 @@ bool is_dense(const ::executorch::aten::Tensor& tensor) {
 
 } // namespace
 
+std::optional<bool> helion_attention_enabled(const char* setting) {
+  if (setting == nullptr || *setting == '\0') {
+    return true;
+  }
+  std::string value(setting);
+  for (char& c : value) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (value == "0" || value == "false" || value == "off" || value == "no") {
+    return false;
+  }
+  if (value == "1" || value == "true" || value == "on" || value == "yes") {
+    return true;
+  }
+  return std::nullopt;
+}
+
+bool helion_attention_capability_matches(
+    std::optional<std::int64_t> exported,
+    int major,
+    int minor) {
+  if (exported.has_value()) {
+    return *exported == major * 10 + minor;
+  }
+  return std::any_of(
+      std::begin(kHelionAttentionCapabilities),
+      std::end(kHelionAttentionCapabilities),
+      [&](const std::pair<int, int>& capability) {
+        return capability.first == major && capability.second == minor;
+      });
+}
+
+bool helion_attention_device(std::optional<std::int64_t> exported, int device) {
+  int major = 0;
+  int minor = 0;
+  if (cudaDeviceGetAttribute(
+          &major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(
+          &minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    return false;
+  }
+  return helion_attention_capability_matches(exported, major, minor);
+}
+
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    bool helion_enabled,
+    bool helion_device) {
+  return exports_helion_method && helion_device && helion_enabled
+      ? kHelionAttentionDynamicMethod
+      : kDynamicMethod;
+}
+
 CudaExecutor::CudaExecutor(
     std::unique_ptr<Module> module,
     std::shared_ptr<llm_cache::Cache> cache,
@@ -421,13 +482,46 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
 
   // Every forward_{N} and forward_others the program exports, narrowest first.
   ET_ASSIGN_OR_RETURN(names, module->method_names());
+  // The dynamic method: forward_others_helion where the program has it and the
+  // device runs it, unless the environment turns Helion's attention off.
+  const char* helion_setting = std::getenv(kHelionAttentionEnv);
+  const bool exports_helion = names.count(kHelionAttentionDynamicMethod) > 0;
+  const std::optional<bool> helion_enabled =
+      helion_attention_enabled(helion_setting);
+  ET_CHECK_OR_RETURN_ERROR(
+      !exports_helion || helion_enabled.has_value(),
+      InvalidArgument,
+      "CudaExecutor: %s=%s: expected 0, false, off or no (Helion's attention "
+      "off) or 1, true, on or yes",
+      kHelionAttentionEnv,
+      helion_setting);
+  // forward_others_helion takes forward_others' place only on a device of the
+  // capability it was compiled for, which initialize() checks on the worker's
+  // device; here forward_others stands for both.
+  const bool helion_wanted = exports_helion && helion_enabled.value_or(false);
+  std::optional<std::int64_t> helion_capability;
+  if (helion_wanted) {
+    ET_ASSIGN_OR_RETURN(
+        capability,
+        metadata::detail::read_int_method(
+            *module, kHelionAttentionCapabilityMethod));
+    helion_capability = capability;
+  } else if (exports_helion) {
+    ET_LOG(
+        Info,
+        "CudaExecutor: prefill runs %s (%s=%s)",
+        kDynamicMethod,
+        kHelionAttentionEnv,
+        helion_setting);
+  }
+  const std::string_view prefill_method = kDynamicMethod;
   std::vector<ForwardMethod> methods;
   std::string backend_id;
   std::int64_t method_vocab = 0;
   std::set<int> static_widths;
   for (const std::string& name : names) {
     const std::optional<int> declared = static_method_width(name);
-    const bool dynamic = name == kDynamicMethod;
+    const bool dynamic = name == prefill_method;
     if (!declared && !dynamic) {
       continue;
     }
@@ -623,6 +717,18 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         EmbeddingsMethod{width.first, min_selected_rows, width.second, dtype};
   }
 
+  if (helion_wanted) {
+    ET_ASSIGN_OR_RETURN(
+        helion_meta, module->method_meta(kHelionAttentionDynamicMethod));
+    ET_ASSIGN_OR_RETURN(
+        helion_vocab, logits_width(helion_meta, kHelionAttentionDynamicMethod));
+    ET_CHECK_OR_RETURN_ERROR(
+        helion_vocab == method_vocab,
+        InvalidProgram,
+        "CudaExecutor: %s disagrees with %s",
+        kHelionAttentionDynamicMethod,
+        kDynamicMethod);
+  }
   ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));
   auto executor = std::unique_ptr<CudaExecutor>(new CudaExecutor(
       std::move(module),
@@ -638,10 +744,33 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       config.kv_column_compaction_delay));
   executor->embeddings_method_ = embeddings_method;
   executor->sampler_keys_ = sampler_inputs == 3;
+  executor->helion_wanted_ = helion_wanted;
+  executor->helion_capability_ = helion_capability;
   return executor;
 }
 
 bool CudaExecutor::initialize() {
+  if (helion_wanted_) {
+    // The worker's device: forward_others_helion's kernels run only on the
+    // capability they were compiled for.
+    int device = 0;
+    const bool helion = cudaGetDevice(&device) == cudaSuccess &&
+        helion_attention_device(helion_capability_, device);
+    const std::string_view chosen = dynamic_method(true, true, helion);
+    ET_LOG(
+        Info,
+        "CudaExecutor: prefill runs %s on device %d (%s)",
+        std::string(chosen).c_str(),
+        device,
+        helion ? "the compute capability its attention kernels were built for"
+               : "not the compute capability its attention kernels were built "
+                 "for");
+    for (ForwardMethod& method : methods_) {
+      if (method.name == kDynamicMethod) {
+        method.name = std::string(chosen);
+      }
+    }
+  }
   // The delegate resolves the cache from this key while each method loads.
   ::executorch::runtime::BackendOptions<1> options;
   ::executorch::runtime::LoadBackendOptionsMap options_map;

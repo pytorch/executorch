@@ -29,10 +29,12 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
 from executorch.exir import (
     EdgeCompileConfig,
     EdgeProgramManager,
+    ExecutorchBackendConfig,
     ExecutorchProgramManager,
     to_edge_transform_and_lower,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.extension.pybindings.portable_lib import (  # @manual
     _load_for_executorch_from_buffer,
 )
@@ -1664,6 +1666,72 @@ class TestVulkanBackend(unittest.TestCase):
             test_inputs=test_inputs,
             compile_options={"alias_buffer_mutations": True},
         )
+
+    def test_vulkan_backend_copy_from_user_input(self) -> None:
+        class CopyInput(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, x):
+                previous = self.state + x
+                self.state.copy_(x)
+                return previous, x
+
+        first = torch.full((4,), 2.0)
+        second = torch.full((4,), 5.0)
+        for alias in (False, True):
+            with self.subTest(alias_buffer_mutations=alias):
+                program = lower_module(
+                    CopyInput(),
+                    (first,),
+                    compile_options={"alias_buffer_mutations": alias},
+                ).to_executorch()
+                self.check_vk_delegation(program)
+                module = _load_for_executorch_from_buffer(program.buffer)
+                self.assert_outputs_equal(
+                    module.run_method("forward", (first,)), (first, first)
+                )
+                self.assert_outputs_equal(
+                    module.run_method("forward", (second,)), (first + second, second)
+                )
+
+    def test_vulkan_backend_cross_buffer_copy(self) -> None:
+        class ShiftRegister(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("a", torch.zeros(4))
+                self.register_buffer("b", torch.ones(4))
+
+            def forward(self, x):
+                previous = self.a + 1
+                self.a.copy_(self.b)
+                self.b.copy_(x)
+                return previous, self.a + self.b
+
+        first = torch.full((4,), 2.0)
+        second = torch.full((4,), 5.0)
+        for alias in (False, True):
+            with self.subTest(alias_buffer_mutations=alias):
+                program = lower_module(
+                    ShiftRegister(),
+                    (first,),
+                    compile_options={"alias_buffer_mutations": alias},
+                ).to_executorch(
+                    ExecutorchBackendConfig(
+                        passes=[InitializedMutableBufferPass(["b_a", "b_b"])]
+                    )
+                )
+                self.check_vk_delegation(program)
+                module = _load_for_executorch_from_buffer(program.buffer)
+                self.assert_outputs_equal(
+                    module.run_method("forward", (first,)),
+                    (torch.ones_like(first), first + 1),
+                )
+                self.assert_outputs_equal(
+                    module.run_method("forward", (second,)),
+                    (torch.full_like(first, 2), first + second),
+                )
 
     def test_vulkan_backend_view_chain_collapsing_to_input_shape(self):
         # A chain of views whose net effect is the original shape. Fusing the

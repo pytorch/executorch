@@ -162,6 +162,33 @@ def _convert_max_pool2d_with_indices_to_channels_first(node: fx.Node) -> None:
     graph.erase_node(node)
 
 
+def _convert_upsample_nearest2d_to_channels_first(node: fx.Node) -> None:
+    graph = node.graph
+    inp = get_arg(node, "inp", fx.Node)
+    to_channels_first = [0, 3, 1, 2]
+    to_channels_last = [0, 2, 3, 1]
+
+    with graph.inserting_before(node):
+        inp_channels_first = insert_permute_copy(node, inp, to_channels_first)
+        args: tuple[fx.node.Argument, ...] = (
+            inp_channels_first,
+            *_permute_qparams(node, "inp", to_channels_first),
+            *_permute_qparams(node, "out", to_channels_first),
+            get_arg(node, "output_size"),
+            get_arg(node, "scale_factors"),
+        )
+        upsample = insert_op_with_source_meta(
+            node,
+            exir_ops.edge.fused_quant.upsample_nearest2d.default,
+            args,
+            inherit_source_identity=True,
+        )
+        output = insert_permute_copy(node, upsample, to_channels_last)
+
+    node.replace_all_uses_with(output)
+    graph.erase_node(node)
+
+
 class ToChannelsFirst(PassBase):
     """Canonicalize channels-last fused ops to channels-first fused ops."""
 
@@ -179,6 +206,10 @@ class ToChannelsFirst(PassBase):
             (
                 exir_ops.edge.fused_quant.avg_pool2d_channels_last.default,
                 _convert_avg_pool2d_to_channels_first,
+            ),
+            (
+                exir_ops.edge.fused_quant.upsample_nearest2d_channels_last.default,
+                _convert_upsample_nearest2d_to_channels_first,
             ),
         )
 

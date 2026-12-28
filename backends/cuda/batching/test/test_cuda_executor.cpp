@@ -532,6 +532,59 @@ TEST_P(CudaExecutorCellTest, RefusesLimitsThePoolCannotHold) {
       Error::InvalidArgument);
 }
 
+TEST(
+    CudaExecutorHelionAttentionTest,
+    PrefillRunsTheHelionMethodWhereItsKernelsRun) {
+  const std::string_view helion = cb::kHelionAttentionDynamicMethod;
+  const std::string_view plain = cb::kDynamicMethod;
+  EXPECT_EQ(cb::dynamic_method(true, true, true), helion);
+  EXPECT_EQ(cb::dynamic_method(true, false, true), plain);
+  // A device its kernels are not built for keeps forward_others.
+  EXPECT_EQ(cb::dynamic_method(true, true, false), plain);
+  EXPECT_EQ(cb::dynamic_method(false, true, true), plain);
+}
+
+TEST(CudaExecutorHelionAttentionTest, RunsOnlyOnTheCapabilityItWasExportedFor) {
+  // A program that records its capability runs the method only there: a
+  // .pte exported on one GPU and served on another keeps forward_others.
+  EXPECT_TRUE(cb::helion_attention_capability_matches(120, 12, 0));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(120, 8, 9));
+  EXPECT_TRUE(cb::helion_attention_capability_matches(89, 8, 9));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(89, 12, 0));
+  // One exported before the record: SM120, the only plan device then. An
+  // untagged program's Helion method may hold SM120 kernels only, so an SM89
+  // device keeps forward_others.
+  EXPECT_TRUE(cb::helion_attention_capability_matches(std::nullopt, 12, 0));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 8, 9));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 10, 0));
+}
+
+TEST(CudaExecutorHelionAttentionTest, ChecksTheDeviceItIsGiven) {
+  // The check reads the device it is given (initialize() passes the worker's),
+  // not the calling thread's current one: a device past the last runs nothing.
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess) {
+    count = 0;
+  }
+  EXPECT_FALSE(cb::helion_attention_device(std::nullopt, count));
+  EXPECT_FALSE(cb::helion_attention_device(120, count));
+}
+
+TEST(CudaExecutorHelionAttentionTest, TheEnvironmentTurnsItOffInAnyCase) {
+  const std::optional<bool> on = true;
+  const std::optional<bool> off = false;
+  for (const char* value : {"0", "false", "FALSE", "Off", "no", "NO"}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), off) << value;
+  }
+  for (const char* value : {"1", "true", "True", "ON", "yes", ""}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), on) << value;
+  }
+  EXPECT_EQ(cb::helion_attention_enabled(nullptr), on);
+  for (const char* value : {"2", "disable", "of"}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), std::nullopt) << value;
+  }
+}
+
 TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   cb::CudaExecutorConfig config;
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);

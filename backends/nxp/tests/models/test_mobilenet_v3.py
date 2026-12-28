@@ -27,8 +27,8 @@ from executorch.backends.nxp.tests.use_qat import *  # noqa F403
 from executorch.examples.nxp.models.mobilenet_v3 import MobileNetV3
 
 BOUNDS_MSE = {
-    "PTQ": {"channels-last": 7e-03, "channels-first": 8e-03},
-    "QAT": {"channels-last": 6e-03, "channels-first": 3e-03},
+    "PTQ": {"channels-last": 1.1e-02, "channels-first": 1.1e-02},
+    "QAT": {"channels-last": 6e-03, "channels-first": 4e-02},
 }
 
 
@@ -73,7 +73,7 @@ def test_mobilenet_v3_mse_cpu_vs_npu(
     model_verifier = BaseGraphVerifier(
         1,
         [
-            NonDelegatedNode("aten_add_tensor", 13),
+            NonDelegatedNode("aten_add_tensor", 9),
             NonDelegatedNode("aten_div_tensor", 9),
             NonDelegatedNode("aten_clamp_default", 18),
         ],

@@ -33,6 +33,7 @@ from executorch.backends.arm.constants import (
 from executorch.backends.arm.ethosu import EthosUCompileSpec
 from executorch.backends.arm.test.fvp_diagnostics import filter_fvp_diagnostics
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+from executorch.backends.arm.tosa.reference_model import run_tosa_reference_model
 from executorch.backends.arm.tosa.specification import Tosa_1_00, TosaSpecification
 from executorch.backends.arm.vgf import VgfCompileSpec
 from executorch.backends.arm.vgf.model_converter import (
@@ -153,13 +154,15 @@ def _find_infer_shapes_binary() -> str:
 
     purelib_path = sysconfig.get_path("purelib")
     if purelib_path is not None:
-        package_bin = Path(purelib_path) / "bin"
-        if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
-            return package_binary
+        for relative_bin in ("bin", "tosa_tools/bin"):
+            package_bin = Path(purelib_path) / relative_bin
+            if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
+                return package_binary
 
     raise FileNotFoundError(
         "Could not find infer_shapes. Install tosa-tools and ensure its binary is "
-        "on PATH or in the active Python environment site-packages/bin."
+        "on PATH or in the active Python environment's site-packages/bin or "
+        "site-packages/tosa_tools/bin."
     )
 
 
@@ -1336,45 +1339,12 @@ def run_tosa_graph(
             f"Unknown TOSA specification: {tosa_version}. No refererence model available to run for this specification version"
         )
 
-    if os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
-        # Keep the reference model's OpenMP runtime separate from PyTorch's.
-        worker = _resources.files(arm_test_package).joinpath(
-            "tosa_reference_model_runner.py"
-        )
-        with tempfile.TemporaryDirectory() as directory, _resources.as_file(
-            worker
-        ) as script:
-            path = Path(directory)
-            (path / "graph.tosa").write_bytes(graph)
-            np.savez(path / "inputs.npz", *inputs_np)
-            completed = _run_cmd(
-                [
-                    sys.executable,
-                    str(script),
-                    directory,
-                    _tosa_refmodel_loglevel(logger.getEffectiveLevel()),
-                    "ALL" if logger.getEffectiveLevel() <= logging.DEBUG else "",
-                ],
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-            )
-            sys.stdout.write(completed.stdout.decode(errors="replace"))
-            sys.stderr.write(completed.stderr.decode(errors="replace"))
-            with np.load(path / "outputs.npz", allow_pickle=False) as outputs:
-                outputs_np = [outputs[name] for name in outputs.files]
-    else:
-        from tosa_tools import tosa_reference_model as reference_model
-
-        outputs_np, status = reference_model.run(
-            graph,
-            inputs_np,
-            verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
-            debug_mode="ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None,
-            initialize_variable_tensor_from_numpy=False,
-            is_unbuffered=True,
-        )
-        assert (
-            status == reference_model.GraphStatus.TOSA_VALID
-        ), "Non-valid TOSA given to reference model."
+    outputs_np = run_tosa_reference_model(
+        graph,
+        inputs_np,
+        verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
+        debug_mode="ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None,
+    )
 
     # Convert output numpy arrays to tensors with same dim_order as the output nodes
     result = [

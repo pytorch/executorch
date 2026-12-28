@@ -14,6 +14,49 @@ from executorch.examples.llm_server.python.protocol import ChatMessage
 from executorch.examples.llm_server.python.server import _with_heartbeats
 
 
+def _chat(content, stream=False, session_id=None):
+    body = {
+        "model": "test-model",
+        "stream": stream,
+        "messages": [{"role": "user", "content": content}],
+    }
+    if session_id is not None:
+        body["session_id"] = session_id
+    return body
+
+
+_TEXT_AND_IMAGE = [
+    {"type": "text", "text": "What is in this picture?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+]
+
+
+@pytest.mark.parametrize("session_id", [None, "conversation-1"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_image_to_a_worker_without_images_is_refused(
+    make_client, stream, session_id
+):
+    # The ChatML fallback drops image parts, so the rendered prompt has none.
+    client, fake = make_client(supports_image=False, max_named_sessions=1)
+    response = client.post(
+        "/v1/chat/completions", json=_chat(_TEXT_AND_IMAGE, stream, session_id)
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "The worker does not support image inputs."
+    )
+    assert fake.captured_config is None
+
+
+def test_text_to_a_worker_without_images_is_served(make_client):
+    client, fake = make_client(supports_image=False)
+    response = client.post(
+        "/v1/chat/completions", json=_chat([{"type": "text", "text": "Hi"}])
+    )
+    assert response.status_code == 200
+    assert fake.captured_config is not None
+
+
 def test_unknown_context_is_omitted_from_model_metadata(make_client):
     client, _ = make_client()
     assert "context_length" not in client.get("/v1/models").json()["data"][0]

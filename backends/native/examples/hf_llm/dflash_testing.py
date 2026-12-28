@@ -21,7 +21,12 @@ from executorch.backends.native.examples.hf_llm.export_dflash import (
     SELECTOR_TOP_K_KEY,
     TARGET_TAPS_KEY,
 )
-from executorch.backends.native.examples.hf_llm.export_hf_llm import OffGraphLastTokenLM
+from executorch.backends.native.examples.hf_llm.export_hf_llm import (
+    _strict_annotations,
+    export_embeddings_methods,
+    golden_samples,
+    OffGraphLastTokenLM,
+)
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
@@ -100,33 +105,55 @@ class _HeadBase(nn.Module):
         return self.head(hidden + attended.sum() * 0.0)[:, logits_to_keep]
 
 
+class _RowsNamedHeadBase(_HeadBase):
+    """_HeadBase whose token input is named inputs_embeds, the name of a
+    method that reads rows."""
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor,
+    ) -> torch.Tensor:
+        return super().forward(inputs_embeds, cache_position, logits_to_keep)
+
+
 def export_head_base(
     path: str,
     gguf_path: Path,
     methods: tuple[str, ...] = ("forward",),
     logits_to_keep: str = "selected",
     vocab: int = _VOCAB,
+    rows_named: tuple[str, ...] = (),
 ) -> tuple[NativeProgramManager, dict[str, dict[str, str]]]:
     """A base .ptn, without annotations, whose only weights are
     write_target_head_gguf's token embeddings and output head of `vocab`
-    rows, stored as their Q4_K blocks, with `methods` alike; returns the
-    package and each method's llm names (annotate_head_base writes them)."""
+    rows, stored as their Q4_K blocks, with `methods` alike, those in
+    `rows_named` naming their token input inputs_embeds; returns the package
+    and each method's llm names (annotate_head_base writes them)."""
     write_target_head_gguf(gguf_path, vocab)
-    with torch.device("meta"):
-        base = _HeadBase(vocab)
     names = {"token_embd.weight": "embed.weight", "output.weight": "head.weight"}
-    for name, value in iter_checkpoint(
-        str(gguf_path), key_map=names.get, dtype=torch.float32
-    ):
-        assign_one(base, name, value)
-    with torch.no_grad():
-        program = torch.export.export(
-            base.eval(),
-            (torch.zeros((1, 3), dtype=torch.long), torch.arange(3), torch.tensor([2])),
-        )
+    modules = {m: _RowsNamedHeadBase if m in rows_named else _HeadBase for m in methods}
+    programs = {}
+    for module in dict.fromkeys(modules.values()):
+        with torch.device("meta"):
+            base = module(vocab)
+        for name, value in iter_checkpoint(
+            str(gguf_path), key_map=names.get, dtype=torch.float32
+        ):
+            assign_one(base, name, value)
+        with torch.no_grad():
+            programs[module] = torch.export.export(
+                base.eval(),
+                (
+                    torch.zeros((1, 3), dtype=torch.long),
+                    torch.arange(3),
+                    torch.tensor([2]),
+                ),
+            )
     geometry = write_cache_geometry([1], [64], [0])
     package = to_native(
-        {method: program for method in methods},
+        {method: programs[module] for method, module in modules.items()},
         metadata={
             name: value.tolist() if isinstance(value, torch.Tensor) else value
             for name, value in geometry.items()
@@ -167,10 +194,14 @@ def annotate_head_base(
     package.save(path, annotations={"llm": {"version": LLM_VERSION, "methods": names}})
 
 
-def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> None:
+def write_dflash_v1_gguf(
+    path: Path,
+    mask_token_id: int = _MASK_TOKEN_ID,
+    target_layers: tuple[int, ...] = _TAPS,
+) -> None:
     """A DFlash draft GGUF, without DFlash2's selector or convolutions, at the
     width of the target fixtures: two layers of random F32 weights, tapping
-    target layers 0 and 1."""
+    `target_layers` (layers 0 and 1 by default)."""
     lengths = {
         "embedding_length": _DIM,
         "block_count": 2,
@@ -184,7 +215,7 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     config = DFlashConfig.from_gguf_metadata(
         {"dflash." + key: value for key, value in lengths.items()}
         | {
-            "dflash.target_layers": [0, 1],
+            "dflash.target_layers": list(target_layers),
             "tokenizer.ggml.mask_token_id": mask_token_id,
         }
     )
@@ -219,7 +250,7 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     writer = GGUFWriter(str(path), "dflash")
     for key, value in lengths.items():
         writer.add_uint32("dflash." + key, value)
-    writer.add_array("dflash.target_layers", [0, 1])
+    writer.add_array("dflash.target_layers", list(target_layers))
     writer.add_uint32("tokenizer.ggml.mask_token_id", mask_token_id)
     for name, parameter in names.items():
         writer.add_tensor(name, weights[parameter].numpy())
@@ -229,17 +260,24 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     writer.close()
 
 
-def export_target(path: str, selected: bool = True) -> None:
-    """A random two-layer Llama of the draft's width and vocabulary, exported
-    as any base model is, with its llm annotations; returning the logits of
-    the rows a third input selects, or else of its last token alone."""
+def export_target(
+    path: str,
+    selected: bool = True,
+    layers: int = 2,
+    embeddings_methods: bool = False,
+) -> None:
+    """A random Llama of `layers` layers (two by default) at the draft's width
+    and vocabulary, exported as any base model is, with its llm annotations;
+    returning the logits of the rows a third input selects, or else of its
+    last token alone. With `embeddings_methods`, it also has token_embedding
+    and text_decoder."""
     register_offgraph_attention("offgraph")
     torch.manual_seed(3)
     config = LlamaConfig(
         vocab_size=_VOCAB,
         hidden_size=_DIM,
         intermediate_size=512,
-        num_hidden_layers=len(_TAPS),
+        num_hidden_layers=layers,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=64,
@@ -259,8 +297,17 @@ def export_target(path: str, selected: bool = True) -> None:
         dynamic_shapes["logits_to_keep"] = {0: rows}
     with torch.no_grad():
         program = torch.export.export(wrapper, args, dynamic_shapes=dynamic_shapes)
-    package = to_native(program, metadata=wrapper.metadata())
-    package.save(path, annotations=llm_annotations(wrapper, model, package))
+    if not embeddings_methods:
+        package = to_native(program, metadata=wrapper.metadata())
+        package.save(path, annotations=llm_annotations(wrapper, model, package))
+        return
+    programs = {"forward": program} | export_embeddings_methods(wrapper, MAX_TOKENS + 1)
+    package = to_native(programs, metadata=wrapper.metadata())
+    samples = golden_samples(wrapper, [[1, 8, 15, 22]], 1, embeddings_methods=True)
+    package.save(
+        path,
+        annotations=_strict_annotations(wrapper, model, package, samples, False),
+    )
 
 
 # A counting target and a draft that proposes what it predicts but for one row,

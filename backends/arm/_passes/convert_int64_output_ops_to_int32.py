@@ -262,7 +262,9 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
                     continue
                 if input_node not in constant_casts:
                     origin = (
-                        input_node if input_node.meta.get("debug_handle") else consumer
+                        input_node
+                        if input_node.meta.get("debug_handle") is not None
+                        else consumer
                     )
                     with graph.inserting_after(input_node):
                         constant_casts[input_node] = _create_index_cast(

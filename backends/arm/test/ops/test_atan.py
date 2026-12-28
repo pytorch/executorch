@@ -39,7 +39,15 @@ class Atan(torch.nn.Module):
         return torch.atan(x)
 
 
-@common.parametrize("test_data", test_data_suite)
+@common.parametrize(
+    "test_data",
+    test_data_suite
+    | {
+        "nan_and_infinities": lambda: torch.tensor(
+            [-torch.inf, torch.inf, 0.0, torch.nan]
+        )
+    },
+)
 def test_atan_tosa_FP(test_data: Tuple):
     pipeline = TosaPipelineFP[input_t1](
         Atan(),

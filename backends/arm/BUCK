@@ -30,6 +30,7 @@ fbcode_target(
         "ao_ext/ops/*.py",
     ]),
     deps = [
+        ":constants",
         "//caffe2:torch",
         "//executorch/exir:_warnings",
         "//pytorch/ao:torchao",

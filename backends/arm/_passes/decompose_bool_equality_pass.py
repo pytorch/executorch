@@ -17,6 +17,12 @@ class DecomposeBoolEqualityPass(ArmOpTargetedPass):
     _passes_required_after: Set[Type[ExportPass]] = set()
     target_ops = (exir_ops.edge.aten.eq.Tensor,)
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        return all(
+            (value := self._tensor_value(arg)) is None or value.dtype == torch.bool
+            for arg in node.args
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops or any(
             arg.data.dtype != torch.bool for arg in args

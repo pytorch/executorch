@@ -1382,6 +1382,7 @@ Result<std::unique_ptr<MuseGlimmerEngine>> MuseGlimmerEngine::create(
   int64_t dflash_max_draft_prefill_chunk = 0;
   int64_t vision_hidden_size = 0;
   int64_t max_vision_patches = 0;
+  bool vision_pos_emb_ij = false;
   auto activation_dtype_result =
       get_required_string_metadata(meta_module.get(), kActivationDtype);
   ET_CHECK_OK_OR_RETURN_ERROR(activation_dtype_result.error());
@@ -1518,6 +1519,9 @@ Result<std::unique_ptr<MuseGlimmerEngine>> MuseGlimmerEngine::create(
         kVisionDownsampleArea);
     metadata[kVisionHiddenSize] = vision_hidden_size;
     metadata[kMaxVisionPatches] = max_vision_patches;
+    auto pos_emb_ij = read_vision_pos_emb_ij(*meta_module);
+    ET_CHECK_OK_OR_RETURN_ERROR(pos_emb_ij.error());
+    vision_pos_emb_ij = pos_emb_ij.get();
   }
 
   std::unique_ptr<MuseGlimmerMutableStateContextOwner> mutable_state;
@@ -1667,6 +1671,11 @@ Result<std::unique_ptr<MuseGlimmerEngine>> MuseGlimmerEngine::create(
     vision_config.expected_hidden_dim = vision_hidden_size;
     vision_config.max_image_tokens = max_vision_patches / kVisionDownsampleArea;
     vision_config.max_encoded_bytes = config.max_image_bytes;
+    vision_config.pos_emb_ij = vision_pos_emb_ij;
+    ET_ASSIGN_OR_RETURN(
+        vision_meta, engine->shared_module_->method_meta("vision_encoder"));
+    ET_ASSIGN_OR_RETURN(plan_meta, vision_meta.input_tensor_meta(8));
+    vision_config.shared_pooling = plan_meta.sizes().size() == 3;
     try {
       engine->vision_runtime_ =
           std::make_unique<MuseGlimmerVisionRuntime>(std::move(vision_config));

@@ -48,6 +48,41 @@ namespace llm_cache = ::executorch::extension::llm::cache;
 // kStaticMethodPrefix + N, for their exact token count N.
 inline constexpr char kStaticMethodPrefix[] = "forward_";
 inline constexpr char kDynamicMethod[] = "forward_others";
+// Optional: forward_others with its prefill attention on Helion's BF16-KV
+// attention plan (export_solo --helion-attention). A program that has
+// it runs it in place of kDynamicMethod unless kHelionAttentionEnv turns it
+// off, so one export serves both attentions; the methods share their weights.
+inline constexpr char kHelionAttentionDynamicMethod[] = "forward_others_helion";
+inline constexpr char kHelionAttentionEnv[] = "ET_CUDA_ENABLE_HELION_ATTENTION";
+// Written by the export beside kHelionAttentionDynamicMethod: the compute
+// capability (major * 10 + minor) its CuTe kernels were compiled for. A program
+// without it runs the method on a device of any capability the kernels are
+// built for.
+inline constexpr char kHelionAttentionCapabilityMethod[] =
+    "get_helion_attention_capability";
+// Whether a device of compute capability `major`.`minor` runs
+// kHelionAttentionDynamicMethod: the capability the export recorded, or
+// without a record one the kernels are built for (SM120).
+bool helion_attention_capability_matches(
+    std::optional<std::int64_t> exported,
+    int major,
+    int minor);
+// Whether CUDA device `device` runs it; initialize() asks for the worker's
+// device.
+bool helion_attention_device(std::optional<std::int64_t> exported, int device);
+
+// Whether kHelionAttentionEnv's value `setting` (or null: unset) leaves
+// Helion's attention on: 0, false, off or no turn it off and 1, true, on or yes
+// (or no value) leave it on, in any case; nullopt for any other value.
+std::optional<bool> helion_attention_enabled(const char* setting);
+// The dynamic method a program runs: kHelionAttentionDynamicMethod when it
+// exports one, `helion_device` (the device has a compute capability its
+// attention kernels are built for: SM120) and `helion_enabled`
+// (helion_attention_enabled); else kDynamicMethod.
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    bool helion_enabled,
+    bool helion_device);
 // The cell layout's pool size, which fixes the shape of its step buffers.
 inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a
@@ -349,6 +384,11 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
+  // forward_others_helion is wanted (exported, and the environment leaves it
+  // on), and the capability its export recorded; initialize() runs it in place
+  // of forward_others on a device of that capability.
+  bool helion_wanted_ = false;
+  std::optional<std::int64_t> helion_capability_;
   bool initialized_ = false;
   bool raw_executing_ = false;
   const std::optional<std::chrono::milliseconds> column_compaction_delay_;

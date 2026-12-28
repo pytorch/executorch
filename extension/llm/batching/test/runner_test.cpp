@@ -6,6 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// Tests the experimental batching API (facebook-hte-Deprecated).
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/test/fake_executor.h>
@@ -93,6 +97,7 @@ class Updates {
       if (update.finish_reason) {
         finish_ = *update.finish_reason;
         error_message_ = update.error_message;
+        resource_exhausted_ = update.resource_exhausted;
         terminal_calls_++;
       }
     }
@@ -124,12 +129,18 @@ class Updates {
     return terminal_calls_;
   }
 
+  bool resource_exhausted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resource_exhausted_;
+  }
+
  private:
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::vector<Token> tokens_;
   std::optional<FinishReason> finish_;
   std::string error_message_;
+  bool resource_exhausted_ = false;
   int terminal_calls_ = 0;
 };
 
@@ -2143,6 +2154,56 @@ TEST(FailureTest, MalformedOutputRetiresTheSession) {
       << "a poisoned session must not accept further generations";
 }
 
+// A refused batch ran nothing, so its generation fails as out of memory while
+// the session keeps its state and takes the next generation from the same
+// position. A batch that failed after running poisons it instead.
+TEST(FailureTest, RefusedBatchFailsWithoutPoisoningTheSession) {
+  FakeExecutor executor;
+  executor.refuse_batches = 1;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto refused = std::make_shared<Updates>();
+  GenerationHandle handle = generate(session, tokens(2), config(2), refused);
+  ASSERT_TRUE(refused->wait());
+  handle.wait();
+  EXPECT_EQ(refused->finish(), FinishReason::Failed);
+  EXPECT_TRUE(refused->resource_exhausted());
+  EXPECT_EQ(
+      handle.error_message(), "not enough device memory to run this step");
+  EXPECT_EQ(session.position(), 0);
+
+  auto retried = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), retried);
+  ASSERT_TRUE(retried->wait());
+  EXPECT_EQ(retried->finish(), FinishReason::NewTokenLimit);
+  EXPECT_FALSE(retried->resource_exhausted());
+  EXPECT_EQ(retried->tokens().size(), 2u);
+  const auto seen = executor.seen();
+  ASSERT_GE(seen.size(), 2u);
+  EXPECT_EQ(seen[0].effective_position(), 0);
+  EXPECT_EQ(seen[1].effective_position(), 0);
+}
+
+TEST(FailureTest, FailedBatchIsNotReportedAsOutOfMemory) {
+  FakeExecutor executor;
+  executor.fail_batches_from = 0;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto failed = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), failed);
+  ASSERT_TRUE(failed->wait());
+  EXPECT_EQ(failed->finish(), FinishReason::Failed);
+  EXPECT_FALSE(failed->resource_exhausted());
+
+  auto next = std::make_shared<Updates>();
+  generate(session, tokens(1), config(1), next);
+  ASSERT_TRUE(next->wait());
+  EXPECT_EQ(next->finish(), FinishReason::Failed)
+      << "a batch that failed after running still poisons its sessions";
+}
+
 // Stopping is the runner's decision alone. The executor has no way to end a
 // generation, so all that happens is the runner schedules nothing further.
 TEST(DeltaTest, StopTokenSchedulesNothingFurther) {
@@ -2338,6 +2399,57 @@ TEST(SpeculativeTest, AcceptedRunUsesExecutorPosition) {
   EXPECT_EQ(seen[0].effective_position(), 0);
   EXPECT_EQ(seen[1].effective_position(), 2);
   EXPECT_EQ(seen[2].effective_position(), 5);
+}
+
+// An executor may leave one session's output out of a step, for example when
+// its logits cannot be sampled. Only that session fails; the others in the
+// step keep generating.
+TEST(FailureTest, MissingOutputFailsOnlyItsSession) {
+  class DroppingExecutor : public FakeExecutor {
+   public:
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& out) override {
+      if (!FakeExecutor::execute(batch, out)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+        if (batch.inputs.size() > 1 && batch.inputs[i].sid == dropped &&
+            batch.inputs[i].produce_output) {
+          out.outputs[i].reset();
+          dropped_in_shared_step = true;
+        }
+      }
+      return true;
+    }
+
+    std::atomic<SessionId> dropped{0};
+    std::atomic<bool> dropped_in_shared_step{false};
+  } executor;
+  Fixture fixture(executor);
+  Session failing = open(fixture.runner);
+  executor.dropped = last_opened(executor);
+  Session healthy = open(fixture.runner);
+
+  executor.hold();
+  auto failing_updates = std::make_shared<Updates>();
+  GenerationHandle failing_handle =
+      generate(failing, tokens(2), config(8), failing_updates);
+  auto healthy_updates = std::make_shared<Updates>();
+  GenerationHandle healthy_handle =
+      generate(healthy, tokens(2), config(2), healthy_updates);
+  executor.release();
+
+  ASSERT_TRUE(failing_updates->wait());
+  ASSERT_TRUE(healthy_updates->wait());
+  failing_handle.wait();
+  healthy_handle.wait();
+  EXPECT_TRUE(executor.dropped_in_shared_step.load());
+  EXPECT_EQ(failing_updates->finish(), FinishReason::Failed);
+  EXPECT_EQ(
+      failing_handle.error_message(), "executor returned an invalid output");
+  EXPECT_EQ(healthy_updates->finish(), FinishReason::NewTokenLimit);
+  EXPECT_EQ(healthy_updates->tokens().size(), 2u);
 }
 
 TEST(FailureTest, SchedulerRejectionEndsTheGeneration) {

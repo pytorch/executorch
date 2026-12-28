@@ -74,6 +74,28 @@ def models(block=4, head_dim=8, vocab_size=256, **draft_options):
     return target, draft
 
 
+def owned_schema_resources():
+    """Serialize with the source tree's schema where the launcher has none."""
+    source = Path(__file__).resolve().parents[4]
+    read_resource = importlib.resources.read_binary
+
+    def owned_schema(package, name):
+        try:
+            return read_resource(package, name)
+        except FileNotFoundError:
+            # Source-only launchers omit the wheel's copied schema resources.
+            if package == "executorch.exir._serialize" and name in (
+                "program.fbs",
+                "scalar_type.fbs",
+            ):
+                return (source / "schema" / name).read_bytes()
+            raise
+
+    return unittest.mock.patch(
+        "importlib.resources.read_binary", side_effect=owned_schema
+    )
+
+
 class PackedOracleCache(ReferenceCache):
     """Test-only grouped noncausal cache: retain context, discard every block."""
 
@@ -666,27 +688,7 @@ class PackedDraftCudaTest(unittest.TestCase):
         from executorch.exir.lowered_backend_module import get_lowered_submodules
 
         target, draft = models(block=16, head_dim=16)
-        source = Path(__file__).resolve().parents[4]
-        read_resource = importlib.resources.read_binary
-
-        def owned_schema(package, name):
-            try:
-                return read_resource(package, name)
-            except FileNotFoundError:
-                # Source-only launchers omit the wheel's copied schema resources.
-                if package == "executorch.exir._serialize" and name in (
-                    "program.fbs",
-                    "scalar_type.fbs",
-                ):
-                    return (source / "schema" / name).read_bytes()
-                raise
-
-        with (
-            tempfile.TemporaryDirectory() as out,
-            unittest.mock.patch(
-                "importlib.resources.read_binary", side_effect=owned_schema
-            ),
-        ):
+        with tempfile.TemporaryDirectory() as out, owned_schema_resources():
             program = export_cuda_batching(
                 target,
                 target.config,
@@ -755,6 +757,158 @@ class PackedDraftCudaTest(unittest.TestCase):
         self.assertEqual(set(shared_keys[0]), {"embed_tokens.weight", "lm_head.weight"})
         self.assertEqual(shared_keys[0], shared_keys[1])
         self.assertEqual(shared_keys[0], shared_keys[2])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_tiny_nvfp4_target_shares_its_head_and_embedding_with_the_draft(self):
+        """The draft calls the NVFP4 target's embedding and LM head: every
+        method stores their packed components under one content key."""
+        import tempfile
+
+        from executorch.backends.cuda.cuda_weight_collector import (
+            decode_cuda_aoti_metadata,
+        )
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            export_cuda_batching,
+        )
+        from executorch.examples.models.muse_glimmer.tests.nvfp4_dflash_fixture import (
+            nvfp4_tiny_target,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+
+        bf16_target, draft = models(block=16, head_dim=16)
+        target, config = nvfp4_tiny_target(bf16_target.config)
+        self.assertEqual(target.lm_head.weight.act_dtype, "bf16")
+        with tempfile.TemporaryDirectory() as out, owned_schema_resources():
+            program = export_cuda_batching(
+                target,
+                config,
+                out,
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 4),
+                dflash_draft=draft,
+                max_draft_owners=2,
+                kv_layout="sequence",
+                max_kv_seqs=2,
+            )
+        keys = {}
+        for name in ("forward_1", "forward_4", "forward_others", "draft_forward"):
+            lowered = get_lowered_submodules(
+                program.exported_program(name).graph_module
+            )
+            entries = decode_cuda_aoti_metadata(lowered[0][1].processed_bytes).entries
+            keys[name] = {
+                e.fqn: e.storage_key
+                for e in entries
+                if e.fqn.startswith(("embed_tokens.", "lm_head."))
+            }
+        shared = keys["draft_forward"]
+        self.assertGreater(len(shared), 2)
+        self.assertTrue(all(".parametrizations." in fqn for fqn in shared))
+        for name, found in keys.items():
+            self.assertEqual(found, shared, name)
+
+    def check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(self, nvfp4_weights):
+        """kv_cache_dtype="nvfp4" stores the target's full-attention layers as
+        NVFP4 rows in every target method and in the published formats; every
+        draft method stores BF16."""
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+            parse_offgraph_kv_manifest,
+        )
+        from executorch.backends.cuda.triton.kernels.quant_kv import KV_FORMAT_NVFP4
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            export_cuda_batching,
+        )
+        from executorch.examples.models.muse_glimmer.tests.nvfp4_dflash_fixture import (
+            nvfp4_tiny_target,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_FORMATS_METHOD,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        _, draft = models(block=16, head_dim=32)
+        # One sliding-window layer and one full-attention layer.
+        config = replace(
+            TINY_CONFIG,
+            dim=32,
+            n_layers=2,
+            head_dim=32,
+            max_seq_len=128,
+            global_attn_cfg="[16,0]",
+        )
+        if nvfp4_weights:
+            target, config = nvfp4_tiny_target(config)
+        else:
+            target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
+            target.activation_dtype = torch.bfloat16
+        with tempfile.TemporaryDirectory() as out, owned_schema_resources():
+            program = export_cuda_batching(
+                target,
+                config,
+                out,
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 4),
+                dflash_draft=draft,
+                max_draft_owners=2,
+                kv_layout="sequence",
+                max_kv_seqs=2,
+                kv_cache_dtype="nvfp4",
+            )
+            loaded = Runtime.get().load_program(
+                f"{out}/model.pte", verification=Verification.Minimal
+            )
+            formats = loaded.load_method(OFFGRAPH_KV_FORMATS_METHOD)
+            self.assertEqual(formats.execute([])[0].tolist(), [0, KV_FORMAT_NVFP4])
+        # Every method that attends over an off-graph cache.
+        cached = set()
+        for name in program.methods:
+            specs = {
+                s.key: s.value
+                for _, lowered, _ in get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                for s in lowered.compile_specs
+            }
+            if OFFGRAPH_KV_COMPILE_SPEC not in specs:
+                continue
+            cached.add(name)
+            manifest = parse_offgraph_kv_manifest(specs[OFFGRAPH_KV_COMPILE_SPEC])
+            stored = [layer["kv_dtype"] for layer in manifest["layers"]]
+            if name.startswith("draft_"):
+                self.assertEqual(set(stored), {"bf16"}, name)
+            else:
+                self.assertEqual(manifest["layout"], "batched-sequence")
+                self.assertEqual(stored, ["bf16", "nvfp4"], name)
+        self.assertLessEqual(
+            {"forward_1", "forward_4", "forward_others", "draft_forward"},
+            cached,
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_target_kv_cache_keeps_the_draft_cache_bf16(self):
+        self.check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(nvfp4_weights=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_bf16_target_nvfp4_kv_cache_keeps_the_draft_cache_bf16(self):
+        self.check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(nvfp4_weights=False)
+
+
+class NVFP4TargetFixtureLayoutTest(unittest.TestCase):
+    def test_takes_the_sequence_layout(self):
+        """export_cuda_dflash_tiny.py --nvfp4-target defaults to the sequence
+        layout and refuses the cell layout."""
+        from executorch.examples.models.muse_glimmer.tests.nvfp4_dflash_fixture import (
+            nvfp4_target_kv_layout,
+        )
+
+        self.assertEqual(nvfp4_target_kv_layout(), "sequence")
+        self.assertEqual(nvfp4_target_kv_layout("sequence"), "sequence")
+        with self.assertRaisesRegex(ValueError, "requires --kv-layout sequence"):
+            nvfp4_target_kv_layout("cell")
 
 
 class SingleOwnerVerifierExportTest(unittest.TestCase):

@@ -38,7 +38,11 @@ fbcode_target(
     _kind = runtime.cxx_library,
     name = "test_program",
     exported_headers = ["TestProgram.h"],
-    visibility = ["//executorch/backends/native/test/..."],
+    visibility = [
+        "//executorch/backends/native/test/...",
+        "//executorch/examples/models/muse-glimmer/tests:native_vision_bridge_test",
+        "//executorch/examples/models/muse-glimmer/tests:native_vision_encoder_test",
+    ],
     exported_deps = [
         "//executorch/backends/native/runtime:native_graph_schema",
         "//executorch/backends/native/runtime:runtime",

@@ -163,12 +163,18 @@ def _tool_blocks(text, syntax=None):
         adjacent = header is not None and not header_text
         if (
             fences.in_fence
-            or (header is not None and header.group(1) in ("self", "user"))
+            or (
+                header is not None and header.group(1) in ("self", "user", "commentary")
+            )
             or (not adjacent and line_text)
         ):
-            # An ineligible wrapper owns its children, including bare invokes.
+            # An ineligible wrapper owns its children, including bare invokes,
+            # but only within its own message: an unclosed opener quoted in
+            # reasoning must not hide a later message's call.
             if text.startswith(_FUNCTION_CALLS_OPEN, start):
                 excluded_until = syntax.block_end(start) or len(text)
+                if following is not None:
+                    excluded_until = min(excluded_until, following.start())
             continue
         end = syntax.block_end(start)
         yield start, end, header.start() if adjacent else start

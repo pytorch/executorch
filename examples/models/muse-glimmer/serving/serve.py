@@ -24,7 +24,11 @@ from executorch.examples.llm_server.python.errors import APIError, ContextLength
 from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 from executorch.examples.llm_server.python.server import build_app
-from executorch.examples.llm_server.python.serving_chat import ServingChat, ToolContext
+from executorch.examples.llm_server.python.serving_chat import (
+    add_default_max_tokens_argument,
+    ServingChat,
+    ToolContext,
+)
 from executorch.examples.llm_server.python.session_runtime import (
     PromptInput,
     SessionRuntime,
@@ -103,6 +107,20 @@ def _extract_muse_glimmer_reasoning(text: str) -> tuple[str | None, str]:
     return "\n".join(reasoning) or None, "\n\n".join(visible)
 
 
+def _muse_glimmer_visible_spans(text: str) -> list[tuple[int, int]]:
+    """The raw spans `_extract_muse_glimmer_reasoning` takes the visible
+    content from: text before the first header and every non-`self` body."""
+    protected = parameter_value_spans(text)
+    bodies = list(recipient_bodies(text, protected))
+    if not bodies:
+        return list(body_spans(text, protected_spans=protected))
+    spans = list(body_spans(text, 0, bodies[0][0].start(), protected))
+    for match, start, end in bodies:
+        if match.group(1) != "self":
+            spans.extend(body_spans(text, start, end, protected))
+    return spans
+
+
 def _repo_root() -> Path:
     starts = [Path(__file__).resolve(), Path(__file__).absolute(), Path.cwd().resolve()]
     seen: set[Path] = set()
@@ -161,7 +179,7 @@ def _inline_image(part: dict, remaining: int, max_image_bytes: int) -> tuple[dic
     # Bound the allocation before copying or decoding a potentially large URL.
     size = length // 4 * 3 - int(url.endswith("=")) - int(url.endswith("=="))
     if size > remaining:
-        raise _invalid_image(f"Decoded images exceed the {max_image_bytes}-byte limit.")
+        raise _encoded_media_limit(max_image_bytes, _IMAGE_ERROR_CODE)
     data = url[len(prefix) :]
     try:
         base64.b64decode(data, validate=True)
@@ -170,12 +188,72 @@ def _inline_image(part: dict, remaining: int, max_image_bytes: int) -> tuple[dic
     return {"image": {"encoding": "base64", "mime_type": mime_type, "data": data}}, size
 
 
-def _normalize_image_request(
-    req: ChatCompletionRequest, max_image_bytes: int, max_images: int = 1
+def _encoded_media_limit(limit: int, code: str) -> APIError:
+    description = f"{limit}-byte limit"
+    if limit >= 1024 * 1024:
+        description = f"{limit / (1024 * 1024):g} MiB ({limit}-byte limit)"
+    return APIError(
+        400,
+        f"Combined encoded media exceeds the {description}. "
+        "Reduce the upload size or remove an attachment.",
+        "invalid_request_error",
+        code,
+        reason="media_encoded_bytes",
+    )
+
+
+def _inline_video(part: dict, remaining: int, max_image_bytes: int) -> tuple[dict, int]:
+    video = part.get("video_url")
+    url = video.get("url") if isinstance(video, dict) else None
+    prefix = "data:video/mp4;base64,"
+    if (
+        set(part) != {"type", "video_url"}
+        or part["type"] != "video_url"
+        or not isinstance(video, dict)
+        or set(video) != {"url"}
+        or not isinstance(url, str)
+        or not url.startswith(prefix)
+    ):
+        raise APIError(
+            400,
+            "Expected an inline base64 MP4 video_url.",
+            "invalid_request_error",
+            "invalid_video",
+        )
+    length = len(url) - len(prefix)
+    size = length // 4 * 3 - int(url.endswith("=")) - int(url.endswith("=="))
+    if not length or length % 4 or url.endswith("==="):
+        raise APIError(
+            400, "Invalid video data.", "invalid_request_error", "invalid_video"
+        )
+    if size > remaining:
+        raise _encoded_media_limit(max_image_bytes, "invalid_video")
+    data = url[len(prefix) :]
+    try:
+        base64.b64decode(data, validate=True)
+    except ValueError as error:
+        raise APIError(
+            400,
+            "Video data is not valid base64.",
+            "invalid_request_error",
+            "invalid_video",
+        ) from error
+    return {
+        "video": {"encoding": "base64", "mime_type": "video/mp4", "data": data}
+    }, size
+
+
+def _normalize_image_request(  # noqa: C901
+    req: ChatCompletionRequest,
+    max_image_bytes: int,
+    max_images: int = 1,
+    *,
+    allow_video: bool = False,
 ) -> tuple[ChatCompletionRequest, dict[str, dict]]:
     """Flatten content parts for rendering, keeping the original history for replay."""
     messages = req.messages
     images = {}
+    image_count = video_count = 0
     remaining = max_image_bytes
     nonce = None
     for i, message in enumerate(req.messages):
@@ -189,22 +267,43 @@ def _normalize_image_request(
                 or "video_url" in part
                 or "input_video" in part
             ):
-                raise APIError(
-                    400,
-                    "Video input is not supported.",
-                    "invalid_request_error",
-                    "invalid_value",
-                )
-            if part.get("type") == "image_url" or "image_url" in part:
-                if len(images) >= max_images:
+                if not allow_video:
+                    raise APIError(
+                        400,
+                        "Video input is not supported.",
+                        "invalid_request_error",
+                        "invalid_value",
+                    )
+                if video_count >= max_images:
+                    raise APIError(
+                        400,
+                        f"At most {max_images} videos are supported per request.",
+                        "invalid_request_error",
+                        "invalid_video",
+                    )
+                video, size = _inline_video(part, remaining, max_image_bytes)
+                video_count += 1
+                remaining -= size
+                if nonce is None:
+                    nonce = uuid.uuid4().hex
+                marker = f"\x00muse_video_{nonce}_{video_count}\x00"
+                images[marker] = video
+                text_parts.append(marker)
+            elif part.get("type") == "image_url" or "image_url" in part:
+                if image_count >= max_images:
                     if max_images == 1:
                         raise _invalid_image(
-                            "Only one image_url part is supported per request."
+                            "This conversation already contains an image, and "
+                            "this model accepts one image per conversation. "
+                            "Remove the earlier image_url part to send a new image."
                         )
                     raise _invalid_image(
-                        f"At most {max_images} image_url parts are supported per request."
+                        f"At most {max_images} images are supported per "
+                        "conversation. Remove earlier image_url parts to send "
+                        "new ones."
                     )
                 image, size = _inline_image(part, remaining, max_image_bytes)
+                image_count += 1
                 remaining -= size
                 if nonce is None:
                     nonce = uuid.uuid4().hex
@@ -235,11 +334,13 @@ class MuseGlimmerServingChat(ServingChat):
         *args,
         max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
         max_images: int = 1,
+        allow_video: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
+        self._allow_video = allow_video
         self._format_tool_name = (
             self._template.format_tool_name
             if isinstance(self._template, ChatTemplate)
@@ -258,6 +359,11 @@ class MuseGlimmerServingChat(ServingChat):
         if preamble and HEADER_RE.fullmatch(preamble):
             return preamble
         return ""
+
+    def _visible_spans(self, text: str) -> list[tuple[int, int]] | None:
+        if self._reasoning_extractor is _extract_muse_glimmer_reasoning:
+            return _muse_glimmer_visible_spans(text)
+        return super()._visible_spans(text)
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
@@ -382,6 +488,7 @@ class MuseGlimmerServingChat(ServingChat):
         # response cleanup; only image-aware prompt construction differs here.
         req = self._normalize_reasoning(req)
         self._reject_unsupported_params(req)
+        self._reject_unsupported_images(req)
         tool_context = ToolContext()
         if self._tools_active(req):
             budget = ToolOutputBudget()
@@ -394,7 +501,10 @@ class MuseGlimmerServingChat(ServingChat):
 
         history_req = req
         req, images = _normalize_image_request(
-            req, self._max_image_bytes, self._max_images
+            req,
+            self._max_image_bytes,
+            self._max_images,
+            allow_video=self._allow_video,
         )
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
@@ -415,6 +525,7 @@ class MuseGlimmerServingChat(ServingChat):
             history_messages=history_req.messages,
         )
         prompt_input = self._with_images(prompt_input, images)
+        count = None
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:
@@ -425,7 +536,7 @@ class MuseGlimmerServingChat(ServingChat):
                     raise ContextLengthExceeded(count, self._max_context, requested)
 
         gen_stops = self._generation_stops(req)
-        options = self._options(req, gen_stops)
+        options = self._options(req, gen_stops, count)
         preamble = self._resolve_preamble(
             prompt, req.messages, template_kwargs, template_tools
         )
@@ -536,6 +647,7 @@ def build_app_from_args(args):
         template,
         args.model_id,
         max_context=args.max_context,
+        default_max_tokens=args.default_max_tokens,
         max_image_bytes=args.max_image_bytes,
         tool_detector_cls=_tool_detector(args.tool_parser),
         tool_reasoning_parser_factory=MuseGlimmerToolReasoningParser,
@@ -591,6 +703,7 @@ def main() -> None:
         default=None,
         help="Context window; prompts exceeding it are rejected with 400.",
     )
+    add_default_max_tokens_argument(p)
     p.add_argument(
         "--num-runners",
         type=int,

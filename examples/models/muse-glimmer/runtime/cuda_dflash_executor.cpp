@@ -13,6 +13,7 @@
 #include <executorch/backends/cuda/runtime/backend_options.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_cache.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr.h>
@@ -36,6 +37,70 @@ using runtime::Result;
 namespace df = cuda_dflash_detail;
 namespace cu = ::executorch::backends::cuda;
 namespace cb = cu::batching;
+using ::executorch::extension::cuda::CudaAllocator;
+
+namespace {
+// Device buffers come from the CUDA allocator's retaining pool, ordered on the
+// stream that uses them: synchronous cudaMalloc and cudaFree stall the stream
+// (hundreds of milliseconds on some drivers) each time a session opens or
+// closes. -1 is the current device.
+void* allocate_on(cudaStream_t stream, std::size_t bytes) {
+  auto memory = CudaAllocator::allocate_async(bytes, -1, stream);
+  return memory.ok() ? memory.get() : nullptr;
+}
+
+void free_on(cudaStream_t stream, void* memory) {
+  CudaAllocator::deallocate_async(memory, -1, stream);
+}
+
+cudaStream_t caller_stream() {
+  return ::executorch::extension::cuda::getCallerStream().value_or(
+      cudaStreamPerThread);
+}
+
+// Orders the executor's device work across calls. A call on another stream or
+// thread than the previous call first waits for that call's work, so device
+// memory freed in stream order is not handed out while an earlier call's
+// stream may still use it.
+class CallOrder {
+ public:
+  CallOrder(void*& event, std::optional<df::StreamUse>& last)
+      : event_(event), last_(last), stream_(caller_stream()) {
+    const auto thread = std::this_thread::get_id();
+    if (last_ && (last_->stream != stream_ || last_->thread != thread) &&
+        (!last_->recorded ||
+         cudaStreamWaitEvent(stream_, static_cast<cudaEvent_t>(event_), 0) !=
+             cudaSuccess)) {
+      (void)cudaGetLastError();
+      (void)cudaDeviceSynchronize();
+      (void)cudaGetLastError();
+    }
+    last_ = df::StreamUse{stream_, thread};
+  }
+  ~CallOrder() {
+    // Created by the first call, on the thread and device that run the calls.
+    cudaEvent_t created = nullptr;
+    if (!event_ &&
+        cudaEventCreateWithFlags(&created, cudaEventDisableTiming) ==
+            cudaSuccess) {
+      event_ = created;
+    }
+    last_->recorded = event_ &&
+        cudaEventRecord(static_cast<cudaEvent_t>(event_), stream_) ==
+            cudaSuccess;
+    if (!last_->recorded) {
+      (void)cudaGetLastError();
+    }
+  }
+  CallOrder(const CallOrder&) = delete;
+  CallOrder& operator=(const CallOrder&) = delete;
+
+ private:
+  void*& event_;
+  std::optional<df::StreamUse>& last_;
+  cudaStream_t stream_;
+};
+} // namespace
 
 namespace cuda_dflash_detail {
 std::optional<Burst> make_burst(
@@ -92,13 +157,9 @@ kept_hidden_rows(std::size_t rows, int draft_frontier, int position) {
 }
 
 DeviceRows::~DeviceRows() {
-  // Queued reads of the rows must finish before they are freed. If that
-  // cannot be fenced, leak them.
-  if (device_ &&
-      cudaStreamSynchronize(
-          ::executorch::extension::cuda::getCallerStream().value_or(
-              cudaStreamPerThread)) == cudaSuccess) {
-    (void)cudaFree(device_);
+  // Freed after the reads the caller's stream queued on the rows.
+  if (device_) {
+    free_on(caller_stream(), device_);
   }
 }
 
@@ -118,8 +179,8 @@ bool DeviceRows::reserve(std::size_t rows, void* stream) {
     return false;
   }
   const auto cuda_stream = static_cast<cudaStream_t>(stream);
-  void* grown = nullptr;
-  if (cudaMalloc(&grown, capacity * row_bytes_) != cudaSuccess) {
+  void* grown = allocate_on(cuda_stream, capacity * row_bytes_);
+  if (!grown) {
     return false;
   }
   if (rows_ &&
@@ -129,17 +190,12 @@ bool DeviceRows::reserve(std::size_t rows, void* stream) {
           rows_ * row_bytes_,
           cudaMemcpyDeviceToDevice,
           cuda_stream) != cudaSuccess) {
-    (void)cudaFree(grown);
+    free_on(cuda_stream, grown);
     return false;
   }
-  // Queued reads of the old rows must finish before they are freed. If that
-  // cannot be fenced, the copy may still write grown; leak it.
-  if (device_ && cudaStreamSynchronize(cuda_stream) != cudaSuccess) {
-    return false;
-  }
-  if (device_ && cudaFree(device_) != cudaSuccess) {
-    (void)cudaFree(grown);
-    return false;
+  // Freed after the copy and the earlier reads queued on the stream.
+  if (device_) {
+    free_on(cuda_stream, device_);
   }
   device_ = grown;
   capacity_ = capacity;
@@ -153,9 +209,7 @@ bool DeviceRows::shrink(std::size_t rows, void* stream) {
   if (capacity_ <= rows) {
     return true;
   }
-  if (cudaFree(device_) != cudaSuccess) {
-    return false;
-  }
+  free_on(static_cast<cudaStream_t>(stream), device_);
   device_ = nullptr;
   capacity_ = 0;
   return reserve(rows, stream);
@@ -303,7 +357,7 @@ bool gather_hidden(
 
 DeviceStaging::~DeviceStaging() {
   if (device_) {
-    (void)cudaFree(device_);
+    free_on(caller_stream(), device_);
   }
 }
 
@@ -319,12 +373,13 @@ std::optional<std::vector<void*>> DeviceStaging::upload(
     total += part.second;
   }
   if (total > capacity_) {
-    if (device_ && cudaFree(device_) != cudaSuccess) {
-      return std::nullopt;
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (device_) {
+      free_on(cuda_stream, device_);
     }
-    device_ = nullptr;
     capacity_ = 0;
-    if (cudaMalloc(&device_, total) != cudaSuccess) {
+    device_ = allocate_on(cuda_stream, total);
+    if (!device_) {
       return std::nullopt;
     }
     capacity_ = total;
@@ -386,7 +441,7 @@ namespace cuda_dflash_detail {
 HiddenSnapshot::~HiddenSnapshot() {
   // Queued copies may still read the staging if the fence failed; leak it.
   if (fence() && device_) {
-    (void)cudaFree(device_);
+    free_on(caller_stream(), device_);
   }
 }
 
@@ -429,21 +484,19 @@ bool HiddenSnapshot::capture(
   device_source_ = device;
   const auto bytes = rows * row_bytes_;
   if (device) {
-    const auto stream =
-        ::executorch::extension::cuda::getCallerStream().value_or(
-            cudaStreamPerThread);
+    const auto stream = caller_stream();
     if (stream_set_ && stream_ != stream) {
       return false;
     }
     stream_ = stream;
     stream_set_ = true;
     if (capacity_ < rows_ * row_bytes_) {
-      if (device_ && cudaFree(device_) != cudaSuccess) {
-        return false;
+      if (device_) {
+        free_on(stream, device_);
       }
-      device_ = nullptr;
       capacity_ = 0;
-      if (cudaMalloc(&device_, rows_ * row_bytes_) != cudaSuccess) {
+      device_ = allocate_on(stream, rows_ * row_bytes_);
+      if (!device_) {
         return false;
       }
       capacity_ = rows_ * row_bytes_;
@@ -474,8 +527,7 @@ bool HiddenSnapshot::copy_rows(
     return false;
   }
   if (!stream_set_) {
-    stream_ = ::executorch::extension::cuda::getCallerStream().value_or(
-        cudaStreamPerThread);
+    stream_ = caller_stream();
   }
   stream_set_ = true;
   const auto* source =
@@ -607,11 +659,18 @@ void MuseGlimmerCudaDFlashExecutor::limit_draft_growth() {
 }
 
 MuseGlimmerCudaDFlashExecutor::~MuseGlimmerCudaDFlashExecutor() {
-  for (const auto& item : sessions_) {
-    target_->cache_control().seq_rm(item.second.target_id);
-    if (!failed_) {
-      draft_ctl_->seq_rm(item.second.draft_id);
+  {
+    // The members then free their device memory on this call's stream.
+    const CallOrder order(call_event_, last_call_);
+    for (const auto& item : sessions_) {
+      target_->cache_control().seq_rm(item.second.target_id);
+      if (!failed_) {
+        draft_ctl_->seq_rm(item.second.draft_id);
+      }
     }
+  }
+  if (call_event_) {
+    (void)cudaEventDestroy(static_cast<cudaEvent_t>(call_event_));
   }
 }
 
@@ -624,7 +683,7 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
   const bool has_vision = names.count("vision_encoder") != 0;
   const auto hidden =
       static_cast<std::int32_t>(target.embeddings_hidden_size());
-  std::int64_t max_soft_tokens = 0;
+  muse_glimmer_abi::VisionCapabilities vision;
   if (has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         hidden > 0,
@@ -632,14 +691,14 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
         "Muse Glimmer CUDA: vision needs %s",
         cb::kEmbeddingsMethod);
     ET_ASSIGN_OR_RETURN(
-        soft_tokens,
+        capabilities,
         muse_glimmer_abi::check_vision_abi(
             target.module(),
             hidden,
             aten::ScalarType::BFloat16,
             config.max_vision_patches,
             ::executorch::backends::cuda::kCudaBackendId));
-    max_soft_tokens = soft_tokens;
+    vision = capabilities;
   }
   auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
       MuseGlimmerPreparationSpec{
@@ -649,9 +708,13 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
           static_cast<std::int32_t>(target.preferred_batch_tokens()),
           target.vocab_size(),
           has_vision,
-          max_soft_tokens,
+          vision.max_soft_tokens,
           config.image_limits,
-          config.bos_id});
+          config.bos_id,
+          kMuseGlimmerImagePatchTokenId,
+          kMuseGlimmerImageStartTokenId,
+          kMuseGlimmerImageEndTokenId,
+          vision.has_video});
   if (!has_vision) {
     ET_CHECK_OR_RETURN_ERROR(
         config.pos_embed_path.empty(),
@@ -930,6 +993,7 @@ std::size_t MuseGlimmerCudaDFlashExecutor::preferred_batch_tokens() const {
 }
 
 bool MuseGlimmerCudaDFlashExecutor::initialize() {
+  const CallOrder order(call_event_, last_call_);
   if (failed_) {
     return false;
   }
@@ -1050,6 +1114,7 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
 }
 
 batching::IdleMaintenanceResult MuseGlimmerCudaDFlashExecutor::on_idle() {
+  const CallOrder order(call_event_, last_call_);
   using batching::IdleMaintenanceResult;
   const auto delay = target_->kv_column_compaction_delay();
   if (failed_ || !delay) {
@@ -1064,6 +1129,7 @@ batching::IdleMaintenanceResult MuseGlimmerCudaDFlashExecutor::on_idle() {
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
+  const CallOrder order(call_event_, last_call_);
   if (failed_ || sessions_.size() >= static_cast<std::size_t>(max_sessions_) ||
       next_session_ == std::numeric_limits<SessionId>::max()) {
     return std::nullopt;
@@ -1098,6 +1164,7 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
 }
 
 void MuseGlimmerCudaDFlashExecutor::close_session(SessionId session) {
+  const CallOrder order(call_event_, last_call_);
   auto it = sessions_.find(session);
   if (it == sessions_.end()) {
     return;
@@ -1113,6 +1180,7 @@ void MuseGlimmerCudaDFlashExecutor::close_session(SessionId session) {
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
     SessionId source,
     batching::Position upto) {
+  const CallOrder order(call_event_, last_call_);
   const auto it = sessions_.find(source);
   if (failed_ || it == sessions_.end() || it->second.poisoned || upto < 0 ||
       upto > it->second.frontier ||
@@ -2128,6 +2196,7 @@ bool MuseGlimmerCudaDFlashExecutor::accepts(
 bool MuseGlimmerCudaDFlashExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
+  const CallOrder order(call_event_, last_call_);
   idle_compaction_.resume();
 #if ET_HAS_EXCEPTIONS
   try {

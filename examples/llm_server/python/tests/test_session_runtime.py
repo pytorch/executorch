@@ -75,7 +75,8 @@ def test_prompt_bind_images_replaces_markers_and_validates():
         PromptInput(text="no marker").bind_images({"@img@": image_a})
 
 
-def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_serving_chat_count_prompt_tokens_returns_none_for_media_segments(modality):
     calls = []
 
     class _Template:
@@ -102,7 +103,7 @@ def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
             PromptInput(
                 segments=[
                     {"text": "before"},
-                    {"image": {"data": "payload"}},
+                    {modality: {"data": "payload"}},
                     {"ids": [1, 2]},
                 ]
             )

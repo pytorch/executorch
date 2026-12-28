@@ -24,6 +24,7 @@ from executorch.backends.cuda.tests.q4_zpf16_test_utils import (
     q4_zpf16_a8_fake_quant_linear,
     random_q4_zpf16_weight,
     shifted_activations,
+    SWEPT_GROUP_SIZES,
 )
 from executorch.backends.cuda.triton.kernels import (
     q4_zpf16_a8_small_m_gemm as small_m,
@@ -87,7 +88,7 @@ def single_config(config):
 @pytest.mark.parametrize(
     "bucket, group_size",
     [(bucket, 256) for bucket in small_m.SMALL_M_BUCKETS]
-    + [(bucket, gs) for bucket in (16, 32, 64) for gs in Q4_ZPF16_GROUP_SIZES[:-1]],
+    + [(bucket, gs) for bucket in (16, 32, 64) for gs in SWEPT_GROUP_SIZES[:-1]],
 )
 def test_every_config_matches_exact(bucket, group_size):
     """Every autotune candidate of the bucket, at M = bucket and a smaller M
@@ -168,7 +169,7 @@ def test_bucket_op_autotunes_split():
     check_exact(y, triple, weight)
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 def test_edge_values(group_size):
     """Extreme codes (|dot| = group_size * 15 * 127 per group), constant
     groups, large offsets, all-zero rows and a constant activation."""
@@ -196,7 +197,7 @@ def test_edge_values(group_size):
         assert torch.equal(y[0], torch.zeros_like(y[0]))
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 @pytest.mark.parametrize("name", ["mean_1", "abs", "rms_norm"])
 def test_shifted_activations(name, group_size):
     """Each group's (dot + offset * asum) * scale is one FP32 FMA chain, so

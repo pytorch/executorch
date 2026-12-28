@@ -36,6 +36,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.fold_scalar_
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_add_into_linear import (
     FuseAddIntoLinear,
 )
+from executorch.backends.transforms.fused_quant.optimization_passes.fuse_cascaded_upsample_nearest import (
+    FuseCascadedUpsampleNearest,
+)
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_mul_into_linear import (
     FuseMulIntoLinear,
 )
@@ -47,6 +50,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.prequantize_
 )
 from executorch.backends.transforms.fused_quant.optimization_passes.quant_absorption import (
     QuantAbsorptionPass,
+)
+from executorch.backends.transforms.fused_quant.optimization_passes.remove_nop_upsample import (
+    RemoveNopUpsampleOpPass,
 )
 from executorch.backends.transforms.fused_quant.optimization_passes.replace_dequant_quant_with_requantize import (
     ReplaceDequantQuantWithRequantize,
@@ -106,6 +112,9 @@ from executorch.backends.transforms.remove_permute_before_mean import (
 )
 from executorch.backends.transforms.remove_permutes_around_elementwise_ops import (
     RemovePermutesAroundElementwiseOps,
+)
+from executorch.backends.transforms.remove_redundant_scatter_gather import (
+    RemoveRedundantScatterGatherPass,
 )
 from executorch.backends.transforms.remove_zero_sized_cat_args import (
     RemoveZeroSizedCatArgsPass,
@@ -252,6 +261,7 @@ def get_optimization_passes(
                 symmetric_quant_input_ops=symmetric_quant_input_ops,
             ),
             *([ToChannelsLast()] if channels_last else []),
+            FuseCascadedUpsampleNearest(),
             HoistActivations(),
             CSEPass(banned_ops=get_CSE_banned_ops()),
             *([FuseAddIntoLinear(), FuseMulIntoLinear()] if fold_into_linear else []),
@@ -265,6 +275,7 @@ def get_optimization_passes(
             RemoveNopAsStridedCopyOpPass(),
             RemoveNopExpandOpPass(),
             RemoveNopSliceOrViewOpPass(),
+            RemoveNopUpsampleOpPass(),
             FuseCascadedTransposeOrPermuteOps(),
             FuseCascadedViewOps(),
             # Canonicalize rank-changing shape ops to view_copy so the permute
@@ -316,6 +327,7 @@ def get_optimization_passes(
             SinkConstantCat(),
             *([SplitLinearAtSlices()] if split_linear_at_slices else []),
             RemoveCatFromSliceCopyPass(),
+            RemoveRedundantScatterGatherPass(),
             RemoveZeroSizedCatArgsPass(),
             MoveSliceBeforePermutePass(),
             MoveSliceBeforeViewPass(),

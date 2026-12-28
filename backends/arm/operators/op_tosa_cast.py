@@ -13,11 +13,10 @@ from executorch.backends.arm.operators.node_visitor import (
     NodeVisitor,
     register_node_visitor,
 )
-from executorch.backends.arm.operators.operator_validation_utils import (  # type: ignore[attr-defined]
-    supported_data_layout_dtypes,
+from executorch.backends.arm.operators.operator_validation_utils import (
     validate_num_inputs,
 )
-from executorch.backends.arm.tosa.mapping import MX_DTYPES, TosaArg
+from executorch.backends.arm.tosa.mapping import TosaArg
 
 
 @register_node_visitor
@@ -37,18 +36,6 @@ class CastVisitor(NodeVisitor):
         else:
             num_inputs = 1 if "dtype" in node.kwargs else 2
         validate_num_inputs(self.target, inputs, num_inputs)
-        supported_dtypes = [
-            *supported_data_layout_dtypes(self.tosa_spec),
-            *MX_DTYPES.values(),
-        ]
-        for tensor in (inputs[0], output):
-            if tensor.dtype not in supported_dtypes:
-                valid_names = [str(dtype) for dtype in supported_dtypes]
-                raise ValueError(
-                    f"Expected tensor {tensor.name} in {self.target} to have one "
-                    f"of the following dtypes: {valid_names}, got: {tensor.dtype}"
-                )
-
         attr = ts.TosaSerializerAttribute()
         attr.CastAttribute()
         self._serialize_operator(

@@ -695,7 +695,10 @@ def test_native_streaming_parser_emits_before_completion_and_handles_split_stop(
                 reasoning = "".join(
                     c["delta"].get("reasoning_content", "") for c in choices
                 )
-                assert content == "c" * 40 + "!"
+                # The stop ends the parsed answer. A parser only holds back
+                # text past what it emitted, so its final flush lies after the
+                # stop and is dropped, as the buffered cut drops it.
+                assert content == "c" * 40
                 assert reasoning == ("r" * 40 if return_reasoning else "")
                 assert choices[-1]["finish_reason"] == "stop"
                 transcript = serving._transcript
@@ -770,6 +773,7 @@ def test_buffered_chat_disconnect_cancels_own_generation(path):
     "code,status",
     [
         ("capacity_exhausted", 429),
+        ("device_memory_exhausted", 429),
         ("unsupported_session", 400),
         ("session_not_found", 404),
         ("session_busy", 409),

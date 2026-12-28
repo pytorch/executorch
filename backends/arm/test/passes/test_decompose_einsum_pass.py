@@ -71,3 +71,22 @@ def test_decompose_einsum_tosa_INT_quantizes_after_transform_for_annotation() ->
         qspecs=quantization_annotations,  # type: ignore[arg-type]
     )
     pipeline.run()
+
+
+def test_decompose_einsum_preserves_contraction_path() -> None:
+    class EinsumPathModule(torch.nn.Module):
+        def forward(self, a, b, c):
+            return torch.ops.aten.einsum.default(
+                "ab,bc,cd->ad", [a, b, c], path=[1, 2, 0, 1]
+            )
+
+    inputs = (torch.randn(2, 3), torch.randn(3, 4), torch.randn(4, 5))
+    module = EinsumPathModule()
+    graph_module = export(module, inputs).graph_module
+    result = DecomposeEinsumPass().call(graph_module).graph_module
+    contractions = [
+        node for node in result.graph.nodes if node.target == torch.ops.aten.bmm.default
+    ]
+    assert len(contractions) == 2
+    assert tuple(contractions[0].meta["val"].shape) == (1, 5, 3)
+    torch.testing.assert_close(result(*inputs)[0], module(*inputs))

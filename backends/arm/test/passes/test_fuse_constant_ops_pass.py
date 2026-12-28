@@ -285,6 +285,29 @@ def test_fuse_constant_args_tosa_INT_cat_uses_top_level_arg_qparams() -> None:
     ] == ["aten_cat_default_fused_const"]
 
 
+@common.parametrize("dtype", {"widen": torch.float16, "narrow": torch.float32})
+def test_fuse_constant_args_preserves_compact_weights(dtype: torch.dtype) -> None:
+    builder = ProgramBuilder()
+    target = torch.float32 if dtype == torch.float16 else torch.float16
+    weight = builder.placeholder(
+        "weight", torch.ones(4, dtype=dtype), input_kind=InputKind.CONSTANT_TENSOR
+    )
+    x = builder.placeholder("x", torch.ones(4, dtype=target))
+    convert = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+    converted = builder.call_operator(convert, (weight,), {"dtype": target})
+    builder.output(
+        [builder.call_operator(exir_ops.edge.aten.add.Tensor, (x, converted))]
+    )
+
+    program = builder.get_program()
+    FuseConstantArgsPass(program)(program.graph_module)
+    assert any(n.target == convert for n in program.graph.nodes) == (
+        dtype == torch.float16
+    )
+    (stored,) = program.constants.values()
+    assert isinstance(stored, torch.Tensor) and stored.dtype == torch.float16
+
+
 def test_fuse_constant_args_fuses_chains_without_recompile() -> None:
     builder = ProgramBuilder()
     weight_data = torch.arange(6, dtype=torch.float32).reshape(2, 3)

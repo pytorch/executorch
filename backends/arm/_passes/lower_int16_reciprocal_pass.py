@@ -7,7 +7,7 @@ import math
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
@@ -20,7 +20,7 @@ from torch.fx import GraphModule
 from torch.fx.node import Node
 
 
-class LowerInt16ReciprocalPass(ArmPass):
+class LowerInt16ReciprocalPass(ArmOpTargetedPass):
     """Lower quantized int16 reciprocal via range reduction instead of a full
     LUT.
 
@@ -50,6 +50,7 @@ class LowerInt16ReciprocalPass(ArmPass):
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     _RECIPROCAL = exir_ops.edge.aten.reciprocal.default
+    target_ops = (_RECIPROCAL,)
     _CAST = exir_ops.backend.tosa.CAST.default
     _CLZ = exir_ops.backend.tosa.CLZ.default
     _CLAMP = exir_ops.backend.tosa.CLAMP.default

@@ -10,6 +10,20 @@ import executorch.backends.vulkan.patterns as vk_patterns
 import torch.library
 from torch._subclasses.fake_tensor import FakeTensor
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 namespace = "et_vk"
 lib = torch.library.Library(namespace, "DEF")
 
@@ -428,6 +442,45 @@ lib.define(
 )
 lib.impl(name, linear_dq8ca_q4gsw, "CompositeExplicitAutograd")
 linear_dq8ca_q4gsw_op = getattr(getattr(torch.ops, namespace), name)
+
+
+def choose_qparams_affine_for_linear(
+    input: torch.Tensor,
+    mapping_type: str,
+    block_size: list[int],
+    target_dtype: torch.dtype,
+    quant_min: int | float | bool | None = None,
+    quant_max: int | float | bool | None = None,
+    eps: float | None = None,
+    scale_dtype: torch.dtype | None = None,
+    zero_point_dtype: torch.dtype | None = None,
+    keepdim: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.torchao.choose_qparams_affine.default(
+        input,
+        mapping_type,
+        block_size,
+        target_dtype,
+        quant_min,
+        quant_max,
+        eps,
+        scale_dtype,
+        zero_point_dtype,
+        keepdim,
+    )
+
+
+lib.define(
+    "choose_qparams_affine_for_linear(Tensor input, str mapping_type, "
+    "int[] block_size, ScalarType target_dtype, Scalar? quant_min=None, "
+    "Scalar? quant_max=None, float? eps=None, ScalarType? scale_dtype=None, "
+    "ScalarType? zero_point_dtype=None, bool keepdim=False) -> (Tensor, Tensor)"
+)
+lib.impl(
+    "choose_qparams_affine_for_linear",
+    choose_qparams_affine_for_linear,
+    "CompositeExplicitAutograd",
+)
 
 #################
 ## qaqw_linear ##
@@ -1205,7 +1258,7 @@ embedding_q4gsw_op = getattr(getattr(torch.ops, namespace), name)
 
 def select_as_symint_impl(x: torch.Tensor, dim: int, index: int):
     assert isinstance(x, FakeTensor)
-    return x.fake_mode.shape_env.create_unbacked_symint()
+    return get_fake_mode(x).shape_env.create_unbacked_symint()
 
 
 name = "select_as_symint"

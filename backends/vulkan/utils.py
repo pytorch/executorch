@@ -20,7 +20,22 @@ from executorch.exir.backend.canonical_partitioners.config_partitioner import (
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.tensor import TensorSpec
 from torch._export.utils import is_buffer, is_lifted_tensor_constant, is_param
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorConverter
+from torch._subclasses.fake_tensor import FakeTensor
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind
 from torch.export.graph_signature import TensorArgument
@@ -109,6 +124,35 @@ class DtypeSetList:
 
 # Convenience type
 MaybeNodeList = Union[torch.fx.Node, List[torch.fx.Node], Tuple[torch.fx.Node]]
+
+
+def llm_sdpa_arguments_supported(arguments: dict[str, Any]) -> bool:
+    mask_arg = arguments["attn_mask"]
+    is_causal = arguments["is_causal"]
+    if (
+        arguments["drpout_p"] != 0.0
+        or not isinstance(is_causal, bool)
+        or (mask_arg is not None) == is_causal
+    ):
+        return False
+    if mask_arg is None:
+        return True
+
+    query_arg = arguments["query"]
+    if not isinstance(mask_arg, torch.fx.Node) or not isinstance(
+        query_arg, torch.fx.Node
+    ):
+        return False
+    mask = mask_arg.meta.get("val")
+    query = query_arg.meta.get("val")
+    return (
+        isinstance(mask, torch.Tensor)
+        and isinstance(query, torch.Tensor)
+        and mask.ndim == 2
+        and mask.dtype == query.dtype
+        and mask.layout == torch.strided
+        and mask.is_contiguous()
+    )
 
 
 def is_torch_op_node(node: torch.fx.Node) -> bool:
@@ -2077,10 +2121,9 @@ def align_width_and_update_state_dict(
     if added_padding or force_update:
         update_program_state_dict(ep, node.name, aligned_tensor)
         # FakeTensor needs to match updated tensor
-        cur_fake_tensor = node.meta["val"]
-        node.meta["val"] = FakeTensorConverter().from_real_tensor(
-            cur_fake_tensor.fake_mode,
-            aligned_tensor,
+        fake_mode = get_fake_mode(node.meta["val"])
+        node.meta["val"] = fake_mode.fake_tensor_converter.from_real_tensor(
+            fake_mode, aligned_tensor
         )
 
     return aligned_tensor
