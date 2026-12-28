@@ -19,9 +19,9 @@ words, four codes a word, with the group's FP16 scale and offset:
   and the coefficients as ``[K / G, N / R, R]``.
 - ``w4a8_qmve_v8_m1_r4``: the 1-row matvec quantizing the BF16 activation
   itself.
-- ``w4a8_fragq``, ``w4a8_fragq2``, ``w4a8_fragq7``: fragment GEMMs, FP16 MMAs
-  on the codes decoded through FP16, the words as ``[N, K / 4]`` and the
-  coefficients group-major ``[K / G, N]``.
+- ``w4a8_fragq``, ``w4a8_fragq2``, ``w4a8_fragq7``: fragment GEMMs, FP32 MMAs
+  on the FP16 codes widened to FP32 and the weights dequantized in FP32, the
+  words as ``[N, K / 4]`` and the coefficients group-major ``[K / G, N]``.
 - ``w4a8_quant``: the per-token INT8 quantization of a BF16 activation, its
   codes as FP16 with an FP32 row scale.
 - ``w4a8_quant_i8_g256``: per-token INT8 quantization to contiguous int8
