@@ -15,6 +15,11 @@ def _vgf_zero_copy_test_flags():
 
 _ENABLE_VGF = True
 
+# Executables the tests look up on PATH; conftest.py prepends their directories.
+_ARM_TEST_TOOLS = [
+    "$(exe_target fbsource//third-party/shaderc/v2026.4:glslc)",
+]
+
 def define_arm_tests():
     # TODO [fbonly] Add more tests
     test_files = []
@@ -167,6 +172,8 @@ def define_arm_tests():
         }
         if preload_custom_sdpa:
             test_env["TEST_CUSTOM_SDPA_NATIVE_PRELOADED"] = "1"
+        if not runtime.is_oss:
+            test_env["ARM_TEST_TOOL_PATHS"] = ":".join(_ARM_TEST_TOOLS)
         if not runtime.is_oss and _ENABLE_VGF:
             test_env.update({
                 "MODEL_CONVERTER_LIB_DIR": "$(location fbsource//third-party/nvidia-nsight-systems:linux-x86_64)/host-linux-x64",
