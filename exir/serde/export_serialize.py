@@ -1465,6 +1465,7 @@ class GraphModuleDeserializer:
         self.serialized_name_to_meta: Dict[str, MetaType] = {}
         self.graph = torch.fx.Graph()
         self.module = torch.nn.Module()
+        self._output_projections: list[torch.fx.Node] = []
 
     @contextmanager
     def save_graph_module(self) -> Iterator[None]:
@@ -1473,11 +1474,13 @@ class GraphModuleDeserializer:
             self.module,
             self.serialized_name_to_node,
             self.serialized_name_to_meta,
+            self._output_projections,
         )
         self.graph = torch.fx.Graph()
         self.module = torch.nn.Module()
         self.serialized_name_to_node = {}
         self.serialized_name_to_meta = {}
+        self._output_projections = []
         try:
             yield
         finally:
@@ -1486,7 +1489,16 @@ class GraphModuleDeserializer:
                 self.module,
                 self.serialized_name_to_node,
                 self.serialized_name_to_meta,
+                self._output_projections,
             ) = saved
+
+    def _prune_unused_output_projections(
+        self, preserved: frozenset[torch.fx.Node] = frozenset()
+    ) -> None:
+        # Visit leaves before their parent projections for nested results.
+        for node in reversed(self._output_projections):
+            if not node.users and node not in preserved:
+                self.graph.erase_node(node)
 
     def deserialize_operator(self, serialized_target: str):
         if serialized_target.startswith(
@@ -1906,6 +1918,17 @@ class GraphModuleDeserializer:
             module_call_graph = self.deserialize_module_call_graph(
                 serialized_graph_module.module_call_graph
             )
+            # A preserved module signature can reference a projection without
+            # making it an FX user.
+            self._prune_unused_output_projections(
+                frozenset(
+                    node
+                    for entry in module_call_graph
+                    if entry.signature is not None
+                    for arg in (*entry.signature.inputs, *entry.signature.outputs)
+                    if (node := self.serialized_name_to_node.get(arg.name)) is not None
+                )
+            )
             return GraphModuleDeserializer.Result(
                 graph_module=ep._create_graph_module_for_export(
                     self.module, self.graph
@@ -1982,6 +2005,7 @@ class GraphModuleDeserializer:
             assert isinstance(value, GraphArgument)
             with self.save_graph_module():
                 self.deserialize_graph(value.graph)
+                self._prune_unused_output_projections()
                 submodule = ep._create_graph_module_for_export(self.module, self.graph)
             self.module.register_module(value.name, submodule)
             return self.graph.create_node(
@@ -2112,6 +2136,7 @@ class GraphModuleDeserializer:
                 (fx_node, idx),
                 name=name,
             )
+            self._output_projections.append(individual_output)
             self.sync_fx_node(name, individual_output)
             meta_val.append(self.serialized_name_to_meta[name])
             # The derived `getitem` nodes should have the same stacktrace as the
@@ -2130,6 +2155,7 @@ class GraphModuleDeserializer:
                         operator.getitem,
                         (fx_node, idx),
                     )
+                    self._output_projections.append(list_output)
                     meta_val.append([])
                     generate_getitems(meta_val[-1], list_output, arg)
                     list_output.meta.update(copy.deepcopy(deserialized_metadata))
