@@ -40,12 +40,12 @@ class ET_EXPERIMENTAL TextTokenGenerator {
         use_kv_cache_(use_kv_cache),
         stats_(stats) {}
 
-  /// `ignore_prefill_eos` ignores only an end token that prefill returned.
-  void set_ignore_eos(bool ignore_eos, bool ignore_prefill_eos = false) {
+  void set_ignore_eos(bool ignore_eos) {
     ignore_eos_ = ignore_eos;
-    ignore_prefill_eos_ = ignore_prefill_eos;
   }
 
+  /// Processors don't run on the first token of a reply, which comes from
+  /// prefill. The runners keep that token greedy while any are registered.
   void add_logit_processor(std::shared_ptr<LogitProcessor> processor) {
     if (processor) {
       logit_processors_.push_back(std::move(processor));
@@ -136,6 +136,10 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
   }
 
+  bool is_eos(uint64_t token) const {
+    return eos_ids_->find(token) != eos_ids_->end();
+  }
+
  private:
   template <typename Token>
   ::executorch::runtime::Result<int64_t> generate_impl(
@@ -189,12 +193,6 @@ class ET_EXPERIMENTAL TextTokenGenerator {
 
     should_stop_.store(false, std::memory_order_relaxed);
 
-    // Prefill can already end the reply.
-    if (!ignore_eos_ && !ignore_prefill_eos_ &&
-        eos_ids_->count(cur_token) > 0) {
-      max_new_tokens = 0;
-    }
-
     // Generate our tokens
     while (pos < start_pos + max_new_tokens) {
       // Run the model
@@ -245,7 +243,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       }
 
       // data-dependent terminating condition: we have n_eos_ number of EOS
-      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
+      if (!ignore_eos_ && is_eos(cur_token)) {
         printf("\n");
         ET_LOG(Info, "\nReached to the end of generation");
         break;
@@ -265,7 +263,6 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   std::unique_ptr<std::unordered_set<uint64_t>> eos_ids_;
   bool use_kv_cache_;
   bool ignore_eos_ = false;
-  bool ignore_prefill_eos_ = false;
 
   std::vector<std::shared_ptr<LogitProcessor>> logit_processors_;
 

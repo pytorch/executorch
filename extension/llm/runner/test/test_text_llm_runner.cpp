@@ -853,24 +853,55 @@ TEST_F(RunnerTest, TextTokenGeneratorProcessorChainMasksMultipleTokens) {
   EXPECT_EQ(generated_tokens, expected);
 }
 
-TEST_F(RunnerTest, TextTokenGeneratorStopsIfPrefillEndsReply) {
+TEST_F(RunnerTest, StopsIfPrefillEndsReply) {
   auto tokenizer = createMockTokenizer();
   auto text_decoder_runner = createMockTextDecoderRunner();
-  Stats stats;
-  auto generator = createTextTokenGenerator(
-      tokenizer.get(), text_decoder_runner.get(), &stats);
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  ON_CALL(*text_prefiller, prefill(_, _))
+      .WillByDefault([](std::vector<uint64_t>&, int64_t&) {
+        return Result<uint64_t>(100);
+      });
+  auto stats = std::make_unique<Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::move(tokenizer),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::move(text_prefiller),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
 
-  std::vector<uint64_t> tokens = {1, 2, 100};
-  auto result =
-      generator->generate(tokens, 3, 3, 0.0f, [](const std::string&) {});
-  ASSERT_TRUE(result.ok());
-  EXPECT_EQ(*result, 0);
+  GenerationConfig config;
+  config.echo = false;
+  config.max_new_tokens = 3;
+  CallbackCounter counter;
+  int64_t num_generated_tokens = -1;
+  auto generate = [&]() {
+    return runner.generate(
+        "test prompt",
+        config,
+        [&](const std::string& token) { counter.callback(token); },
+        [&](const Stats& s) { num_generated_tokens = s.num_generated_tokens; });
+  };
+  EXPECT_EQ(generate(), Error::Ok);
+  EXPECT_EQ(counter.getCount(), 1);
+  EXPECT_EQ(num_generated_tokens, 0);
 
-  generator->set_ignore_eos(true);
-  auto ignored =
-      generator->generate(tokens, 3, 3, 0.0f, [](const std::string&) {});
-  ASSERT_TRUE(ignored.ok());
-  EXPECT_EQ(*ignored, 3);
+  config.ignore_eos = true;
+  EXPECT_EQ(generate(), Error::Ok);
+  EXPECT_EQ(counter.getCount(), 4);
+  EXPECT_EQ(num_generated_tokens, 2);
+
+  // An invalid temperature is an error before the first token.
+  config.temperature = 1.5f;
+  EXPECT_EQ(generate(), Error::InvalidArgument);
+  EXPECT_EQ(counter.getCount(), 4);
 }
 
 TEST_F(RunnerTest, TextTokenGeneratorRejectsTemperatureOutOfRange) {

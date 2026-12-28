@@ -30,14 +30,6 @@ MultimodalPrefiller::MultimodalPrefiller(
       tokenizer_(tokenizer),
       io_manager_(io_manager) {}
 
-Result<uint64_t> MultimodalPrefiller::prefill(
-    const MultimodalInput& input,
-    int64_t& start_pos,
-    int32_t bos,
-    int32_t eos) {
-  return prefill(input, start_pos, bos, eos, 0.0f);
-}
-
 /**
  * Prefill an LLM Module with the given multimodal input.
  * @param input The multimodal input (text, image or audio) to the multimodal

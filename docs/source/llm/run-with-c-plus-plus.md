@@ -234,7 +234,9 @@ allocated KV cache. To change that capacity, configure it during model export.
 
 When setting `config.temperature`, leave the deprecated `temperature` argument
 to `create_text_llm_runner()` at its default of `-1.0f`. An explicit value for
-that argument overrides `config.temperature`.
+that argument overrides `config.temperature`. The first token of a reply stays
+greedy if it comes from an earlier `prefill()` call or if logit processors are
+registered.
 
 ### Implementation Components
 

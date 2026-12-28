@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <limits>
+#include <set>
 #include <tuple>
 
 using namespace ::testing;
@@ -999,22 +1000,26 @@ TEST_F(TextDecoderRunnerTest, PrefillAndDecodeSamplersDrawDifferently) {
   if (!path) {
     GTEST_SKIP() << "Generate the typed token fixtures";
   }
-  auto runner = executorch::extension::llm::create_text_llm_runner(
-      path, std::make_unique<FixtureTokenizer>());
-  ASSERT_NE(runner, nullptr);
-  std::vector<std::vector<int32_t>> draws;
-  for (auto* decoder :
-       executorch::extension::llm::RunnerFactoryTestAccess::decoders(*runner)) {
-    draws.emplace_back();
-    for (int i = 0; i < 64; ++i) {
-      auto logits = executorch::extension::zeros({1, 3});
-      draws.back().push_back(
-          const_cast<TextDecoderRunner*>(decoder)->logits_to_token(
-              *logits, 1.0f));
+  // Two runners, most likely created in the same second.
+  std::set<std::vector<int32_t>> draws;
+  for (int run = 0; run < 2; ++run) {
+    auto runner = executorch::extension::llm::create_text_llm_runner(
+        path, std::make_unique<FixtureTokenizer>());
+    ASSERT_NE(runner, nullptr);
+    for (auto* decoder :
+         executorch::extension::llm::RunnerFactoryTestAccess::decoders(
+             *runner)) {
+      std::vector<int32_t> tokens;
+      for (int i = 0; i < 64; ++i) {
+        auto logits = executorch::extension::zeros({1, 3});
+        tokens.push_back(
+            const_cast<TextDecoderRunner*>(decoder)->logits_to_token(
+                *logits, 1.0f));
+      }
+      draws.insert(tokens);
     }
   }
-  ASSERT_EQ(draws.size(), 2);
-  EXPECT_NE(draws[0], draws[1]);
+  EXPECT_EQ(draws.size(), 4);
 }
 
 class BanTokenZero : public executorch::extension::llm::LogitProcessor {
@@ -1167,16 +1172,29 @@ TEST_F(TextDecoderRunnerTest, MultimodalRunnerSamplesOnlyLastInput) {
         Error::Ok);
     EXPECT_EQ(generated, first_token);
 
-    // A warmup run decodes even if prefill returns an end token.
-    runner.reset();
+    // Both first tokens are end tokens. Only warming or ignore_eos goes on.
     config.max_new_tokens = 2;
-    config.warming = true;
-    int num_tokens = 0;
-    ASSERT_EQ(
+    for (const auto& [warming, ignore_eos] :
+         {std::pair{false, false},
+          std::pair{true, false},
+          std::pair{false, true}}) {
+      runner.reset();
+      config.warming = warming;
+      config.ignore_eos = ignore_eos;
+      int num_tokens = 0;
+      ASSERT_EQ(
+          runner.generate(
+              inputs, config, [&](const std::string&) { ++num_tokens; }),
+          Error::Ok);
+      EXPECT_EQ(num_tokens, warming || ignore_eos ? 2 : 1);
+    }
+
+    // An invalid temperature is an error before the first token.
+    config.temperature = 1.5f;
+    EXPECT_EQ(
         runner.generate(
-            inputs, config, [&](const std::string&) { ++num_tokens; }),
-        Error::Ok);
-    EXPECT_EQ(num_tokens, 2);
+            inputs, config, [](const std::string&) { ADD_FAILURE(); }),
+        Error::InvalidArgument);
   }
 }
 

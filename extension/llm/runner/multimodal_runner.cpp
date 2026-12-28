@@ -234,6 +234,11 @@ Error MultimodalRunner::generate(
     ET_LOG(Error, "MultimodalInput vector cannot be empty");
     return Error::InvalidArgument;
   }
+  ET_CHECK_OR_RETURN_ERROR(
+      config.temperature >= 0.0f && config.temperature <= 1.0f,
+      InvalidArgument,
+      "Temperature must be in [0, 1], got %f",
+      static_cast<double>(config.temperature));
 
   if (!is_loaded()) {
     ET_CHECK_OK_OR_RETURN_ERROR(load());
@@ -279,7 +284,8 @@ Error MultimodalRunner::generate(
       }
     }
     // Only the last input samples the first generated token. Logit processors
-    // don't run on it, so sampling it could pick one that they ban.
+    // don't run on it. While it is greedy, they can only miss a banned token
+    // that is the likeliest one.
     const float temperature = i == inputs.size() - 1 &&
             text_token_generator_->num_logit_processors() == 0
         ? config.temperature
@@ -329,16 +335,21 @@ Error MultimodalRunner::generate(
       "Max new tokens %d is less than or equal to 0",
       max_new_tokens);
 
-  // Set ignore_eos based on config. A warmup must reach the decode step.
-  text_token_generator_->set_ignore_eos(config.ignore_eos, config.warming);
+  // Set ignore_eos based on config
+  text_token_generator_->set_ignore_eos(config.ignore_eos);
+
+  // Prefill can already end the reply. A warmup must still reach the decode
+  // step.
+  const bool reply_ended = !config.ignore_eos && !config.warming &&
+      text_token_generator_->is_eos(prefill_next_token);
 
   // Generate tokens using the text token generator
   std::vector<uint64_t> prompt_tokens = {prefill_next_token};
   auto generate_result = text_token_generator_->generate(
       /*tokens=*/prompt_tokens,
       /*start_pos=*/pos_,
-      /*max_new_tokens=*/max_new_tokens -
-          1, // Subtract 1 because prefill already generated 1 token
+      // Subtract 1 because prefill already generated 1 token
+      /*max_new_tokens=*/reply_ended ? 0 : max_new_tokens - 1,
       /*temperature=*/config.temperature,
       /*token_callback=*/wrapped_callback);
   if (!generate_result.ok()) {
