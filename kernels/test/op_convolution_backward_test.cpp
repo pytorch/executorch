@@ -221,3 +221,95 @@ TEST_F(OpConvolutionBackwardOutTest, SmokeTest) {
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
 #undef TEST_ENTRY
 }
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpConvolutionBackwardOutTest, GradBiasMustMatchOutputChannels) {
+  TensorFactory<ScalarType::Float> tf;
+
+  // Four output channels; only grad_bias is requested.
+  auto grad_output = tf.ones({1, 4, 2, 2});
+  auto input = tf.ones({1, 1, 2, 2});
+  auto weight = tf.ones({4, 1, 1, 1});
+  auto grad_input = tf.zeros({1});
+  auto grad_weight = tf.zeros({1});
+  int64_t stride[2] = {1, 1};
+  int64_t padding[2] = {0, 0};
+  int64_t dilation[2] = {1, 1};
+  int64_t output_padding[2] = {0, 0};
+
+  auto run = [&](const OptIntArrayRef bias_sizes, Tensor& grad_bias) {
+    return op_convolution_backward_out(
+        grad_output,
+        input,
+        weight,
+        bias_sizes,
+        IntArrayRef{stride, 2},
+        IntArrayRef{padding, 2},
+        IntArrayRef{dilation, 2},
+        /*transposed=*/false,
+        IntArrayRef{output_padding, 2},
+        /*groups=*/1,
+        std::array<bool, 3>{false, false, true},
+        grad_input,
+        grad_weight,
+        grad_bias);
+  };
+
+  // bias_sizes is optional. Without it, grad_bias is still sized from weight,
+  // and each channel sums the four grad_output elements in that channel.
+  auto grad_bias = tf.zeros({4});
+  run(std::nullopt, grad_bias);
+  EXPECT_TENSOR_EQ(grad_bias, tf.make({4}, {4, 4, 4, 4}));
+
+  // A bias_sizes naming anything other than the output channels is rejected
+  // even when grad_bias itself is big enough, so these cases exercise the
+  // check rather than the resize.
+  int64_t small_bias_sizes[1] = {1};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, run(IntArrayRef{small_bias_sizes, 1}, grad_bias));
+
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, run(IntArrayRef{small_bias_sizes, size_t{0}}, grad_bias));
+
+  int64_t two_element_bias_sizes[2] = {4, 1};
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, run(IntArrayRef{two_element_bias_sizes, 2}, grad_bias));
+
+  // A grad_bias too small for the channels must fail the resize.
+  auto small_grad_bias = tf.zeros({1});
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(context_, run(std::nullopt, small_grad_bias));
+
+  // 2^32 + 4 narrows to 4 in 32-bit SizesType, but it does not name four
+  // output channels and must not pass as if it did.
+  int64_t wrapping_bias_sizes[1] = {(int64_t{1} << 32) + 4};
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, run(IntArrayRef{wrapping_bias_sizes, 1}, grad_bias));
+
+  // The fixture helper always builds a three-element mask, so a shorter one
+  // takes a direct call.
+  bool short_mask[2] = {false, false};
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      torch::executor::aten::convolution_backward_outf(
+          context_,
+          grad_output,
+          input,
+          weight,
+          std::nullopt,
+          IntArrayRef{stride, 2},
+          IntArrayRef{padding, 2},
+          IntArrayRef{dilation, 2},
+          false,
+          IntArrayRef{output_padding, 2},
+          1,
+          ArrayRef<bool>(short_mask, 2),
+          grad_input,
+          grad_weight,
+          grad_bias));
+}
+#endif // USE_ATEN_LIB

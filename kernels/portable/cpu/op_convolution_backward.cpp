@@ -27,7 +27,7 @@ bool check_convolution_backward_args(
     const Tensor& grad_output,
     const Tensor& input,
     const Tensor& weight,
-    ET_UNUSED const OptIntArrayRef bias_sizes_opt,
+    const OptIntArrayRef bias_sizes_opt,
     IntArrayRef stride,
     IntArrayRef padding,
     IntArrayRef dilation,
@@ -44,6 +44,10 @@ bool check_convolution_backward_args(
       weight.dim() == 4,
       "Only 2D Convolution Backward supported for now; weight.dim() = %" ET_PRI_TENSOR_DIM,
       weight.dim());
+  ET_CHECK_OR_RETURN_FALSE(
+      output_mask.size() == 3,
+      "output_mask must have exactly 3 elements, but got %zu",
+      output_mask.size());
 
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(weight, input));
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(grad_output, input));
@@ -58,6 +62,15 @@ bool check_convolution_backward_args(
 
   if (output_mask[2]) {
     ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(grad_bias, input));
+    // The kernel accumulates one grad_bias element per output channel.
+    if (bias_sizes_opt.has_value()) {
+      ET_CHECK_OR_RETURN_FALSE(
+          bias_sizes_opt.value().size() == 1 &&
+              bias_sizes_opt.value()[0] == weight.size(0),
+          "bias_sizes must be [%" ET_PRI_TENSOR_SIZE
+          "] to match the number of output channels",
+          weight.size(0));
+    }
   }
 
   ET_CHECK_OR_RETURN_FALSE(
@@ -297,10 +310,10 @@ std::tuple<Tensor&, Tensor&, Tensor&> convolution_backward_out(
         ret_val);
   }
 
-  if (bias_sizes_opt.has_value() && output_mask[2]) {
+  if (output_mask[2]) {
     ET_KERNEL_CHECK(
         ctx,
-        resize_tensor(grad_bias, bias_sizes_opt.value()) == Error::Ok,
+        resize_tensor(grad_bias, weight.sizes().slice(0, 1)) == Error::Ok,
         InvalidArgument,
         ret_val);
   }
