@@ -10,7 +10,6 @@ def define_common_targets():
         srcs = ["graph_utils.py"],
         visibility = _VISIBILITY,
         deps = [
-            "//executorch/frontends/fused_quant:colorer",
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
