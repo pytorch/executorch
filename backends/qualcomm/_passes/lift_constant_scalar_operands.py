@@ -157,17 +157,22 @@ class LiftConstantScalarOperands(ExportPass):
         self, node: fx.Node, gm: torch.fx.graph_module
     ) -> Dict[int, TensorConstant]:
         tensor_args = {}
+        # A symbolic scalar (e.g. a dynamic size) is an fx.Node, not a constant.
+        # The tensor variant cannot take it, so the op keeps all its scalars.
+        if node.target in SCALAR_OPS and any(
+            isinstance(schema.type, torch.NumberType) and isinstance(arg, fx.Node)
+            for schema, arg in zip(node.target._schema.arguments, node.args)
+        ):
+            return tensor_args
+
         for i, arg in enumerate(node.args):
             schema = node.target._schema.arguments[i]
             is_tensor_arg_got_num = isinstance(
                 schema.type, torch.TensorType
             ) and isinstance(arg, Number)
 
-            # A symbolic scalar (e.g. a dynamic size) is an fx.Node, not a constant.
             is_scalar_arg = (
-                isinstance(schema.type, torch.NumberType)
-                and node.target in SCALAR_OPS
-                and isinstance(arg, Number)
+                isinstance(schema.type, torch.NumberType) and node.target in SCALAR_OPS
             )
 
             # This is for showing warning of new-coming op

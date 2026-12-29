@@ -315,17 +315,22 @@ class calibrate(object):
         module: torch.nn.Module,
         inputs: List[Tuple[torch.Tensor]],
         quantizer: QnnQuantizer,
+        dynamic_shapes=None,
     ):
         self.module = module
         self.inputs = inputs
         self.quantizer = quantizer
+        self.dynamic_shapes = dynamic_shapes
 
     def __enter__(self):
         if self.quantizer is None:
             return self.module
         else:
             module = torch.export.export(
-                self.module, self.inputs[0], strict=True
+                self.module,
+                self.inputs[0],
+                dynamic_shapes=self.dynamic_shapes,
+                strict=True,
             ).module()
             module = prepare_pt2e(model=module, quantizer=self.quantizer)
             for input in self.inputs:

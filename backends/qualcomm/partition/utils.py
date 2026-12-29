@@ -213,14 +213,28 @@ def has_data_dependent_shape(node: torch.fx.Node) -> bool:
     )
 
 
+def has_runtime_scalar_arg(node: torch.fx.Node) -> bool:
+    """
+    Whether a non-tensor argument of the node is only known at runtime (a SymInt
+    such as a dynamic size). QNN takes op parameters at compile time, so the
+    node has to stay on CPU.
+    """
+    return any(
+        isinstance(arg.meta.get("val"), (torch.SymInt, torch.SymFloat, torch.SymBool))
+        for arg in node.all_input_nodes
+    )
+
+
 def must_stay_on_cpu(node: torch.fx.Node) -> bool:
     """
-    Whether the node's data types or shapes keep it off QNN. Both are already
-    known before decomposition.
+    Whether the node's data types, shapes or runtime scalars keep it off QNN. All
+    are already known before decomposition.
     """
     return (
-        has_unsupported_dtype(node) and not _unsupported_dtypes_are_quantized(node)
-    ) or has_data_dependent_shape(node)
+        (has_unsupported_dtype(node) and not _unsupported_dtypes_are_quantized(node))
+        or has_data_dependent_shape(node)
+        or has_runtime_scalar_arg(node)
+    )
 
 
 def get_backend_info(compiler_specs) -> Tuple[bool, bool, Set[str]]:
@@ -370,18 +384,6 @@ def is_quantized(node: torch.fx.Node) -> bool:
         node.target in _Q_OPS
         or node.target in _DQ_OPS
         or any(arg.target in _DQ_OPS for arg in node.all_input_nodes)
-    )
-
-
-def has_runtime_scalar_arg(node: torch.fx.Node) -> bool:
-    """
-    Whether a non-tensor argument of the node is only known at runtime (a SymInt
-    such as a dynamic size). QNN takes op parameters at compile time, so the
-    node has to stay on CPU.
-    """
-    return any(
-        isinstance(arg.meta.get("val"), (torch.SymInt, torch.SymFloat, torch.SymBool))
-        for arg in node.all_input_nodes
     )
 
 

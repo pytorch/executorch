@@ -431,6 +431,12 @@ def test_deduce_dtype(subtests):
     DeduceDtype.test(subtests)  # noqa: F405
 
 
+@enumerate_backends()
+@repack_pass_fixtures
+def test_partition_runtime_scalar(request, kwargs):
+    PartitionRuntimeScalar.test(request, kwargs)  # noqa: F405
+
+
 @enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
 @repack_pass_fixtures
 def test_recompose_hadamard(request, kwargs):

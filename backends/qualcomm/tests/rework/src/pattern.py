@@ -5288,6 +5288,14 @@ class LiftConstantScalarOperands:
         def forward(self, x):
             return x // self.divisor
 
+    class _SymbolicLt(torch.nn.Module):
+        def forward(self, x):
+            return x < x.shape[0]
+
+    class _SymbolicLeakyRelu(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.leaky_relu(x, negative_slope=x.shape[0] / 8)
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
@@ -5378,6 +5386,26 @@ class LiftConstantScalarOperands:
                 output = gm(*int_inputs)
                 output = output[0] if isinstance(output, (tuple, list)) else output
                 torch.testing.assert_close(output, module(*int_inputs))
+
+        for module, target in (
+            (LiftConstantScalarOperands._SymbolicLt(), torch.ops.aten.lt.Scalar),
+            (
+                LiftConstantScalarOperands._SymbolicLeakyRelu(),
+                torch.ops.aten.leaky_relu.default,
+            ),
+        ):
+            with subtests.test(msg=f"symbolic_scalar_not_lifted_{target}"):
+                gm = torch.export.export(
+                    module,
+                    inputs,
+                    dynamic_shapes={"x": {0: torch.export.Dim("n", min=2, max=6)}},
+                    strict=True,
+                ).module()
+                node = next(n for n in gm.graph.nodes if n.target is target)
+                scalar = node.args[1]
+                assert isinstance(scalar, torch.fx.Node)
+                target_pass()(gm)
+                assert node.target is target and node.args[1] is scalar
 
         with subtests.test(msg="skip_higher_order_ops"):
             # The pass reads node.target._schema; a higher-order op has none, so it
@@ -5681,6 +5709,102 @@ class DeduceDtype:
         with subtests.test(msg="missing_quant_max_raises_key_error"):
             with pytest.raises(KeyError):
                 deduce_dtype(None, {QCOM_QUANT_MIN: -128})
+
+
+class PartitionRuntimeScalar:
+    """
+    Size arithmetic on SymInts (Python builtins) and ops that take its result as
+    a scalar argument stay on CPU; the rest still delegates.
+    """
+
+    class _DynamicSizes(torch.nn.Module):
+        def forward(self, x):
+            n = x.shape[0] // 2
+            mask = (torch.arange(16) < n).float()
+            return torch.relu(x[:n]).sum() + mask
+
+    class _DynamicBicubic(torch.nn.Module):
+        def forward(self, x):
+            size = (x.shape[2] // 2, 8)
+            return torch.nn.functional.interpolate(x, size=size, mode="bicubic")
+
+    class _DynamicLeakyRelu(torch.nn.Module):
+        def forward(self, x):
+            slope = x.shape[0] / 8
+            return torch.nn.functional.leaky_relu(torch.relu(x), slope)
+
+    @staticmethod
+    @unpack_pass_fixtures
+    def test(
+        quantizer,
+        compile_spec,
+        backend_type: QnnExecuTorchBackendType,
+        pass_pipeline: PassPipeline,
+        subtests,
+    ):
+        from executorch.backends.qualcomm.partition.qnn_partitioner import (
+            QnnPartitioner,
+        )
+        from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import (
+            QnnManagerContext,
+        )
+
+        def partition(module, sample_input, dynamic_shapes):
+            ep = pass_pipeline.lower_edge_ep(
+                module=module,
+                sample_input=sample_input,
+                backend_type=backend_type,
+                compile_spec=compile_spec,
+                quantizer=quantizer,
+                dynamic_shapes=dynamic_shapes,
+            )
+            with QnnManagerContext({"forward": compile_spec}):
+                QnnPartitioner(compile_spec).partition(ep)
+            delegated, cpu = set(), set()
+            for n in ep.graph.nodes:
+                if n.op == "call_function":
+                    (delegated if "delegation_tag" in n.meta else cpu).add(n.target)
+            return delegated, cpu
+
+        half = torch.export.Dim("half", min=2, max=8)
+        with subtests.test(msg="size_arithmetic"):
+            delegated, cpu = partition(
+                PartitionRuntimeScalar._DynamicSizes(),
+                (torch.randn(8),),
+                {"x": {0: 2 * half}},
+            )
+            assert {
+                operator.floordiv,
+                exir_ops.edge.aten.slice_copy.Tensor,
+                exir_ops.edge.aten.lt.Scalar,
+            } <= cpu
+            assert exir_ops.edge.aten.relu.default in delegated
+
+        with subtests.test(msg="leaky_relu_keeps_its_slope"):
+            delegated, cpu = partition(
+                PartitionRuntimeScalar._DynamicLeakyRelu(),
+                (torch.randn(8, 4),),
+                {"x": {0: 2 * half}},
+            )
+            assert exir_ops.edge.aten.leaky_relu.default in cpu
+            assert exir_ops.edge.aten.relu.default in delegated
+
+        # An op that QNN keeps whole has to be decomposed when it stays on CPU.
+        for dynamic in (True, False):
+            with subtests.test(msg=f"bicubic_kept_whole_dynamic_{dynamic}"):
+                ep = torch.export.export(
+                    PartitionRuntimeScalar._DynamicBicubic(),
+                    (torch.randn(1, 3, 8, 8),),
+                    dynamic_shapes={"x": {2: 2 * half}} if dynamic else None,
+                    strict=True,
+                )
+                bicubic = next(
+                    n
+                    for n in ep.graph.nodes
+                    if n.target is torch.ops.aten.upsample_bicubic2d.vec
+                )
+                _, keep = QnnPartitioner(compile_spec).ops_to_not_decompose(ep)
+                assert keep(bicubic) is not dynamic
 
 
 class RecomposeHadamard:
