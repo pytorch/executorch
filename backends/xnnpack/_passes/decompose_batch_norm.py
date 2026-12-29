@@ -52,7 +52,7 @@ class DecomposeBatchNorm(XNNPACKPass):
 
         input_meta = node.args[0].meta["val"]
 
-        # Since we're converting to conv and XNNPACK doesn't support conv3d, we can't
+        # Since we convert to conv and ConvertConv3dPass runs before this pass, we can't
         # handle BatchNorm3d. Validate the input dimension. We'll take NC, NCL, or NCHW.
         if input_meta.dim() not in (2, 3, 4):
             if why:

@@ -185,11 +185,10 @@ class TestBatchNormFusion(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
-    def test_fp32_conv3d_batch_norm_doesnt_partition(self):
+    def test_fp32_conv3d_batch_norm_stays_unfused(self):
         """
-        Conv3d is not currently supported by XNNPACK. We also don't support standalone
-        batch norms yet (i.e. batch norms that are not fused with a conv). As such, we don't
-        want to partition the standalone batch norm and then fail to lower.
+        A BatchNorm3d is neither fused into a Conv3d nor supported on its own. As such,
+        we don't want to partition the batch norm and then fail to lower.
         """
         (
             Tester(self.ModelConv3dBN(2, 2, (2, 2, 2)), (torch.randn(2, 2, 4, 4, 4),))
@@ -197,5 +196,8 @@ class TestBatchNormFusion(unittest.TestCase):
             .dump_artifact()
             .to_edge_transform_and_lower()
             .check_count({self.bn_name: 2})
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 2})
+            .to_executorch()
+            .serialize()
             .run_method_and_compare_outputs()
         )

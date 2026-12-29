@@ -634,6 +634,7 @@ class ConvolutionConfig(GEMMConfig):
             not isinstance(get_input_node(node, 0).meta["val"].shape[0], int)
             or any(
                 isinstance(val := n.meta.get("val"), torch.Tensor)
+                and val.dim() == 5
                 and suggest_memory_format(val) == torch.channels_last_3d
                 for n in ep.graph.nodes
             )

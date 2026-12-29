@@ -4,8 +4,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+
 import torch
 from executorch.backends.transforms.utils import (
+    compute_meta_val,
     create_constant_placeholder,
     delete_constant_placeholder,
 )
@@ -26,9 +29,10 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 class ConvertConv3dPass(XNNPACKPass):
     """Lower the Conv3d accepted by ConvolutionConfig to a Conv2d or a linear.
 
-    The kernel covers the whole input depth, so the single output frame is a
+    A kernel that covers the whole input depth gives a single output frame, a
     Conv2d over the merged channels and frames. A full-volume Conv3d is a linear
-    projection of each volume.
+    projection of each volume. For a kernel that slides over the depth, the windows
+    of the input that it covers become the batch of one or more Conv2d.
     """
 
     def _flat_weight(self, weight: torch.fx.Node, full_volume: bool) -> torch.fx.Node:
@@ -37,13 +41,11 @@ class ConvertConv3dPass(XNNPACKPass):
         data = get_param_tensor(self.exported_program, weight)
         assert data is not None
         data = data.detach().flatten(1, -1 if full_volume else 2)
-        # create_constant_placeholder reuses a placeholder of the same name, so
-        # the suffix must determine the data.
+        # If a node or a constant has this name, another constant can be overwritten.
         name = f"{weight.name}_flat{data.dim()}d"
-        while (
-            name in self.exported_program.constants
-            or name in self.exported_program.state_dict
-        ):
+        taken = {n.name for n in weight.graph.nodes}
+        taken.update(self.exported_program.constants, self.exported_program.state_dict)
+        while name in taken:
             name += "_"
         with weight.graph.inserting_before(weight):
             flat = create_constant_placeholder(
@@ -56,6 +58,47 @@ class ConvertConv3dPass(XNNPACKPass):
         if "custom" in weight.meta:
             flat.meta["custom"] = weight.meta["custom"].copy()
         return flat
+
+    def _split_depth(self, conv: torch.fx.Node) -> list[torch.fx.Node]:
+        graph = conv.graph
+        x, weight, _, stride = conv.args[:4]
+        depth = weight.meta["val"].shape[2]
+        if x.meta["val"].shape[2] == depth:
+            return [conv]
+        batch, channels, frames, height, width = conv.meta["val"].shape
+        # Without the weights cache every Conv2d packs its own filter, while more
+        # windows in one need more scratch memory. The sum is smallest near this
+        # square root. At least 5, as many as one XNNPACK concatenate takes.
+        filter_size = weight.meta["val"].numel()
+        window_size = x.meta["val"][:, :, :depth].numel()
+        windows_per_op = max(5, math.sqrt(frames * filter_size / window_size))
+
+        def insert(op, *args):
+            node = graph.call_function(op, args)
+            node.meta = {**conv.meta, "val": compute_meta_val(node)}
+            return node
+
+        def cat(nodes, dim):
+            if len(nodes) == 1:
+                return nodes[0]
+            return insert(ops.edge.aten.cat.default, nodes, dim)
+
+        convs, outputs = [], []
+        with graph.inserting_before(conv):
+            starts = torch.arange(0, frames * stride[0], stride[0], device="cpu")
+            for chunk in starts.tensor_split(math.ceil(frames / windows_per_op)):
+                windows = [
+                    insert(ops.edge.aten.slice_copy.Tensor, x, 2, i, i + depth)
+                    for i in chunk.tolist()
+                ]
+                convs.append(insert(conv.target, cat(windows, 0), *conv.args[1:]))
+                # One view and permute for the whole output can take more memory.
+                shape = [len(chunk), batch, channels, height, width]
+                output = insert(ops.edge.aten.view_copy.default, convs[-1], shape)
+                dims = [1, 2, 0, 3, 4]
+                outputs.append(insert(ops.edge.aten.permute_copy.default, output, dims))
+            conv.replace_all_uses_with(cat(outputs, 2))
+        return convs
 
     def _to_conv2d(self, conv: torch.fx.Node, flat_weight: torch.fx.Node) -> None:
         graph = conv.graph
@@ -164,7 +207,8 @@ class ConvertConv3dPass(XNNPACKPass):
             if (weight, full) not in flat_weights:
                 flat_weights[weight, full] = self._flat_weight(weight, full)
             replace = self._to_linear if full else self._to_conv2d
-            replace(conv, flat_weights[weight, full])
+            for part in self._split_depth(conv):
+                replace(part, flat_weights[weight, full])
 
         if not flat_weights:
             return PassResult(graph_module, False)

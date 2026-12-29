@@ -31,8 +31,9 @@ class SizeAnalysisToolTest(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.sigmoid = torch.nn.Sigmoid()
+                # XNNPACK does not take a Conv3d with depth padding.
                 self.conv3d = torch.nn.Conv3d(
-                    in_channels=4, out_channels=2, kernel_size=3
+                    in_channels=4, out_channels=2, kernel_size=3, padding=(1, 0, 0)
                 )
                 self.conv2d = torch.nn.Conv2d(
                     in_channels=5,
@@ -53,7 +54,7 @@ class SizeAnalysisToolTest(unittest.TestCase):
         mm = MyModel()
         mm.eval()
 
-        test_input = torch.ones(size=(4, 7, 5, 6), dtype=torch.float)
+        test_input = torch.ones(size=(4, 5, 5, 6), dtype=torch.float)
 
         edge_program = to_edge(
             export(mm, (test_input,), strict=True),

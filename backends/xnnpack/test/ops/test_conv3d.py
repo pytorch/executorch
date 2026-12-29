@@ -10,6 +10,7 @@ import unittest
 import torch
 import torch.nn.functional as F
 from executorch.backends.xnnpack import XnnpackPartitioner
+from executorch.backends.xnnpack.partition.config import ALL_PARTITIONER_CONFIGS
 from executorch.backends.xnnpack.partition.config.gemm_configs import ConvolutionConfig
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
@@ -21,6 +22,7 @@ from executorch.backends.xnnpack.test.tester.tester import (
 )
 from executorch.backends.xnnpack.utils.configs import get_transform_passes
 from executorch.backends.xnnpack.utils.utils import conv3d_rejection_reason
+from executorch.backends.xnnpack.xnnpack_preprocess import DEFAULT_DEBUG_HANDLE
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
@@ -356,6 +358,119 @@ class TestConv3d(unittest.TestCase):
                 (actual,) = Tester.execute_from_file(program.buffer, (sample,))
                 torch.testing.assert_close(actual, model(sample))
 
+    def test_lowers_next_to_a_crop_of_computed_width(self):
+        class ConvAndCrop(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 6, 3)
+
+            def forward(self, x, n):
+                width = n.item()
+                torch._check(width >= 1)
+                crop = x[0, :1, :1, :1].narrow(3, 0, width)
+                return self.conv(x), crop.clone(memory_format=torch.channels_last)
+
+        # suggest_memory_format raises for a channels-last crop of shape [1, 1, 1, n].
+        inputs = (torch.randn(2, 4, 3, 7, 9), torch.tensor(4))
+        edge = self.lower(torch.export.export(ConvAndCrop(), inputs))
+        graph_module = edge.exported_program().graph_module
+        self.assertIn("XNNConv2d", xnnpack_node_types(graph_module))
+
+    def test_sliding_kernels_lower(self):
+        class Twice(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv3d(4, 6, 3, stride=2, groups=2)
+
+            def forward(self, x):
+                return self.conv(x).relu() + self.conv(x[:, :, :4])
+
+        x = torch.randn(2, 4, 28, 5, 6)
+        conv = torch.nn.Conv3d(4, 4, 3, padding=(0, 1, 1), dilation=(1, 2, 1))
+        for model, sample, dtype, op, windows in (
+            # A chain. The first one has 26 output frames, so its cat has 6 inputs.
+            (
+                torch.nn.Sequential(torch.nn.ZeroPad3d((0, 0, 0, 0, 1, 1)), conv, conv),
+                x[:, :, :26],
+                torch.float32,
+                "XNNConv2d",
+                [5, 5, 4, 4, 4, 4, 5, 5, 5, 5, 4],
+            ),
+            (
+                torch.nn.Conv3d(4, 4, (1, 3, 3), groups=4, dilation=2),
+                x[:1, :, :7],
+                torch.float16,
+                "XNNDepthwiseConv2d",
+                [4, 3],
+            ),
+            # A wide filter, so more than 5 windows per Conv2d. One stride for all dims.
+            (
+                torch.nn.Sequential(
+                    torch.nn.Conv3d(4, 64, 3, stride=(2,), groups=2), torch.nn.ReLU()
+                ),
+                x,
+                torch.float32,
+                "XNNConv2d",
+                [7, 6],
+            ),
+            # Windows of one frame, and the stride skips every second frame.
+            (
+                torch.nn.Conv3d(4, 6, (1, 5, 6), stride=(2, 1, 1)),
+                x[:, :, :5],
+                torch.float32,
+                "XNNConv2d",
+                [3],
+            ),
+            # One output frame from four input frames, and a shared filter.
+            (Twice(), x[:, :, :9], torch.bfloat16, "XNNConv2d", [4, 1]),
+        ):
+            with self.subTest(model=model, dtype=dtype):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
+                model = model.to(dtype)
+                inputs = (sample.to(dtype).contiguous(),)
+                edge = self.lower(
+                    torch.export.export(model, inputs),
+                    enable_bf16=dtype == torch.bfloat16,
+                )
+                (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
+                convs = [n for n in graph["xnodes"] if n["xnode_union_type"] == op]
+                filters = {n["xnode_union"]["filter_id"] for n in convs}
+                self.assertEqual(len(filters), 1)
+                dims = {
+                    v["xvalue_union"]["id_out"]: v["xvalue_union"]["dims"]
+                    for v in graph["xvalues"]
+                }
+                batches = [dims[n["xnode_union"]["input1_id"]][0] for n in convs]
+                self.assertEqual(batches, [w * len(sample) for w in windows])
+                handles = {n["debug_handle"] for n in convs}
+                self.assertNotIn(DEFAULT_DEBUG_HANDLE, handles)
+                self.assert_no_unused_constants(graph)
+                program = edge.to_executorch()
+                self.assertFalse(program.executorch_program.execution_plan[0].operators)
+                tol = 1e-5 if dtype == torch.float32 else 0.01
+                expected = [model(*inputs)]
+                for enabled in (False, True):
+                    cache = {"XnnpackBackend": {"weight_cache_enabled": enabled}}
+                    actual = Tester.execute_from_file(
+                        program.buffer, inputs, backend_options=cache
+                    )
+                    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+
+    def test_config_keeps_sliding_kernels_portable(self):
+        class NoSlidingConv3d(ConvolutionConfig):  # As in xnnpack-partitioner.rst.
+            def get_deps(self, node, ep):
+                slides = node.meta["val"].dim() == 5 and node.meta["val"].shape[2] > 1
+                return (False, []) if slides else super().get_deps(node, ep)
+
+        conv, conv2d = torch.nn.Conv3d(4, 4, 3), torch.nn.Conv2d(4, 4, 3)
+        model = torch.nn.Sequential(conv, conv, torch.nn.Flatten(1, 2), conv2d)
+        ep = torch.export.export(model, (torch.randn(1, 4, 5, 8, 8),))
+        swap = {ConvolutionConfig: NoSlidingConv3d}
+        edge = self.lower(ep, configs=[swap.get(c, c) for c in ALL_PARTITIONER_CONFIGS])
+        nodes = xnnpack_node_types(edge.exported_program().graph_module)
+        self.assertEqual(nodes["XNNConv2d"], 2)
+
     def test_filter_shared_by_linear_and_conv2d(self):
         class TwoSizes(torch.nn.Module):
             def __init__(self):
@@ -383,10 +498,21 @@ class TestConv3d(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.randn(6, 4, 2, 3, 3))
-                self.weight_flat = torch.nn.Parameter(torch.randn(6))
+                self.weight_flat2d = torch.nn.Parameter(torch.randn(6))
+                # The name that FX gives a second node p_weight_flat2d, and the next
+                # name that the pass tries.
+                self.p_weight_flat2d_1 = torch.randn(6)
+                self.p_weight_flat2d_ = torch.randn(6)
 
             def forward(self, x, y):
-                return tuple(F.conv3d(v, self.weight, self.weight_flat) for v in (x, y))
+                biases = (
+                    self.weight_flat2d,
+                    self.p_weight_flat2d_1,
+                    self.p_weight_flat2d_,
+                )
+                return tuple(
+                    F.conv3d(v, self.weight, b) for v in (x, y) for b in biases
+                )
 
         model = TwoSizes()
         inputs = (torch.randn(2, 4, 2, 3, 3), torch.randn(2, 4, 2, 7, 7))
@@ -458,7 +584,7 @@ class TestConv3d(unittest.TestCase):
     def test_unsupported_projections(self):
         x = torch.randn(3, 2, 2, 3, 4)
         for model, sample in (
-            (torch.nn.Conv3d(2, 6, (1, 3, 4)), x),  # Partial depth.
+            (torch.nn.Conv3d(2, 6, 2, dilation=(2, 1, 1)), torch.randn(3, 2, 4, 3, 4)),
             (torch.nn.Conv3d(2, 6, (2, 3, 4), padding=(1, 0, 0)), x),
             # Both outputs are channels-last but recorded as contiguous.
             (
@@ -477,6 +603,10 @@ class TestConv3d(unittest.TestCase):
                     memory_format=torch.channels_last_3d
                 ),
                 x,
+            ),
+            (
+                torch.nn.Conv3d(2, 6, (1, 2, 2)),
+                x.to(memory_format=torch.channels_last_3d),
             ),
             (torch.nn.ConvTranspose3d(2, 2, (2, 3, 4)), x),
             (
@@ -499,6 +629,15 @@ class TestConv3d(unittest.TestCase):
                         for op in program.executorch_program.execution_plan[0].operators
                     ],
                 )
+
+    def test_sliding_kernel_needs_static_shape(self):
+        conv, x = torch.nn.Conv3d(2, 6, 2), torch.randn(3, 2, 5, 3, 4)
+        for dim in (0, 2, 3, 4):
+            with self.subTest(dim=dim):
+                shapes = ({dim: torch.export.Dim("n", min=3, max=8)},)
+                ep = torch.export.export(conv, (x,), dynamic_shapes=shapes)
+                graph_module = self.lower(ep).exported_program().graph_module
+                self.assertFalse(xnnpack_node_types(graph_module))
 
     def test_runtime_filter_stays_portable(self):
         class RuntimeWeight(torch.nn.Module):
