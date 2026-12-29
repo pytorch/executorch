@@ -21,7 +21,9 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import 
 )
 from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (  # noqa: E402
     _atem,
+    _EOM,
     _MESSAGE,
+    _START,
 )
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (  # noqa: E402
     client_for,
@@ -239,7 +241,47 @@ def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
             + "<|eom|><|start|>assistant"
             + raw
         )
-    client, serving = client_for(raw + "STOP" if cutoff == "matched-stop" else raw)
+    _assert_invalid_tool_turn(raw, stream, cutoff=cutoff)
+
+
+_BARE_EDIT = '<atem:invoke name="edit.edit"></atem:invoke>'
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    "tool_bodies",
+    [
+        ("<atem:function_calls>", _BARE_EDIT + "</atem:function_calls>"),
+        ("<atem:function_calls>" + _BARE_EDIT, "Continued.\n</atem:function_calls>"),
+        (_BARE_EDIT + "</atem:invoke>",),
+        (_atem("edit.edit", []) + '<atem:parameter name="q">extra</atem:parameter>',),
+    ],
+    ids=[
+        "cross-message",
+        "cross-message-prose",
+        "bare-then-orphan",
+        "wrapped-then-orphan",
+    ],
+)
+def test_invalid_tool_message_boundaries_reject_whole_turn(stream, tool_bodies):
+    reasoning = "Checking."
+    messages = [("self", reasoning), ("user", "Working on it.")]
+    messages.extend(("edit.edit", body) for body in tool_bodies)
+    boundary = _EOM + _START + "assistant"
+    raw = boundary.join(
+        f" to={recipient}{_MESSAGE}{body}" for recipient, body in messages
+    )
+    _assert_invalid_tool_turn(
+        raw, stream, split=32, safe_reasoning=reasoning, safe_content="Working on it."
+    )
+
+
+def _assert_invalid_tool_turn(
+    raw, stream, *, cutoff="stop", split=1, safe_reasoning="", safe_content=""
+):
+    if cutoff == "matched-stop":
+        raw += "STOP"
+    client, serving = client_for(raw, split=split)
     output = serving._runtime._outputs[0]
     output["gen_ids"] = [41, 42]
     body = request({"properties": {"q": {"type": "string"}}}, stream)
@@ -261,11 +303,16 @@ def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
         assert frames.pop() == "[DONE]"
         chunks = [json.loads(frame) for frame in frames]
         error = chunks.pop()
+        reasoning = content = ""
         for chunk in chunks:
             for choice in chunk["choices"]:
                 assert choice.get("finish_reason") is None
-                for field in ("tool_calls", "content", "reasoning_content"):
-                    assert not choice["delta"].get(field), choice
+                delta = choice["delta"]
+                assert not delta.get("tool_calls"), choice
+                content += delta.get("content") or ""
+                reasoning += delta.get("reasoning_content") or ""
+        assert safe_content.startswith(content), content
+        assert safe_reasoning.startswith(reasoning), reasoning
     else:
         assert response.status_code == 502
         error = response.json()

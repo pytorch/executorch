@@ -173,6 +173,59 @@ def test_wrapper_cannot_close_at_start_of_another_tool_message():
         _parse(text)
 
 
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("lead", ["", "Example:\n"])
+@pytest.mark.parametrize("first_body", ["", '<atem:invoke name="add"></atem:invoke>'])
+def test_tool_wrapper_cannot_span_declared_messages(first_body, lead, finish):
+    header = f" to=add.add{_MESSAGE}"
+    first = header + "<atem:function_calls>" + first_body
+    second = header + lead + '<atem:invoke name="add"></atem:invoke>'
+    with pytest.raises(ToolOutputError):
+        _parse(
+            first + _EOM + _START + "assistant" + second + "</atem:function_calls>",
+            finish_reason=finish,
+        )
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize(
+    "suffix", [_ORPHAN_TAIL, "</atem:function_calls>", "</atem:invo" + _EOT]
+)
+def test_orphan_immediately_after_completed_block(wrapped, suffix):
+    call = '<atem:invoke name="add"></atem:invoke>'
+    if wrapped:
+        call = "<atem:function_calls>" + call + "</atem:function_calls>"
+    with pytest.raises(ToolOutputError):
+        _parse(f" to=add{_MESSAGE}{call}\n  {suffix}", finish_reason="length")
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "</atem:invoked>",
+        "<atem:parameters>",
+        "</atem:other",
+        "<atem:parent",
+        "Example: </atem:invoke>",
+        "```xml\n</atem:function_calls>\n```",
+    ],
+)
+def test_literal_suffix_after_completed_call(suffix):
+    call = _atem("add", [])
+    header = f" to=add{_MESSAGE}"
+    assert _parse(header + suffix).normal_text == header + suffix
+    result = _parse(header + call + "\n" + suffix)
+    assert [c.name for c in result.calls] == ["add"]
+    assert result.normal_text == suffix
+
+
+def test_orphan_like_text_in_following_user_message_is_not_a_call_suffix():
+    tail = f"{_START}assistant to=user{_MESSAGE}</atem:function_calls>"
+    result = _parse(f" to=add{_MESSAGE}" + _atem("add", []) + _EOM + tail)
+    assert [c.name for c in result.calls] == ["add"]
+    assert result.normal_text == tail
+
+
 def test_fenced_recipient_header_does_not_start_an_orphan_body():
     raw = f"```xml\n{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}\n```"
     assert _parse(raw).normal_text == raw

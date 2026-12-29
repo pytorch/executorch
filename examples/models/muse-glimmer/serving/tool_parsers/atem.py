@@ -141,26 +141,46 @@ class _Syntax:
         return self.wrapper_ends.get(start)
 
 
-def _reject_orphan_bodies(text, parameters, tools):
-    if "<atem:p" not in text and "</atem:" not in text:
+def _reject_orphan_at(text, pos):
+    match = _ORPHAN_BODY_RE.match(text, pos)
+    if match is not None:
+        partial = match.group("partial")
+        if partial is None or any(tag.startswith(partial) for tag in _ORPHAN_TAGS):
+            raise ToolOutputError("Missing ATEM invocation opener in tool message")
+
+
+def _tool_blocks(text, syntax=None, tools=()):
+    syntax = syntax if syntax is not None else _Syntax(text)
+    visible = _masked_text(text, syntax.parameters)
+    headers = recipient_headers(visible)
+    if not tools:
+        yield from _eligible_blocks(text, syntax, visible, headers)
         return
+
+    headers = list(headers)
     declared = (
         set(tools) | {wire_tool_name(name) for name in tools}
     ) - RESERVED_RECIPIENTS
-    for header in recipient_headers(text, parameters):
-        if header.group(1) not in declared:
-            continue
-        match = _ORPHAN_BODY_RE.match(text, header.end())
-        if match is not None:
-            partial = match.group("partial")
-            if partial is None or any(tag.startswith(partial) for tag in _ORPHAN_TAGS):
-                raise ToolOutputError("Missing ATEM invocation opener in tool message")
+    starts = []
+    for header in headers:
+        if header.group(1) in declared:
+            _reject_orphan_at(text, header.end())
+            starts.append(header.start())
+
+    # A raw tag pair is not a block if a new declared tool message intervenes.
+    boundaries = iter(starts)
+    boundary = next(boundaries, None)
+    for start, end, strip_from in _eligible_blocks(
+        text, syntax, visible, iter(headers)
+    ):
+        while boundary is not None and boundary <= start:
+            boundary = next(boundaries, None)
+        if boundary is not None and (end is None or boundary < end):
+            raise ToolOutputError("ATEM block crosses a tool-message boundary")
+        yield start, end, strip_from
 
 
-def _tool_blocks(text, syntax=None):
-    syntax = syntax if syntax is not None else _Syntax(text)
-    visible = _masked_text(text, syntax.parameters)
-    headers = iter(recipient_headers(visible))
+def _eligible_blocks(text, syntax, visible, headers):
     following = next(headers, None)
     header = None
     offset = scanned = 0
@@ -253,10 +273,8 @@ class AtemToolCallDetector:
         syntax = _Syntax(text)
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
-        if tools:
-            _reject_orphan_bodies(text, syntax.parameters, tools)
         try:
-            for start, end, header in _tool_blocks(text, syntax):
+            for start, end, header in _tool_blocks(text, syntax, tools):
                 normal.append(text[offset:header])
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
@@ -275,6 +293,7 @@ class AtemToolCallDetector:
                 calls.extend(
                     self._parse_calls(text, start, end, selected, tools, budget=budget)
                 )
+                _reject_orphan_at(text, end)
         except IncompleteToolOutputError:
             if finish_reason != "length" and not truncated:
                 raise
