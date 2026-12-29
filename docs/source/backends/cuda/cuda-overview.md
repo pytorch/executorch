@@ -123,6 +123,8 @@ On aarch64, use `gxx_linux-aarch64`, `sysroot_linux-aarch64` and `aarch64-conda-
 
 The check covers glibc only. The library also needs a libstdc++ about as new as its compiler's, and an older one fails with ``version `GLIBCXX_...' not found``. An older GCC lowers that too, or ship a newer `libstdc++.so.6` with your application.
 
+`merge_ptes` prints the glibc each GPU's libraries need. It refuses a library that needs a newer glibc than the oldest `min_glibc_version` among its inputs. Pass `--min-glibc-version 2.34` to replace that version, or to check exports made without one. The output keeps the version it was checked for, so later merges of it are held to that version too.
+
 If an export runs out of GPU memory while AOTInductor compiles its kernels, `CompileSpec("low_memory_mode", b"ON")` can help. It changes several compile steps to use less GPU memory, and not every model compiles with all of them, so turn it on only when you need it. One of those steps moves the weights to a file in the Inductor cache directory during the final autotuning pass, instead of keeping them on the GPU. Good to know:
 
 - The move needs PyTorch 2.15, or a nightly from 2026-09-24 or later. Older PyTorch keeps the weights on the GPU.
