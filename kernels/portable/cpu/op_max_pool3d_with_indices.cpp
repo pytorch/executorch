@@ -6,12 +6,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <c10/util/irange.h>
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <tuple>
 
 #include <executorch/kernels/portable/cpu/util/kernel_ops_util.h>
+#include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -19,19 +20,9 @@ namespace executor {
 namespace native {
 
 using Tensor = executorch::aten::Tensor;
-using ScalarType = executorch::aten::ScalarType;
 using IntArrayRef = executorch::aten::ArrayRef<int64_t>;
 
 namespace {
-
-template <typename T>
-bool is_nan(T value) {
-  if constexpr (std::numeric_limits<T>::is_integer) {
-    return false;
-  } else {
-    return std::isnan(static_cast<double>(value));
-  }
-}
 
 struct PoolWindow {
   int64_t start;
@@ -101,42 +92,45 @@ void max_pool3d_with_indices_impl(
   const auto spatial = rank - 3;
   const auto in_height = in.size(rank - 2);
   const auto in_width = in.size(rank - 1);
-  const auto get_window = [&](size_t axis, int64_t out_pos) {
-    const auto k_val = val_at(kernel_size, axis);
-    return compute_pool_window(
-        out_pos,
-        in.size(spatial + axis),
-        k_val,
-        val_at(stride, axis, k_val),
-        val_at(padding, axis),
-        val_at(dilation, axis));
+  const auto make_window_fn = [&](size_t axis) {
+    const auto size = in.size(spatial + axis);
+    const auto k = val_at(kernel_size, axis);
+    const auto s = val_at(stride, axis, k);
+    const auto p = val_at(padding, axis);
+    const auto d = val_at(dilation, axis);
+    return
+        [=](int64_t pos) { return compute_pool_window(pos, size, k, s, p, d); };
   };
+  const auto depth_window = make_window_fn(0);
+  const auto height_window = make_window_fn(1);
+  const auto width_window = make_window_fn(2);
 
   const auto* in_data = in.const_data_ptr<T>();
   auto* out_data = out.mutable_data_ptr<T>();
   auto* indices_data = indices.mutable_data_ptr<int64_t>();
   const auto in_strides = in.strides();
+  const auto out_strides = out.strides();
+  const auto indices_strides = indices.strides();
   const int64_t batches = rank == 5 ? in.size(0) : 1;
   const T init_best = std::numeric_limits<T>::has_infinity
       ? static_cast<T>(-std::numeric_limits<T>::infinity())
       : std::numeric_limits<T>::lowest();
 
-  for (int64_t n = 0; n < batches; ++n) {
-    for (int64_t c = 0; c < in.size(rank - 4); ++c) {
+  for (const int64_t n : c10::irange(batches)) {
+    for (const int64_t c : c10::irange(in.size(rank - 4))) {
       const auto compute_offset =
-          [&](const Tensor& tensor, int64_t od, int64_t oh, int64_t ow) {
-            const auto strides = tensor.strides();
+          [&](const auto& strides, int64_t od, int64_t oh, int64_t ow) {
             return n * strides[0] + c * strides[rank - 4] +
                 od * strides[spatial] + oh * strides[spatial + 1] +
                 ow * strides[spatial + 2];
           };
-      const auto in_base = compute_offset(in, 0, 0, 0);
-      for (int64_t od = 0; od < out.size(spatial); ++od) {
-        const auto d_win = get_window(0, od);
-        for (int64_t oh = 0; oh < out.size(spatial + 1); ++oh) {
-          const auto h_win = get_window(1, oh);
-          for (int64_t ow = 0; ow < out.size(spatial + 2); ++ow) {
-            const auto w_win = get_window(2, ow);
+      const auto in_base = compute_offset(in_strides, 0, 0, 0);
+      for (const int64_t od : c10::irange(out.size(spatial))) {
+        const auto d_win = depth_window(od);
+        for (const int64_t oh : c10::irange(out.size(spatial + 1))) {
+          const auto h_win = height_window(oh);
+          for (const int64_t ow : c10::irange(out.size(spatial + 2))) {
+            const auto w_win = width_window(ow);
             T best = init_best;
             // Indices are logical D/H/W offsets even for channels-last
             // storage; seeding from window start matches eager for empty
@@ -151,15 +145,16 @@ void max_pool3d_with_indices_impl(
                 for (auto iw = w_win.start; iw < w_win.end; iw += w_win.step) {
                   const T val = in_data[row + iw * in_strides[spatial + 2]];
                   // First equal maximum wins, but the last NaN wins.
-                  if (val > best || is_nan(val)) {
+                  if (val > best || utils::isnan_override(val)) {
                     best = val;
                     best_index = (id * in_height + ih) * in_width + iw;
                   }
                 }
               }
             }
-            out_data[compute_offset(out, od, oh, ow)] = best;
-            indices_data[compute_offset(indices, od, oh, ow)] = best_index;
+            out_data[compute_offset(out_strides, od, oh, ow)] = best;
+            indices_data[compute_offset(indices_strides, od, oh, ow)] =
+                best_index;
           }
         }
       }
@@ -180,87 +175,24 @@ std::tuple<Tensor&, Tensor&> max_pool3d_with_indices_out(
     Tensor& out,
     Tensor& indices) {
   std::tuple<Tensor&, Tensor&> ret_val(out, indices);
-  const auto rank = in.dim();
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      rank == 4 || rank == 5,
-      InvalidArgument,
-      ret_val,
-      "Expected 4D or 5D input tensor, got %zdD",
-      rank);
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      out.dim() == rank && indices.dim() == rank,
-      InvalidArgument,
-      ret_val,
-      "Expected out and indices to match input rank %zd",
-      rank);
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      in.size(rank - 4) > 0,
-      InvalidArgument,
-      ret_val,
-      "Expected non-zero channel dimension");
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      tensors_have_same_dtype(in, out),
-      InvalidArgument,
-      ret_val,
-      "Expected out dtype to match input dtype");
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      indices.scalar_type() == ScalarType::Long,
-      InvalidArgument,
-      ret_val,
-      "Expected indices tensor to have dtype Long");
   ET_KERNEL_CHECK(
       ctx,
-      (kernel_size.size() == 1 || kernel_size.size() == 3) &&
-          int_array_all_ge(kernel_size, 1) &&
-          stride_is_valid(stride, 3, true) &&
-          padding_is_valid(padding, kernel_size, 3, true) &&
-          dilation_is_valid(dilation, 3),
+      check_max_pool3d_with_indices_args(
+          in, kernel_size, stride, padding, dilation, ceil_mode, out, indices),
       InvalidArgument,
       ret_val);
 
   executorch::aten::SizesType output_sizes[kTensorDimensionLimit];
-  for (const auto i : c10::irange(rank - 3)) {
-    output_sizes[i] = in.sizes()[i];
-  }
-  for (const auto i : c10::irange(3)) {
-    const int64_t in_size = in.size(rank - 3 + i);
-    const auto k_val = val_at(kernel_size, i);
-    const auto s_val = val_at(stride, i, k_val);
-    const auto d_val = val_at(dilation, i);
-    constexpr auto limit = std::numeric_limits<int32_t>::max();
-    ET_KERNEL_CHECK_MSG(
-        ctx,
-        in_size > 0,
-        InvalidArgument,
-        ret_val,
-        "Expected positive spatial size on axis %zu, got %" PRId64,
-        static_cast<size_t>(i),
-        in_size);
-    ET_KERNEL_CHECK_MSG(
-        ctx,
-        k_val <= limit && s_val <= limit && d_val <= limit,
-        InvalidArgument,
-        ret_val,
-        "Pooling parameters exceed INT32_MAX on axis %zu",
-        static_cast<size_t>(i));
-    // Reject negative numerators before division truncates toward zero.
-    ET_KERNEL_CHECK_MSG(
-        ctx,
-        in_size + 2 * val_at(padding, i) + (ceil_mode ? s_val - 1 : 0) >
-            d_val * (k_val - 1),
-        InvalidArgument,
-        ret_val,
-        "Kernel window exceeds padded input size on axis %zu",
-        static_cast<size_t>(i));
-  }
-  calculate_kernel_output_sizes(
-      in, 3, kernel_size, stride, padding, dilation, output_sizes, ceil_mode);
-  const size_t output_ndim = static_cast<size_t>(rank);
+  size_t output_ndim = 0;
+  get_max_pool3d_with_indices_out_target_size(
+      in,
+      kernel_size,
+      stride,
+      padding,
+      dilation,
+      ceil_mode,
+      output_sizes,
+      &output_ndim);
   ET_KERNEL_CHECK_MSG(
       ctx,
       output_size_is_valid({output_sizes, output_ndim}, 3),

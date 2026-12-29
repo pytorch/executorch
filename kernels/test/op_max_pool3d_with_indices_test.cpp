@@ -12,9 +12,11 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 #include <gtest/gtest.h>
 #include <cmath>
+#include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <numeric>
+#include <tuple>
 #include <vector>
 
 using executorch::aten::ScalarType;
@@ -54,7 +56,7 @@ class OpMaxPool3DWithIndicesOutTest : public OperatorTest {
     EXPECT_TENSOR_EQ(idx, ti.make({2, 1, 1, 1}, {2, 0}));
   }
 
-  void pool(
+  std::tuple<Tensor&, Tensor&> pool(
       const Tensor& input,
       std::initializer_list<int64_t> kernel,
       std::initializer_list<int64_t> stride,
@@ -63,7 +65,7 @@ class OpMaxPool3DWithIndicesOutTest : public OperatorTest {
       bool ceil_mode,
       Tensor& out,
       Tensor& indices) {
-    torch::executor::aten::max_pool3d_with_indices_outf(
+    return torch::executor::aten::max_pool3d_with_indices_outf(
         context_,
         input,
         {kernel.begin(), kernel.size()},
@@ -73,6 +75,18 @@ class OpMaxPool3DWithIndicesOutTest : public OperatorTest {
         ceil_mode,
         out,
         indices);
+  }
+
+  void expect_invalid_params(
+      std::initializer_list<int64_t> kernel,
+      std::initializer_list<int64_t> stride,
+      std::initializer_list<int64_t> padding,
+      std::initializer_list<int64_t> dilation) {
+    auto in = tf.ones({1, 2, 2, 2});
+    auto out = tf.zeros({1, 1, 1, 1});
+    auto idx = ti.zeros({1, 1, 1, 1});
+    ET_EXPECT_KERNEL_FAILURE(
+        context_, pool(in, kernel, stride, padding, dilation, false, out, idx));
   }
 };
 
@@ -89,7 +103,9 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, CeilModeAndResize) {
       idx, ti.make({1, 1, 2, 2, 2}, {13, 14, 16, 17, 22, 23, 25, 26}));
 }
 
-TEST_F(OpMaxPool3DWithIndicesOutTest, UnbatchedDefaultStrideFirstMaximum) {
+TEST_F(
+    OpMaxPool3DWithIndicesOutTest,
+    AllDtypesUnbatchedDefaultStrideFirstMaximum) {
   check_dtype<ScalarType::Float>();
   check_dtype<ScalarType::Double>();
   check_dtype<ScalarType::Half>();
@@ -99,6 +115,26 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, UnbatchedDefaultStrideFirstMaximum) {
   check_dtype<ScalarType::Short>();
   check_dtype<ScalarType::Int>();
   check_dtype<ScalarType::Long>();
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, CeilModeKernelWiderThanInput) {
+  auto in = tf.make({1, 1, 1, 3}, {1, 3, 2});
+  auto out = tf.zeros({1, 1, 1, 1});
+  auto idx = ti.zeros({1, 1, 1, 1});
+  pool(in, {1, 1, 4}, {}, {0}, {1}, true, out, idx);
+  EXPECT_TENSOR_EQ(out, tf.full({1, 1, 1, 1}, 3));
+  EXPECT_TENSOR_EQ(idx, ti.full({1, 1, 1, 1}, 1));
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, ContiguousBatchesAndChannels) {
+  auto in = tf.make({2, 2, 1, 1, 3}, {3, 1, 2, 4, 6, 5, 7, 8, 9, 12, 10, 11});
+  auto out = tf.zeros({2, 2, 1, 1, 1});
+  auto idx = ti.zeros({2, 2, 1, 1, 1});
+  auto result = pool(in, {1, 1, 3}, {}, {0}, {1}, false, out, idx);
+  EXPECT_EQ(&std::get<0>(result), &out);
+  EXPECT_EQ(&std::get<1>(result), &idx);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 2, 1, 1, 1}, {3, 6, 9, 12}));
+  EXPECT_TENSOR_EQ(idx, ti.make({2, 2, 1, 1, 1}, {0, 1, 2, 0}));
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, ChannelsLast3D) {
@@ -131,7 +167,7 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, LastNaNWins) {
   EXPECT_TENSOR_EQ(idx, ti.make({5, 1, 1, 1}, {0, 1, 3, 2, 3}));
 }
 
-TEST_F(OpMaxPool3DWithIndicesOutTest, NegativeAndInfinitePadding) {
+TEST_F(OpMaxPool3DWithIndicesOutTest, PaddedNegativeAndNegativeInfinityInputs) {
   const float low = -std::numeric_limits<float>::infinity();
   auto in = tf.make({2, 1, 1, 3}, {-5, -3, -4, low, low, low});
   auto out = tf.zeros({2, 1, 1, 2});
@@ -180,43 +216,39 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, EagerReference) {
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, ZeroKernel) {
-  auto in = tf.zeros({1, 3, 3, 3});
-  auto out = tf.zeros({1, 1, 1, 1});
-  auto idx = ti.zeros({1, 1, 1, 1});
-  ET_EXPECT_KERNEL_FAILURE(
-      context_, pool(in, {0}, {}, {0}, {1}, false, out, idx));
+  expect_invalid_params({0}, {}, {0}, {1});
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, ZeroStride) {
-  auto in = tf.zeros({1, 3, 3, 3});
-  auto out = tf.zeros({1, 1, 1, 1});
-  auto idx = ti.zeros({1, 1, 1, 1});
-  ET_EXPECT_KERNEL_FAILURE(
-      context_, pool(in, {2}, {0}, {0}, {1}, false, out, idx));
+  expect_invalid_params({2}, {0}, {0}, {1});
 }
 
-TEST_F(OpMaxPool3DWithIndicesOutTest, InvalidDilation) {
-  auto in = tf.zeros({1, 3, 3, 3});
-  auto out = tf.zeros({1, 1, 1, 1});
-  auto idx = ti.zeros({1, 1, 1, 1});
-  ET_EXPECT_KERNEL_FAILURE(
-      context_, pool(in, {2}, {}, {0}, {0}, false, out, idx));
+TEST_F(OpMaxPool3DWithIndicesOutTest, ZeroDilation) {
+  expect_invalid_params({2}, {}, {0}, {0});
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, ExcessPadding) {
-  auto in = tf.zeros({1, 3, 3, 3});
-  auto out = tf.zeros({1, 1, 1, 1});
-  auto idx = ti.zeros({1, 1, 1, 1});
-  ET_EXPECT_KERNEL_FAILURE(
-      context_, pool(in, {2, 1, 2}, {}, {1}, {1}, false, out, idx));
+  expect_invalid_params({2, 1, 2}, {}, {1}, {1});
 }
 
-TEST_F(OpMaxPool3DWithIndicesOutTest, WrongArity) {
-  auto in = tf.zeros({1, 3, 3, 3});
-  auto out = tf.zeros({1, 1, 1, 1});
-  auto idx = ti.zeros({1, 1, 1, 1});
-  ET_EXPECT_KERNEL_FAILURE(
-      context_, pool(in, {2, 2}, {}, {0}, {1}, false, out, idx));
+TEST_F(OpMaxPool3DWithIndicesOutTest, NegativePadding) {
+  expect_invalid_params({2}, {}, {-1}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongKernelArity) {
+  expect_invalid_params({2, 2}, {}, {0}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongStrideArity) {
+  expect_invalid_params({2}, {1, 1}, {0}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongPaddingArity) {
+  expect_invalid_params({2}, {}, {0, 0}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongDilationArity) {
+  expect_invalid_params({2}, {}, {0}, {1, 1});
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, EmptyChannel) {
@@ -328,6 +360,81 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, MixedDimOrder) {
       idx,
       ti.channels_last_like(
           ti.make({2, 2, 1, 1, 2}, {1, 1, 10, 10, 4, 5, 12, 14})));
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, IndependentDimOrders) {
+  // Physical input order is WDNHC. Keep every output axis non-singleton
+  // so reusing another tensor's strides changes the result.
+  std::vector<float> data(64);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<float>((17 * i) % 64);
+  }
+  auto in = tf.make_with_dimorder({2, 2, 2, 2, 4}, data, {4, 2, 0, 3, 1});
+  const std::vector<int32_t> shape = {2, 2, 2, 2, 2};
+  const std::vector<uint8_t> values_order = {3, 1, 4, 0, 2};
+  const std::vector<uint8_t> indices_order = {1, 4, 3, 2, 0};
+  auto out = tf.make_with_dimorder(shape, std::vector<float>(32), values_order);
+  auto idx =
+      ti.make_with_dimorder(shape, std::vector<int64_t>(32), indices_order);
+  pool(in, {1, 1, 2}, {}, {0}, {1}, false, out, idx);
+
+  // PyTorch CPU reference (indices remain logical D/H/W offsets):
+  // x = (torch.arange(64) * 17 % 64).float().view(4, 2, 2, 2, 2)
+  // x = x.permute(2, 4, 1, 3, 0).contiguous()
+  // y, i = torch.nn.functional.max_pool3d(x, (1, 1, 2), return_indices=True)
+  // y.permute(3, 1, 4, 0, 2).contiguous().flatten().tolist()
+  // i.permute(1, 4, 3, 2, 0).contiguous().flatten().tolist()
+  EXPECT_TENSOR_EQ(
+      out,
+      tf.make_with_dimorder(
+          shape,
+          {16, 24, 20, 28, 48, 56, 52, 60, 33, 41, 37, 45, 49, 57, 53, 61,
+           50, 58, 54, 62, 18, 26, 22, 30, 51, 59, 55, 63, 35, 43, 39, 47},
+          values_order));
+  EXPECT_TENSOR_EQ(
+      idx,
+      ti.make_with_dimorder(
+          shape,
+          {1, 1, 9, 9, 5, 5, 13, 13, 3, 3, 11, 11, 7, 7, 15, 15,
+           1, 1, 9, 9, 4, 4, 12, 12, 2, 2, 10, 10, 7, 7, 15, 15},
+          indices_order));
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, StrideAtInt32Limit) {
+  auto in = tf.ones({1, 2, 2, 2});
+  auto out = tf.zeros({1, 1, 1, 1});
+  auto idx = ti.zeros({1, 1, 1, 1});
+  pool(in, {2}, {INT32_MAX}, {0}, {1}, false, out, idx);
+  EXPECT_TENSOR_EQ(out, tf.ones({1, 1, 1, 1}));
+  EXPECT_TENSOR_EQ(idx, ti.zeros({1, 1, 1, 1}));
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, KernelExceedsInt32) {
+  expect_invalid_params({INT32_MAX + 1LL}, {1}, {0}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, StrideExceedsInt32) {
+  expect_invalid_params({2}, {INT32_MAX + 1LL}, {0}, {1});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, DilationExceedsInt32) {
+  expect_invalid_params({1}, {2}, {0}, {INT32_MAX + 1LL});
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongStaticOutputShape) {
+  auto in = tf.ones({1, 2, 2, 2});
+  auto out = tf.zeros({1, 1, 1, 2}, TensorShapeDynamism::STATIC);
+  auto idx = ti.zeros({1, 1, 1, 1});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, pool(in, {2}, {}, {0}, {1}, false, out, idx));
+}
+
+TEST_F(OpMaxPool3DWithIndicesOutTest, WrongStaticIndicesShape) {
+  auto in = tf.ones({1, 2, 2, 2});
+  auto out = tf.zeros({1, 1, 1, 1});
+  auto idx = ti.zeros({1, 1, 1, 2}, TensorShapeDynamism::STATIC);
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, pool(in, {2}, {}, {0}, {1}, false, out, idx));
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, WrongOutputRank) {

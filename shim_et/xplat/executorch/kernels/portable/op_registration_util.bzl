@@ -931,6 +931,7 @@ ATEN_OPS = (
         name = "op_max_pool3d_with_indices",
         deps = [
             "//executorch/kernels/portable/cpu/util:kernel_ops_util",
+            "//executorch/kernels/portable/cpu/util:math_util",
         ],
     ),
     op_target(
