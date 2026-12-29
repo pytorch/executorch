@@ -113,17 +113,17 @@ class TestSerialization(unittest.TestCase):
                     ),
                 )
                 default_graph = default_builder.build_graph()
-                self.assertNotEqual(
-                    default_builder.node_to_value_ids[mutation],
-                    default_builder.node_to_value_ids[state_value],
-                )
-                self.assertEqual(
-                    default_graph.output_ids,
-                    [
-                        default_builder.node_to_value_ids[mutation],
-                        default_builder.node_to_value_ids[user_output],
-                    ],
-                )
+                mutation_id = default_builder.node_to_value_ids[mutation]
+                state_id = default_builder.node_to_value_ids[state_value]
+                output_id = default_builder.node_to_value_ids[user_output]
+                self.assertNotEqual(mutation_id, state_id)
+                if prepack:
+                    self.assertEqual(default_graph.output_ids, [output_id])
+                    writeback = default_graph.chain[-1]
+                    self.assertEqual(writeback.name, "aten.clone.default")
+                    self.assertEqual(writeback.args[::2], [mutation_id, state_id])
+                else:
+                    self.assertEqual(default_graph.output_ids, [mutation_id, output_id])
 
                 explicit_false_builder = graph_builder_module.VkGraphBuilder(
                     program,
@@ -184,9 +184,8 @@ class TestSerialization(unittest.TestCase):
     def test_mutation_aliasing_user_output_gets_one_slot(self) -> None:
         # A mutated buffer returned through a view: once the view is removed
         # the mutation and the user output are the same node. With aliasing on
-        # the mutation is applied in place and only the user output takes a
-        # slot; without it the mutation still needs a slot to carry the new
-        # value back.
+        # the mutation is applied in place. A prepacked buffer can also be
+        # updated with a copy. Both leave just the user output slot.
         for prepack in (False, True):
             for with_specs in (False, True):
                 program, _, mutation, _ = self._build_mutation_program(
@@ -197,7 +196,8 @@ class TestSerialization(unittest.TestCase):
                         SimpleNamespace(kind=OutputKind.BUFFER_MUTATION),
                         SimpleNamespace(kind=OutputKind.USER_OUTPUT),
                     ]
-                for alias, expected_slots in ((True, 1), (False, 2)):
+                for alias in (True, False):
+                    expected_slots = 1 if alias or prepack else 2
                     with self.subTest(
                         prepack=prepack,
                         output_specs=with_specs,

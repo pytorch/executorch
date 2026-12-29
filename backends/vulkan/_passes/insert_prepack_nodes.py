@@ -9,7 +9,7 @@
 from copy import deepcopy
 
 from executorch.backends.vulkan.op_registry import handles_own_prepacking
-from executorch.backends.vulkan.utils import is_param_node
+from executorch.backends.vulkan.utils import is_mutable_buffer_node, is_param_node
 
 from executorch.exir.dialects._ops import ops as exir_ops
 
@@ -64,6 +64,12 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
 
             if node in user.args and user.args.index(node) == primary_arg_idx:
                 nodes_to_replace_input.append(user)
+            elif is_mutable_buffer_node(node, program):
+                # An operator's private prepack would miss subsequent updates.
+                raise ValueError(
+                    f"Vulkan cannot prepack mutable buffer {node.name} as a "
+                    f"constant for {user.target}"
+                )
 
         if len(nodes_to_replace_input) == 0:
             continue

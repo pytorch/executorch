@@ -1638,6 +1638,83 @@ class TestVulkanBackend(unittest.TestCase):
             sample_inputs,
         )
 
+    def test_vulkan_backend_buffer_mutation(self) -> None:
+        class Accumulate(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4, 4))
+
+            def forward(self, x):
+                updated = self.state * 0.5 + x
+                self.state.copy_(updated)
+                return updated * 2
+
+        x = torch.ones(4, 4)
+        for options in (
+            {},
+            {"alias_buffer_mutations": False},
+            {"alias_buffer_mutations": True},
+        ):
+            with self.subTest(options=options):
+                program = lower_module(
+                    Accumulate(), (x,), compile_options=options
+                ).to_executorch()
+                self.check_vk_delegation(program)
+                module = _load_for_executorch_from_buffer(program.buffer)
+                for expected in (2.0, 3.0, 3.5):
+                    self.assert_outputs_equal(
+                        module.run_method("forward", (x,)), torch.full_like(x, expected)
+                    )
+
+    def test_buffer_writeback_preserves_old_values(self) -> None:
+        class UpdateBoth(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("a", torch.ones(4))
+                self.register_buffer("b", torch.full((4,), 2.0))
+
+            def forward(self, x):
+                new_a = self.b + x
+                new_b = self.a - x
+                self.a.copy_(new_a)
+                self.b.copy_(new_b)
+                return new_a * 2, new_b * 3
+
+        x = torch.ones(4)
+        program = lower_module(UpdateBoth(), (x,)).to_executorch()
+        self.check_vk_delegation(program)
+        self.run_delegated_model_and_check_output(
+            program, UpdateBoth(), (x,), test_inputs=[(x * 2,)]
+        )
+
+    def test_returning_original_buffer_after_clone_removal(self) -> None:
+        class ReturnOld(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, x):
+                old = self.state.clone()
+                self.state.add_(x)
+                return old
+
+        with self.assertRaisesRegex(ValueError, "original value of mutated buffer"):
+            lower_module(ReturnOld(), (torch.ones(4),))
+
+    def test_mutable_weight_cannot_be_prepacked_as_a_constant(self) -> None:
+        class UpdateWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.ones(4, 4))
+
+            def forward(self, x):
+                updated = torch.nn.functional.linear(x, self.weight) + self.weight
+                self.weight.copy_(updated)
+                return updated * 2
+
+        with self.assertRaisesRegex(ValueError, "cannot prepack mutable buffer"):
+            lower_module(UpdateWeight(), (torch.ones(4, 4),))
+
     def test_vulkan_backend_buffer_mutation_aliasing_user_output(self):
         # A mutated buffer returned through a redundant view, with the mutation
         # aliased onto its input. Once the view is removed the buffer-mutation
