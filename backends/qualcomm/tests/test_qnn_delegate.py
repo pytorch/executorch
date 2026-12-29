@@ -1813,6 +1813,12 @@ class TestQNNFloatingPointOperator(TestQNN):
         )
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_index_with_sum(self):
+        module = IndexWithSum()  # noqa: F405
+        ids = torch.tensor([[1, 1], [0, 0], [1, 2], [0, 1]])
+        sample_input = (torch.arange(20.0).view(4, 5), ids)
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
+
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405
         sample_input = (torch.randn([4, 32, 16, 16]),)
@@ -5438,6 +5444,15 @@ class TestQNNQuantizedOperator(TestQNN):
         )
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_index_with_sum(self):
+        # The default rtol of 1 would pass zeros.
+        self.rtol = 1e-1
+        module = IndexWithSum()  # noqa: F405
+        ids = torch.tensor([[1, 1], [0, 0], [1, 2], [0, 1]])
+        sample_input = (torch.arange(20.0).view(4, 5), ids)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
 
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405

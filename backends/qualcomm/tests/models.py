@@ -1780,6 +1780,15 @@ class IndexSelect(torch.nn.Module):
         return torch.index_select(x, self.dim, indices)
 
 
+class IndexWithSum(torch.nn.Module):
+    def forward(self, x, ids):
+        # The CPU computes this index, in int64.
+        index = ids.sum(-1)
+        rows = (x * 2)[index].index_select(-1, index) * 2
+        # A constant index needs no Cast.
+        return rows[torch.triu_indices(3, 3)].index_select(1, index[0]) + 1
+
+
 class InstanceNorm2d(torch.nn.Module):
     def __init__(self, n_features, affine=True):
         super().__init__()
