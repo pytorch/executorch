@@ -1617,6 +1617,11 @@ class TestQNNFloatingPointOperator(TestQNN):
                     skip_mutable_buffer=test[QCOM_MODULE].skip_mutable_buffer,
                 )
 
+    def test_qnn_backend_index_negative(self):
+        module = IndexNegative()  # noqa: F405
+        sample_input = (torch.arange(24.0).flip(0).view(2, 3, 2, 2),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_index_put(self):
         skip_mutable_buffer = [False, True]
         total_test_combo = []
@@ -5242,6 +5247,15 @@ class TestQNNQuantizedOperator(TestQNN):
                     test[QCOM_SAMPLE_INPUTS],
                     skip_mutable_buffer=test[QCOM_MODULE].skip_mutable_buffer,
                 )
+
+    def test_qnn_backend_index_negative(self):
+        # The default rtol of 1 would pass zeros.
+        self.rtol = 1e-1
+        module = IndexNegative()  # noqa: F405
+        # index_put takes the range of x from x[0, 0], so that has the maximum.
+        sample_input = (torch.arange(24.0).flip(0).view(2, 3, 2, 2),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_index_put(self):
         skip_mutable_buffer = [False, True]

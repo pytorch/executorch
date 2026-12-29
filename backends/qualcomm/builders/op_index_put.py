@@ -174,12 +174,16 @@ class IndexPutVisitor(NodeVisitor):
                 continue
 
             indices_tensor = self.get_tensor(indices_node, indices_node)
+            indices_tensor, wrapper_idx = self.make_index_positive(
+                indices_node, indices_tensor, input_tensor.size(i)
+            )
             indices_tensor_wrapper = self.define_tensor(
                 indices_node,
                 node,
                 indices_tensor,
                 PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
                 nodes_to_wrappers,
+                wrapper_idx=wrapper_idx,
             )
             if indices_tensor.nelement() < max_indices_in_specified_index:
                 # broadcast the specified index

@@ -56,6 +56,14 @@ class Index(NodeVisitor):
         assert indices_tensor.size(0) != 0, "Not support empty indices list"
 
         is_lpai = self.backend_type == QnnExecuTorchBackendType.kLpaiBackend
+        signature = self.edge_program.graph_signature
+        fqns = {**signature.inputs_to_buffers, **signature.inputs_to_parameters}
+        wrapper_idx = 0
+        # The op check has FakeTensors for these, so QNN takes a -1 and misreads it.
+        if fqns.get(indices_node.name) in self.edge_program.state_dict and not is_lpai:
+            indices_tensor, wrapper_idx = self.make_index_positive(
+                indices_node, indices_tensor, input_tensor.size(axis)
+            )
         # An int64 index needs a Cast. LPAI has none for it, but reads 1 element right.
         needs_cast = (
             indices_tensor.dtype == torch.int64
@@ -68,6 +76,7 @@ class Index(NodeVisitor):
             indices_tensor if needs_cast else indices_tensor.to(torch.int32),
             PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
             nodes_to_wrappers,
+            wrapper_idx=wrapper_idx,
         )
         op_wrapper_list = []
         if needs_cast:

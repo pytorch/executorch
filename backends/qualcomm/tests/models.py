@@ -1714,6 +1714,18 @@ class IndexCopy(torch.nn.Module):
         return k_out + 0
 
 
+class IndexNegative(torch.nn.Module):
+    def forward(self, x):
+        last = torch.tensor([-1])
+        return (
+            x[last][:, last],
+            # QNN refuses -1 here in fp16 and on LPAI, so the CPU does these.
+            x[None][torch.tensor([-1, -1], dtype=torch.int32)],
+            x[0, :1][torch.tensor([[-1]], dtype=torch.int32)],
+            x.index_put((last, last), x[0, 0]),
+        )
+
+
 class IndexPut(torch.nn.Module):
     def __init__(self, skip_mutable_buffer=False, mode=0):
         super().__init__()
