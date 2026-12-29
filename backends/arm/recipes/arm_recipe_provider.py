@@ -8,7 +8,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, TYPE_CHECKING
 
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.ethosu import EthosUCompileSpec
@@ -23,6 +23,9 @@ from executorch.backends.arm.vgf import VgfCompileSpec
 from executorch.backends.transforms.fuse_consecutive_linears import (
     fuse_consecutive_linears,
 )
+from executorch.backends.transforms.fuse_depthwise_conv_affine import (
+    fuse_depthwise_conv_affine,
+)
 from executorch.exir.capture import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.pass_manager import PassType
 from executorch.exir.program import EdgeProgramManager
@@ -35,7 +38,16 @@ from executorch.export import (
 )
 
 
+if TYPE_CHECKING:
+    from torch.fx import GraphModule
+
+
 logger: logging.Logger = logging.getLogger(__name__)
+
+_PTQ_REWRITES = {
+    "fuse_consecutive_linears": fuse_consecutive_linears,
+    "fuse_depthwise_conv_affine": fuse_depthwise_conv_affine,
+}
 
 # (target prefix, default MAC count). Which counts are *accepted* is Vela's to
 # say, so it is asked at build time rather than restated here.
@@ -177,19 +189,20 @@ class ArmRecipeProvider(BackendRecipeProvider):
             replace_quant_nodes = target.replace_quant_nodes
 
         if quant_mode is not None:
-            allowed_kwargs |= {"fuse_consecutive_linears"}
+            allowed_kwargs |= frozenset(_PTQ_REWRITES)
         self._warn_unknown_kwargs(recipe_type, kwargs, allowed_kwargs)
         recipe = self._build_recipe(
             recipe_type, compile_spec, quant_mode, replace_quant_nodes
         )
         if recipe.quantization_recipe is not None:
-            enabled = kwargs.get("fuse_consecutive_linears", False)
-            if not isinstance(enabled, bool):
-                raise ValueError("fuse_consecutive_linears must be a bool")
-            if enabled:
-                recipe.quantization_recipe.pre_prepare_passes = [
-                    fuse_consecutive_linears
-                ]
+            passes: list[Callable[[GraphModule], GraphModule]] = []
+            for option, rewrite in _PTQ_REWRITES.items():
+                enabled = kwargs.get(option, False)
+                if not isinstance(enabled, bool):
+                    raise ValueError(f"{option} must be a bool")
+                if enabled:
+                    passes.append(rewrite)
+            recipe.quantization_recipe.pre_prepare_passes = passes or None
         return recipe
 
     @staticmethod

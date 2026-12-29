@@ -1,4 +1,4 @@
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -45,6 +45,23 @@ def test_asinh_tosa_FP(test_data: Tuple):
         exir_op=[],
     )
     pipeline.run()
+
+
+@common.parametrize(
+    "dtype", {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+)
+def test_asinh_tosa_FP_full_range(dtype: torch.dtype):
+    info = torch.finfo(dtype)
+    large = 256.0 if dtype == torch.float16 else 1e20
+    x = torch.tensor([0.0, 1e-6, 0.1, 1.0, 1e4, large, info.max], dtype=dtype)
+    TosaPipelineFP[input_t](
+        Asinh(),
+        (torch.cat((-x, x)),),
+        aten_op,
+        atol=0.0,
+        rtol=max(1e-5, info.eps),
+        tosa_extensions=["bf16"] if dtype == torch.bfloat16 else [],
+    ).run()
 
 
 @common.parametrize("test_data", test_data_suite)

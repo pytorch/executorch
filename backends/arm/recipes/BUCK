@@ -43,6 +43,7 @@ fbcode_target(
         "//executorch/backends/arm/tosa:compile_spec",
         "//executorch/backends/cortex_m/passes:replace_quant_nodes_pass",
         "//executorch/backends/transforms:fuse_consecutive_linears",
+        "//executorch/backends/transforms:fuse_depthwise_conv_affine",
         "//executorch/exir:lib",
         "//executorch/export:lib",
     ],

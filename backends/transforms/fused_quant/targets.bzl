@@ -10,7 +10,6 @@ def define_common_targets():
         srcs = ["graph_utils.py"],
         visibility = _VISIBILITY,
         deps = [
-            "//executorch/frontends/fused_quant:colorer",
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
@@ -84,6 +83,7 @@ def define_common_targets():
             "//executorch/backends/transforms:remove_alias_copy_op",
             "//executorch/backends/transforms:remove_branched_quant_dequant",
             "//executorch/backends/transforms:remove_cat_from_slice_copy",
+            "//executorch/backends/transforms:remove_redundant_scatter_gather",
             "//executorch/backends/transforms:remove_clone_ops_transform_imported",
             "//executorch/backends/transforms:remove_nop_as_strided_copy_op",
             "//executorch/backends/transforms:remove_nop_expand_op",

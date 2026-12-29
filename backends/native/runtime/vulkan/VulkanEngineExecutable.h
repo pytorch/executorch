@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,7 @@ std::unique_ptr<EngineExecutable> create_vulkan_engine_executable(
     const Package& package,
     VulkanConstantMaterializationTracker& materializations,
     VulkanMutableStateOwners& mutable_state_owners,
-    const vkcompute::GraphConfig& config);
+    const vkcompute::GraphConfig& config,
+    size_t& writeback_bytes);
 
 } // namespace ptn
