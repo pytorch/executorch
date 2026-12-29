@@ -3296,6 +3296,67 @@ class TestEmit(unittest.TestCase):
                 expected_storage.append(j * 16 + i)
         self.assertEqual([int(v) for v in storage_values], expected_storage)
 
+    def test_constant_prop_pass_fills_empty_unless_a_custom_op_writes(self) -> None:
+        @torch.library.custom_op("test_emit::write", mutates_args=("out",))
+        def write(x: torch.Tensor, out: torch.Tensor) -> None:
+            out.copy_(x)
+
+        inputs = (torch.ones(2, 3),)
+        sin = to_edge(export(models.BasicSinMax(), inputs, strict=True))
+        delegate = to_backend("BackendWithCompilerDemo", sin.exported_program(), [])
+
+        class Empty(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = nn.Parameter(torch.ones(2, 3))
+                self.delegate = delegate
+
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+                return (
+                    # An in-place op of PyTorch is not a custom op.
+                    (x + torch.empty(2, 3)).relu_(),
+                    x + torch.empty_like(self.w),
+                    x + self.w.new_empty(2, 3),
+                    # These strides leave a gap between the rows.
+                    x + torch.empty_strided((2, 3), (4, 1)),
+                    x + self.w.new_empty_strided((2, 3), (4, 1)),
+                    x.bool() & torch.empty(2, 3, dtype=torch.bool),
+                    # Has no memory to fill, and its dense copy is 0.
+                    x + torch.empty((), layout=torch.sparse_coo).to_dense(),
+                    # This submodule has no graph.
+                    self.delegate(x),
+                )
+
+        class Write(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                a, b = torch.empty(2, 3), torch.empty(2, 3)
+                # torch.export puts these ops into a graph of their own.
+                with torch.no_grad():
+                    a, b = a.clone(), b.clone()
+                    write(x, a)
+                    write(-x, b)
+                return a - b
+
+        self.addCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+        nan = set(bytes(torch.tensor(math.nan).untyped_storage()))
+        for model, deterministic, expected in (
+            (Empty(), False, [{0x33}] * 5 + [{1}, {0}]),
+            # The memory stays as torch.empty returned it: NaN in deterministic mode.
+            (Write(), True, [nan, nan]),
+        ):
+            torch.use_deterministic_algorithms(deterministic)
+            ep = export(model, inputs, strict=True)
+            edge = to_edge(ep, compile_config=self.compile_config).exported_program()
+            for program in (ep, edge):
+                with self.subTest(model=type(model).__name__, dialect=program.dialect):
+                    constants = constant_prop_pass(program).constants.values()
+                    stored = [set(bytes(c.untyped_storage())) for c in constants]
+                    self.assertCountEqual(stored, expected)
+
     def test_constant_prop_pass_folds_without_a_zero_stride(self) -> None:
         class ScaleByBuffer(nn.Module):
             def __init__(self):
