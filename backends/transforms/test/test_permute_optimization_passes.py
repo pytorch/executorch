@@ -3399,6 +3399,46 @@ class LayoutPermuteVisibilityTest(unittest.TestCase):
         self.assertEqual(result.modified, should_rewrite)
         torch.testing.assert_close(result.graph_module(*inputs), model(*inputs))
 
+    @parameterized.expand([("single_user", False, 0), ("shared", True, 2)])
+    def test_gate_view_behind_elementwise_op(
+        self, _name: str, shared: bool, expected_permutes: int
+    ) -> None:
+        """A singleton gate follows the region through an elementwise op, unless
+        another consumer needs the view's original shape."""
+        builder = GraphBuilder()
+        inputs = (torch.randn(1, 8, 4), torch.randn(1, 1, 1, 4))
+        x = builder.placeholder("x", inputs[0])
+        gate_source = builder.placeholder("gate_source", inputs[1])
+        permute = exir_ops.edge.aten.permute_copy.default
+        x_ncl = builder.call_operator(op=permute, args=(x, [0, 2, 1]))
+        features = builder.call_operator(
+            op=exir_ops.edge.aten.relu.default, args=(x_ncl,)
+        )
+        features_nlc = builder.call_operator(op=permute, args=(features, [0, 2, 1]))
+        gate_view = builder.call_operator(
+            op=exir_ops.edge.aten.view_copy.default, args=(gate_source, [1, 4, 1])
+        )
+        gate = builder.call_operator(
+            op=exir_ops.edge.aten.sigmoid.default, args=(gate_view,)
+        )
+        gated = builder.call_operator(
+            op=exir_ops.edge.aten.mul.Tensor, args=(features, gate)
+        )
+        gated_nlc = builder.call_operator(op=permute, args=(gated, [0, 2, 1]))
+        builder.output([features_nlc, gated_nlc] + ([gate_view] if shared else []))
+        original = builder.get_graph_module()
+        result = cast(
+            PassResult, RemovePermutesAroundElementwiseOps()(copy.deepcopy(original))
+        )
+        self.assertTrue(result.modified)
+        self.assertEqual(count_node(result.graph_module, permute), expected_permutes)
+        validate_numerics(
+            original,
+            result.graph_module,
+            inputs,
+            "RemovePermutesAroundElementwiseOps",
+        )
+
     def test_compensation_not_applied_without_net_gain(self) -> None:
         builder = GraphBuilder()
         x = builder.placeholder("x", torch.randn(1, 3, 4, 2))

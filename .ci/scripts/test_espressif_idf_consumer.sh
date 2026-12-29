@@ -14,10 +14,10 @@
 # builds also run a Cadence-quantized streaming wake word model frame by frame
 # against PyTorch and a quantized mul on the esp_nn:: op library, and the
 # ESP32-S3 build an ESP-NN delegate program.
-# ESPRESSIF_IDF_VERSION selects the ESP-IDF release: v6.1 builds every target
-# an emulator runs (QEMU for ESP32, esp-emu for the rest), other releases
-# ESP32-S3 and ESP32-C6. Also builds the component's example the way a registry
-# user gets it, and lints the component's manifest.
+# ESPRESSIF_IDF_VERSION selects the ESP-IDF release: v6.1 builds all six
+# targets listed below. Other releases build ESP32-S3 and ESP32-C6. Also builds
+# the component's example the way a registry user gets it, and lints the
+# component's manifest.
 
 set -euo pipefail
 
@@ -43,15 +43,6 @@ collect_artifacts() {
 }
 trap collect_artifacts EXIT
 
-# ESP-IDF's QEMU needs these libraries, and setup.sh fails its install check
-# without them.
-if [[ " ${targets[*]} " == *" esp32 "* ]] && ! python -c '
-import ctypes
-ctypes.CDLL("libSDL2-2.0.so.0")
-ctypes.CDLL("libslirp.so.0")' 2> /dev/null; then
-    sudo apt-get update
-    sudo apt-get install -y --no-install-recommends libsdl2-2.0-0 libslirp0
-fi
 bash examples/espressif/setup.sh --minimal --idf-version="${idf_version}" \
     --targets="$(IFS=,; echo "${targets[*]}")" 2>&1 | tee "${build_dir}/setup.log"
 # shellcheck source=/dev/null
@@ -154,26 +145,12 @@ run_firmware() {
     local name=$1 target=$2
     shift 2
     local firmware_dir="${firmware_root}/${name}" log="${build_dir}/emulator-${name}.log"
-    if [[ "${target}" == esp32 ]]; then
-        # QEMU has no exit-on string, so stop it once the app is done.
-        setsid bash -c 'consumer "$@" qemu' _ "${name}" "${target}" < /dev/null > "${log}" 2>&1 &
-        local pid=$!
-        for _ in $(seq 240); do
-            if grep -qF "Program complete." "${log}" || ! kill -0 "${pid}" 2> /dev/null; then
-                break
-            fi
-            sleep 0.5
-        done
-        kill -- "-${pid}" 2> /dev/null || true
-        wait "${pid}" || true
-    else
-        consumer "${name}" "${target}" merge-bin > "${build_dir}/merge-${name}.log" 2>&1
-        local elf=("${firmware_dir}"/*.elf)
-        timeout 130s esp-emu --chip "${target}" \
-            --firmware "${firmware_dir}/merged-binary.bin" --elf "${elf[0]}" \
-            --net user --timeout 120s --exit-on 'Program complete.' \
-            > "${log}" 2>&1 || true
-    fi
+    consumer "${name}" "${target}" merge-bin > "${build_dir}/merge-${name}.log" 2>&1
+    local elf=("${firmware_dir}"/*.elf)
+    timeout 130s esp-emu --chip "${target}" \
+        --firmware "${firmware_dir}/merged-binary.bin" --elf "${elf[0]}" \
+        --net user --timeout 120s --exit-on 'Program complete.' \
+        > "${log}" 2>&1 || true
     for marker in "$@" "ET_COMPONENT_SMOKE: PASS" "Program complete."; do
         if ! grep -qF "${marker}" "${log}"; then
             echo "FAIL: ${name} printed no '${marker}'; see emulator-${name}.log" >&2
@@ -182,8 +159,6 @@ run_firmware() {
     done
     echo "OK: ${name} passed on the ${target} emulator"
 }
-export -f consumer
-export idf_python_env mirror project firmware_root version
 
 for target in "${targets[@]}"; do
     if [[ "${target}" == esp32s3 ]]; then

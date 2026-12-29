@@ -11,8 +11,16 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
+#include <type_traits>
 
 #include <xa_nnlib_kernels_api.h>
+#include <xtensa/config/core-isa.h>
+#if defined(__XTENSA__)
+#include <xtensa/hal.h>
+#endif
+#include <xtensa/tie/xt_pdx4.h>
+#include <xtensa/tie/xt_pdxn.h>
 
 #include <executorch/backends/cadence/common/xt_macros.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
@@ -116,6 +124,184 @@ void check_quantize_per_tensor_args(
       quant_max_upper_bound,
       quant_max);
 } /* check_quantize_per_tensor_args */
+
+#if defined(__XTENSA__) && XCHAL_HAVE_PREFETCH
+constexpr int32_t kPrefctlDcacheFieldMask = 0xF;
+
+// Raise the data-side hardware prefetcher while streaming the input tensor
+// front to back, then restore the caller's data-side prefetch level on exit.
+class ScopedDcachePrefetchHigh final {
+ public:
+  ScopedDcachePrefetchHigh() : saved_prefctl_(xthal_get_cache_prefetch()) {
+    xthal_set_cache_prefetch(XTHAL_DCACHE_PREFETCH_HIGH);
+  }
+
+  ~ScopedDcachePrefetchHigh() {
+    xthal_set_cache_prefetch(
+        XTHAL_DCACHE_PREFETCH(saved_prefctl_ & kPrefctlDcacheFieldMask));
+  }
+
+ private:
+  int32_t saved_prefctl_;
+};
+#endif
+
+#if XCHAL_HAVE_PDX4
+constexpr uintptr_t kSimdAlignmentBytes = 16;
+constexpr int64_t kFastPathZeroPointLimit = 1LL << 21;
+
+inline __attribute__((always_inline)) xb_vecMx32 quantize_4_firint(
+    xb_vecMxf32 v_in,
+    xb_vecMxf32 v_inv_scale,
+    xb_vecMx32 v_qmin_minus_zp,
+    xb_vecMx32 v_qmax_minus_zp) {
+  const xb_vecMxf32 v_scaled = PDX_MUL_MXF32(v_in, v_inv_scale);
+  const xb_vecMxf32 v_rounded = PDX_FIRINT_MXF32(v_scaled);
+  xb_vecMx32 v_q = PDX_TRUNC32_MXF32(v_rounded, 0);
+  v_q = PDX_MAX_MX32(v_q, v_qmin_minus_zp);
+  return PDX_MIN_MX32(v_q, v_qmax_minus_zp);
+}
+
+// Pack four clamped (q - zp) int32 vectors (16 lanes) into 16 8-bit values.
+// Each lane's low byte is (q - zp) mod 256; adding zp mod 256 yields q in its
+// clamped 8-bit encoding.
+inline __attribute__((always_inline)) xb_vec4Mx8 pack_16_8bit(
+    xb_vecMx32 q0,
+    xb_vecMx32 q1,
+    xb_vecMx32 q2,
+    xb_vecMx32 q3,
+    xb_vec4Mx8 v_zp8) {
+  const xb_vec4Mx8 p01 = PDX_MOV_4MX8_FROM_MX32(
+      PDX_SELI_MX32(q1, q0, PDX_SELI_16B_EXTRACT_1_OF_2_OFF_0));
+  const xb_vec4Mx8 p23 = PDX_MOV_4MX8_FROM_MX32(
+      PDX_SELI_MX32(q3, q2, PDX_SELI_16B_EXTRACT_1_OF_2_OFF_0));
+  const xb_vec4Mx8 packed =
+      PDX_SELI_4MX8(p23, p01, PDX_SELI_8B_EXTRACT_1_OF_2_OFF_0);
+  return PDX_ADD_4MX8(packed, v_zp8);
+}
+
+template <typename OutT>
+void quantize_per_tensor_8bit_pdx4(
+    const float* __restrict__ input_data,
+    OutT* __restrict__ out_data,
+    size_t numel,
+    float scale_data,
+    int32_t zero_point,
+    int32_t quant_min,
+    int32_t quant_max) {
+#if defined(__XTENSA__) && XCHAL_HAVE_PREFETCH
+  const ScopedDcachePrefetchHigh dcache_prefetch;
+#endif
+
+  // Set vector floating-point rounding mode to round-to-nearest-even.
+  const xb_int32 actual_scf = PDX_MOV32_SCF();
+  const xb_int32 rne_scf = PDX_AND_32(actual_scf, 0xFFFFFCFF);
+  PDX_MOVSCF_32(rne_scf);
+
+  const xb_vecMxf32 v_one = PDX_CONST_MXF32(1);
+  const xb_vecMxf32 v_scale = scale_data;
+  const xb_vecMxf32 v_inv_scale = PDX_DIV_MXF32(v_one, v_scale);
+  const xb_vecMx32 v_qmin_minus_zp = quant_min - zero_point;
+  const xb_vecMx32 v_qmax_minus_zp = quant_max - zero_point;
+  const xb_vec4Mx8 v_zp8 =
+      PDX_REP_4MX8(PDX_MOV4MX8_A8(static_cast<int8_t>(zero_point)), 0);
+
+  size_t i = 0;
+  const size_t e16 = numel & ~static_cast<size_t>(15);
+  const bool in_aligned = (reinterpret_cast<uintptr_t>(input_data) &
+                           (kSimdAlignmentBytes - 1)) == 0;
+  const bool out_aligned =
+      (reinterpret_cast<uintptr_t>(out_data) & (kSimdAlignmentBytes - 1)) == 0;
+
+  if (e16 > 0) {
+    if (in_aligned && out_aligned) {
+      const xb_vecMxf32* __restrict__ v_in =
+          reinterpret_cast<const xb_vecMxf32*>(input_data);
+      xb_vec4Mx8* __restrict__ v_out = reinterpret_cast<xb_vec4Mx8*>(out_data);
+      for (; i < e16; i += 16) {
+        const xb_vecMx32 q0 = quantize_4_firint(
+            v_in[0], v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q1 = quantize_4_firint(
+            v_in[1], v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q2 = quantize_4_firint(
+            v_in[2], v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q3 = quantize_4_firint(
+            v_in[3], v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        *v_out++ = pack_16_8bit(q0, q1, q2, q3, v_zp8);
+        v_in += 4;
+      }
+    } else {
+      const xb_vecMxf32* p_in =
+          reinterpret_cast<const xb_vecMxf32*>(input_data);
+      valign va_in = PDX_LA_MXF32_PP(p_in);
+      xb_vec4Mx8* p_out = reinterpret_cast<xb_vec4Mx8*>(out_data);
+      valign va_out = PDX_Z_ALIGN();
+      for (; i < e16; i += 16) {
+        xb_vecMxf32 x0, x1, x2, x3;
+        PDX_LA_MXF32_IP(x0, va_in, p_in);
+        PDX_LA_MXF32_IP(x1, va_in, p_in);
+        PDX_LA_MXF32_IP(x2, va_in, p_in);
+        PDX_LA_MXF32_IP(x3, va_in, p_in);
+        const xb_vecMx32 q0 = quantize_4_firint(
+            x0, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q1 = quantize_4_firint(
+            x1, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q2 = quantize_4_firint(
+            x2, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vecMx32 q3 = quantize_4_firint(
+            x3, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp);
+        const xb_vec4Mx8 res = pack_16_8bit(q0, q1, q2, q3, v_zp8);
+        PDX_SA_4MX8_IP(res, va_out, p_out);
+      }
+      PDX_SAPOS_4MX8_FP(va_out, p_out);
+    }
+  }
+
+  if (i < numel) {
+    const xb_vecMxf32* p_in =
+        reinterpret_cast<const xb_vecMxf32*>(input_data + i);
+    valign va_in = PDX_LA_MXF32_PP(p_in);
+    const xb_vecMx32 v_offset = zero_point;
+    using VecOut8 =
+        std::conditional_t<std::is_signed_v<OutT>, xb_vecMx8, xb_vecMxu8>;
+    VecOut8* p_out = reinterpret_cast<VecOut8*>(out_data + i);
+    valign va_out = PDX_Z_ALIGN();
+    size_t rem = numel - i;
+    while (rem >= 4) {
+      xb_vecMxf32 x;
+      PDX_LA_MXF32_IP(x, va_in, p_in);
+      const xb_vecMx32 q = PDX_ADD_MX32(
+          quantize_4_firint(x, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp),
+          v_offset);
+      if constexpr (std::is_signed_v<OutT>) {
+        PDX_SA32_MX8_IP(q, va_out, p_out);
+      } else {
+        PDX_SAU32_MX8_IP((xb_vecMxu32)q, va_out, p_out);
+      }
+      rem -= 4;
+    }
+    if (rem > 0) {
+      xb_vecMxf32 x;
+      PDX_LAV_MXF32_XP(x, va_in, p_in, static_cast<int>(rem * sizeof(float)));
+      const xb_vecMx32 q = PDX_ADD_MX32(
+          quantize_4_firint(x, v_inv_scale, v_qmin_minus_zp, v_qmax_minus_zp),
+          v_offset);
+      if constexpr (std::is_signed_v<OutT>) {
+        PDX_SAV32_MX8_XP(q, va_out, p_out, static_cast<int>(rem));
+      } else {
+        PDX_SAVU32_MX8_XP((xb_vecMxu32)q, va_out, p_out, static_cast<int>(rem));
+      }
+    }
+    if constexpr (std::is_signed_v<OutT>) {
+      PDX_SAPOS_MX8_FP(va_out, p_out);
+    } else {
+      PDX_SAPOS_MXU8_FP(va_out, p_out);
+    }
+  }
+
+  PDX_MOVSCF_32(actual_scf);
+}
+#endif
 
 } // namespace
 
@@ -629,8 +815,46 @@ Tensor& quantize_per_tensor_out(
   check_quantize_per_tensor_args(input, quant_min, quant_max, dtype, out);
 #endif
 
+  const size_t numel = static_cast<size_t>(input.numel());
+  if (numel == 0) {
+    return out;
+  }
+
   float scale_data = (float)scale;
   int zero_point_data = (int)zero_point;
+
+#if XCHAL_HAVE_PDX4
+  if (input.scalar_type() == ScalarType::Float && scale_data > 0.0f &&
+      std::isfinite(scale_data) && quant_min <= quant_max &&
+      zero_point > -kFastPathZeroPointLimit &&
+      zero_point < kFastPathZeroPointLimit) {
+    if (out.scalar_type() == ScalarType::Byte && quant_min >= 0 &&
+        quant_max <= 255) {
+      quantize_per_tensor_8bit_pdx4<uint8_t>(
+          input.const_data_ptr<float>(),
+          out.mutable_data_ptr<uint8_t>(),
+          numel,
+          scale_data,
+          zero_point_data,
+          static_cast<int32_t>(quant_min),
+          static_cast<int32_t>(quant_max));
+      return out;
+    }
+    if (out.scalar_type() == ScalarType::Char && quant_min >= -128 &&
+        quant_max <= 127) {
+      quantize_per_tensor_8bit_pdx4<int8_t>(
+          input.const_data_ptr<float>(),
+          out.mutable_data_ptr<int8_t>(),
+          numel,
+          scale_data,
+          zero_point_data,
+          static_cast<int32_t>(quant_min),
+          static_cast<int32_t>(quant_max));
+      return out;
+    }
+  }
+#endif
+
   quantize_impl(
       context,
       out,

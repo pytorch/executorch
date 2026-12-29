@@ -9,6 +9,8 @@ import os
 import warnings
 from multiprocessing.connection import wait
 
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_COMPILE_SPEC
+
 try:
     from eiq_neutron_sdk import neutron_compiler, neutron_library_utils
 
@@ -40,7 +42,11 @@ def _build_compilation_context(compilation_opts):
     cctx.targetOpts = neutron_compiler.getNeutronTarget(compilation_opts["target"])
     cctx.compilationOpts.minNumOpsPerGraph = compilation_opts["minNumOpsPerGraph"]
     cctx.compilationOpts.excludeGraphPasses = compilation_opts["excludeGraphPasses"]
-    cctx.compilationOpts.fetchConstantsToSRAM = compilation_opts["fetchConstantsToSRAM"]
+    # Weight prefetch works only on Neutron-C, so it is not set for Neutron-S targets.
+    npu = getattr(cctx.targetOpts, "npu", cctx.targetOpts)
+    cctx.compilationOpts.fetchConstantsToSRAM = (
+        compilation_opts["fetchConstantsToSRAM"] and not npu.subsystem
+    )
     cctx.compilationOpts.useSequencer = compilation_opts["useSequencer"]
     cctx.compilationOpts.dumpKernelSelectionCode = compilation_opts[
         "dumpKernelSelectionCode"
@@ -94,7 +100,7 @@ class NeutronCompilerManager:
 
     def __init__(
         self,
-        dump_kernel_selection_code: bool = False,
+        dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
     ):
         self.dump_kernel_selection_code = dump_kernel_selection_code
 
@@ -126,9 +132,9 @@ class NeutronCompilerManager:
         tflite_model: bytes,
         target: str,
         delegation_tag: str,
-        fetch_constants_to_sram: bool = False,
-        use_profiling: bool = False,
-        use_sequencer: bool = False,
+        fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+        use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+        use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     ) -> bytes:
         """
         Call Neutron Compiler.

@@ -547,6 +547,41 @@ TEST_P(MLXBatchedCacheTest, RejectedDeclarationLeavesTheLastOneStanding) {
   EXPECT_EQ(batch_->pos(a), 1);
 }
 
+// The batch budget is not the size of a single MLX allocation. Construction
+// checks the largest possible K or V for one row, without allocating it.
+TEST(MLXBatchedCapacityTest, AllocationLimitAppliesToEachHistory) {
+  constexpr int kSlotsAtLimit = 1 << 23; // 2 heads * 128 dims * 2 bytes
+  auto args = flat_config(
+      kSlotsAtLimit + 1, 1, 2, 128, static_cast<int>(ScalarType::Half));
+  EXPECT_THROW(make_cache<MLXBatchedCache>(args), std::runtime_error);
+
+  args.config.max_sequence_tokens = kSlotsAtLimit;
+  auto batch = make_cache<MLXBatchedCache>(args);
+  EXPECT_EQ(batch.capacity(), kSlotsAtLimit + 1);
+  EXPECT_TRUE(batch.seq_new());
+
+  args.config.max_sequence_tokens = kSlotsAtLimit + 1;
+  EXPECT_THROW(make_cache<MLXBatchedCache>(args), std::runtime_error);
+}
+
+TEST(MLXBatchedCapacityTest, RowAndSharedLimitsAreIndependent) {
+  auto args = flat_config(5, 1, 1, 8, static_cast<int>(ScalarType::Float));
+  args.config.max_sequence_tokens = 3;
+  auto batch = make_cache<MLXBatchedCache>(args);
+  const auto a = *batch.seq_new();
+  const auto input = ::mlx::core::zeros({1, 1, 3, 8});
+  ASSERT_TRUE(batch.declare_step({a, a, a}));
+  batch.attend(0, {0, 1, 2}, input, input, input, 1.0f, {});
+  EXPECT_FALSE(batch.declare_step({a})); // two shared tokens still free
+  EXPECT_FALSE(batch.seq_clone(a, std::nullopt));
+  const auto fork = batch.seq_clone(a, 2);
+  ASSERT_TRUE(fork);
+  EXPECT_FALSE(batch.declare_step({*fork})); // row fits, batch is full
+  ASSERT_TRUE(batch.seq_rm(a));
+  EXPECT_TRUE(batch.declare_step({*fork}));
+  EXPECT_FALSE(batch.declare_step({*fork, *fork})); // fork inherits row limit
+}
+
 // All kinds share capacity. Cell forks share their prefix without using
 // more cells; private-history forks consume their retained logical length.
 TEST_P(MLXBatchedCacheTest, CapacityAndCloneAdmissionFollowCacheKind) {
