@@ -51,7 +51,7 @@ ${layout_declare_tensor(B, "w", "t_attn_weights", DTYPE, IO_STORAGE, is_scalar_a
 ${layout_declare_tensor(B, "r", "t_q", DTYPE, IO_STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_k", DTYPE, K_CACHE_STORAGE, is_scalar_array=False)}
 $if HAS_BIAS:
-  ${layout_declare_tensor(B, "r", "t_bias", DTYPE, IO_STORAGE, is_scalar_array=False)}
+  ${layout_declare_tensor(B, "r", "t_bias", "float" if FLOAT_BIAS else DTYPE, IO_STORAGE, is_scalar_array=False)}
 
 ${layout_declare_ubo(B, "ivec4", "q_sizes")}
 ${layout_declare_ubo(B, "ivec4", "k_sizes")}

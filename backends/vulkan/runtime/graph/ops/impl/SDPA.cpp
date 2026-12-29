@@ -90,8 +90,9 @@ void check_llm_attn_mask(
       graph.storage_type_of(attn_mask) == graph.storage_type_of(q),
       "attn_mask storage must match query");
   VK_CHECK_COND(
-      graph.dtype_of(attn_mask) == graph.dtype_of(q),
-      "attn_mask dtype must match query");
+      graph.dtype_of(attn_mask) == graph.dtype_of(q) ||
+          graph.dtype_of(attn_mask) == vkapi::kFloat,
+      "attn_mask dtype must match query or be float");
   VK_CHECK_COND(
       graph.is_contiguous_buffer_tensor(attn_mask) ||
           graph.is_contiguous_texture_tensor(attn_mask),
@@ -317,6 +318,14 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
     add_storage_type_suffix(shader_name, graph->storage_type_of(q_projected));
     add_storage_type_suffix(shader_name, graph->storage_type_of(k_cache));
     add_dtype_suffix(shader_name, graph->dtype_of(q_projected));
+    // A float mask with a half query has its own variant, which converts it.
+    if (has_bias) {
+      const vkapi::ScalarType mask_dtype =
+          graph->dtype_of(args.at(1).refs.at(2));
+      if (mask_dtype != graph->dtype_of(q_projected)) {
+        add_dtype_suffix(shader_name, mask_dtype);
+      }
+    }
     return VK_KERNEL_FROM_STR(shader_name);
   } else {
     const ValueRef q = args.at(1).refs.at(0);
