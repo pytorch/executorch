@@ -70,9 +70,9 @@ _TOOLS = {
 }
 
 
-def _parse(text, tools=_TOOLS):
+def _parse(text, tools=_TOOLS, **kwargs):
     return AtemToolCallDetector().detect_and_parse(
-        text, {name: ToolSchema(schema) for name, schema in tools.items()}
+        text, {name: ToolSchema(schema) for name, schema in tools.items()}, **kwargs
     )
 
 
@@ -105,6 +105,208 @@ def test_malformed_parameter_never_becomes_a_call(body):
     )
     with pytest.raises(ToolOutputError):
         _parse(text)
+
+
+_ORPHAN_TAIL = (
+    '<atem:parameter name="city">Paris</atem:parameter>\n'
+    "</atem:invoke></atem:function_calls>"
+)
+
+
+@pytest.mark.parametrize(
+    "recipient,body",
+    [
+        ("get_weather", _ORPHAN_TAIL),
+        ("get_weather.get_weather", "\n  " + _ORPHAN_TAIL),
+        ("get_weather", "</atem:invoke>"),
+        ("get_weather", "</atem:function_calls>"),
+        ("get_weather", "</atem:parameter>"),
+    ],
+)
+def test_orphan_at_start_of_declared_tool_message_is_an_error(recipient, body):
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(f" to={recipient}{_MESSAGE}{body}")
+
+
+def test_orphan_after_valid_call_invalidates_whole_turn():
+    first = f" to=add{_MESSAGE}" + _atem("add", [("a", "1"), ("b", "2")])
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(
+            first + f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+        )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        f" to=user{_MESSAGE}",
+        f" to=self{_MESSAGE}",
+        f" to=commentary{_MESSAGE}",
+        f" to=unknown{_MESSAGE}",
+        f" to=get_weather{_MESSAGE}Example: ",
+        f" to=get_weather{_MESSAGE}Example:\n",
+    ],
+)
+def test_orphan_outside_declared_tool_body_start_remains_literal(prefix):
+    raw = prefix + _ORPHAN_TAIL
+    result = _parse(raw)
+    assert result.normal_text == raw
+    assert not result.calls
+
+
+@pytest.mark.parametrize("recipient", ["self", "user", "commentary"])
+def test_reserved_channel_is_not_a_tool_even_if_a_tool_has_that_name(recipient):
+    text = f" to={recipient}{_MESSAGE}{_ORPHAN_TAIL}"
+    assert _parse(text, {recipient: {}}).normal_text == text
+
+
+def test_wrapper_cannot_close_at_start_of_another_tool_message():
+    before = _atem("add", [("a", "1"), ("b", "2")]).removesuffix(
+        "</atem:function_calls>"
+    )
+    text = (
+        f" to=add{_MESSAGE}{before}{_EOM}{_START}assistant"
+        f" to=add{_MESSAGE}</atem:function_calls>"
+    )
+    with pytest.raises(ToolOutputError, match="opener in tool message"):
+        _parse(text)
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("lead", ["", "Example:\n"])
+@pytest.mark.parametrize("first_body", ["", '<atem:invoke name="add"></atem:invoke>'])
+def test_tool_wrapper_cannot_span_declared_messages(first_body, lead, finish):
+    header = f" to=add.add{_MESSAGE}"
+    first = header + "<atem:function_calls>" + first_body
+    second = header + lead + '<atem:invoke name="add"></atem:invoke>'
+    with pytest.raises(ToolOutputError):
+        _parse(
+            first + _EOM + _START + "assistant" + second + "</atem:function_calls>",
+            finish_reason=finish,
+        )
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize(
+    "suffix", [_ORPHAN_TAIL, "</atem:function_calls>", "</atem:invo" + _EOT]
+)
+def test_orphan_immediately_after_completed_block(wrapped, suffix):
+    call = '<atem:invoke name="add"></atem:invoke>'
+    if wrapped:
+        call = "<atem:function_calls>" + call + "</atem:function_calls>"
+    with pytest.raises(ToolOutputError):
+        _parse(f" to=add{_MESSAGE}{call}\n  {suffix}", finish_reason="length")
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "</atem:invoked>",
+        "<atem:parameters>",
+        "</atem:other",
+        "<atem:parent",
+        "Example: </atem:invoke>",
+        "```xml\n</atem:function_calls>\n```",
+    ],
+)
+def test_literal_suffix_after_completed_call(suffix):
+    call = _atem("add", [])
+    header = f" to=add{_MESSAGE}"
+    assert _parse(header + suffix).normal_text == header + suffix
+    result = _parse(header + call + "\n" + suffix)
+    assert [c.name for c in result.calls] == ["add"]
+    assert result.normal_text == suffix
+
+
+def test_orphan_like_text_in_following_user_message_is_not_a_call_suffix():
+    tail = f"{_START}assistant to=user{_MESSAGE}</atem:function_calls>"
+    result = _parse(f" to=add{_MESSAGE}" + _atem("add", []) + _EOM + tail)
+    assert [c.name for c in result.calls] == ["add"]
+    assert result.normal_text == tail
+
+
+def test_fenced_recipient_header_does_not_start_an_orphan_body():
+    raw = f"```xml\n{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}\n```"
+    assert _parse(raw).normal_text == raw
+
+
+def test_private_opener_does_not_complete_a_later_tool_body():
+    raw = (
+        f' to=self{_MESSAGE}<atem:function_calls><atem:invoke name="get_weather">'
+        f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+    )
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        _parse(raw)
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+def test_cutoff_cannot_explain_a_missing_tool_message_opener(cutoff):
+    text = f" to=get_weather{_MESSAGE}{_ORPHAN_TAIL}"
+    with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+        AtemToolCallDetector().detect_and_parse(
+            text, {"get_weather": ToolSchema({})}, **cutoff
+        )
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("ending", ["", _EOM, " \n" + _EOT])
+@pytest.mark.parametrize(
+    "tag,first",
+    [
+        ("<atem:parameter", "<atem:p"),
+        ("</atem:parameter>", "</atem:"),
+        ("</atem:invoke>", "</atem:"),
+        ("</atem:function_calls>", "</atem:"),
+    ],
+)
+def test_identifiable_orphan_tag_at_message_end(tag, first, ending, finish):
+    header = f" to=add.add{_MESSAGE}\n  "
+    for end in range(len(first), len(tag) + 1):
+        with pytest.raises(ToolOutputError, match="Missing ATEM invocation opener"):
+            _parse(header + tag[:end] + ending, finish_reason=finish)
+
+
+@pytest.mark.parametrize(
+    "recipient,body,finish",
+    [
+        ("add", "</a", "length"),
+        ("add", "</atem:other", "length"),
+        ("add", "<atem:parent", "length"),
+        ("add", "Example: </atem:invo", "length"),
+        ("user", "</atem:invo", "length"),
+        ("self", "<atem:par", "length"),
+        ("unknown", "</atem:invo", "length"),
+        ("add", "<atem:" + _EOM, "stop"),
+        ("add", "</atem:unknown" + _EOT, "stop"),
+        ("add", "</atem:invo is an example" + _EOM, "stop"),
+        ("user", "<atem:par" + _EOM, "stop"),
+    ],
+)
+def test_partial_orphan_check_only_rejects_identifiable_tool_fragments(
+    recipient, body, finish
+):
+    raw = f" to={recipient}{_MESSAGE}{body}"
+    parsed = AtemToolCallDetector().detect_and_parse(
+        raw, {"add": ToolSchema({})}, finish_reason=finish
+    )
+    assert not parsed.calls
+    assert parsed.normal_text == raw
+
+
+@pytest.mark.parametrize("fragment", ["<", "<atem:", "<atem:func", "<atem:inv"])
+def test_possible_call_opener_at_cutoff_is_not_an_orphan(fragment):
+    parsed = AtemToolCallDetector().detect_and_parse(
+        f" to=add{_MESSAGE}{fragment}", {"add": ToolSchema({})}, finish_reason="length"
+    )
+    assert not parsed.calls
+
+
+@pytest.mark.parametrize("orphan", ["</atem:invoke>", "<atem:par" + _EOM])
+def test_literal_orphan_recipient_in_parameter_is_not_a_tool_message(orphan):
+    literal = f"{_EOM}{_START}assistant to=get_weather{_MESSAGE}{orphan}"
+    result = _parse(_atem("get_weather", [("city", literal)]))
+    assert json.loads(result.calls[0].arguments) == {"city": literal}
 
 
 def test_malformed_invocation_does_not_emit_partial_set():

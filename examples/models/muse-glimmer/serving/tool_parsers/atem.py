@@ -20,7 +20,13 @@ from executorch.examples.llm_server.python.tool_parsers.types import (
     ToolCallItem,
 )
 
-from ..framing import _masked_text, FenceTracker, recipient_headers, wire_tool_name
+from ..framing import (
+    _masked_text,
+    FenceTracker,
+    recipient_headers,
+    RESERVED_RECIPIENTS,
+    wire_tool_name,
+)
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
 
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
@@ -33,6 +39,16 @@ _PARAMETER_END_RE = re.compile(
     r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>|\Z)"
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
+_ORPHAN_BODY_RE = re.compile(
+    r"\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>"
+    r"|(?P<partial></atem:[a-z_]*|<atem:p[a-z_]*)\s*(?=\Z|<\|eo[mt]\|>))"
+)
+_ORPHAN_TAGS = (
+    "<atem:parameter",
+    "</atem:parameter>",
+    "</atem:invoke>",
+    "</atem:function_calls>",
+)
 
 
 @dataclass
@@ -125,10 +141,46 @@ class _Syntax:
         return self.wrapper_ends.get(start)
 
 
-def _tool_blocks(text, syntax=None):
+def _reject_orphan_at(text, pos):
+    match = _ORPHAN_BODY_RE.match(text, pos)
+    if match is not None:
+        partial = match.group("partial")
+        if partial is None or any(tag.startswith(partial) for tag in _ORPHAN_TAGS):
+            raise ToolOutputError("Missing ATEM invocation opener in tool message")
+
+
+def _tool_blocks(text, syntax=None, tools=()):
     syntax = syntax if syntax is not None else _Syntax(text)
     visible = _masked_text(text, syntax.parameters)
-    headers = iter(recipient_headers(visible))
+    headers = recipient_headers(visible)
+    if not tools:
+        yield from _eligible_blocks(text, syntax, visible, headers)
+        return
+
+    headers = list(headers)
+    declared = (
+        set(tools) | {wire_tool_name(name) for name in tools}
+    ) - RESERVED_RECIPIENTS
+    starts = []
+    for header in headers:
+        if header.group(1) in declared:
+            _reject_orphan_at(text, header.end())
+            starts.append(header.start())
+
+    # A raw tag pair is not a block if a new declared tool message intervenes.
+    boundaries = iter(starts)
+    boundary = next(boundaries, None)
+    for start, end, strip_from in _eligible_blocks(
+        text, syntax, visible, iter(headers)
+    ):
+        while boundary is not None and boundary <= start:
+            boundary = next(boundaries, None)
+        if boundary is not None and (end is None or boundary < end):
+            raise ToolOutputError("ATEM block crosses a tool-message boundary")
+        yield start, end, strip_from
+
+
+def _eligible_blocks(text, syntax, visible, headers):
     following = next(headers, None)
     header = None
     offset = scanned = 0
@@ -163,9 +215,7 @@ def _tool_blocks(text, syntax=None):
         adjacent = header is not None and not header_text
         if (
             fences.in_fence
-            or (
-                header is not None and header.group(1) in ("self", "user", "commentary")
-            )
+            or (header is not None and header.group(1) in RESERVED_RECIPIENTS)
             or (not adjacent and line_text)
         ):
             # An ineligible wrapper owns its children, including bare invokes,
@@ -224,7 +274,7 @@ class AtemToolCallDetector:
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
-            for start, end, header in _tool_blocks(text, syntax):
+            for start, end, header in _tool_blocks(text, syntax, tools):
                 normal.append(text[offset:header])
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
@@ -243,6 +293,7 @@ class AtemToolCallDetector:
                 calls.extend(
                     self._parse_calls(text, start, end, selected, tools, budget=budget)
                 )
+                _reject_orphan_at(text, end)
         except IncompleteToolOutputError:
             if finish_reason != "length" and not truncated:
                 raise

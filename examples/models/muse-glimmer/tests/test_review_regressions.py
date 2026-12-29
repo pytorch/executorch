@@ -21,6 +21,9 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import 
 )
 from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (  # noqa: E402
     _atem,
+    _EOM,
+    _MESSAGE,
+    _START,
 )
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (  # noqa: E402
     client_for,
@@ -191,6 +194,159 @@ def test_closed_malformed_bare_invocation_is_not_hidden_by_cutoff(stream):
     assert response.status_code == (200 if stream else 502)
     assert '"invalid_tool_output"' in response.text
     assert '"tool_calls"' not in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    "mixed", [False, True], ids=["orphan-only", "after-valid-call"]
+)
+@pytest.mark.parametrize(
+    "orphan",
+    [
+        '<atem:parameter name="q">orphan</atem:parameter>\n'
+        "</atem:invoke></atem:function_calls>",
+        "</atem:invoke>",
+    ],
+    ids=["parameter-tail", "lone-close"],
+)
+@pytest.mark.parametrize("cutoff", ["stop", "length", "matched-stop", "legacy-stop"])
+def test_declared_tool_orphan_rejects_whole_turn(stream, mixed, orphan, cutoff):
+    _assert_orphan_rejected(stream, mixed, orphan, cutoff)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("cutoff", ["stop", "length", "matched-stop", "legacy-stop"])
+@pytest.mark.parametrize("orphan", ["<atem:par", "</atem:invo"])
+def test_partial_orphan_after_valid_call_rejects_whole_turn(stream, cutoff, orphan):
+    _assert_orphan_rejected(stream, True, orphan, cutoff)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("terminator", ["<|eom|>", "<|eot|>"])
+def test_partial_orphan_before_message_end_rejects_whole_turn(
+    stream, finish, terminator
+):
+    orphan = "</atem:invo \n" + terminator + " to=user" + _MESSAGE + "Done"
+    _assert_orphan_rejected(stream, True, orphan, finish)
+
+
+def _assert_orphan_rejected(stream, mixed, orphan, cutoff):
+    header = " to=edit.edit<|message|>"
+    raw = header + orphan
+    if mixed:
+        raw = (
+            header
+            + _atem("edit.edit", [("q", "ok")])
+            + "<|eom|><|start|>assistant"
+            + raw
+        )
+    _assert_invalid_tool_turn(raw, stream, cutoff=cutoff)
+
+
+_BARE_EDIT = '<atem:invoke name="edit.edit"></atem:invoke>'
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    "tool_bodies",
+    [
+        ("<atem:function_calls>", _BARE_EDIT + "</atem:function_calls>"),
+        ("<atem:function_calls>" + _BARE_EDIT, "Continued.\n</atem:function_calls>"),
+        (_BARE_EDIT + "</atem:invoke>",),
+        (_atem("edit.edit", []) + '<atem:parameter name="q">extra</atem:parameter>',),
+    ],
+    ids=[
+        "cross-message",
+        "cross-message-prose",
+        "bare-then-orphan",
+        "wrapped-then-orphan",
+    ],
+)
+def test_invalid_tool_message_boundaries_reject_whole_turn(stream, tool_bodies):
+    reasoning = "Checking."
+    messages = [("self", reasoning), ("user", "Working on it.")]
+    messages.extend(("edit.edit", body) for body in tool_bodies)
+    boundary = _EOM + _START + "assistant"
+    raw = boundary.join(
+        f" to={recipient}{_MESSAGE}{body}" for recipient, body in messages
+    )
+    _assert_invalid_tool_turn(
+        raw, stream, split=32, safe_reasoning=reasoning, safe_content="Working on it."
+    )
+
+
+def _assert_invalid_tool_turn(
+    raw, stream, *, cutoff="stop", split=1, safe_reasoning="", safe_content=""
+):
+    if cutoff == "matched-stop":
+        raw += "STOP"
+    client, serving = client_for(raw, split=split)
+    output = serving._runtime._outputs[0]
+    output["gen_ids"] = [41, 42]
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["session_id"] = "orphan"
+    if cutoff == "length":
+        output["finish_reason"] = "length"
+    elif cutoff in ("matched-stop", "legacy-stop"):
+        body["stop"] = "STOP"
+        if cutoff == "matched-stop":
+            output.update(matched_stop="", finish_reason="length")
+    response = client.post("/v1/chat/completions", json=body)
+
+    if stream:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        frames = [
+            line[6:] for line in response.iter_lines() if line.startswith("data: ")
+        ]
+        assert frames.pop() == "[DONE]"
+        chunks = [json.loads(frame) for frame in frames]
+        error = chunks.pop()
+        reasoning = content = ""
+        for chunk in chunks:
+            for choice in chunk["choices"]:
+                assert choice.get("finish_reason") is None
+                delta = choice["delta"]
+                assert not delta.get("tool_calls"), choice
+                content += delta.get("content") or ""
+                reasoning += delta.get("reasoning_content") or ""
+        assert safe_content.startswith(content), content
+        assert safe_reasoning.startswith(reasoning), reasoning
+    else:
+        assert response.status_code == 502
+        error = response.json()
+
+    assert error["error"]["code"] == "invalid_tool_output"
+    assert "choices" not in error
+    assert "atem:" not in response.text
+    assert not serving._transcript._turns.get("orphan")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("finish", ["length", "stop"])
+@pytest.mark.parametrize("name", ["edit", "edit.edit"])
+def test_opened_tool_parameter_cutoff_is_not_an_orphan(stream, finish, name):
+    raw = (
+        f"<|start|>assistant to={name}<|message|><atem:function_calls>\n"
+        f'<atem:invoke name="{name}">\n<atem:parameter name="q">unfinished'
+    )
+    client, serving = client_for(raw)
+    output = serving._runtime._outputs[0]
+    output.update(gen_ids=[41, 42], finish_reason=finish)
+    body = request({"properties": {"q": {"type": "string"}}}, stream)
+    body["session_id"] = "opened"
+    if finish == "stop":
+        body["stop"] = output["matched_stop"] = "STOP"
+    response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200
+    message, actual_finish = response_message(response, stream)
+    assert actual_finish == finish
+    assert not message.get("tool_calls")
+    assert not message.get("content")
+    assert not message.get("reasoning_content")
+    assert serving._transcript._turns["opened"][0]["ids"] is None
 
 
 def test_detector_subclass_receives_cutoff_context():

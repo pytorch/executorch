@@ -8,6 +8,7 @@
 import re
 from bisect import bisect_left
 
+RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
 RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
 # Match str.isspace() in both re and the incremental regex matcher. The
