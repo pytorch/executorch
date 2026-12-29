@@ -15,6 +15,7 @@ Test parametrization adapted from FlashAttention (tests/cute/test_flash_attn.py)
 
 import importlib
 import itertools
+import os
 import unittest
 from unittest import mock
 
@@ -78,15 +79,18 @@ MAX_ABS_TOL = 1e-2
 # Test configurations adapted from FlashAttention
 # ---------------------------------------------------------------------------
 
+# Every combination of the largest sweeps. Without it, they cover each head
+# layout, head dim and length, but not their full product: every distinct shape
+# compiles and times all of the kernel's tiles.
+_EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
+
 # Head dimensions: power-of-2 and non-power-of-2
 HEAD_DIMS_POW2 = [64, 128, 256]
 HEAD_DIMS_NON_POW2 = [80, 96]
 
 # Sequence length pairs (seqlen_q, seqlen_kv) adapted from FlashAttention
-# Note: Lk must be >= BLOCK_N (32) to avoid unmasked zero-padding in K
-# that dilutes softmax. This is a pre-existing kernel limitation for very
-# short KV sequences.
 SEQLEN_PAIRS_BASIC = [
+    (1, 1),
     (1, 64),
     (1, 128),
     (1, 512),
@@ -125,6 +129,8 @@ class TestTritonSdpa(unittest.TestCase):
         for D, (Lq, Lk) in itertools.product(HEAD_DIMS_POW2, SEQLEN_PAIRS_BASIC):
             if Lq > Lk:
                 continue  # skip invalid causal configs
+            if not (_EXHAUSTIVE or D == 128 or (Lq, Lk) in ((1, 64), (64, 128))):
+                continue
             with self.subTest(D=D, Lq=Lq, Lk=Lk):
                 B, H = 2, 4
                 torch.manual_seed(42)
@@ -224,6 +230,8 @@ class TestTritonSdpa(unittest.TestCase):
         ):
             if H_q == H_kv:
                 continue  # skip MHA, tested above
+            if not (_EXHAUSTIVE or Lk == 512 or (label, D) == ("gqa_4x", 128)):
+                continue
             with self.subTest(label=label, D=D, Lk=Lk):
                 B, Lq = 1, 1
                 torch.manual_seed(42)
@@ -356,6 +364,38 @@ class TestTritonSdpa(unittest.TestCase):
             for tile, (unpacked, packed) in outs.items():
                 with self.subTest(Lq=Lq, tile=tile):
                     self.assertTrue(torch.equal(unpacked, packed))
+
+    def test_every_tile_drops_keys_past_the_end(self):
+        """Each standard-kernel tile without a mask: keys at or past the key
+        count, or past kv_len, stay out of the softmax."""
+        import triton
+
+        sdpa_module = importlib.import_module(
+            "executorch.backends.cuda.triton.kernels.sdpa"
+        )
+        kernel = sdpa_module._sdpa_fwd_kernel
+        B, H, Lq, D = 1, 4, 16, 64
+        configs = sdpa_module._sdpa_fwd_prune(
+            kernel.configs, None, HEAD_DIM=D, NUM_GROUPS=1
+        )
+        # No tile size divides 80 keys, only the 32-key tiles divide 96, and
+        # kv_len is only known on the device.
+        for Lk, kv_len in ((80, None), (96, None), (128, 80)):
+            torch.manual_seed(Lk)
+            q = torch.randn(B, H, Lq, D, dtype=torch.bfloat16, device="cuda")
+            k = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
+            v = torch.randn(B, H, Lk, D, dtype=torch.bfloat16, device="cuda")
+            valid = Lk if kv_len is None else kv_len
+            ref = _reference_sdpa(q, k[:, :, :valid], v[:, :, :valid])
+            kwargs = {}
+            if kv_len is not None:
+                kwargs["kv_len"] = torch.tensor([kv_len], device="cuda")
+            for config in configs:
+                single = triton.autotune(configs=[config], key=kernel.keys)(kernel.fn)
+                with self.subTest(Lk=Lk, kv_len=kv_len, config=str(config)):
+                    with mock.patch.object(sdpa_module, "_sdpa_fwd_kernel", single):
+                        out = self.sdpa(q, k, v, **kwargs)
+                    self.assertLess(_max_abs_error(out, ref), MAX_ABS_TOL)
 
     def test_mha_never_packs(self):
         sdpa_module = importlib.import_module(
@@ -572,6 +612,12 @@ class TestTritonSdpa(unittest.TestCase):
         v = torch.randn(B, H, 128, D, dtype=torch.bfloat16, device="cuda")
         with self.assertRaises(RuntimeError):
             self.sdpa(q, k, v, is_causal=True)
+
+    def test_wide_non_pow2_head_rejected(self):
+        """A non-pow2 head wider than one tile should raise, not be cut short."""
+        q = torch.randn(1, 2, 64, 640, dtype=torch.bfloat16, device="cuda")
+        with self.assertRaises(RuntimeError):
+            self.sdpa(q, q, q)
 
     def test_non_pow2_no_mask(self):
         """Non-pow2 head dim without mask should work (mask_ptr=0 path)."""

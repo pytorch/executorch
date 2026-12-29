@@ -5,6 +5,8 @@
 
 # mypy: allow-untyped-defs
 import itertools
+import operator
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
@@ -12,6 +14,7 @@ import torch.nn.functional as F
 from executorch.backends.xnnpack.utils.utils import (
     get_groups_from_conv,
     is_depthwise_conv,
+    why_not_x2_nearest_upsample,
 )
 from torch._subclasses import FakeTensor
 from torch.fx import Node
@@ -42,6 +45,20 @@ from torchao.quantization.pt2e.utils import (
     get_new_attr_name_with_prefix,
 )
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 __all__ = [
     "OperatorConfig",
     "OperatorPatternType",
@@ -65,6 +82,27 @@ AnnotatorType = Callable[
     Optional[list[list[Node]]],
 ]
 OP_TO_ANNOTATOR: dict[str, AnnotatorType] = {}
+
+
+@dataclass(frozen=True)
+class AnnotationFilter:
+    anchor: Callable[[Node], bool]
+    scope: Callable[[Node], bool] | None
+
+    def __call__(self, node: Node) -> bool:
+        return self.anchor(node) and self.includes(node)
+
+    def includes(self, *nodes: Node) -> bool:
+        return self.scope is None or all(self.scope(node) for node in nodes)
+
+
+def _allows_pattern(
+    filter_fn: Callable[[Node], bool] | None, anchor: Node, *fused: Node
+) -> bool:
+    return filter_fn is None or (
+        filter_fn(anchor)
+        and (not isinstance(filter_fn, AnnotationFilter) or filter_fn.includes(*fused))
+    )
 
 
 def register_annotator(op: str) -> Callable[[AnnotatorType], None]:
@@ -223,7 +261,7 @@ def _annotate_linear_relu(
         if _is_annotated(partition):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if not _allows_pattern(filter_fn, linear_node, relu_node):
             continue
 
         linear_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -237,6 +275,11 @@ def _annotate_linear_relu(
         _mark_nodes_as_annotated(partition)
         annotated_partitions.append(partition)
     return annotated_partitions
+
+
+def _is_1d_or_2d_conv(weight_shape: Optional[torch.Size]) -> bool:
+    # XNNPACK runs no other convs.
+    return weight_shape is None or len(weight_shape) <= 4
 
 
 def _do_annotate_conv(
@@ -258,7 +301,9 @@ def _do_annotate_conv(
         # So we skip if the conv node is consumed by a single relu node
         if len(conv_node.users) == 1:
             user = list(conv_node.users.keys())[0]
-            if is_relu_node(user):
+            if is_relu_node(user) and (
+                not isinstance(filter_fn, AnnotationFilter) or filter_fn.includes(user)
+            ):
                 continue
 
         # Tracks conditions for whether or not to skip
@@ -273,9 +318,11 @@ def _do_annotate_conv(
         assert isinstance(weight, Node)
         weight_qspec = get_weight_qspec(quantization_config)
         num_groups = get_groups_from_conv(conv_node)
+        weight_shape = getattr(weight.meta.get("val", None), "shape", None)
 
         # skip if transposed conv has more than 1 group
         skip = skip or (is_conv_transpose and num_groups != 1)
+        skip = skip or not _is_1d_or_2d_conv(weight_shape)
 
         if is_conv_transpose:
             # transposed convs per output channel quantization
@@ -290,8 +337,6 @@ def _do_annotate_conv(
 
         # Only annotate dynamically quantized conv if it's 2D and not depthwise
         if is_dynamic:
-            weight_val = weight.meta.get("val", None)
-            weight_shape = getattr(weight_val, "shape", None)
             # Skip if not a 4D weight tensor (i.e. not conv2d)
             skip = skip or (weight_shape is not None and len(weight_shape) != 4)
             # Skip if depthwise (default to groups=1 since it's not an arg)
@@ -310,7 +355,7 @@ def _do_annotate_conv(
         if _is_annotated(partition) or skip:
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if filter_fn and not filter_fn(conv_node):
             continue
 
         conv_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -355,6 +400,7 @@ def _do_annotate_conv_relu(
         assert isinstance(weight, Node)
         weight_qspec = get_weight_qspec(quantization_config)
         groups = get_groups_from_conv(conv_node)
+        weight_shape = getattr(weight.meta.get("val", None), "shape", None)
         if is_conv_transpose:
             # transposed convs per output channel quantization
             weight_qspec = change_quantization_config(weight_qspec, ch_axis=1)
@@ -370,10 +416,10 @@ def _do_annotate_conv_relu(
         if _is_annotated(partition):
             continue
 
-        if is_conv_transpose and groups != 1:
+        if (is_conv_transpose and groups != 1) or not _is_1d_or_2d_conv(weight_shape):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if not _allows_pattern(filter_fn, conv_node, relu_node):
             continue
 
         conv_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -536,6 +582,7 @@ def _do_annotate_conv_bn(  # noqa: C901
                 "conv": conv,
                 "weight": conv_weight,
                 "bias": conv_bias,
+                "batch_norm": bn,
                 "output": output,
             }
 
@@ -604,7 +651,9 @@ def _do_annotate_conv_bn(  # noqa: C901
             partition.append(bias_node)
         if _is_annotated(partition):
             continue
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if not _allows_pattern(
+            filter_fn, conv_node, name_node_map["batch_norm"], output_node
+        ):
             continue
 
         # Annotate conv inputs and pattern output
@@ -727,6 +776,44 @@ def _annotate_adaptive_avg_pool2d(
     return annotated_partitions
 
 
+@register_annotator("upsample_nearest2d")
+def _annotate_upsample_nearest2d(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    """Nearest upsampling only copies values, so its output shares the
+    input's quantization parameters. Only the x2 case XNNPACK lowers is
+    annotated; any other stays a float op outside the delegate."""
+    annotated_partitions = []
+    for node in gm.graph.nodes:
+        if node.target != torch.ops.aten.upsample_nearest2d.vec:
+            continue
+        if _is_annotated([node]) or (filter_fn and not filter_fn(node)):
+            continue
+        if why_not_x2_nearest_upsample(node) is not None:
+            continue
+
+        input_act = node.args[0]
+        assert isinstance(input_act, Node)
+        if (
+            Q_ANNOTATION_KEY not in input_act.meta
+            or not input_act.meta[Q_ANNOTATION_KEY]._annotated
+            or input_act.meta[Q_ANNOTATION_KEY].output_qspec is None
+        ):
+            input_act_qspec = get_input_act_qspec(quantization_config)
+        else:
+            input_act_qspec = SharedQuantizationSpec(input_act)
+
+        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+            input_qspec_map={input_act: input_act_qspec},
+            output_qspec=SharedQuantizationSpec((input_act, node)),
+            _annotated=True,
+        )
+        annotated_partitions.append([node])
+    return annotated_partitions
+
+
 def _is_input_large_scalar(node: Node, gm: torch.fx.GraphModule):
     """Check if input is a large scalar value. So that we can skip quantization for the node
     since histc op (in HistogramObserver) only works for values up to certain upper bound
@@ -786,7 +873,7 @@ def _annotate_add_relu(  # noqa: C901
         if _is_annotated(partition):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if not _allows_pattern(filter_fn, add_node, relu_node):
             continue
 
         if _is_input_non_float_tensor(add_node):
@@ -845,7 +932,7 @@ def _annotate_add(
         if _is_annotated(partition):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if filter_fn and not filter_fn(add_node):
             continue
 
         if _is_input_non_float_tensor(add_node):
@@ -916,7 +1003,7 @@ def _annotate_mul_relu(  # noqa: C901
         if _is_annotated(partition):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if not _allows_pattern(filter_fn, mul_node, relu_node):
             continue
 
         if _is_input_non_float_tensor(mul_node):
@@ -975,7 +1062,7 @@ def _annotate_mul(
         if _is_annotated(partition):
             continue
 
-        if filter_fn and any(not filter_fn(n) for n in partition):
+        if filter_fn and not filter_fn(mul_node):
             continue
 
         if _is_input_non_float_tensor(mul_node):
@@ -1065,6 +1152,8 @@ def _annotate_cat(
     for cat_node in gm.graph.nodes:
         if cat_node.target != torch.ops.aten.cat.default:
             continue
+        if filter_fn and not filter_fn(cat_node):
+            continue
 
         if _is_annotated([cat_node]):
             continue
@@ -1107,8 +1196,17 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.permute.default,
         torch.ops.aten.permute_copy.default,
         torch.ops.aten.transpose.int,
+        torch.ops.aten.transpose_copy.int,
+        torch.ops.aten.t.default,
+        torch.ops.aten.t_copy.default,
+        torch.ops.aten.swapaxes.default,
+        torch.ops.aten.swapdims.default,
+        torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze_copy.default,
         torch.ops.aten.squeeze_copy.dim,
+        torch.ops.aten.squeeze_copy.dims,
         # TODO: remove?
         torch.ops.aten.adaptive_avg_pool2d.default,
         torch.ops.aten.view_copy.default,
@@ -1116,6 +1214,9 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.reshape.default,
         torch.ops.aten.slice.Tensor,
         torch.ops.aten.slice_copy.Tensor,
+        torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
+        torch.ops.aten.split_with_sizes_copy.default,
         torch.ops.aten.flatten.using_ints,
         # Identity once not training, which is how a quantized model is deployed.
         torch.ops.aten.dropout.default,
@@ -1123,13 +1224,30 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
     ]
 
 
-def propagate_annotation(model: torch.fx.GraphModule) -> None:
+def touches_bfloat16(node: Node) -> bool:
+    """Whether a node reads or produces a bfloat16 tensor. The quantized kernels
+    do not take bfloat16 and XNNPACK leaves such patterns to them, where they
+    abort at run time, so these nodes are not quantized."""
+    return any(
+        isinstance(n.meta.get("val"), torch.Tensor)
+        and n.meta["val"].dtype == torch.bfloat16
+        for n in (node, *node.all_input_nodes)
+    )
+
+
+def propagate_annotation(
+    model: torch.fx.GraphModule, scope: Callable[[Node], bool] | None = None
+) -> None:
     for n in model.graph.nodes:
         if n.op != "call_function" or not _is_share_obs_or_fq_op(n.target):
             continue
+        if touches_bfloat16(n) or (scope is not None and not scope(n)):
+            continue
 
         prev_node = n.args[0]
-        if not isinstance(prev_node, Node):
+        if not isinstance(prev_node, Node) or (
+            scope is not None and not scope(prev_node)
+        ):
             continue
 
         quantization_annotation = prev_node.meta.get(Q_ANNOTATION_KEY, None)
@@ -1153,6 +1271,11 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             output_qspec=shared_qspec,
             _annotated=True,
         )
+        for user in n.users:
+            if user.target == operator.getitem and (scope is None or scope(user)):
+                user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                    output_qspec=shared_qspec, _annotated=True
+                )
 
 
 # TODO: make the list of ops customizable
@@ -1179,7 +1302,7 @@ def _convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModu
             tensor_constant_name = get_new_attr_name(model)
             scalar_tensor = torch.tensor(args[i], dtype=n.meta["val"].dtype)
             model.register_buffer(tensor_constant_name, scalar_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node(
                     "get_attr", tensor_constant_name, (), {}

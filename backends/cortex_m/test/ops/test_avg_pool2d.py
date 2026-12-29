@@ -98,6 +98,16 @@ ceil_mode_test_cases = {
         ),
         (ramp_tensor(0, 15, (1, 1, 4, 4)),),
     ),
+    "avgpool_4x4_s3_pad2_countinc_ceil_mode": McuTestCase(
+        CortexMAvgPool2d(
+            kernel_size=4,
+            stride=3,
+            padding=2,
+            ceil_mode=True,
+            count_include_pad=True,
+        ),
+        (ramp_tensor(0, 69, (1, 2, 7, 5)).to(memory_format=torch.channels_last),),
+    ),
     "avgpool_2x3_s2x3_ceil_mode": McuTestCase(
         CortexMAvgPool2d(kernel_size=(2, 3), stride=(2, 3), ceil_mode=True),
         (ramp_tensor(0, 79, (1, 2, 5, 8)).to(memory_format=torch.channels_last),),
@@ -158,9 +168,12 @@ def test_dialect_avg_pool2d_ceil_mode(test_case, cortex_m_target):
     tester = CortexMTester(
         test_case.model, test_case.example_inputs, target_config=cortex_m_target
     )
+    ops_after = dict(test_case.model.ops_after_transforms)
+    if test_case.model.pool.count_include_pad and test_case.model.pool.padding != 0:
+        ops_after["executorch_exir_dialects_edge__ops_cortex_m_pad_default"] = 1
     tester.test_dialect(
         test_case.model.ops_before_transforms,
-        test_case.model.ops_after_transforms,
+        ops_after,
         qtol=1,
     )
 

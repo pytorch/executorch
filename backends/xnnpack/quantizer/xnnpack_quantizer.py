@@ -9,10 +9,13 @@ from typing import Any, Callable, Optional, Set, TYPE_CHECKING
 import torch
 import torch._dynamo as torchdynamo
 import torch.nn.functional as F
+from executorch.backends.transforms.replace_inplace_ops import ReplaceInplaceOpsPass
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
     _convert_scalars_to_attrs,
+    AnnotationFilter,
     OP_TO_ANNOTATOR,
     propagate_annotation,
+    touches_bfloat16,
 )
 from torchao.quantization.pt2e import (
     FakeQuantize,
@@ -256,8 +259,6 @@ CONV_TRANSPOSE_TARGETS = {
     torch.ops.aten.conv_transpose1d.default,
     torch.ops.aten.conv_transpose2d,
     torch.ops.aten.conv_transpose2d.input,
-    torch.ops.aten.conv_transpose3d,
-    torch.ops.aten.conv_transpose3d.input,
 }
 
 LINEAR_TARGETS = {
@@ -271,6 +272,8 @@ ADD_TARGETS = {torch.ops.aten.add.Tensor}
 MUL_TARGETS = {torch.ops.aten.mul.Tensor}
 
 CAT_TARGETS = {torch.ops.aten.cat.default}
+
+UPSAMPLE_NEAREST2D_TARGETS = {torch.ops.aten.upsample_nearest2d.vec}
 
 
 class XNNPACKQuantizer(Quantizer):
@@ -292,6 +295,7 @@ class XNNPACKQuantizer(Quantizer):
         QuantPattern("mul_relu", False, False, MUL_TARGETS),
         QuantPattern("mul", False, False, MUL_TARGETS),
         QuantPattern("cat", False, False, CAT_TARGETS),
+        QuantPattern("upsample_nearest2d", False, False, UPSAMPLE_NEAREST2D_TARGETS),
     ]
 
     def __init__(self) -> None:
@@ -305,6 +309,7 @@ class XNNPACKQuantizer(Quantizer):
         # If specified, only quantize nodes that return true for the filter
         # function.
         self.filter_fn: Optional[Callable[[Node], bool]] = None
+        self._annotation_scope: Callable[[Node], bool] | None = None
 
     @classmethod
     def get_supported_quantization_configs(cls) -> list[QuantizationConfig]:
@@ -376,16 +381,24 @@ class XNNPACKQuantizer(Quantizer):
         self.filter_fn = filter_fn
         return self
 
+    def with_annotation_scope(self, scope: Callable[[Node], bool]) -> XNNPACKQuantizer:
+        """Restrict annotation to patterns whose operators are all in scope."""
+        quantizer = copy.copy(self)
+        quantizer._annotation_scope = scope
+        return quantizer
+
     def transform_for_annotation(
         self, model: torch.fx.GraphModule
     ) -> torch.fx.GraphModule:
-        """Transforms scalar values to tensor attributes"""
+        """Replaces in-place writes through views and transforms scalar values
+        to tensor attributes"""
+        model = ReplaceInplaceOpsPass()(model).graph_module
         return _convert_scalars_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
         """just handling global spec for now"""
         model = self._annotate_for_quantization_config(model)
-        propagate_annotation(model)
+        propagate_annotation(model, self._annotation_scope)
         return model
 
     def _annotate_all_patterns(
@@ -399,12 +412,13 @@ class XNNPACKQuantizer(Quantizer):
         if quantization_config is None:
             return model
 
-        # Create a combined filter function, which returns True only when
-        # both filter_fn and self.filter_fn return True.
         def combined_filter_fn(n: Node) -> bool:
+            if touches_bfloat16(n):
+                return False
             combined_filter = [self.filter_fn, filter_fn]
             return all(f(n) for f in combined_filter if f is not None)
 
+        annotation_filter = AnnotationFilter(combined_filter_fn, self._annotation_scope)
         for pattern in self.SUPPORTED_PATTERNS:
             if operator_target and operator_target not in pattern.op_overloads:
                 # if operator_target is specified, skip patterns that aren't
@@ -412,15 +426,15 @@ class XNNPACKQuantizer(Quantizer):
                 continue
             if quantization_config.input_activation.is_dynamic and pattern.is_dynamic:
                 OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
+                    model, quantization_config, annotation_filter
                 )
             elif quantization_config.is_qat and pattern.is_qat:
                 OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
+                    model, quantization_config, annotation_filter
                 )
             elif not quantization_config.input_activation.is_dynamic:
                 OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
+                    model, quantization_config, annotation_filter
                 )
 
         return model

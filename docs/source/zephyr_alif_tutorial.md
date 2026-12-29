@@ -34,8 +34,8 @@ Create a workspace, install `west`, and initialize the Zephyr tree:
 ```bash
 mkdir ~/zephyr_workspace && cd ~/zephyr_workspace
 python3 -m venv .venv && source .venv/bin/activate
-pip install west "cmake<4.0.0" pyelftools ninja jsonschema
-west init --manifest-rev v4.4.0
+pip install west "cmake>=3.28,<4.0.0" pyelftools ninja jsonschema
+west init --manifest-rev v4.5.0
 ```
 
 ## Step 2: Add ExecuTorch as a Zephyr Module
@@ -60,7 +60,7 @@ west update
 west packages pip --install
 ```
 
-Zephyr 4.4.0 includes the Alif SoC and peripheral support used by this sample
+Zephyr 4.5.0 includes the Alif SoC and peripheral support used by this sample
 in its own source tree.
 
 Install the Zephyr SDK (compiler toolchain):
@@ -374,7 +374,7 @@ timing, model size, and scores vary with the model and software/hardware
 configuration.
 
 ```
-*** Booting Zephyr OS build v4.4.0 ***
+*** Booting Zephyr OS build v4.5.0 ***
 
 ========================================
 ExecuTorch MobileNetV2 Classification Demo
@@ -523,3 +523,4 @@ Cortex-M builds, `/executorch-kb` for backend-specific debugging.
 - Try other models: `resnet18`, or bring your own `.py` model file
 - Explore the [hello-executorch sample](https://github.com/pytorch/executorch/tree/main/zephyr/samples/hello-executorch) for a minimal starting point
 - See the {doc}`Ethos-U Getting Started tutorial <backends/arm-ethos-u/tutorials/ethos-u-getting-started>` for the baremetal (non-Zephyr) flow
+- To generate an AI layer for a Zephyr application with CMSIS-Toolbox MLOps, see {doc}`/cortex-m-deployment`

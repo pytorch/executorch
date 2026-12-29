@@ -35,12 +35,28 @@ from executorch.exir.error import ExportError, ExportErrorType
 from torch import fx
 from torch._dispatch.python import enable_python_dispatcher
 from torch._subclasses import FakeTensorMode, UnsupportedFakeTensorException
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensor, maybe_get_fake_constant
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
 from torch.export import ExportedProgram
 from torch.export.graph_signature import ConstantArgument
 from torch.fx import traceback as fx_traceback
 from torch.fx.experimental.proxy_tensor import PythonKeyTracer
+from torch.fx.experimental.symbolic_shapes import compute_unbacked_bindings
 from torch.fx.graph import CodeGen
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 from torch.fx.passes.shape_prop import _extract_tensor_metadata, TensorMetadata
@@ -122,7 +138,7 @@ def _leaf_symbolic_snapshot(value: Argument) -> Any:
         return scalar_snapshot
 
     if isinstance(value, FakeTensor):
-        if value.constant is not None:
+        if maybe_get_fake_constant(value) is not None:
             return None
         dims = []
         has_symbolic_dim = False
@@ -403,9 +419,10 @@ class _ExportPassBase(PassBase):
                     self.root.add_module(name_submodule, a)
                     self.submodules[a] = name_submodule
             elif isinstance(a, FakeTensor):
-                if not hasattr(a, "constant") or a.constant is None:
+                constant = maybe_get_fake_constant(a)
+                if constant is None:
                     raise ExportPassBaseError(f"Cannot add {a} to graph.")
-                a = a.constant
+                a = constant
             elif isinstance(a, torch.SymInt):
                 if a.node.constant is not None:
                     return a.node.constant
@@ -449,14 +466,11 @@ class _ExportPassBase(PassBase):
 
                     try:
                         assert self.fake_tensor_mode is not None
-                        # TODO we should allocate static shapes
-                        # for param/buffer values
-                        if isinstance(x, torch.nn.Parameter):
-                            fake_tensor = self.fake_tensor_mode.from_tensor(
-                                x, static_shapes=True
-                            )
-                        else:
-                            fake_tensor = self.fake_tensor_mode.from_tensor(x)
+                        # A real tensor here is constant data, so its sizes
+                        # are known and must not become new symbols.
+                        fake_tensor = self.fake_tensor_mode.from_tensor(
+                            x, static_shapes=True
+                        )
                     except UnsupportedFakeTensorException:
                         # TODO: This is just a workaround to get over the
                         # x.as_subclass error
@@ -686,6 +700,9 @@ class _ExportPassBase(PassBase):
             kind, target, args_proxy, kwargs_proxy, name=name
         )
         res_proxy.node.meta.update(meta.data)
+        if self.fake_tensor_mode and (shape_env := self.fake_tensor_mode.shape_env):
+            if symbol_to_path := compute_unbacked_bindings(shape_env, res_data):
+                res_proxy.node.meta["unbacked_bindings"] = symbol_to_path
         self.tracer.set_metadata(res_proxy.node, res_data)
         return ProxyValue(res_data, res_proxy)
 
@@ -698,8 +715,8 @@ class _ExportPassBase(PassBase):
         def extract_input(node: torch.fx.Node) -> Optional[FakeTensor]:
             if "val" in node.meta:
                 fake = node.meta["val"]
-                if hasattr(fake, "constant") and fake.constant is not None:
-                    return fake.constant
+                if (constant := maybe_get_fake_constant(fake)) is not None:
+                    return constant
                 return fake
             elif tensor_meta := node.meta.get("tensor_meta"):
                 assert self.fake_tensor_mode is not None
@@ -948,10 +965,11 @@ class _ExportPassBase(PassBase):
         fake_tensor_mode = None
         for i in inputs:
             if isinstance(i, FakeTensor):
+                mode = get_fake_mode(i)
                 assert (
-                    fake_tensor_mode is None or fake_tensor_mode is i.fake_mode
+                    fake_tensor_mode is None or fake_tensor_mode is mode
                 ), "Multiple fake tensor mode detected."
-                fake_tensor_mode = i.fake_mode
+                fake_tensor_mode = mode
         if fake_tensor_mode is None:
             fake_tensor_mode = FakeTensorMode(allow_non_fake_inputs=True)
             dispatcher_mode = nullcontext()  # type: ignore[assignment]
@@ -961,8 +979,25 @@ class _ExportPassBase(PassBase):
         self.tracer.fake_tensor_mode = fake_tensor_mode
         self.fake_tensor_mode = fake_tensor_mode
 
-        with fake_tensor_mode, dispatcher_mode:  # type: ignore[assignment, union-attr]
-            result = self.call_submodule(graph_module, tuple(inputs))
+        shape_env = fake_tensor_mode.shape_env
+        outer_pending = None
+        outer_ignorable = None
+        if shape_env is not None:
+            # Replay may be nested inside an operator that owns pending symbols.
+            outer_pending = list(shape_env.pending_fresh_unbacked_symbols)
+            outer_ignorable = list(shape_env.ignorable_fresh_unbacked_symbols)
+            shape_env.pending_fresh_unbacked_symbols.clear()
+            shape_env.ignorable_fresh_unbacked_symbols.clear()
+
+        try:
+            with fake_tensor_mode, dispatcher_mode:  # type: ignore[assignment, union-attr]
+                result = self.call_submodule(graph_module, tuple(inputs))
+        finally:
+            if shape_env is not None:
+                shape_env.pending_fresh_unbacked_symbols.clear()
+                shape_env.ignorable_fresh_unbacked_symbols.clear()
+                shape_env.pending_fresh_unbacked_symbols.extend(outer_pending)
+                shape_env.ignorable_fresh_unbacked_symbols.extend(outer_ignorable)
 
         return result
 

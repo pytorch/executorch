@@ -42,8 +42,10 @@ from executorch.backends.cadence.aot.quantizer.patterns import (
 )
 from executorch.backends.cadence.aot.quantizer.quantizer import (
     CadenceAtenQuantizer,
+    CadenceDefaultQuantizer,
     CadenceFusedConvReluQuantizer,
     CadenceQuantizer,
+    CadenceW8A32MixedQuantizer,
     qconfig_A8W8sym,
 )
 from executorch.backends.cadence.aot.typing_stubs import expand
@@ -2143,6 +2145,132 @@ class ConvBNReluEndToEndFusionTest(unittest.TestCase):
         self._assert_fused_conv_no_bn(cadence_prog.exported_program().graph_module)
 
 
+class MixedW8A32EndToEndTest(unittest.TestCase):
+    """The W8A32 quantizer fuses each op it supports, and the result runs."""
+
+    class TransposeConv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose2d(
+                4, 8, kernel_size=(1, 3), stride=(1, 2)
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class Conv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 8, kernel_size=(1, 3), stride=(1, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class LayerNormModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.LayerNorm(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.norm(x)
+
+    @parameterized.expand(
+        [
+            (
+                "transpose_conv2d",
+                TransposeConv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_transpose_conv2d",
+            ),
+            (
+                "conv2d",
+                Conv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_conv2d",
+            ),
+            (
+                "layer_norm",
+                LayerNormModel,
+                (1, 4, 8),
+                "cadence.quantized_w8a32_layernorm",
+            ),
+        ]
+    )
+    def test_fuses_and_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shape: tuple[int, ...],
+        fused_op: str,
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = (torch.randn(shape),)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertTrue(any(fused_op in t for t in targets), targets)
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+
+class PerTensorRequantEndToEndTest(unittest.TestCase):
+    """The ops that requantize from the Q31 multiplier track the float model.
+
+    Fusion emits a positive multiplier for a positive requantize scale; a
+    reference that negates it flips the output's sign.
+    """
+
+    class LinearModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    class MatmulModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(x, y)
+
+    class ReluModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(x)
+
+    @parameterized.expand(
+        [
+            ("linear", LinearModel, ((4, 16),)),
+            ("matmul", MatmulModel, ((4, 16), (16, 8))),
+            ("relu", ReluModel, ((4, 16),)),
+        ]
+    )
+    def test_lowered_output_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shapes: tuple[tuple[int, ...], ...],
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = tuple(torch.randn(shape) for shape in shapes)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceDefaultQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+
 class PerChannelEndToEndTest(unittest.TestCase):
     """Quantize with per-channel weights, lower, and execute the result.
 
@@ -2265,10 +2393,60 @@ class PerChannelEndToEndTest(unittest.TestCase):
         output = gm(*inputs)
         expected = model(*inputs)
         self.assertEqual(output.shape, expected.shape)
-        # No float comparison here. quantized_linear requantizes by
-        # -out_multiplier/2^31 * 2^out_shift (matching the generic kernel) while
-        # fusion emits a positive multiplier, so its output comes out
-        # sign-flipped. That predates per-channel: a per-tensor linear through
-        # CadenceDefaultQuantizer shows the same relative RMS of ~1.9. The conv
-        # test above can compare against float because the conv reference
-        # requantizes from bias_scale/out_scale instead.
+        # No float comparison here: the lowered per-channel linear is 0.17 to
+        # 0.34 relative RMS off the float model, where its convert_pt2e model
+        # is 0.01. The per-tensor linear in PerTensorRequantEndToEndTest
+        # tracks float.
+
+
+class SplitGruEndToEndTest(unittest.TestCase):
+    """cadence::split_gru fuses into the W8A32 kernel, or lowers as two GRUs."""
+
+    class SplitGruModel(torch.nn.Module):
+        def __init__(self, input_size: int, hidden_size: int) -> None:
+            super().__init__()
+            self.grus = torch.nn.ModuleList(
+                torch.nn.GRU(input_size // 2, hidden_size // 2, batch_first=True)
+                for _ in range(2)
+            )
+
+        def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+            params = [
+                p
+                for gru in self.grus
+                for p in (
+                    gru.weight_ih_l0,
+                    gru.weight_hh_l0,
+                    gru.bias_ih_l0,
+                    gru.bias_hh_l0,
+                )
+            ]
+            return torch.ops.cadence.split_gru(x, h, *params)
+
+    def _lower(
+        self, seq_len: int
+    ) -> tuple[torch.fx.GraphModule, torch.nn.Module, tuple[torch.Tensor, ...]]:
+        torch.manual_seed(0)
+        model = self.SplitGruModel(16, 16).eval()
+        inputs = (torch.randn(1, seq_len, 16), torch.randn(1, 1, 16))
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+        return gm, model, inputs
+
+    def _targets(self, gm: torch.fx.GraphModule) -> list[str]:
+        return [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+
+    def test_single_frame_fuses(self) -> None:
+        gm, _, _ = self._lower(seq_len=1)
+        targets = self._targets(gm)
+        self.assertTrue(
+            any("cadence.quantized_w8a32_split_gru" in t for t in targets), targets
+        )
+        self.assertFalse(any("cadence.split_gru" in t for t in targets), targets)
+
+    def test_unfused_split_gru_lowers_as_float_grus(self) -> None:
+        # seq_len 3 is outside the fused kernel's single-frame contract.
+        gm, model, inputs = self._lower(seq_len=3)
+        targets = self._targets(gm)
+        self.assertFalse(any("split_gru" in t for t in targets), targets)
+        torch.testing.assert_close(gm(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)

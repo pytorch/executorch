@@ -40,7 +40,7 @@ constexpr int64_t kTileN = 4; // MUST match TN
 // [in, input_scale, input_zp, weight, weight_sums, weight_scales, group_size,
 //  bias, out]. Dynamic per-row int8 activation quant x 4-bit-group symmetric
 // weight. weight_sums (arg 4) is a perf shortcut; this v1 recomputes the sum
-// inline so it is intentionally unused. Static-shape only (no resize hook yet).
+// inline so it is intentionally unused. A resize hook follows dynamic rows.
 void linear_dq8ca_q4gsw_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const int in_id = args.at(0);
   const int input_scale_id = args.at(1);
@@ -206,13 +206,49 @@ void linear_dq8ca_q4gsw_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       &wg_size_constant,
       1);
 
-  graph.add_dispatch(
+  const size_t dispatch_idx = graph.add_dispatch(
       {bundle.pipeline,
        bundle.bind_group,
        workgroup_count.x,
        "linear_dq8ca_q4gsw",
        workgroup_count.y});
   graph.own_uniform_buffer(params_buf);
+
+  // Dynamic shapes: M follows the live input rows; out = in dims with N last.
+  auto recompute =
+      [in_id, out_id, K, N, wg_size, params, params_buf, dispatch_idx](
+          WebGPUGraph& g) {
+        const std::vector<int64_t> in_dims = g.cur_dims(in_id);
+        if (static_cast<uint32_t>(in_dims.back()) != K) {
+          throw std::runtime_error(
+              "linear_dq8ca_q4gsw(resize): K must stay static");
+        }
+        uint64_t rows = 1;
+        for (size_t d = 0; d + 1 < in_dims.size(); d++) {
+          rows *= static_cast<uint64_t>(in_dims[d]);
+        }
+        std::vector<int64_t> od = in_dims;
+        if (od.size() != g.get_tensor(out_id).dims.size()) {
+          throw std::runtime_error(
+              "linear_dq8ca_q4gsw(resize): output rank must match input rank");
+        }
+        od.back() = N;
+        g.set_cur_dims(out_id, od);
+        Dq8caParams p = params;
+        p.M = static_cast<uint32_t>(rows);
+        g.write_params(params_buf, 0, &p, sizeof(p));
+        const uint64_t tiles = static_cast<uint64_t>(utils::div_up<int64_t>(
+                                   static_cast<int64_t>(rows), kTileM)) *
+            static_cast<uint64_t>(utils::div_up<int64_t>(N, kTileN));
+        const utils::WgCount wg = utils::compute_2d_workgroup_count(
+            g.device(),
+            static_cast<uint32_t>(tiles),
+            wg_size,
+            "linear_dq8ca_q4gsw(resize)");
+        g.dispatch_at(dispatch_idx).workgroup_count_x = wg.x;
+        g.dispatch_at(dispatch_idx).workgroup_count_y = wg.y;
+      };
+  graph.add_tensor_resize_hook(in_id, recompute);
 }
 
 } // namespace

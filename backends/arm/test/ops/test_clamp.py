@@ -20,9 +20,13 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     TosaPipelineINT,
     VgfPipeline,
 )
+from executorch.backends.test.harness.stages import ToExecutorch
 
 aten_op = "torch.ops.aten.clamp.default"
 exir_op = "executorch_exir_dialects_edge__ops_aten_clamp_default"
+exir_op_clone = (
+    "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default"
+)
 
 input_t = Tuple[torch.Tensor]
 
@@ -98,6 +102,26 @@ class Clamp(torch.nn.Module):
         return torch.clamp(x, self.clamp_min, self.clamp_max)
 
 
+def _expect_identity(pipeline):
+    pipeline.change_args(
+        "check_count.exir",
+        {"torch.ops.higher_order.executorch_call_delegate": 0},
+    )
+    # An identity graph has no TOSA delegate for the reference-model dispatch.
+    pipeline.change_args("to_executorch", ToExecutorch())
+
+
+def _expect_portable_clone(pipeline):
+    _expect_identity(pipeline)
+    pipeline.tester.use_portable_ops = True
+    pipeline.add_stage_after(
+        "to_edge_transform_and_lower",
+        pipeline.tester.check,
+        [exir_op_clone],
+        suffix="portable",
+    )
+
+
 @common.parametrize(
     "test_data", test_data_suite | test_data_suite_bf16 | test_data_suite_fp16
 )
@@ -142,6 +166,8 @@ def test_clamp_tosa_INT_int32_inputs(test_data):
         exir_op,
     )
     pipeline.pop_stage("quantize")
+    if test_data is test_data_suite_int32["int32_rank4_large_range"]:
+        _expect_identity(pipeline)
     pipeline.run()
 
 
@@ -457,6 +483,8 @@ def test_clamp_tosa_INT_tensor(test_data):
         aten_op,
         exir_op_tensor,
     )
+    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_identity(pipeline)
     pipeline.run()
 
 
@@ -474,6 +502,8 @@ def test_clamp_tosa_INT_a16w8_tensor(test_data):
         exir_op_tensor,
         tosa_extensions=["int16"],
     )
+    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_identity(pipeline)
     pipeline.run()
 
 
@@ -489,6 +519,10 @@ def test_clamp_u55_INT_tensor(test_data):
         aten_op_tensor,
         exir_op_tensor,
     )
+    if min_val is None or max_val is None:
+        pipeline.expect_portable_ops([exir_op_tensor], n_expected_delegates=0)
+    elif test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_portable_clone(pipeline)
     pipeline.run()
 
 
@@ -509,6 +543,43 @@ def test_clamp_u55_INT_16a8w_tensor(test_data):
         a16w8_quantization=True,
         use_to_edge_transform_and_lower=True,
     )
+    if min_val is None or max_val is None:
+        pipeline.expect_portable_ops([exir_op_tensor], n_expected_delegates=0)
+    elif test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_portable_clone(pipeline)
+    pipeline.run()
+
+
+@common.parametrize("a16w8_quantization", {"int8": False, "int16": True})
+@common.XfailIfNoCorstone300
+def test_clamp_u55_INT_tensor_extrema(a16w8_quantization: bool):
+    input_tensor = torch.tensor(
+        [
+            torch.iinfo(torch.int32).min,
+            -32769,
+            -32768,
+            -11,
+            -10,
+            0,
+            10,
+            11,
+            32767,
+            32768,
+            torch.iinfo(torch.int32).max,
+        ],
+        dtype=torch.int32,
+    )
+    model = Clamp(
+        torch.tensor(-10, dtype=torch.int32), torch.tensor(10, dtype=torch.int32)
+    )
+    pipeline = EthosU55PipelineINT[input_t](
+        model,
+        (input_tensor,),
+        aten_op_tensor,
+        exir_op_tensor,
+        per_channel_quantization=False,
+        a16w8_quantization=a16w8_quantization,
+    )
     pipeline.run()
 
 
@@ -524,6 +595,8 @@ def test_clamp_u85_INT_tensor(test_data):
         aten_op_tensor,
         exir_op_tensor,
     )
+    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_portable_clone(pipeline)
     pipeline.run()
 
 
@@ -544,6 +617,8 @@ def test_clamp_u85_INT_16a8w_tensor(test_data):
         a16w8_quantization=True,
         use_to_edge_transform_and_lower=True,
     )
+    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_portable_clone(pipeline)
     pipeline.run()
 
 
@@ -581,4 +656,6 @@ def test_clamp_vgf_quant_tensor(test_data):
         exir_op_tensor,
         quantize=True,
     )
+    if test_data is test_data_suite_tensor_INT32["int32_rank4_large_range"]:
+        _expect_identity(pipeline)
     pipeline.run()

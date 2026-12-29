@@ -10,7 +10,7 @@ pin moves and the generated wrapper starts calling something new:
 
 ```
 nm --defined-only aoti_cuda_shims.lib \
-  | sed -n 's/.* T _\?\(aoti_torch_[a-z_0-9]*\)$/\1/p' \
+  | sed -n 's/.* T _\?\(aoti_torch_[A-Za-z_0-9]*\)$/\1/p' \
   | sort -u > exports.txt
 # add the new names to exports.txt, then
 { echo 'LIBRARY aoti_cuda_shims.dll'; echo 'EXPORTS'; sed 's/^/    /' exports.txt; } \
@@ -30,6 +30,9 @@ bytes twice.
 Then check the result is a superset of what it replaced and that no member carries a
 timestamp, since this file ships in the wheel and a stamped one makes two builds of
 the same source differ.
+
+mingw-w64 binutils 2.40 and 2.42 reproduce the checked-in file byte for byte; 2.46
+numbers the import hints from 0 instead of 1, so its output differs in every member.
 
 A name only resolves if something in the DLL defines it. The DLL is built from the
 CUDA shims plus the SlimTensor common shims, so a shim added to the ETensor common

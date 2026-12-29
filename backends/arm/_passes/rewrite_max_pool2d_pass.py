@@ -73,6 +73,26 @@ class RewriteMaxPool2dPass(ArmOpTargetedPass):
             )
         return input_size % output_size in (0, 1)
 
+    def _resolve_static_shape_value(
+        self, value: int | torch.SymInt
+    ) -> int | torch.SymInt:
+        """Return an int for a singleton SymInt; otherwise preserve the value.
+
+        A singleton range proves padding is constant, even if its symbolic
+        expression has not simplified. Keep it eligible for CONST_SHAPE or
+        static padding attributes without materializing that expression.
+
+        """
+        if not isinstance(value, torch.SymInt):
+            return value
+        try:
+            value_range = get_context_shape_env().bound_sympy(value.node.expr)
+        except Exception:
+            return value
+        if value_range.is_singleton():
+            return int(value_range.upper)
+        return value
+
     def call_operator(self, op, args, kwargs, meta, updated=False):
         if op not in edge_max_pool2d_ops:
             return super().call_operator(op, args, kwargs, meta, updated)
@@ -105,12 +125,12 @@ class RewriteMaxPool2dPass(ArmOpTargetedPass):
         pad[3] = adjust_pooling_pad_if_needed(
             w, kernel[1], stride[1], pad[3], ceil_mode
         )
+        pad = [self._resolve_static_shape_value(value) for value in pad]
 
         # MAX_POOL2D_ADAPTIVE must use the adjusted trailing pad so the padded
         # extent is fully covered by the adaptive bins.
         if (
             dynamic_spatial_shape
-            and not ceil_mode
             and self._supports_adaptive_pool()
             and self._is_directly_representable(h, kernel[0], stride[0], pad[0], pad[1])
             and self._is_directly_representable(w, kernel[1], stride[1], pad[2], pad[3])
@@ -156,6 +176,11 @@ class RewriteMaxPool2dPass(ArmOpTargetedPass):
                 {},
                 meta,
                 updated=True,
+            )
+
+        if any(isinstance(value, torch.SymInt) for value in pad):
+            raise NotImplementedError(
+                "Non-adaptive max pooling with variable padding is not supported"
             )
 
         pre_permute = super().call_operator(

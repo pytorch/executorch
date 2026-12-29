@@ -8,7 +8,13 @@ from typing import cast
 
 import torch
 import torch.fx as fx
+from executorch.backends.arm._passes.accumulate_index_put_pass import (
+    can_decompose_accumulated_index_put,
+    get_static_index_put_update_count,
+    MAX_ACCUMULATED_INDEX_PUT_BUFFER_BYTES,
+)
 from executorch.backends.arm._passes.arm_pass_utils import get_first_fake_tensor
+from executorch.backends.arm.constants import DQ_OPS
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
     register_tosa_support_check,
     SupportedTOSAOperatorCheck,
@@ -23,6 +29,7 @@ class IndexPutSupported(SupportedTOSAOperatorCheck):
     """Reject unsupported ``index_put`` cases.
 
     Explicit integer indices are fully supported.
+    Accumulated updates require static shapes and bounded temporary buffers.
 
     For boolean mask, there are limitations:
     - boolean index cases only supports one bool index
@@ -80,6 +87,38 @@ class IndexPutSupported(SupportedTOSAOperatorCheck):
                 self.reporter.report_reject(
                     node,
                     "Bool-mask index_put not supported with accumulate = True.",
+                )
+                return False
+
+        if len(node.args) > 3 and node.args[3]:
+            if (
+                node.meta.get("input_qparams")
+                or node.meta.get("output_qparams")
+                or any(cast(fx.Node, node.args[i]).target in DQ_OPS for i in (0, 2))
+            ):
+                self.reporter.report_reject(
+                    node,
+                    "Pre-quantized accumulated index_put must be decomposed "
+                    "before quantization annotation.",
+                )
+                return False
+            num_updates = get_static_index_put_update_count(
+                [get_first_fake_tensor(index).shape for index in explicit_indices]
+            )
+            if num_updates is None:
+                self.reporter.report_reject(
+                    node,
+                    "Accumulated index_put requires statically known index shapes.",
+                )
+                return False
+            if not can_decompose_accumulated_index_put(
+                get_first_fake_tensor(cast(fx.Node, node.args[0])),
+                [get_first_fake_tensor(index).shape for index in explicit_indices],
+            ):
+                self.reporter.report_reject(
+                    node,
+                    "Accumulated index_put requires statically bounded temporary "
+                    f"buffers within {MAX_ACCUMULATED_INDEX_PUT_BUFFER_BYTES} bytes.",
                 )
                 return False
 

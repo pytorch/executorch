@@ -8,9 +8,8 @@ import weakref
 
 import numpy as np
 import pytest
-import tosa_serializer as ts
 from executorch.backends.arm.tosa.constant_pool import TosaSerializerWithConstantPool
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 
 def _serializer(path_prefix=""):
@@ -24,11 +23,12 @@ def _serializer(path_prefix=""):
 
 
 def _serialized_operator_count(serializer):
-    graph = TosaGraph.GetRootAs(serializer.serialize(), 0)
-    assert graph.RegionsLength() == 1
-    region = graph.Regions(0)
-    assert region.BlocksLength() == 1
-    return region.Blocks(0).OperatorsLength()
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(serializer.serialize()))
+    assert len(graph.regions) == 1
+    region = graph.regions[0]
+    assert len(region.basicBlocks) == 1
+    return len(region.basicBlocks[0].operators)
 
 
 @pytest.mark.parametrize("dtype", [ts.DType.INT8, ts.DType.SHAPE])

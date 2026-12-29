@@ -105,7 +105,7 @@ void add_convert_op(
         g.set_cur_dims(out_id, d);
         ConvertParams p = {};
         p.num_elements = static_cast<uint32_t>(numel);
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x =
             utils::compute_1d_workgroup_count(
                 g.device(),
@@ -193,7 +193,7 @@ void add_bool_to_float_op(WebGPUGraph& graph, int in_id, int out_id) {
         g.set_cur_dims(out_id, dims);
         ConvertParams p = {};
         p.num_elements = static_cast<uint32_t>(numel);
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x =
             utils::compute_1d_workgroup_count(
                 g.device(),

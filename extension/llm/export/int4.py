@@ -14,11 +14,12 @@ custom op carries the dequant, and ``aten.linear`` / ``aten.embedding`` desugar 
 ``dequantize_gguf``). A backend may pattern-match the op to a low-bit kernel; the
 eager body is a plain affine dequant so the representation is portable.
 
-The tensor stores the ``Int4Tensor`` layout verbatim:
+The operator uses the following packed affine layout:
   * ``qdata``      ``(N, K // 2)`` uint8, two nibbles/byte (even index -> low nibble),
                    unsigned values in [0, 15].
   * ``scale``      ``(K // group_size, N)``.
-  * ``zero_point`` ``(K // group_size, N)``, unsigned values in [0, 15].
+  * ``zero_point`` ``(K // group_size, N)``, in the coordinate system of the
+    unsigned codes. It may be fractional or outside [0, 15].
 Dequant is ``scale * (q - zero_point)`` per group.
 """
 

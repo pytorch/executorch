@@ -20,6 +20,10 @@
 //   M  dyn_sigmoid   N dyn_select (select_copy(0,-1), dynamic S)
 //   O  ONE dyn_conv1d graph reused across live input lengths
 //   P  ONE dyn_gelu graph reused above -> at -> above the old 1D dispatch cap
+//   Q  dyn_layer_norm(_rows)   R dyn_mean_keepdim   S dyn_elu_silu (reused)
+//   S2 dyn_erf_gelu (reused)   S3 dyn_mul_scalar (reused)
+//   S4 dyn_view_family (reused)   S5 dyn_bool_reduce (reused)
+//   S6 dyn_split_with_sizes (reused)   S7 dyn_linear_8da4w (reused)
 // .pte + goldens from test/ops/dynamic_shape/test_dynamic_shape_export.py.
 //
 // Artifacts dir: $WEBGPU_DYNAMIC_SHAPE_DIR, else argv[1], else
@@ -27,6 +31,7 @@
 
 #include <executorch/backends/webgpu/runtime/WebGPUDevice.h>
 #include <executorch/backends/webgpu/runtime/WebGPUQueryPool.h>
+#include <executorch/backends/webgpu/runtime/passes/QkvBk64.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
 #include <executorch/runtime/backend/backend_options_map.h>
@@ -128,6 +133,55 @@ void check_s(Module& m, const std::string& prefix, int s) {
   EXPECT_LT(e, 1e-3f) << prefix << " S=" << s << " max_err=" << e
                       << " (got.size=" << got.size()
                       << " golden.size=" << golden.size() << ")";
+}
+
+void expect_output(
+    const executorch::aten::Tensor& out,
+    const std::vector<int64_t>& expected_sizes,
+    const std::string& golden_path,
+    float tol,
+    const std::string& label) {
+  const std::vector<int64_t> sizes(out.sizes().begin(), out.sizes().end());
+  ASSERT_EQ(sizes, expected_sizes) << label << " output shape";
+  const float* d = out.const_data_ptr<float>();
+  const std::vector<float> got(d, d + out.numel());
+  const float e = max_err(got, read_bin(golden_path));
+  EXPECT_LT(e, tol) << label << " max_err=" << e;
+}
+
+// Runs <prefix>.S<s>.input.bin through `m` and checks every output's shape and
+// values against <prefix>.S<s>.golden<i>.bin.
+void check_outputs(
+    Module& m,
+    const std::string& prefix,
+    int s,
+    const std::vector<int64_t>& in_shape,
+    const std::vector<std::vector<int64_t>>& out_shapes,
+    float tol) {
+  const std::string base =
+      g_dir + "/" + prefix + ".S" + std::to_string(s) + ".";
+  const std::string label = prefix + " S=" + std::to_string(s);
+  auto input = read_bin(base + "input.bin");
+  size_t numel = 1;
+  for (int64_t d : in_shape) {
+    numel *= static_cast<size_t>(d);
+  }
+  ASSERT_EQ(input.size(), numel) << label << " input size";
+  std::vector<executorch::aten::SizesType> sizes(
+      in_shape.begin(), in_shape.end());
+  auto t = make_tensor_ptr(sizes, std::move(input));
+  auto r = m.forward({EValue(t)});
+  ASSERT_TRUE(r.ok()) << label << " forward failed";
+  ASSERT_EQ(r.get().size(), out_shapes.size()) << label << " output count";
+  for (size_t i = 0; i < out_shapes.size(); ++i) {
+    ASSERT_TRUE(r.get()[i].isTensor()) << label << " output " << i;
+    expect_output(
+        r.get()[i].toTensor(),
+        out_shapes[i],
+        base + "golden" + std::to_string(i) + ".bin",
+        tol,
+        label + " output " + std::to_string(i));
+  }
 }
 
 constexpr int kConv1dInChannels = 3;
@@ -377,6 +431,8 @@ constexpr float kBk64Atol = 5e-2f;
 constexpr float kBk64Rtol = 3e-2f;
 constexpr float kBk64Nrmse = 7.5e-3f;
 constexpr float kBk64TailNrmse = 1e-2f;
+// silu(gate) * up of two bk64 projections; measured 9.6e-3 at M=128.
+constexpr float kBk64GatedNrmse = 1.5e-2f;
 constexpr float kBk64DownAtol = 5e-2f;
 constexpr float kBk64DownRtol = 8e-2f;
 constexpr float kBk64DownNrmse = 1.5e-2f;
@@ -387,7 +443,11 @@ void expect_bk64_tensor(
     const std::vector<float>& golden,
     int m_rows,
     int width,
-    const std::string& label) {
+    const std::string& label,
+    float atol = kBk64Atol,
+    float rtol = kBk64Rtol,
+    float nrmse = kBk64Nrmse,
+    float tail_nrmse = kBk64TailNrmse) {
   const size_t numel = static_cast<size_t>(m_rows) * width;
   ASSERT_EQ(static_cast<size_t>(output.numel()), numel) << label;
   ASSERT_EQ(golden.size(), numel) << label;
@@ -404,7 +464,7 @@ void expect_bk64_tensor(
     const double error = static_cast<double>(data[i]) - golden[i];
     const float abs_error = std::fabs(static_cast<float>(error));
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    within_tolerance &= abs_error <= kBk64Atol || rel_error <= kBk64Rtol;
+    within_tolerance &= abs_error <= atol || rel_error <= rtol;
     error_sq_sum += error * error;
     golden_sq_sum += static_cast<double>(golden[i]) * golden[i];
     if (i >= tail_begin) {
@@ -414,17 +474,17 @@ void expect_bk64_tensor(
   }
   EXPECT_TRUE(within_tolerance) << label << " hybrid tolerance";
   ASSERT_GT(golden_sq_sum, 0.0) << label << " zero golden norm";
-  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), kBk64Nrmse)
+  EXPECT_LT(std::sqrt(error_sq_sum / golden_sq_sum), nrmse)
       << label << " full-output NRMSE";
   ASSERT_GT(tail_golden_sq_sum, 0.0) << label << " zero final-row golden norm";
-  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), kBk64TailNrmse)
+  EXPECT_LT(std::sqrt(tail_error_sq_sum / tail_golden_sq_sum), tail_nrmse)
       << label << " final-row NRMSE";
 
   for (size_t i :
        {size_t{0}, static_cast<size_t>(width - 1), tail_begin, numel - 1}) {
     const float abs_error = std::fabs(data[i] - golden[i]);
     const float rel_error = abs_error / std::fmax(std::fabs(golden[i]), 1e-6f);
-    EXPECT_TRUE(abs_error <= kBk64Atol || rel_error <= kBk64Rtol)
+    EXPECT_TRUE(abs_error <= atol || rel_error <= rtol)
         << label << " boundary i=" << i;
   }
 }
@@ -557,16 +617,38 @@ void run_swiglu_qkv_overlap(Module& module, int m_rows) {
   ASSERT_TRUE(result.ok());
   ASSERT_EQ(result.get().size(), 2u);
   const int widths[] = {2048, kSwiGluQkvOverlapWidth};
+  // Q, gate and up run through the fused bk64 Q/K/V kernel (f16 accumulation)
+  // when the device supports it. Output 0 is sigmoid(Q), which shrinks Q's
+  // error; output 1 is silu(gate) * up, which compounds two projections' error.
+  const float nrmse_limits[] = {kBk64Nrmse, kBk64GatedNrmse};
+  const auto* context = get_default_webgpu_context();
+  const bool fused =
+      context != nullptr && passes::qkv_bk64_device_supported(context->device);
   for (size_t index = 0; index < 2; index++) {
     ASSERT_TRUE(result.get()[index].isTensor());
     const auto& output = result.get()[index].toTensor();
-    const size_t numel = static_cast<size_t>(m_rows) * widths[index];
-    ASSERT_EQ(static_cast<size_t>(output.numel()), numel);
-    std::vector<float> got(
-        output.const_data_ptr<float>(), output.const_data_ptr<float>() + numel);
     const auto golden =
         read_bin(base + "golden" + std::to_string(index) + ".bin");
-    EXPECT_LT(max_err(got, golden), 1e-2f) << "overlap output " << index;
+    const std::string label = "overlap output " + std::to_string(index);
+    if (fused) {
+      expect_bk64_tensor(
+          output,
+          golden,
+          m_rows,
+          widths[index],
+          label,
+          kBk64Atol,
+          kBk64Rtol,
+          nrmse_limits[index],
+          kBk64TailNrmse);
+    } else {
+      const size_t numel = static_cast<size_t>(m_rows) * widths[index];
+      ASSERT_EQ(static_cast<size_t>(output.numel()), numel) << label;
+      std::vector<float> got(
+          output.const_data_ptr<float>(),
+          output.const_data_ptr<float>() + numel);
+      EXPECT_LT(max_err(got, golden), 1e-2f) << label;
+    }
   }
 }
 
@@ -986,19 +1068,63 @@ TEST(DynamicShape, GeluCrosses2dDispatchBoundary) {
   }
 }
 
-TEST(DynamicShape, ExpandCopyRejectsDynamicShapesAtLoad) {
-  const std::string path = g_dir + "/dyn_expand_copy.pte";
-  ASSERT_TRUE(std::ifstream(path).good()) << "missing dyn_expand_copy.pte";
-  Module module(path);
-  EXPECT_NE(module.load_forward(), Error::Ok);
+// E: expand_copy with SymInt targets, -1 targets, a bool attention mask
+// expanded to [1, -1, S, S], and a fixed-shape input following a SymInt target,
+// on ONE loaded graph shrinking and growing S.
+TEST(DynamicShape, ExpandCopyReusedGraph) {
+  Module m(g_dir + "/dyn_expand_copy.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_expand_copy.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_expand_copy",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 3, s, kHidden}, {1, 1, s, s}, {2, 1, s, 1}},
+        1e-6f);
+  }
 }
 
-TEST(DynamicShape, ExpandCopyRejectsInferredDynamicShapesAtLoad) {
-  const std::string path = g_dir + "/dyn_expand_copy_inferred.pte";
-  ASSERT_TRUE(std::ifstream(path).good())
-      << "missing dyn_expand_copy_inferred.pte";
-  Module module(path);
-  EXPECT_NE(module.load_forward(), Error::Ok);
+// E2: arange(S) with a SymInt end and sum / S with a SymInt divisor
+// (scalar_tensor(sym_size)) on ONE loaded graph shrinking and growing S.
+TEST(DynamicShape, SymIntScalarsReusedGraph) {
+  Module m(g_dir + "/dyn_symint_scalars.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_symint_scalars.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_symint_scalars",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, kHidden}, {1, 1, 1, kHidden}},
+        1e-4f);
+  }
+}
+
+// E3: int64 tokens [1, S] -> embedding -> view + permute into heads ->
+// softmax(q q^T) @ q (contracting over the dynamic S) + full_like -> permute
+// back, on ONE loaded graph shrinking and growing S.
+constexpr int kAttnHidden = 32;
+TEST(DynamicShape, TokenAttentionReusedGraph) {
+  Module m(g_dir + "/dyn_token_attention.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_token_attention.pte";
+  for (int s : {16, 5, 1, 12, 5}) {
+    const std::string b =
+        g_dir + "/dyn_token_attention.S" + std::to_string(s) + ".";
+    std::ifstream f(b + "idx.bin", std::ios::binary);
+    ASSERT_TRUE(f.good()) << "missing dyn_token_attention.S" << s;
+    std::vector<int64_t> idx(static_cast<size_t>(s));
+    f.read(reinterpret_cast<char*>(idx.data()), s * sizeof(int64_t));
+    auto t = make_tensor_ptr({1, s}, std::move(idx));
+    auto r = m.forward({EValue(t)});
+    ASSERT_TRUE(r.ok()) << "dyn_token_attention S=" << s << " forward failed";
+    expect_output(
+        r.get()[0].toTensor(),
+        {1, s, kAttnHidden},
+        b + "golden.bin",
+        1e-4f,
+        "dyn_token_attention S=" + std::to_string(s));
+  }
 }
 
 // C2: grow-only reuse — one loaded rms graph run smallest -> largest, so the
@@ -1108,6 +1234,18 @@ TEST(DynamicShape, QuantizedLinearShmemReusedGraph) {
   }
 }
 
+// I4b: one loaded graph across every 4-bit linear route band: the multi-token
+// subgroup GEMV (M <= 8), short-M split-K (M <= 64), split-K (M <= 256), the
+// tiled GEMM, and decode.
+TEST(DynamicShape, QuantizedLinearRouteBandsReusedGraph) {
+  Module m(g_dir + "/dyn_linear_routes.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_linear_routes.pte";
+  for (int m_rows :
+       {300, 256, 200, 65, 64, 25, 24, 20, 9, 8, 7, 2, 1, 300, 1, 20}) {
+    run_linear(m, m_rows, "dyn_linear_routes", 512, 1024);
+  }
+}
+
 // I5: K=72 disables Steel; N=128 keeps the tiled fallback for M>1.
 TEST(DynamicShape, QuantizedLinearTiled) {
   for (int m_rows : {128, 32, 1}) {
@@ -1204,6 +1342,13 @@ TEST(DynamicShape, QuantizedLinearBk64QkvReusedGraphAndFallbacks) {
       kBk64KvN,
       kBk64KvN,
       true);
+
+  Module fallback_max_m(g_dir + "/dyn_qkv_bk64_maxm511.pte");
+  ASSERT_EQ(fallback_max_m.load_forward(), Error::Ok)
+      << "load dyn_qkv_bk64_maxm511.pte";
+  for (int m_rows : {511, 1}) {
+    run_bk64_qkv(fallback_max_m, m_rows, "dyn_qkv_bk64_maxm511");
+  }
 }
 
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
@@ -1571,6 +1716,20 @@ TEST(DynamicShape, CombinedLiveRoutes) {
   }
 }
 
+// Additive sliding-window attn_mask on the materialized prefill route and on
+// the FlashDecoding decode route (cache pre-seeded to position 9).
+TEST(DynamicShape, MaskedSdpaPrefill) {
+  Module m(g_dir + "/sdpa_mask_prefill.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load sdpa_mask_prefill.pte";
+  run_sdpa_case(m, 12, "sdpa_mask_prefill", kSdHq, kSdHkv, kSdD, kSdCmax);
+}
+
+TEST(DynamicShape, MaskedSdpaDecode) {
+  Module m(g_dir + "/sdpa_mask_decode.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load sdpa_mask_decode.pte";
+  run_sdpa_case(m, 1, "sdpa_mask_decode", kSdHq, kSdHkv, kSdD, kSdCmax);
+}
+
 TEST(DynamicShape, SdpaWideMaterializedOnly) {
   Module m(g_dir + "/sdpa_wide.pte");
   ASSERT_EQ(m.load_forward(), Error::Ok) << "load sdpa_wide.pte";
@@ -1847,6 +2006,145 @@ TEST(DynamicShape, SigmoidReusedGraph) {
   ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_sigmoid.pte";
   for (int s : {128, 32, 1, 128}) {
     check_s(m, "dyn_sigmoid", s);
+  }
+}
+
+// Q: native_layer_norm (out + x, mean, rstd) on ONE loaded graph built at
+// S = 128, run at S = 7 -> 1 -> 125 -> 128 -> 7. Without a resize hook its
+// outputs stay at S = 128 and the add fails to resize.
+TEST(DynamicShape, LayerNormReusedGraph) {
+  Module m(g_dir + "/dyn_layer_norm.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_layer_norm.pte";
+  for (int s : {7, 1, 125, 128, 7}) {
+    check_outputs(
+        m,
+        "dyn_layer_norm",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, kHidden}, {1, 1, s, 1}, {1, 1, s, 1}},
+        1e-4f);
+  }
+}
+
+// Q2: native_layer_norm built at 70000 rows (a 2D row grid past the 65535
+// limit), run at 1000 -> 1 -> 70000 -> 1000 rows on ONE loaded graph.
+TEST(DynamicShape, LayerNormRowGridReusedGraph) {
+  Module m(g_dir + "/dyn_layer_norm_rows.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_layer_norm_rows.pte";
+  for (int s : {1000, 1, 70000, 1000}) {
+    check_outputs(
+        m,
+        "dyn_layer_norm_rows",
+        s,
+        {1, s, 4},
+        {{1, s, 4}, {1, s, 1}, {1, s, 1}},
+        1e-4f);
+  }
+}
+
+// R: mean.dim(keepdim=True) over the hidden dim ([1,1,S,1]) and the dynamic S
+// dim ([1,1,1,kHidden]), x - mean(x, -1, keepdim=True), and a keepdim=False
+// mean ([1,1,S]) on ONE loaded graph. keepdim is serialized as a Bool, so a
+// resize that ignored it would drop the kept dim.
+TEST(DynamicShape, MeanKeepdimReusedGraph) {
+  Module m(g_dir + "/dyn_mean_keepdim.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_mean_keepdim.pte";
+  for (int s : {7, 1, 125, 128, 7}) {
+    check_outputs(
+        m,
+        "dyn_mean_keepdim",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, 1}, {1, 1, 1, kHidden}, {1, 1, s, kHidden}, {1, 1, s}},
+        1e-5f);
+  }
+}
+
+// S: elu(x, alpha=0.5) + silu(x) on ONE loaded graph across S.
+TEST(DynamicShape, EluSiluReusedGraph) {
+  Module m(g_dir + "/dyn_elu_silu.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_elu_silu.pte";
+  for (int s : {128, 32, 1, 128}) {
+    check_s(m, "dyn_elu_silu", s);
+  }
+}
+
+// S2: x * 0.5 * (1 + erf(x / sqrt(2))) on ONE loaded graph, shrinking and
+// growing S.
+TEST(DynamicShape, ErfGeluReusedGraph) {
+  Module m(g_dir + "/dyn_erf_gelu.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_erf_gelu.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_s(m, "dyn_erf_gelu", s);
+  }
+}
+
+// S3: aten.mul.Scalar(x, 0.125) on ONE loaded graph, shrinking and growing S.
+TEST(DynamicShape, MulScalarReusedGraph) {
+  Module m(g_dir + "/dyn_mul_scalar.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_mul_scalar.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_s(m, "dyn_mul_scalar", s);
+  }
+}
+
+// S4: views with one and two dynamic dims, unsqueeze / squeeze / clone and a
+// bool view on ONE loaded graph. Each output's live shape must follow its op's
+// shape rule; a numel-only guess cannot split S * S.
+TEST(DynamicShape, ViewFamilyReusedGraph) {
+  Module m(g_dir + "/dyn_view_family.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_view_family.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_view_family",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, s}, {1, s * s}, {s, s}},
+        1e-6f);
+  }
+}
+
+// S5: any(x > 0, -1, keepdim), (x > 0).sum(-1) and any(x > 0, 2) on ONE
+// loaded graph; the last reduces the dynamic S itself.
+TEST(DynamicShape, BoolReduceReusedGraph) {
+  Module m(g_dir + "/dyn_bool_reduce.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_bool_reduce.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_bool_reduce",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, 1}, {1, 1, s}, {1, 1, kHidden}},
+        1e-6f);
+  }
+}
+
+// S6: split_with_sizes over the static hidden dim of a dynamic S on ONE
+// loaded graph; every output follows the live input.
+TEST(DynamicShape, SplitWithSizesReusedGraph) {
+  Module m(g_dir + "/dyn_split_with_sizes.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_split_with_sizes.pte";
+  for (int s : {128, 7, 1, 125, 7}) {
+    check_outputs(
+        m,
+        "dyn_split_with_sizes",
+        s,
+        {1, 1, s, kHidden},
+        {{1, 1, s, 24}, {1, 1, s, kHidden - 24}},
+        1e-6f);
+  }
+}
+
+// S7: 8da4w linear (per-row activation qparams + int8 x int4 GEMM) over a
+// dynamic row count on ONE loaded graph.
+TEST(DynamicShape, Linear8da4wReusedGraph) {
+  Module m(g_dir + "/dyn_linear_8da4w.pte");
+  ASSERT_EQ(m.load_forward(), Error::Ok) << "load dyn_linear_8da4w.pte";
+  for (int rows : {128, 32, 1, 128}) {
+    check_outputs(
+        m, "dyn_linear_8da4w", rows, {rows, 64}, {{rows, 128}}, 1e-3f);
   }
 }
 

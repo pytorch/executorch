@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -12,32 +13,18 @@
 // on store — this avoids fp16 catastrophic cancellation on `ix_se - ix`-style
 // weight subtractions in the portable kernel.
 //
-// fp16 comes in two flavors to avoid SIGILL on ARMv8 chips without the
-// +fp16 extension:
-//
-//   * Hardware path (op_grid_sampler_2d_fp16_hw.cpp) — compiled with
-//     `-march=armv8.2-a+fp16`. Uses hardware fp16 NEON instructions
-//     (vld1_f16 / vcvt_f32_f16 / ...). Fast on capable chips; illegal
-//     instructions on older ones.
-//
-//   * Software path (below) — plain ARMv8 NEON. Converts fp16<->fp32 in
-//     software via `c10::Half`'s portable conversion. Slower per
-//     conversion but safe on any ARMv8 CPU.
-//
-// A runtime cpuinfo_has_arm_neon_fp16() check picks the right one. Non-aarch64
-// targets, and any unsupported interpolation/padding/layout combination,
-// delegate to the portable kernel.
+// AArch64 NEON supports FP16/FP32 vector conversions on baseline Armv8-A.
+// Unsupported targets and sampling modes use the portable kernel.
 
 #include <executorch/kernels/portable/cpu/util/grid_sampler_2d_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 #ifdef __aarch64__
 #include <arm_neon.h>
-#include <cpuinfo.h>
-#include <executorch/kernels/optimized/cpu/op_grid_sampler_2d_fp16_hw.h>
-#endif
+#include <executorch/runtime/kernel/thread_parallel_interface.h>
 
-#include <c10/util/Half.h>
+#include <algorithm>
+#endif
 
 #include <cmath>
 
@@ -169,15 +156,9 @@ inline void bilinear_all_channels_f32(
   }
 }
 
-// -------------------- fp16 software-convert path --------------------
-//
-// Uses only plain ARMv8 NEON. fp16 <-> fp32 conversion goes through
-// c10::Half's portable `operator float()` / constructor, which is a
-// software conversion on chips that lack the +fp16 extension.
-
-inline void bilinear_all_channels_f16_sw(
-    const c10::Half* input_n,
-    c10::Half* output_n,
+inline void bilinear_all_channels_f16(
+    const __fp16* input_n,
+    __fp16* output_n,
     int C,
     int H_in,
     int W_in,
@@ -218,58 +199,62 @@ inline void bilinear_all_channels_f16_sw(
 
   int c = 0;
   for (; c + 3 < C; c += 4) {
-    const c10::Half* p0 = input_n + (c + 0) * spatial_in;
-    const c10::Half* p1 = input_n + (c + 1) * spatial_in;
-    const c10::Half* p2 = input_n + (c + 2) * spatial_in;
-    const c10::Half* p3 = input_n + (c + 3) * spatial_in;
+    const __fp16* p0 = input_n + (c + 0) * spatial_in;
+    const __fp16* p1 = input_n + (c + 1) * spatial_in;
+    const __fp16* p2 = input_n + (c + 2) * spatial_in;
+    const __fp16* p3 = input_n + (c + 3) * spatial_in;
 
-    // SW fp16 -> fp32: use c10::Half's portable conversion on each lane.
-    float tl[4] = {0}, tr[4] = {0}, bl[4] = {0}, br[4] = {0};
+    __fp16 tl[4] = {0}, tr[4] = {0}, bl[4] = {0}, br[4] = {0};
     if (tl_v) {
-      tl[0] = static_cast<float>(p0[off_tl]);
-      tl[1] = static_cast<float>(p1[off_tl]);
-      tl[2] = static_cast<float>(p2[off_tl]);
-      tl[3] = static_cast<float>(p3[off_tl]);
+      tl[0] = p0[off_tl];
+      tl[1] = p1[off_tl];
+      tl[2] = p2[off_tl];
+      tl[3] = p3[off_tl];
     }
     if (tr_v) {
-      tr[0] = static_cast<float>(p0[off_tr]);
-      tr[1] = static_cast<float>(p1[off_tr]);
-      tr[2] = static_cast<float>(p2[off_tr]);
-      tr[3] = static_cast<float>(p3[off_tr]);
+      tr[0] = p0[off_tr];
+      tr[1] = p1[off_tr];
+      tr[2] = p2[off_tr];
+      tr[3] = p3[off_tr];
     }
     if (bl_v) {
-      bl[0] = static_cast<float>(p0[off_bl]);
-      bl[1] = static_cast<float>(p1[off_bl]);
-      bl[2] = static_cast<float>(p2[off_bl]);
-      bl[3] = static_cast<float>(p3[off_bl]);
+      bl[0] = p0[off_bl];
+      bl[1] = p1[off_bl];
+      bl[2] = p2[off_bl];
+      bl[3] = p3[off_bl];
     }
     if (br_v) {
-      br[0] = static_cast<float>(p0[off_br]);
-      br[1] = static_cast<float>(p1[off_br]);
-      br[2] = static_cast<float>(p2[off_br]);
-      br[3] = static_cast<float>(p3[off_br]);
+      br[0] = p0[off_br];
+      br[1] = p1[off_br];
+      br[2] = p2[off_br];
+      br[3] = p3[off_br];
     }
 
-    float32x4_t result = vmulq_f32(vw_tl, vld1q_f32(tl));
-    result = vfmaq_f32(result, vw_tr, vld1q_f32(tr));
-    result = vfmaq_f32(result, vw_bl, vld1q_f32(bl));
-    result = vfmaq_f32(result, vw_br, vld1q_f32(br));
+    const float32x4_t v_tl = vcvt_f32_f16(vld1_f16(tl));
+    const float32x4_t v_tr = vcvt_f32_f16(vld1_f16(tr));
+    const float32x4_t v_bl = vcvt_f32_f16(vld1_f16(bl));
+    const float32x4_t v_br = vcvt_f32_f16(vld1_f16(br));
 
-    float res[4];
-    vst1q_f32(res, result);
-    // SW fp32 -> fp16 on store.
-    output_n[(c + 0) * spatial_out + out_off] = c10::Half(res[0]);
-    output_n[(c + 1) * spatial_out + out_off] = c10::Half(res[1]);
-    output_n[(c + 2) * spatial_out + out_off] = c10::Half(res[2]);
-    output_n[(c + 3) * spatial_out + out_off] = c10::Half(res[3]);
+    float32x4_t result = vmulq_f32(vw_tl, v_tl);
+    result = vfmaq_f32(result, vw_tr, v_tr);
+    result = vfmaq_f32(result, vw_bl, v_bl);
+    result = vfmaq_f32(result, vw_br, v_br);
+
+    __fp16 res[4];
+    vst1_f16(res, vcvt_f16_f32(result));
+    output_n[(c + 0) * spatial_out + out_off] = res[0];
+    output_n[(c + 1) * spatial_out + out_off] = res[1];
+    output_n[(c + 2) * spatial_out + out_off] = res[2];
+    output_n[(c + 3) * spatial_out + out_off] = res[3];
   }
 
+  // Scalar tail.
   const float w_tl = (1.0f - fx) * (1.0f - fy);
   const float w_tr = fx * (1.0f - fy);
   const float w_bl = (1.0f - fx) * fy;
   const float w_br = fx * fy;
   for (; c < C; ++c) {
-    const c10::Half* p = input_n + c * spatial_in;
+    const __fp16* p = input_n + c * spatial_in;
     float v = 0.0f;
     if (tl_v)
       v += w_tl * static_cast<float>(p[off_tl]);
@@ -279,7 +264,7 @@ inline void bilinear_all_channels_f16_sw(
       v += w_bl * static_cast<float>(p[off_bl]);
     if (br_v)
       v += w_br * static_cast<float>(p[off_br]);
-    output_n[c * spatial_out + out_off] = c10::Half(v);
+    output_n[c * spatial_out + out_off] = static_cast<__fp16>(v);
   }
 }
 
@@ -299,12 +284,12 @@ void grid_sampler_2d_neon(
   const int spatial_in = H_in * W_in;
   const int spatial_out = H_out * W_out;
 
-  for (int n = 0; n < N; ++n) {
+  auto sample_rows = [&](int64_t n, int first_row, int last_row) {
     const SCALAR* input_n = input + n * C * spatial_in;
     SCALAR* output_n = output + n * C * spatial_out;
     const SCALAR* grid_n = grid + n * H_out * W_out * 2;
 
-    for (int h = 0; h < H_out; ++h) {
+    for (int h = first_row; h < last_row; ++h) {
       if (h + 1 < H_out) {
         __builtin_prefetch(grid_n + (h + 1) * W_out * 2, 0, 1);
       }
@@ -322,6 +307,36 @@ void grid_sampler_2d_neon(
         sample_fn(input_n, output_n, C, H_in, W_in, H_out, W_out, h, w, gx, gy);
       }
     }
+  };
+#ifdef ET_USE_THREADPOOL
+  if (C == 0 || W_out == 0) {
+    return;
+  }
+  // Each query row produces W_out * C output elements. Keep small grids
+  // serial and split larger ones even when there are few batch elements.
+  const int64_t rows = static_cast<int64_t>(N) * H_out;
+  const int64_t grain_rows = std::max<int64_t>(
+      1,
+      ::executorch::extension::internal::GRAIN_SIZE /
+          (static_cast<int64_t>(W_out) * C));
+  if (rows > grain_rows) {
+    ::executorch::extension::parallel_for(
+        0, rows, grain_rows, [&](int64_t begin, int64_t end) {
+          // A task's row range can cross image boundaries.
+          while (begin < end) {
+            const int64_t image_index = begin / H_out;
+            const int first_row = begin % H_out;
+            const int row_count =
+                std::min<int64_t>(end - begin, H_out - first_row);
+            sample_rows(image_index, first_row, first_row + row_count);
+            begin += row_count;
+          }
+        });
+    return;
+  }
+#endif
+  for (int n = 0; n < N; ++n) {
+    sample_rows(n, 0, H_out);
   }
 }
 
@@ -354,12 +369,7 @@ Tensor& opt_grid_sampler_2d_out(
       tensor_is_default_dim_order(out) && tensor_is_contiguous(input) &&
       tensor_is_contiguous(grid) && tensor_is_contiguous(out);
 
-  // The fast paths read input/grid and write out as a single dtype: float for
-  // the fp32 NEON path, fp16 for both the fp16 HW path (which raw-casts the
-  // void* pointers to __fp16*) and the SW fp16 NEON path (which uses
-  // data_ptr<c10::Half>(), whose runtime dtype check is not guaranteed in
-  // release builds). Reject any mixed-dtype call up front so none of those
-  // unchecked casts can be reached with a mismatched buffer.
+  // The NEON kernels interpret all three buffers using the input dtype.
   const bool dtypes_match = input.scalar_type() == grid.scalar_type() &&
       input.scalar_type() == out.scalar_type();
 
@@ -380,7 +390,7 @@ Tensor& opt_grid_sampler_2d_out(
   const int W_out = static_cast<int>(grid.size(2));
 
   if (input.scalar_type() == ScalarType::Float) {
-    grid_sampler_2d_neon<float>(
+    grid_sampler_2d_neon(
         input.const_data_ptr<float>(),
         grid.const_data_ptr<float>(),
         out.mutable_data_ptr<float>(),
@@ -395,27 +405,10 @@ Tensor& opt_grid_sampler_2d_out(
     return out;
   }
   if (input.scalar_type() == ScalarType::Half) {
-    if (cpuinfo_initialize() && cpuinfo_has_arm_neon_fp16()) {
-      // Hardware fp16 path — safe because the CPU supports the +fp16
-      // extension. Declared in op_grid_sampler_2d_fp16_hw.cpp.
-      opt_grid_sampler_2d_internal::grid_sampler_2d_bilinear_fp16_hw(
-          input.const_data_ptr(),
-          grid.const_data_ptr(),
-          out.mutable_data_ptr(),
-          N,
-          C,
-          H_in,
-          W_in,
-          H_out,
-          W_out,
-          align_corners);
-      return out;
-    }
-    // Software fp16<->fp32 conversion path. Works on any ARMv8.
-    grid_sampler_2d_neon<c10::Half>(
-        input.const_data_ptr<c10::Half>(),
-        grid.const_data_ptr<c10::Half>(),
-        out.mutable_data_ptr<c10::Half>(),
+    grid_sampler_2d_neon(
+        static_cast<const __fp16*>(input.const_data_ptr()),
+        static_cast<const __fp16*>(grid.const_data_ptr()),
+        static_cast<__fp16*>(out.mutable_data_ptr()),
         N,
         C,
         H_in,
@@ -423,7 +416,7 @@ Tensor& opt_grid_sampler_2d_out(
         H_out,
         W_out,
         align_corners,
-        bilinear_all_channels_f16_sw);
+        bilinear_all_channels_f16);
     return out;
   }
   // Any other dtype: let portable handle it.

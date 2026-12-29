@@ -8,6 +8,7 @@
 
 #include <executorch/examples/llm_server/cpp/multiplexed_worker.h>
 #include <executorch/examples/llm_server/cpp/multiplexed_worker_test.h>
+#include <executorch/runtime/platform/log.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -47,14 +48,35 @@ const char* error_code(serving::ErrorCode code) {
       return "session_busy";
     case serving::ErrorCode::CapacityExceeded:
       return "capacity_exhausted";
+    case serving::ErrorCode::SessionCapacityExceeded:
+      return "session_capacity_exhausted";
     case serving::ErrorCode::Internal:
       return "internal";
+    case serving::ErrorCode::ContextLengthExceeded:
+      return "context_length_exceeded";
+    case serving::ErrorCode::DeviceMemoryExhausted:
+      return "device_memory_exhausted";
   }
   return "internal";
 }
 
 Json failure(const char* code, const std::string& message) {
   return {{"error", message}, {"code", code}};
+}
+
+Json failure(const serving::ServingError& error) {
+  auto out = failure(error_code(error.code), error.message);
+  if (!error.reason.empty()) {
+    out["reason"] = error.reason;
+  }
+  if (error.context_overflow) {
+    const auto& counts = *error.context_overflow;
+    out["context_overflow"] = {
+        {"prompt_tokens", counts.prompt_tokens},
+        {"context_length", counts.context_length},
+        {"completion_tokens", counts.completion_tokens}};
+  }
+  return out;
 }
 
 Id unsigned_integer(const Json& value, bool positive = false) {
@@ -134,6 +156,21 @@ serving::PromptInput prompt_input(const Json& request) {
 
 serving::GenerationOptions generation_options(const Json& request) {
   serving::GenerationOptions options;
+  if (request.contains("ignore_eos")) {
+    const auto& value = request.at("ignore_eos");
+    if (!value.is_boolean()) {
+      throw std::invalid_argument("ignore_eos must be a boolean");
+    }
+    options.ignore_eos = value.get<bool>();
+  }
+  if (request.contains("max_new_tokens_is_default")) {
+    const auto& value = request.at("max_new_tokens_is_default");
+    if (!value.is_boolean()) {
+      throw std::invalid_argument(
+          "max_new_tokens_is_default must be a boolean");
+    }
+    options.max_new_tokens_is_default = value.get<bool>();
+  }
   if (request.contains("max_new_tokens")) {
     const auto& value = request.at("max_new_tokens");
     const bool in_range = value.is_number_unsigned()
@@ -192,7 +229,7 @@ serving::GenerationOptions generation_options(const Json& request) {
 
 Json terminal_json(const serving::TerminalEvent& event) {
   if (event.error)
-    return failure(error_code(event.error->code), event.error->message);
+    return failure(*event.error);
   if (event.finish_reason == serving::FinishReason::Failed) {
     return failure("internal", "generation failed");
   }
@@ -216,6 +253,8 @@ Json terminal_json(const serving::TerminalEvent& event) {
       {"decode_tok_s",
        s.decode_ms > 0 ? s.completion_tokens * 1000.0 / s.decode_ms : 0},
       {"session_reset_reason", s.session_reset_reason}};
+  out["matched_stop"] = s.matched_stop ? nlohmann::json(*s.matched_stop)
+                                       : nlohmann::json(nullptr);
   if (s.generated_token_ids)
     out["generated_token_ids"] = *s.generated_token_ids;
   return out;
@@ -224,6 +263,8 @@ Json terminal_json(const serving::TerminalEvent& event) {
 struct Operation {
   Id id;
   bool control = false;
+  // A session close or reset: it frees capacity, so it has its own budget.
+  bool session_control = false;
   bool terminal = false;
   bool cancelled = false;
   bool overflow = false;
@@ -254,10 +295,20 @@ class Worker {
 
   int run() {
     const auto deadline = Clock::now() + config_.startup_timeout;
-    while (!runtime_.info().ready && Clock::now() < deadline) {
+    serving::ServingInfo startup = runtime_.info();
+    while (!startup.ready && !startup.failed && Clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      startup = runtime_.info();
     }
-    if (!runtime_.info().ready) {
+    if (!startup.ready) {
+      if (startup.failed) {
+        ET_LOG(Error, "multiplexed worker: the runtime failed to initialize");
+      } else {
+        ET_LOG(
+            Error,
+            "multiplexed worker: the runtime was not ready within %lld ms",
+            static_cast<long long>(config_.startup_timeout.count()));
+      }
       runtime_.shutdown();
       return 1;
     }
@@ -267,16 +318,26 @@ class Worker {
       return 1;
     }
     try {
+      // Readiness uses the ET_EXPERIMENTAL serving types.
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
       const auto info = runtime_.info();
-      queue_.push_back(
-          {nullptr,
-           Json({{"ready", true},
-                 {"multiplexed", true},
-                 {"max_named_sessions", info.max_sessions},
-                 {"max_inflight_requests", config_.max_inflight_requests}})
-                   .dump() +
-               "\n",
-           false});
+      const auto stops = runtime_.default_stop_strings();
+      Json ready(
+          {{"ready", true},
+           {"supports_ignore_eos", true},
+           {"supports_video", config_.supports_video},
+           {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
+           {"multiplexed", true},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_named_sessions", info.max_sessions},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_inflight_requests", config_.max_inflight_requests}});
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      if (config_.supports_image.has_value()) {
+        // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+        ready["supports_image"] = *config_.supports_image;
+      }
+      queue_.push_back({nullptr, ready.dump() + "\n", false});
       writer_ = std::thread([this] { write_loop(); });
       read_loop();
     } catch (...) {
@@ -376,30 +437,32 @@ class Worker {
     } catch (...) {
     }
     op->control = name == "cancel";
+    op->session_control = name == "close" || name == "reset";
     {
       std::lock_guard<std::mutex> lock(mutex_);
       // Duplicate identity cannot safely receive a second terminal on this
       // wire.
       if (operations_.count(id))
         throw std::invalid_argument("duplicate in-flight request_id");
-      if (requests_ >= config_.max_inflight_requests && !op->control) {
+      if (!op->control && budget(*op) >= config_.max_inflight_requests) {
         op->control = true;
+        op->session_control = false;
         name = "overloaded";
       }
       if (op->control && controls_ >= config_.max_inflight_requests) {
         throw std::invalid_argument("control response budget exhausted");
       }
       operations_.emplace(id, op);
-      ++(op->control ? controls_ : requests_);
+      ++budget(*op);
     }
     checkpoint(Checkpoint::Admitted, id);
     try {
       if (name == "overloaded") {
         std::lock_guard<std::mutex> lock(mutex_);
-        complete(
-            op,
-            failure(
-                "capacity_exhausted", "worker operation capacity exhausted"));
+        auto response = failure(
+            "capacity_exhausted", "worker operation capacity exhausted");
+        response["admitted"] = false;
+        complete(op, std::move(response));
       } else if (name == "generate") {
         fields(
             message,
@@ -413,7 +476,9 @@ class Worker {
              "top_p",
              "top_k",
              "seed",
-             "stop"});
+             "stop",
+             "ignore_eos",
+             "max_new_tokens_is_default"});
         std::optional<std::string> key;
         if (message.contains("session_id"))
           key = session_key(message);
@@ -465,7 +530,9 @@ class Worker {
         {
           std::lock_guard<std::mutex> lock(mutex_);
           if (const auto* error = std::get_if<serving::ServingError>(&result)) {
-            complete(op, failure(error_code(error->code), error->message));
+            auto response = failure(*error);
+            response["admitted"] = false;
+            complete(op, std::move(response));
           } else {
             op->handle = std::get<serving::RequestHandle>(std::move(result));
             if (op->cancelled)
@@ -498,17 +565,18 @@ class Worker {
             : name == "close"            ? "closed"
                                          : "reset";
         auto completion = [this, weak = std::weak_ptr<Operation>(op), ack](
-                              serving::LifecycleResult error) {
+                              serving::LifecycleResult error,
+                              std::optional<bool> existed) {
           try {
             if (auto active = weak.lock()) {
               {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (failed_)
                   return;
-                complete(
-                    active,
-                    error ? failure(error_code(error->code), error->message)
-                          : Json{{ack, true}});
+                auto response = error ? failure(*error) : Json{{ack, true}};
+                if (!error && existed.has_value())
+                  response["existed"] = *existed;
+                complete(active, std::move(response));
               }
               checkpoint(Checkpoint::TerminalEnqueued, active->id);
             }
@@ -517,12 +585,23 @@ class Worker {
             changed_.notify_all();
           }
         };
-        if (name == "open")
-          runtime_.open_session_async(std::move(key), std::move(completion));
-        else if (name == "close")
-          runtime_.close_session_async(std::move(key), std::move(completion));
-        else
-          runtime_.reset_session_async(std::move(key), std::move(completion));
+        if (name == "close") {
+          runtime_.close_session_with_result_async(
+              std::move(key),
+              [completion =
+                   std::move(completion)](serving::CloseResult result) {
+                completion(std::move(result.error), result.existed);
+              });
+        } else {
+          auto lifecycle = [completion = std::move(completion)](
+                               serving::LifecycleResult error) {
+            completion(std::move(error), std::nullopt);
+          };
+          if (name == "open")
+            runtime_.open_session_async(std::move(key), std::move(lifecycle));
+          else
+            runtime_.reset_session_async(std::move(key), std::move(lifecycle));
+        }
       } else {
         throw std::invalid_argument("unsupported or missing op");
       }
@@ -614,7 +693,7 @@ class Worker {
               if (count == 1) {
                 const auto& op = frame.operation;
                 operations_.erase(op->id);
-                --(op->control ? controls_ : requests_);
+                --budget(*op);
               }
             }
           } else {
@@ -645,7 +724,14 @@ class Worker {
   std::condition_variable changed_;
   std::unordered_map<Id, std::shared_ptr<Operation>> operations_;
   std::deque<Frame> queue_;
-  std::size_t requests_ = 0, controls_ = 0;
+  std::size_t requests_ = 0, session_controls_ = 0, controls_ = 0;
+
+  // mutex_ held.
+  std::size_t& budget(const Operation& op) {
+    return op.control        ? controls_
+        : op.session_control ? session_controls_
+                             : requests_;
+  }
   std::atomic<bool> failed_{false};
   bool drained_ = false;
   std::thread writer_;

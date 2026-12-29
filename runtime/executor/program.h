@@ -93,6 +93,14 @@ class Program final {
    *     instance.
    * @param[in] verification The type of verification to do before returning
    *     success.
+   *
+   * @returns The loaded Program on success, or an error on failure.
+   * @retval Error::InvalidProgram The data is malformed, for example shorter
+   *     than its header or than the sizes its header states, when the
+   *     DataLoader reports its size.
+   * @returns Other errors, for example the DataLoader's error when a read
+   *     fails, or when a check needs the data size and the loader cannot
+   *     report it.
    */
   ET_NODISCARD static Result<Program> load(
       DataLoader* loader,
@@ -155,6 +163,12 @@ class Program final {
    *     during initialization.
    *
    * @returns The loaded method on success, or an error on failure.
+   * @retval Error::NotFound Something the method needs is missing. For
+   *     example, the runtime loads a tensor of the method from outside the
+   *     PTE file and `named_data_map` is null, or a backend that the method
+   *     uses is not registered or not available. When `named_data_map` lacks
+   *     a tensor, its own error comes through, which is NotFound for
+   *     FlatTensorDataMap.
    */
   Result<Method> load_method(
       const char* method_name,
@@ -283,6 +297,33 @@ class Program final {
       size_t offset_index,
       size_t size,
       void* buffer) const;
+
+  /**
+   * Loads a portion of a mutable segment into a new buffer, for a destination
+   * such as device memory that the data loader cannot write.
+   *
+   * Takes the same arguments as load_mutable_subsegment_into(), except the
+   * buffer, and fails in the same cases.
+   *
+   * @returns The data as a FreeableBuffer of `size` bytes.
+   */
+  ET_NODISCARD Result<FreeableBuffer> load_mutable_subsegment(
+      size_t mutable_data_segments_index,
+      size_t offset_index,
+      size_t size) const;
+
+  /// Where a mutable subsegment starts in the data loader's data, and the
+  /// segment info to load it with.
+  struct MutableSubsegment {
+    size_t offset;
+    DataLoader::SegmentInfo info;
+  };
+
+  /// Checks the indices and size of a mutable subsegment and locates it.
+  ET_NODISCARD Result<MutableSubsegment> locate_mutable_subsegment(
+      size_t mutable_data_segments_index,
+      size_t offset_index,
+      size_t size) const;
 
  private:
   Program(

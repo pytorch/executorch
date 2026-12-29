@@ -16,9 +16,11 @@ import asyncio
 import json
 import logging
 import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from signal import Signals
+from typing import Callable, Optional, Sequence
 
 from .worker_client import (
     _decode_worker_json,
@@ -33,6 +35,13 @@ _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = 2**31 - 1
 _INT64_MIN = -(2**63)
+# Give the process watcher a turn to observe termination after stdout closes,
+# without delaying cleanup of a worker that stays alive.
+_STARTUP_EXIT_WAIT_SECONDS = 0.1
+
+
+class _WorkerOutputClosed(WorkerError):
+    pass
 
 
 def _validate_wire_values(value):
@@ -63,13 +72,34 @@ def _validate_limits(**limits):
             raise WorkerError(f"invalid {name}: {value!r}")
 
 
+async def _startup_exit_error(proc):
+    try:
+        code = await asyncio.wait_for(proc.wait(), timeout=_STARTUP_EXIT_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        # A pending wait can outlast process exit if a pipe is still open.
+        code = proc.returncode
+    if code is None:
+        return WorkerError(
+            "worker closed its output during startup "
+            "(no exit status observed within grace period)"
+        )
+    if code < 0:
+        try:
+            status = f"killed by {Signals(-code).name}"
+        except ValueError:
+            status = f"killed by signal {-code}"
+    else:
+        status = f"exit code {code}"
+    return WorkerError(f"worker exited during startup ({status})")
+
+
 async def _read_message(stdout, max_message_bytes):
     try:
         line = await stdout.readline()
     except (ValueError, asyncio.LimitOverrunError) as error:
         raise WorkerError("worker response is oversized or incomplete") from error
     if not line:
-        raise WorkerError("worker exited mid-request")
+        raise _WorkerOutputClosed("worker exited mid-request")
     if len(line) > max_message_bytes or not line.endswith(b"\n"):
         raise WorkerError("worker response is oversized or incomplete")
     try:
@@ -130,6 +160,7 @@ class _Request:
     tokens: deque[str] = field(default_factory=deque)
     token_chars: int = 0
     local_error: Optional[WorkerError] = None
+    on_first_text: Optional[Callable[[float], None]] = None
 
 
 @dataclass
@@ -211,6 +242,11 @@ class WorkerGeneration:
         return result
 
 
+# Closing or resetting a session frees capacity, so these have their own
+# in-flight budget instead of queueing behind the generations they unblock.
+_SESSION_CONTROL_OPS = frozenset({"close", "reset"})
+
+
 class MultiplexedWorkerClient:
     """Event-loop-owned, bounded native transport; use spawn_multiplexed_worker.
 
@@ -238,6 +274,11 @@ class MultiplexedWorkerClient:
         max_buffered_chars: int = 1024 * 1024,
         max_message_bytes: int = _MAX_MESSAGE_BYTES,
         max_request_bytes: int = _MAX_REQUEST_BYTES,
+        supports_ignore_eos: bool = False,
+        default_stop_strings: list[str] | None = None,
+        *,
+        supports_image: bool | None = None,
+        supports_video: bool = False,
     ):
         _validate_limits(
             max_named_sessions=max_named_sessions,
@@ -250,6 +291,17 @@ class MultiplexedWorkerClient:
         if proc.stdin is None or proc.stdout is None:
             raise WorkerError("worker requires stdin and stdout pipes")
         self._loop = asyncio.get_running_loop()
+        if default_stop_strings is not None and (
+            not isinstance(default_stop_strings, list)
+            or any(not isinstance(s, str) or not s for s in default_stop_strings)
+        ):
+            raise WorkerError(
+                "default_stop_strings must be null or a list of nonempty strings"
+            )
+        self.default_stop_strings = default_stop_strings
+        self.supports_ignore_eos = supports_ignore_eos
+        self.supports_image = supports_image
+        self.supports_video = supports_video
         self.max_named_sessions = max_named_sessions
         self.max_inflight_requests = max_inflight_requests
         self._mailbox_capacity = mailbox_capacity
@@ -259,6 +311,7 @@ class MultiplexedWorkerClient:
         self._proc = proc
         self._write_ready = asyncio.Event()
         self._requests: dict[int, _Request] = {}
+        self._session_controls = 0
         self._controls: dict[int, _Cancellation] = {}
         self._writes: deque[tuple[int, bytes]] = deque()
         self._next_request_id = 1
@@ -307,6 +360,7 @@ class MultiplexedWorkerClient:
                 state.completion.set_result(self._terminal_error)
             state.changed.set()
         self._requests.clear()
+        self._session_controls = 0
         self._controls.clear()
         self._writes.clear()
         self._write_ready.set()
@@ -330,12 +384,21 @@ class MultiplexedWorkerClient:
 
     def _reserve(self, op="generate", ack="done"):
         self._ensure_usable()
-        if len(self._requests) >= self.max_inflight_requests:
+        session_control = op in _SESSION_CONTROL_OPS
+        in_flight = (
+            self._session_controls
+            if session_control
+            else len(self._requests) - self._session_controls
+        )
+        if in_flight >= self.max_inflight_requests:
             raise WorkerError(
-                "worker request capacity exhausted", code="capacity_exhausted"
+                "worker request capacity exhausted",
+                code="capacity_exhausted",
+                admitted=False,
             )
         state = _Request(self._allocate_id(), op, self._loop.create_future(), ack)
         self._requests[state.request_id] = state
+        self._session_controls += session_control
         return state
 
     @staticmethod
@@ -370,10 +433,15 @@ class MultiplexedWorkerClient:
             await asyncio.shield(state.completion)
 
     def _retire(self, state):
-        if state.consumed and state.completion.done():
-            self._requests.pop(state.request_id, None)
+        if (
+            state.consumed
+            and state.completion.done()
+            and self._requests.pop(state.request_id, None) is not None
+        ):
+            self._session_controls -= state.op in _SESSION_CONTROL_OPS
 
     def _complete(self, state, result):
+        state.on_first_text = None
         if not state.completion.done():
             state.completion.set_result(result)
         state.changed.set()
@@ -400,7 +468,10 @@ class MultiplexedWorkerClient:
                 item for item in self._writes if item[0] != state.request_id
             )
             state.cancel_requested = True
-            self._complete(state, WorkerStats(finish_reason="stop", cancelled=True))
+            self._complete(
+                state,
+                WorkerStats(finish_reason="stop", matched_stop="", cancelled=True),
+            )
             return True
         if len(self._controls) >= self.max_inflight_requests:
             state.cancel_pending = True
@@ -541,7 +612,7 @@ class MultiplexedWorkerClient:
             self._fail(WorkerError(f"worker write failed: {error}"))
 
     @staticmethod
-    def _validate_message(msg):
+    def _validate_message(msg):  # noqa: C901
         MultiplexedWorkerClient._validate_id(msg.get("request_id"))
         kinds = [
             key
@@ -561,6 +632,23 @@ class MultiplexedWorkerClient:
             raise WorkerError(f"invalid worker {kind} acknowledgement")
         if "code" in msg and not isinstance(msg["code"], str):
             raise WorkerError("invalid worker error code")
+        if "reason" in msg and (kind != "error" or not isinstance(msg["reason"], str)):
+            raise WorkerError("invalid worker error reason")
+        if "context_overflow" in msg:
+            counts = msg["context_overflow"]
+            if (
+                kind != "error"
+                or msg.get("code") != "context_length_exceeded"
+                or not isinstance(counts, dict)
+                or set(counts)
+                != {"prompt_tokens", "context_length", "completion_tokens"}
+                or any(type(value) is not int or value < 0 for value in counts.values())
+                or counts["context_length"] == 0
+            ):
+                raise WorkerError("invalid worker context overflow counts")
+        for flag, expected_kind in (("existed", "closed"), ("admitted", "error")):
+            if flag in msg and (kind != expected_kind or type(msg[flag]) is not bool):
+                raise WorkerError(f"invalid worker {flag} flag")
         if kind == "done":
             MultiplexedWorkerClient._validate_generation_terminal(msg)
         return kind
@@ -589,6 +677,16 @@ class MultiplexedWorkerClient:
                 or msg[key] < 0
             ):
                 raise WorkerError(f"invalid worker statistic: {key}")
+        if (
+            "matched_stop" in msg
+            and msg["matched_stop"] is not None
+            and (
+                not isinstance(msg["matched_stop"], str)
+                or not msg["matched_stop"]
+                or msg.get("finish_reason") != "stop"
+            )
+        ):
+            raise WorkerError("invalid worker matched_stop")
         if "finish_reason" in msg and msg["finish_reason"] not in ("stop", "length"):
             raise WorkerError("invalid worker finish_reason")
         if "cancelled" in msg and type(msg["cancelled"]) is not bool:
@@ -645,6 +743,9 @@ class MultiplexedWorkerClient:
             if state.local_error is not None or state.consumed:
                 return
             token = msg["token"]
+            if token and state.on_first_text is not None:
+                self._loop.call_soon(state.on_first_text, time.monotonic())
+                state.on_first_text = None
             if self._mailbox_full(state, token):
                 state.tokens.clear()
                 state.token_chars = 0
@@ -658,9 +759,15 @@ class MultiplexedWorkerClient:
             state.changed.set()
         elif kind in (state.ack, "error"):
             result = (
-                WorkerError(msg["error"], code=msg.get("code"))
+                WorkerError(
+                    msg["error"],
+                    code=msg.get("code"),
+                    context_overflow=msg.get("context_overflow"),
+                    reason=msg.get("reason"),
+                    admitted=msg.get("admitted"),
+                )
                 if kind == "error"
-                else WorkerStats.from_message(msg) if state.op == "generate" else None
+                else WorkerStats.from_message(msg) if state.op == "generate" else msg
             )
             self._complete(state, result)
         else:
@@ -702,8 +809,14 @@ class MultiplexedWorkerClient:
                 else WorkerError(f"worker read failed: {error}")
             )
 
-    def generate(self, prompt, config, request_id=None) -> WorkerGeneration:
-        """Enqueue a generation and return its async token stream, without I/O waits."""
+    def generate(
+        self, prompt, config, request_id=None, *, on_first_text=None
+    ) -> WorkerGeneration:
+        """Enqueue a generation without I/O waits.
+
+        on_first_text receives the first nonempty fragment's monotonic arrival
+        time on this event loop, independently of token consumption.
+        """
         self._ensure_usable()
         if request_id is not None:
             self._validate_id(request_id)
@@ -717,6 +830,10 @@ class MultiplexedWorkerClient:
                 "seed": getattr(config, "seed", 0),
                 "stop": list(getattr(config, "stop", []) or []),
             }
+            if getattr(config, "ignore_eos", False):
+                request["ignore_eos"] = config.ignore_eos
+            if getattr(config, "max_new_tokens_is_default", False):
+                request["max_new_tokens_is_default"] = True
             segments = getattr(config, "prompt_segments", None)
             request["prompt_segments" if segments is not None else "prompt"] = (
                 segments if segments is not None else prompt
@@ -724,7 +841,9 @@ class MultiplexedWorkerClient:
             session_id = getattr(config, "session_id", None)
             if session_id:
                 request["session_id"] = session_id
-            return WorkerGeneration(self, self._submit(request, request_id=request_id))
+            state = self._submit(request, request_id=request_id)
+            state.on_first_text = on_first_text
+            return WorkerGeneration(self, state)
         except BaseException:
             if request_id is not None and self._terminal_error is None:
                 self.release_request(request_id)
@@ -736,6 +855,7 @@ class MultiplexedWorkerClient:
             result = await asyncio.shield(state.completion)
             if isinstance(result, WorkerError):
                 raise result
+            return result
         finally:
             self._abandon(state)
 
@@ -747,9 +867,10 @@ class MultiplexedWorkerClient:
         """Wait for the named session's replacement acknowledgement."""
         await self._op("reset", session_id, "reset")
 
-    async def close_session(self, session_id: str) -> None:
-        """Wait for the named session's logical close acknowledgement."""
-        await self._op("close", session_id, "closed")
+    async def close_session(self, session_id: str) -> Optional[bool]:
+        """Close idempotently; return whether it existed, or None for older workers."""
+        result = await self._op("close", session_id, "closed")
+        return result.get("existed")
 
     async def _cleanup(self):
         self._reader.cancel()
@@ -783,6 +904,7 @@ async def spawn_multiplexed_worker(
     env: Optional[dict] = None,
     cwd: Optional[str] = None,
     *,
+    stderr=None,
     mailbox_capacity: int = 64,
     max_buffered_chars: int = 1024 * 1024,
     max_message_bytes: int = _MAX_MESSAGE_BYTES,
@@ -807,12 +929,16 @@ async def spawn_multiplexed_worker(
         *cmd,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        stderr=stderr,
         env=env,
         cwd=cwd,
         limit=max_message_bytes,
     )
     try:
-        msg = await _read_message(proc.stdout, max_message_bytes)
+        try:
+            msg = await _read_message(proc.stdout, max_message_bytes)
+        except _WorkerOutputClosed as error:
+            raise await _startup_exit_error(proc) from error
         if msg.get("ready") is not True:
             raise WorkerError(f"worker did not report ready: {msg}")
         if msg.get("multiplexed") is not True:
@@ -823,6 +949,14 @@ async def spawn_multiplexed_worker(
         return MultiplexedWorkerClient(
             proc,
             max_named_sessions=msg.get("max_named_sessions", 0),
+            supports_ignore_eos=msg.get("supports_ignore_eos") is True,
+            supports_image=(
+                msg.get("supports_image")
+                if type(msg.get("supports_image")) is bool
+                else None
+            ),
+            supports_video=msg.get("supports_video") is True,
+            default_stop_strings=msg.get("default_stop_strings"),
             max_inflight_requests=msg.get("max_inflight_requests", 64),
             mailbox_capacity=mailbox_capacity,
             max_buffered_chars=max_buffered_chars,

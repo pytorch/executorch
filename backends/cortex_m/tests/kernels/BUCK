@@ -1,0 +1,21 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+load("@fbcode_macros//build_defs:export_files.bzl", "export_files")
+
+oncall("executorch")
+
+export_files([
+    "op_dequantize_per_tensor_test.cpp",
+    "op_elementwise_test.cpp",
+    "op_layout_test.cpp",
+    "op_quantized_add_test.cpp",
+    "op_quantize_per_tensor_test.cpp",
+    "op_quantized_batch_matmul_test.cpp",
+    "op_quantized_conv2d_test.cpp",
+    "op_quantized_linear_test.cpp",
+    "op_quantized_pool2d_test.cpp",
+    "op_softmax_test.cpp",
+])

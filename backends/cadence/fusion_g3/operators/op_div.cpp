@@ -101,7 +101,7 @@ Tensor& div_out(
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "div.out";
 
-  int kTensorDimensionLimit = 5;
+  constexpr int kTensorDimensionLimit = 5;
 
   int inp1_shape[kTensorDimensionLimit];
   int inp2_shape[kTensorDimensionLimit];
@@ -114,31 +114,43 @@ Tensor& div_out(
 
   bool optimized = true;
 
-  for (int i = 0; i < max_dim; i++) {
-    out_shape[i] = 1;
-    inp1_shape[i] = 1;
-    inp2_shape[i] = 1;
-  }
+  if (max_dim <= kTensorDimensionLimit) {
+    for (int i = 0; i < max_dim; i++) {
+      out_shape[i] = 1;
+      inp1_shape[i] = 1;
+      inp2_shape[i] = 1;
+    }
 
-  int offset_out = max_dim - out.dim();
-  int offset_inp1 = max_dim - a.dim();
-  int offset_inp2 = max_dim - b.dim();
+    int offset_out = max_dim - out.dim();
+    int offset_inp1 = max_dim - a.dim();
+    int offset_inp2 = max_dim - b.dim();
 
-  for (int i = 0; i < out.dim(); i++) {
-    out_shape[i + offset_out] = out.size(i);
-  }
-  for (int i = 0; i < a.dim(); i++) {
-    inp1_shape[i + offset_inp1] = a.size(i);
-  }
-  for (int i = 0; i < b.dim(); i++) {
-    inp2_shape[i + offset_inp2] = b.size(i);
-  }
+    for (int i = 0; i < out.dim(); i++) {
+      out_shape[i + offset_out] = out.size(i);
+    }
+    for (int i = 0; i < a.dim(); i++) {
+      inp1_shape[i + offset_inp1] = a.size(i);
+    }
+    for (int i = 0; i < b.dim(); i++) {
+      inp2_shape[i + offset_inp2] = b.size(i);
+    }
 
-  /*find broadcast*/
-  for (int i = 0; i < out.dim(); i++) {
-    if (((inp1_shape[i]) != (out_shape[i])) ||
-        ((inp2_shape[i]) != (out_shape[i]))) {
-      broadcast = true;
+    /*find broadcast*/
+    for (int i = 0; i < max_dim; i++) {
+      if (((inp1_shape[i]) != (out_shape[i])) ||
+          ((inp2_shape[i]) != (out_shape[i]))) {
+        broadcast = true;
+      }
+    }
+  } else {
+    broadcast = (a.dim() != b.dim());
+    if (!broadcast) {
+      for (int i = 0; i < a.dim(); i++) {
+        if (a.size(i) != b.size(i)) {
+          broadcast = true;
+          break;
+        }
+      }
     }
   }
 
@@ -292,7 +304,7 @@ Tensor& div_out_mode(
   const bool mode_is_trunc = mode_val == "trunc";
   bool div_by_zero_error = false;
 
-  int kTensorDimensionLimit = 5;
+  constexpr int kTensorDimensionLimit = 5;
 
   int inp1_shape[kTensorDimensionLimit];
   int inp2_shape[kTensorDimensionLimit];
@@ -305,31 +317,43 @@ Tensor& div_out_mode(
 
   bool optimized = true;
 
-  for (int i = 0; i < max_dim; i++) {
-    out_shape[i] = 1;
-    inp1_shape[i] = 1;
-    inp2_shape[i] = 1;
-  }
+  if (max_dim <= kTensorDimensionLimit) {
+    for (int i = 0; i < max_dim; i++) {
+      out_shape[i] = 1;
+      inp1_shape[i] = 1;
+      inp2_shape[i] = 1;
+    }
 
-  int offset_out = max_dim - out.dim();
-  int offset_inp1 = max_dim - a.dim();
-  int offset_inp2 = max_dim - b.dim();
+    int offset_out = max_dim - out.dim();
+    int offset_inp1 = max_dim - a.dim();
+    int offset_inp2 = max_dim - b.dim();
 
-  for (int i = 0; i < out.dim(); i++) {
-    out_shape[i + offset_out] = out.size(i);
-  }
-  for (int i = 0; i < a.dim(); i++) {
-    inp1_shape[i + offset_inp1] = a.size(i);
-  }
-  for (int i = 0; i < b.dim(); i++) {
-    inp2_shape[i + offset_inp2] = b.size(i);
-  }
+    for (int i = 0; i < out.dim(); i++) {
+      out_shape[i + offset_out] = out.size(i);
+    }
+    for (int i = 0; i < a.dim(); i++) {
+      inp1_shape[i + offset_inp1] = a.size(i);
+    }
+    for (int i = 0; i < b.dim(); i++) {
+      inp2_shape[i + offset_inp2] = b.size(i);
+    }
 
-  /*find broadcast*/
-  for (int i = 0; i < out.dim(); i++) {
-    if (((inp1_shape[i]) != (out_shape[i])) ||
-        ((inp2_shape[i]) != (out_shape[i]))) {
-      broadcast = true;
+    /*find broadcast*/
+    for (int i = 0; i < max_dim; i++) {
+      if (((inp1_shape[i]) != (out_shape[i])) ||
+          ((inp2_shape[i]) != (out_shape[i]))) {
+        broadcast = true;
+      }
+    }
+  } else {
+    broadcast = (a.dim() != b.dim());
+    if (!broadcast) {
+      for (int i = 0; i < a.dim(); i++) {
+        if (a.size(i) != b.size(i)) {
+          broadcast = true;
+          break;
+        }
+      }
     }
   }
 
@@ -452,7 +476,9 @@ Tensor& div_out_mode(
                 }
                 CTYPE_COMPUTE value = val_a / val_b;
                 if (mode_is_trunc) {
-                  value = std::trunc(value);
+                  if constexpr (!std::is_integral_v<CTYPE_COMPUTE>) {
+                    value = std::trunc(value);
+                  }
                 } else {
                   // We established above that the mode is either trunc or
                   // floor, so it must be floor.
@@ -696,7 +722,9 @@ Tensor& div_scalar_mode_out(
               [val_b, mode_is_trunc](const CTYPE_COMPUTE val_a) {
                 CTYPE_COMPUTE value = val_a / val_b;
                 if (mode_is_trunc) {
-                  value = std::trunc(value);
+                  if constexpr (!std::is_integral_v<CTYPE_COMPUTE>) {
+                    value = std::trunc(value);
+                  }
                 } else {
                   value = torch::executor::native::utils::floor_divide(
                       val_a, val_b);

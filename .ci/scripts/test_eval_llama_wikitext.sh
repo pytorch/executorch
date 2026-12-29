@@ -59,5 +59,8 @@ run_and_verify() {
     fi
 }
 
+# The eval unit tests need lm_eval, which this job installs.
+$PYTHON_EXECUTABLE -m pytest examples/models/llama/tests/test_eager_eval.py
+
 prepare_model_artifacts
 run_and_verify

@@ -4,12 +4,16 @@
 # LICENSE file in the root directory of this source tree.
 
 
+from collections import Counter
+
 import pytest
+
 import torch
 from executorch.backends.arm.test.common import parametrize
 
 from executorch.backends.cortex_m.test.tester import CortexMTester, McuTestCase
 from executorch.backends.test.harness.stages import StageType
+from executorch.exir.dialects._ops import ops as exir_ops
 from torchvision import models  # type: ignore[import-untyped]
 
 
@@ -33,9 +37,8 @@ ops_after_transforms: dict[str, int] = {
     "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 6,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_linear_default": 2,
-    "executorch_exir_dialects_edge__ops_cortex_m_quantized_conv2d_default": 41,
+    "executorch_exir_dialects_edge__ops_cortex_m_quantized_conv2d_packed_default": 41,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_depthwise_conv2d_default": 11,
-    "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 28,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_avg_pool2d_default": 10,
 }
 
@@ -53,13 +56,11 @@ ops_after_explicit_layout: dict[str, int] = {
     "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 10,
     "executorch_exir_dialects_edge__ops_aten_mul_Tensor": 9,
     "executorch_exir_dialects_edge__ops_aten_view_copy_default": 1,
-    "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 19,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 6,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_avg_pool2d_nhwc_default": 10,
-    "executorch_exir_dialects_edge__ops_cortex_m_quantized_conv2d_nhwc_default": 41,
+    "executorch_exir_dialects_edge__ops_cortex_m_quantized_conv2d_packed_nhwc_default": 41,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_depthwise_conv2d_nhwc_default": 11,
     "executorch_exir_dialects_edge__ops_cortex_m_quantized_linear_default": 2,
-    "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 19,
     "executorch_exir_dialects_edge__ops_cortex_m_transpose_default": 1,
 }
 
@@ -94,6 +95,15 @@ def test_dialect_mv3(test_case, use_explicit_layout):
         tester.get_artifact(StageType.EXPORT), inputs
     )
     result = tester.stages[StageType.RUN_PASSES].run_artifact(inputs)
+    graph = tester.get_artifact(StageType.RUN_PASSES).exported_program().graph
+    counts = Counter(node.target for node in graph.nodes)
+    ops = exir_ops.edge.cortex_m
+    decomposed = counts[ops.minimum.default]
+    assert decomposed + counts[ops.quantized_activation.default] == 19
+    assert counts[ops.quantized_mul.default] == decomposed + (
+        0 if use_explicit_layout else 9
+    )
+    assert counts[exir_ops.edge.aten.hardswish.default] == 0
     try:
         tester._compare_outputs(ref, result, scale, qtol=20)
         assert torch.argmax(ref) == torch.argmax(result), "Mismatch in model outputs"

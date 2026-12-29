@@ -1,0 +1,57 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Static vgf_backend exports its SDK dependency. Reuse the build's SDK unless
+# the consumer supplies a target or EXECUTORCH_VGF_ROOT (include/ and
+# lib/libvgf.a).
+if(@BUILD_SHARED_LIBS@)
+  # The shared backend has already linked the static SDK privately.
+  return()
+endif()
+
+if(NOT TARGET vgf AND NOT TARGET VGF::vgf)
+  set(_executorch_vgf_library "")
+  set(_executorch_vgf_include_dir "")
+  if(EXECUTORCH_VGF_ROOT)
+    set(_executorch_vgf_library "${EXECUTORCH_VGF_ROOT}/lib/libvgf.a")
+    set(_executorch_vgf_include_dir "${EXECUTORCH_VGF_ROOT}/include")
+  elseif(@VGF_FROM_PACKAGE@)
+    # An installed SDK config can fail fatally if its archive was removed.
+    if(EXISTS "@LIBVGF_STATIC@" AND EXISTS
+                                    "@LIBVGF_PATH@/include/vgf/decoder.hpp"
+    )
+      set(VGF_DIR "@VGF_DIR@")
+      find_package(VGF CONFIG QUIET PATHS "${VGF_DIR}" NO_DEFAULT_PATH)
+    endif()
+  else()
+    set(_executorch_vgf_library "@LIBVGF_STATIC@")
+    set(_executorch_vgf_include_dir "@LIBVGF_PATH@/include")
+  endif()
+  if(EXISTS "${_executorch_vgf_library}"
+     AND EXISTS "${_executorch_vgf_include_dir}/vgf/decoder.hpp"
+  )
+    add_library(vgf STATIC IMPORTED)
+    set_target_properties(
+      vgf
+      PROPERTIES IMPORTED_LOCATION "${_executorch_vgf_library}"
+                 INTERFACE_INCLUDE_DIRECTORIES "${_executorch_vgf_include_dir}"
+    )
+  endif()
+endif()
+
+# install(EXPORT) resolves aliases, so package builds depend on VGF::vgf.
+if(TARGET VGF::vgf AND NOT TARGET vgf)
+  add_library(vgf ALIAS VGF::vgf)
+elseif(
+  @VGF_FROM_PACKAGE@
+  AND TARGET vgf
+  AND NOT TARGET VGF::vgf
+)
+  get_target_property(_executorch_vgf_target vgf ALIASED_TARGET)
+  if(NOT _executorch_vgf_target)
+    set(_executorch_vgf_target vgf)
+  endif()
+  add_library(VGF::vgf ALIAS ${_executorch_vgf_target})
+endif()

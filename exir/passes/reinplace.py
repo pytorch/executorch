@@ -501,7 +501,10 @@ def reinplace_pass(  # noqa: C901
                     args=node.args,
                     kwargs=node.kwargs,
                 )
-                new_node.meta["val"] = node.meta["val"]
+                # The in-place op computes the same value in the same place,
+                # so it keeps all of the functional node's metadata, such as
+                # its module stack, stack trace and debug handle.
+                new_node.meta.update(node.meta)
                 node.replace_all_uses_with(new_node)
                 ep.graph.erase_node(node)
             continue

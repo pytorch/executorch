@@ -8,12 +8,16 @@ The XNNPACK partitioner API allows for configuration of the model delegation to 
 - ``config_precisions``: Filter operators by data type. By default, delegate all precisions. One or more of ``ConfigPrecisionType.FP32``, ``ConfigPrecisionType.STATIC_QUANT``, or ``ConfigPrecisionType.DYNAMIC_QUANT``. See `ConfigPrecisionType <https://github.com/pytorch/executorch/blob/main/backends/xnnpack/partition/config/xnnpack_config.py#L30>`_.
 - ``per_op_mode``: If true, emit individual delegate calls for every operator. This is an advanced option intended to reduce memory overhead in some contexts at the cost of a small amount of runtime overhead. Defaults to false.
 - ``verbose``: If true, print additional information during lowering.
+- ``enable_bf16``: Delegate supported BF16 operators. Defaults to false. XNNPACK may compute in FP32 internally depending on the operator and CPU.
+- ``force_non_static_weights_for_f32_linear``: Keep the weight and optional bias of unquantized FP16 and FP32 linear, addmm and mm operators outside the delegate. This also allows caller-supplied parameters. Defaults to false. BF16 fully connected requires a weight and optional bias that can be made constant at export.
 
 ================
 Operator Support
 ================
 
 This section lists the operators supported by the XNNPACK backend. Operators are the building blocks of the ML model. See `IRs <https://docs.pytorch.org/docs/stable/torch.compiler_ir.html>`_ for more information on the PyTorch operator set.
+
+XNNPACK delegates BF16 BatchNorm only when it can fuse it into a linear operator. Other BF16 BatchNorm operators run on portable kernels.
 
 All operators support dynamic input shapes unless otherwise noted.
 

@@ -282,6 +282,8 @@ class TextGenerationTest : public ::testing::Test {
     return PromptInput{{make_image_input(Image{})}};
   }
   ServingRuntimeConfig config;
+  Gate model_gate;
+  std::atomic<int> video_calls{0};
   Gate delivery_checkpoint;
   Gate cleanup_checkpoint;
   struct SmallSinkState {
@@ -320,6 +322,16 @@ class TextGenerationTest : public ::testing::Test {
     config.max_context_length = 64;
     config.max_requests = 4;
   }
+  void background_video() {
+    config.prepare_in_background = [](const PromptInput& prompt) {
+      return !prompt.segments.empty() &&
+          prompt.segments.front().try_get_raw_video() != nullptr;
+    };
+    model_gate.hold();
+  }
+  static PromptInput video() {
+    return PromptInput{{MultimodalInput(RawVideo{{1}})}};
+  }
   void start(
       std::size_t chunk = 8,
       std::size_t batch = 32,
@@ -331,6 +343,17 @@ class TextGenerationTest : public ::testing::Test {
         config,
         [this](const PromptPreparationContext& context, PromptInput input)
             -> ModelPreparationResult {
+          if (input.segments.size() == 1 &&
+              input.segments[0].try_get_raw_video()) {
+            ++video_calls;
+            model_gate.enter();
+#if ET_HAS_EXCEPTIONS
+            if (input.segments[0].try_get_raw_video()->data.empty()) {
+              throw std::runtime_error("video decode failed");
+            }
+#endif
+            return make_token_prepared_input({20, 21});
+          }
           if (input.segments.size() == 1 && input.segments[0].is_image()) {
             return std::exchange(next_prepared, nullptr);
           }
@@ -343,6 +366,7 @@ class TextGenerationTest : public ::testing::Test {
         });
   }
   void TearDown() override {
+    model_gate.release();
     delivery_checkpoint.release();
     cleanup_checkpoint.release();
     tokenizer.encoding.release();
@@ -390,6 +414,151 @@ class TextGenerationTest : public ::testing::Test {
     return std::get<RequestHandle>(std::move(result));
   }
 };
+
+TEST_F(TextGenerationTest, BackgroundVideoLetsOtherKeysFinishInOrder) {
+  background_video();
+  start();
+  auto first = output();
+  std::atomic<int> calls{0};
+  GenerationOptions options;
+  options.max_new_tokens = 1;
+  auto result = runtime->generate(
+      "s",
+      [&](const PromptPreparationContext&) -> PromptPreparationResult {
+        ++calls;
+        return video();
+      },
+      options,
+      [first](GenerationEvent event) { first->accept(std::move(event)); });
+  ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
+  auto handle = std::get<RequestHandle>(result);
+  ASSERT_TRUE(model_gate.wait());
+  auto same = runtime->open_session_async("s");
+  auto text = output();
+  auto other = submit(text, ids({10, 11}), {}, "other");
+  ASSERT_TRUE(wait_until([&] { return other.done(); }));
+  EXPECT_EQ(text->text, "A");
+  EXPECT_FALSE(handle.done());
+  EXPECT_EQ(same.wait_for(0s), std::future_status::timeout);
+  model_gate.release();
+  handle.wait();
+  EXPECT_FALSE(same.get());
+  EXPECT_EQ(first->text, "A");
+  EXPECT_EQ(first->terminals, 1u);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(video_calls, 1);
+}
+
+TEST_F(
+    TextGenerationTest,
+    BackgroundVideoRetainsAdmissionAndSkipsCancelledWork) {
+  background_video();
+  config.max_requests = config.max_pending_operations = 2;
+  start();
+  auto first = submit(output(), video());
+  ASSERT_TRUE(model_gate.wait());
+  auto second_event = output();
+  auto second = submit(second_event, video(), {}, "second");
+  auto rejected = runtime->generate("third", ids({10}), {}, {});
+  ASSERT_TRUE(std::holds_alternative<ServingError>(rejected));
+  EXPECT_EQ(std::get<ServingError>(rejected).code, ErrorCode::CapacityExceeded);
+  second.cancel();
+  ASSERT_TRUE(wait_until([&] { return second.done(); }));
+  EXPECT_FALSE(first.done());
+  first.cancel();
+  model_gate.release();
+  first.wait();
+  second.wait();
+  EXPECT_EQ(video_calls, 1);
+  ASSERT_TRUE(second_event->terminal);
+  EXPECT_EQ(second_event->terminal->finish_reason, FinishReason::Cancelled);
+  EXPECT_TRUE(executor.opened().empty());
+  submit(output(), ids({10})).wait();
+}
+
+TEST_F(TextGenerationTest, BackgroundVideoCloseFencesDeliveryAndLaterPrompts) {
+  background_video();
+  start();
+  auto event = output();
+  event->block_terminal = true;
+  event->terminal_blocked.hold();
+  auto handle = submit(event, video());
+  ASSERT_TRUE(model_gate.wait());
+  auto closed = runtime->close_session_async("s");
+  auto later = submit(output(), ids({12}));
+  ASSERT_FALSE(runtime->open_session_async("unrelated").get());
+  EXPECT_FALSE(later.done());
+  EXPECT_EQ(closed.wait_for(0s), std::future_status::timeout);
+  model_gate.release();
+  ASSERT_TRUE(event->terminal_blocked.wait());
+  EXPECT_FALSE(handle.done());
+  EXPECT_FALSE(later.done());
+  EXPECT_EQ(closed.wait_for(0s), std::future_status::timeout);
+  event->terminal_blocked.release();
+  EXPECT_FALSE(closed.get());
+  handle.wait();
+  later.wait();
+  ASSERT_TRUE(event->terminal);
+  EXPECT_EQ(event->terminal->finish_reason, FinishReason::Cancelled);
+  EXPECT_EQ(event->terminals, 1u);
+  EXPECT_FALSE(later.error());
+}
+
+TEST_F(TextGenerationTest, BackgroundVideoErrorsPreserveSessionHistory) {
+  background_video();
+  config.reject_truncated_completion = true;
+  start();
+  submit(output(), ids({10, 11})).wait();
+  GenerationOptions options;
+  options.max_new_tokens = 63;
+  auto event = output();
+  auto handle = submit(event, video(), options);
+  ASSERT_TRUE(model_gate.wait());
+  model_gate.release();
+  handle.wait();
+  ASSERT_TRUE(handle.error());
+  EXPECT_EQ(handle.error()->code, ErrorCode::ContextLengthExceeded);
+  auto next = output();
+  submit(next, ids({10, 11, 100, 12})).wait();
+  ASSERT_TRUE(next->terminal);
+  EXPECT_EQ(next->terminal->stats.session_reset_reason, "exact_prefix");
+}
+
+TEST_F(TextGenerationTest, ShutdownDrainsBackgroundPreparation) {
+  background_video();
+  start();
+  ASSERT_TRUE(wait_until([&] { return runtime->info().ready; }));
+  auto event = output();
+  auto handle = submit(event, video());
+  ASSERT_TRUE(model_gate.wait());
+  auto queued = submit(output(), video(), {}, "queued");
+  auto stopped = std::async(std::launch::async, [&] { runtime->shutdown(); });
+  EXPECT_TRUE(wait_until([&] { return !runtime->info().ready; }));
+  EXPECT_FALSE(handle.done());
+  model_gate.release();
+  stopped.get();
+  EXPECT_TRUE(handle.done());
+  EXPECT_TRUE(queued.done());
+  EXPECT_EQ(video_calls, 1);
+  ASSERT_TRUE(event->terminal);
+  EXPECT_EQ(event->terminal->finish_reason, FinishReason::Cancelled);
+}
+
+#if ET_HAS_EXCEPTIONS
+TEST_F(TextGenerationTest, BackgroundExceptionDoesNotStopTheWorker) {
+  background_video();
+  model_gate.release();
+  start();
+  auto bad = submit(output(), PromptInput{{MultimodalInput(RawVideo{})}});
+  bad.wait();
+  ASSERT_TRUE(bad.error());
+  EXPECT_EQ(bad.error()->code, ErrorCode::Internal);
+  auto next = submit(output(), video());
+  next.wait();
+  EXPECT_FALSE(next.error());
+  EXPECT_EQ(video_calls, 2);
+}
+#endif
 
 TEST_F(
     TextGenerationTest,
@@ -446,11 +615,14 @@ TEST_F(TextGenerationTest, DeferredCapturesAreReleasedBeforeExecution) {
   auto capture = std::make_shared<Token>(10);
   std::weak_ptr<Token> owner = capture;
   auto event = output();
+  // Only the first forward is relevant; avoid racing the bounded output queue.
+  GenerationOptions options;
+  options.max_new_tokens = 1;
   auto result = runtime->generate(
       "s",
       [capture = std::move(capture)](const PromptPreparationContext&)
           -> PromptPreparationResult { return ids({*capture, 11}); },
-      {},
+      options,
       [event](GenerationEvent update) { event->accept(std::move(update)); });
   ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
   const auto handle = std::get<RequestHandle>(result);
@@ -956,7 +1128,10 @@ TEST_F(TextGenerationTest, OpaqueMetadataAndOptionsPreserveRawHistory) {
     const auto handle = submit(event, std::move(prompt), options);
     handle.wait();
     ASSERT_TRUE(handle.error());
-    EXPECT_EQ(handle.error()->code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(
+        handle.error()->code,
+        i >= 2 && i <= 4 ? ErrorCode::ContextLengthExceeded
+                         : ErrorCode::InvalidArgument);
     ASSERT_TRUE(event->terminal);
     EXPECT_EQ(event->terminal->finish_reason, FinishReason::Failed);
     EXPECT_EQ(event->terminals, 1u);
@@ -1344,6 +1519,43 @@ TEST_F(TextGenerationTest, ReplayOpenFailureLeavesReservedUnavailableSession) {
   auto fresh = output();
   submit(fresh, ids({20, 21})).wait();
   EXPECT_EQ(fresh->terminal->stats.session_reset_reason, "new");
+}
+
+TEST_F(TextGenerationTest, IgnoreEosIsRequestScopedAndPreservesExplicitStops) {
+  config.default_stop_tokens = {9};
+  tokenizer.pieces[9] = "<eos>";
+  tokenizer.pieces[8] = "<stop>";
+  executor.script = {100, 9, 8, 101};
+  executor.burst = 4;
+  start();
+  GenerationOptions options;
+  options.max_new_tokens = 4;
+  options.ignore_eos = true;
+  auto ignored = output();
+  submit(ignored, ids({10, 11}), options).wait();
+  ASSERT_TRUE(ignored->terminal);
+  EXPECT_EQ(ignored->terminal->finish_reason, FinishReason::Length);
+  EXPECT_EQ(ignored->terminal->stats.completion_tokens, 4u);
+  EXPECT_EQ(
+      ignored->terminal->stats.generated_token_ids,
+      (std::vector<Token>{100, 9, 8, 101}));
+
+  options.stop_tokens = {8};
+  auto explicit_stop = output();
+  submit(explicit_stop, ids({20, 21}), options).wait();
+  ASSERT_TRUE(explicit_stop->terminal);
+  EXPECT_EQ(explicit_stop->terminal->finish_reason, FinishReason::Stop);
+  EXPECT_EQ(
+      explicit_stop->terminal->stats.generated_token_ids,
+      (std::vector<Token>{100, 9}));
+
+  options.ignore_eos = false;
+  auto normal = output();
+  submit(normal, ids({30, 31}), options).wait();
+  ASSERT_TRUE(normal->terminal);
+  EXPECT_EQ(normal->terminal->finish_reason, FinishReason::Stop);
+  EXPECT_EQ(
+      normal->terminal->stats.generated_token_ids, (std::vector<Token>{100}));
 }
 
 TEST_F(TextGenerationTest, EosIsLogicalHistoryButNotVisibleTextOrReplayIds) {
@@ -2103,7 +2315,51 @@ TEST_F(TextGenerationTest, UnsetAndExplicitBudgetsUseRemainingContext) {
   auto full = output();
   submit(full, ids({1, 2, 3, 4, 5})).wait();
   ASSERT_TRUE(full->terminal);
-  EXPECT_EQ(full->terminal->error->code, ErrorCode::InvalidArgument);
+  EXPECT_EQ(full->terminal->error->code, ErrorCode::ContextLengthExceeded);
+  ASSERT_TRUE(full->terminal->error->context_overflow);
+  EXPECT_EQ(full->terminal->error->context_overflow->prompt_tokens, 5u);
+  EXPECT_EQ(full->terminal->error->context_overflow->context_length, 5u);
+}
+
+TEST_F(TextGenerationTest, StrictCompletionBudgetReturnsContextError) {
+  config.max_context_length = 5;
+  config.reject_truncated_completion = true;
+  start();
+  auto event = output();
+  GenerationOptions options;
+  options.max_new_tokens = 4;
+  auto result = runtime->generate(
+      std::nullopt, ids({10, 11}), options, [event](GenerationEvent update) {
+        event->accept(std::move(update));
+      });
+  ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
+  std::get<RequestHandle>(result).wait();
+  ASSERT_TRUE(event->terminal && event->terminal->error);
+  EXPECT_EQ(event->terminal->error->code, ErrorCode::ContextLengthExceeded);
+  ASSERT_TRUE(event->terminal->error->context_overflow);
+  EXPECT_EQ(event->terminal->error->context_overflow->prompt_tokens, 2u);
+  EXPECT_EQ(event->terminal->error->context_overflow->context_length, 5u);
+  EXPECT_EQ(event->terminal->error->context_overflow->completion_tokens, 4u);
+}
+
+TEST_F(TextGenerationTest, StrictCompletionBudgetClampsADefaultBudget) {
+  config.max_context_length = 5;
+  config.reject_truncated_completion = true;
+  start();
+  auto event = output();
+  GenerationOptions options;
+  options.max_new_tokens = 4;
+  options.max_new_tokens_is_default = true;
+  auto result = runtime->generate(
+      std::nullopt, ids({10, 11}), options, [event](GenerationEvent update) {
+        event->accept(std::move(update));
+      });
+  ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
+  std::get<RequestHandle>(result).wait();
+  ASSERT_TRUE(event->terminal);
+  EXPECT_FALSE(event->terminal->error);
+  EXPECT_EQ(event->terminal->finish_reason, FinishReason::Length);
+  EXPECT_EQ(event->terminal->stats.completion_tokens, 3u);
 }
 
 TEST_F(TextGenerationTest, UnknownContextUsesServiceDefaultOnlyForUnsetLimit) {
@@ -2120,6 +2376,35 @@ TEST_F(TextGenerationTest, UnknownContextUsesServiceDefaultOnlyForUnsetLimit) {
   EXPECT_EQ(event->terminal->stats.completion_tokens, 2u);
   EXPECT_EQ(event->terminal->stats.prefilled_prompt_tokens, 2u);
   EXPECT_GE(event->terminal->stats.total_ms, event->terminal->stats.prefill_ms);
+}
+
+TEST_F(TextGenerationTest, InvalidDefaultBudgetIsNotContextOverflow) {
+  for (const auto default_budget : {0, -1}) {
+    config.max_context_length = 0;
+    config.default_max_new_tokens = default_budget;
+    start();
+    auto invalid = output();
+    auto result = runtime->generate(
+        std::nullopt, ids({10, 11}), {}, [invalid](GenerationEvent update) {
+          invalid->accept(std::move(update));
+        });
+    ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
+    std::get<RequestHandle>(result).wait();
+    ASSERT_TRUE(invalid->terminal);
+    ASSERT_TRUE(invalid->terminal->error);
+    EXPECT_EQ(invalid->terminal->error->code, ErrorCode::InvalidArgument);
+    EXPECT_FALSE(invalid->terminal->error->context_overflow);
+
+    GenerationOptions options;
+    options.max_new_tokens = 1;
+    auto valid = output();
+    submit(valid, ids({10, 11}), options, std::nullopt).wait();
+    ASSERT_TRUE(valid->terminal);
+    EXPECT_FALSE(valid->terminal->error);
+    EXPECT_EQ(valid->terminal->stats.completion_tokens, 1u);
+    EXPECT_EQ(runtime->info().active_sessions, 0u);
+    runtime.reset();
+  }
 }
 
 TEST_F(TextGenerationTest, StreamingStringStopIgnoresLaterRawTokens) {

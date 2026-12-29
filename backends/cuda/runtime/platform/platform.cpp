@@ -20,7 +20,6 @@
 #include <string>
 #else // Posix
 #include <dlfcn.h>
-#include <unistd.h>
 #include <cstdlib>
 #endif
 
@@ -86,11 +85,24 @@ executorch::runtime::Result<void*> load_library(
     Dl_info info;
     // Get info about a symbol we know exists in this backend library
     if (dladdr((void*)&load_library, &info) && info.dli_fname) {
-      // Re-open with RTLD_GLOBAL | RTLD_NOLOAD to promote symbols
+      // Re-open with RTLD_GLOBAL | RTLD_NOLOAD to promote symbols. Clear any
+      // earlier error first, so dlerror() below reports only this call's.
+      dlerror();
       void* handle =
           dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
       if (!handle) {
-        ET_LOG(Error, "Failed to promote symbols: %s", dlerror());
+        const char* error = dlerror();
+        if (error != nullptr) {
+          ET_LOG(Error, "Failed to promote symbols: %s", error);
+        } else {
+          // dlopen found no library to re-open and set no error. That is the
+          // case when this backend is linked into the executable, whose
+          // symbols are global already.
+          ET_LOG(
+              Debug,
+              "Not promoting symbols: %s is not loaded as a shared library",
+              info.dli_fname);
+        }
       } else {
         // Close the handle after successful promotion
         dlclose(handle);
@@ -151,14 +163,6 @@ executorch::runtime::Result<void*> get_function(
 
   return (void*)fn; // This I think is technically ub on windows. We should
                     // probably explicitly pack the bytes.
-}
-
-int32_t get_process_id() {
-#ifdef _WIN32
-  return GetCurrentProcessId();
-#else
-  return getpid();
-#endif
 }
 
 void* aligned_alloc(size_t alignment, size_t size) {

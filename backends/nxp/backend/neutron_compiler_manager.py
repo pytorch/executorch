@@ -9,6 +9,8 @@ import os
 import warnings
 from multiprocessing.connection import wait
 
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_COMPILE_SPEC
+
 try:
     from eiq_neutron_sdk import neutron_compiler, neutron_library_utils
 
@@ -31,6 +33,8 @@ except ImportError:
             "eIQ Neutron SDK not found. To install it, run 'examples/nxp/setup.sh'."
         )
 
+logger = logging.getLogger(__name__)
+
 
 def _build_compilation_context(compilation_opts):
     """Build a CompilationContext from a plain dict of options."""
@@ -38,7 +42,12 @@ def _build_compilation_context(compilation_opts):
     cctx.targetOpts = neutron_compiler.getNeutronTarget(compilation_opts["target"])
     cctx.compilationOpts.minNumOpsPerGraph = compilation_opts["minNumOpsPerGraph"]
     cctx.compilationOpts.excludeGraphPasses = compilation_opts["excludeGraphPasses"]
-    cctx.compilationOpts.fetchConstantsToSRAM = compilation_opts["fetchConstantsToSRAM"]
+    # Weight prefetch works only on Neutron-C, so it is not set for Neutron-S targets.
+    npu = getattr(cctx.targetOpts, "npu", cctx.targetOpts)
+    cctx.compilationOpts.fetchConstantsToSRAM = (
+        compilation_opts["fetchConstantsToSRAM"] and not npu.subsystem
+    )
+    cctx.compilationOpts.useSequencer = compilation_opts["useSequencer"]
     cctx.compilationOpts.dumpKernelSelectionCode = compilation_opts[
         "dumpKernelSelectionCode"
     ]
@@ -91,7 +100,7 @@ class NeutronCompilerManager:
 
     def __init__(
         self,
-        dump_kernel_selection_code: bool = False,
+        dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
     ):
         self.dump_kernel_selection_code = dump_kernel_selection_code
 
@@ -101,7 +110,7 @@ class NeutronCompilerManager:
             base_name = "_kernel_selection.c"
             os.rename(base_name, f"_kernel_selection_{delegation_tag}.c")
         except OSError:
-            logging.error("Failed to rename partition kernel selection file.")
+            logger.error("Failed to rename partition kernel selection file.")
 
     def get_compiler(self):
         return neutron_compiler
@@ -123,8 +132,9 @@ class NeutronCompilerManager:
         tflite_model: bytes,
         target: str,
         delegation_tag: str,
-        fetch_constants_to_sram: bool = False,
-        use_profiling: bool = False,
+        fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
+        use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+        use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
     ) -> bytes:
         """
         Call Neutron Compiler.
@@ -133,8 +143,9 @@ class NeutronCompilerManager:
         :param target: The target platform.
         :param delegation_tag: The delegation tag of model partition.
         :param fetch_constants_to_sram: Add microcode that fetches weights from external memory.
+            This allows running models which do not fit into SRAM. Applies to Neutron-C only (microcontrollers).
         :param use_profiling: Use profiling for neutron delegated model.
-        This allows running models which do not fit into SRAM. Applies to Neutron-C only (microcontrollers).
+        :param use_sequencer: Generate the model in Neutron sequencer mode.
 
         :return: TFLite model with Neutron microcode as bytes.
         """
@@ -147,6 +158,7 @@ class NeutronCompilerManager:
             "fetchConstantsToSRAM": fetch_constants_to_sram,
             "dumpKernelSelectionCode": self.dump_kernel_selection_code,
             "useProfiling": use_profiling,
+            "useSequencer": use_sequencer,
         }
 
         # Run the compiler in a subprocess to isolate crashes (the Neutron SDK can
@@ -198,7 +210,7 @@ class NeutronCompilerManager:
         except (OSError, TypeError) as e:
             # Multiprocessing not available (e.g. restricted sandbox environment);
             # fall back to running the compiler directly in the current process.
-            logging.warning(
+            logger.warning(
                 f"Multiprocessing not available ({e}), running neutron compiler directly"
             )
             cctx = _build_compilation_context(compilation_opts)

@@ -7,7 +7,10 @@ import logging
 import re
 import subprocess
 
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 from executorch.devtools.etdump.serialize import deserialize_from_etdump_flatcc
+
+logger = logging.getLogger(__name__)
 
 
 def get_neutron_driver_version(etdump_path: str) -> str:
@@ -32,7 +35,7 @@ def get_neutron_driver_version(etdump_path: str) -> str:
             data = f.read()
         etdump = deserialize_from_etdump_flatcc(data)
     except Exception as e:
-        logging.exception("Failed to load ETDump: %s", e)
+        logger.exception("Failed to load ETDump: %s", e)
         return ""
 
     events = []
@@ -46,13 +49,13 @@ def get_neutron_driver_version(etdump_path: str) -> str:
                 ):
                     events.append(event)
     except Exception as e:
-        logging.exception("Failed while processing events: %s", e)
+        logger.exception("Failed while processing events: %s", e)
         return ""
 
     try:
         metadata = events[-1].profile_event.delegate_debug_metadata
         if not metadata or len(metadata) < 2:
-            logging.error("Invalid delegate_debug_metadata")
+            logger.error("Invalid delegate_debug_metadata")
             return ""
 
         major, minor, patch = [
@@ -61,7 +64,7 @@ def get_neutron_driver_version(etdump_path: str) -> str:
         return f"{major}.{minor}.{patch}"
 
     except Exception as e:
-        logging.exception("Failed to extract version from metadata: %s", e)
+        logger.exception("Failed to extract version from metadata: %s", e)
         return ""
 
 
@@ -87,7 +90,7 @@ def get_neutron_compiler_version() -> str:
         )
         stdout, stderr = proc.communicate(timeout=10)
         if proc.returncode != 0:
-            logging.error(
+            logger.error(
                 "Failed to get compiler version: %s",
                 stderr.strip(),
             )
@@ -96,14 +99,16 @@ def get_neutron_compiler_version() -> str:
         if version_match:
             return version_match.group(1)
         else:
-            logging.exception("Unexpected error while getting neutron compiler version")
+            logger.exception("Unexpected error while getting neutron compiler version")
             return ""
     except Exception:
-        logging.exception("Error while getting neutron compiler version")
+        logger.exception("Error while getting neutron compiler version")
         return ""
 
 
-def get_neutron_kernel_kinds(target: str = "imxrt700") -> dict[int, str]:
+def get_neutron_kernel_kinds(
+    target: str = DEFAULT_TARGET,
+) -> dict[int, str]:
     """
     Retrieve kernel kinds supported by neutron_compiler for the specified target.
 
@@ -112,7 +117,6 @@ def get_neutron_kernel_kinds(target: str = "imxrt700") -> dict[int, str]:
     names.
 
     :param target: Target platform for which kernel kinds should be queried.
-    Defaults to "imxrt700".
     :return: Returns empty dict if neutron_compiler exits with an error.
     Otherwise, a dictionary where:
             - key: kernel ID (int)
@@ -128,7 +132,7 @@ def get_neutron_kernel_kinds(target: str = "imxrt700") -> dict[int, str]:
     )
     stdout, stderr = proc.communicate(timeout=10)
     if proc.returncode != 0:
-        logging.error(
+        logger.error(
             "Failed to get kernrl kinds from neutron_compiler: %s",
             stderr.strip(),
         )

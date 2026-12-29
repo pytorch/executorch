@@ -226,13 +226,13 @@ void slice_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     TensorMeta im;
     fill_tensor_meta(t_out, &om);
     fill_tensor_meta(t_in, &im);
-    wgpuQueueWriteBuffer(g.queue(), out_meta_buf, 0, &om, sizeof(om));
-    wgpuQueueWriteBuffer(g.queue(), in_meta_buf, 0, &im, sizeof(im));
+    g.write_params(out_meta_buf, 0, &om, sizeof(om));
+    g.write_params(in_meta_buf, 0, &im, sizeof(im));
     SliceParams p = {};
     p.dim = static_cast<uint32_t>(dim);
     p.start = static_cast<uint32_t>(start);
     p.step = static_cast<uint32_t>(step);
-    wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+    g.write_params(params_buf, 0, &p, sizeof(p));
     const utils::WgCount wg = utils::compute_2d_workgroup_count(
         g.device(), om.numel, wg_size, "slice(resize)");
     g.dispatch_at(dispatch_idx).workgroup_count_x = wg.x;

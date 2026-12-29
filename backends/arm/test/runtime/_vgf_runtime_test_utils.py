@@ -52,6 +52,7 @@ from executorch.backends.arm.vgf.model_converter import (
 )
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 from executorch.exir.pass_base import ExportPass
+from executorch.exir.program._program import _update_exported_program_graph_module
 from torch.export import export
 
 
@@ -270,6 +271,10 @@ def _lower_custom_vgf(
         rewrite_aten_add_to_test_shader(exported.graph_module)
     if use_sampler:
         rewrite_aten_grid_sample_to_test_shader(exported.graph_module)
+    if use_add or use_sampler:
+        exported = _update_exported_program_graph_module(
+            exported, exported.graph_module
+        )
     expected = module(*example_inputs)
     vgf_spec = VgfCompileSpec()
     vgf_spec.dump_intermediate_artifacts_to(str(output_dir))

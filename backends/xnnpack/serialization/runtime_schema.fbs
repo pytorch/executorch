@@ -38,6 +38,8 @@ enum XNNDatatype : short {
   xnn_datatype_pfp32 = 13,
   /// BFloat16, i.e. the upper 16 bits of a float32.
   xnn_datatype_bf16 = 14,
+  /// Quantized 2-bit signed integer with shared per-channel quantization parameters.
+  xnn_datatype_qcint2 = 15,
 }
 
 // type of quantization
@@ -160,6 +162,9 @@ union XNodeUnion {
   XNNCopy: _XNNNode1x1,
   XNNCos: _XNNNode1x1,
   XNNApproxGelu: _XNNNode1x1,
+  XNNDepthToSpace2d,
+  XNNStaticMean: _XNNStaticReduce,
+  XNNStaticMax: _XNNStaticReduce,
 }
 
 union XValueUnion {
@@ -293,6 +298,22 @@ table _XNNPooling2D {
 table XNNStaticReshape {
   num_dims:uint;
   new_shape:[uint];
+  input_id: uint;
+  output_id: uint;
+  flags: uint;
+}
+
+table XNNDepthToSpace2d {
+  block_size: uint;
+  input_id: uint;
+  output_id: uint;
+  flags: uint;
+}
+
+// A reduction over static axes
+// Not meant to be used directly
+table _XNNStaticReduce {
+  reduction_axes: [uint];
   input_id: uint;
   output_id: uint;
   flags: uint;

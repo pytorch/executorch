@@ -1,6 +1,8 @@
 ## Summary
 [Spark-X2.5](https://huggingface.co/collections/XHToken/spark-x25) is a compact, efficient general-purpose language model series developed by [XHToken](https://github.com/XHToken/Spark-X2.5), available in two variants — 1.7B and 4B. The models use a hybrid attention architecture that combines one full-attention layer with three sliding-window attention layers, natively supporting context windows of up to 1M tokens and 200+ languages.
 
+[Spark-X2.6](https://huggingface.co/XHToken/Spark-X2.6-1.7B) (1.7B and 4B) shares the same architecture and export flow; use `+base.model_class="spark_x2_6_1_7b"` / `"spark_x2_6_4b"` with `config/spark_x2_6_1_7b_config.json` / `config/spark_x2_6_4b_config.json`.
+
 ## Architecture highlights
 - **Hybrid attention**: 3 sliding-window attention layers + 1 full-attention layer (repeating)
 - **Per-layer-type RoPE**: full-attention layers use `rope_theta=5M, partial_rotary_factor=0.25`; sliding-attention layers use `rope_theta=10K, partial_rotary_factor=1.0`
@@ -42,7 +44,7 @@ python -m extension.llm.export.export_llm \
   +export.output_name="spark_x2_5_4b_8da4w.pte"
 ```
 
-To export with extended context (up to 1024 tokens, bounded by the sliding-window ring cache):
+To export with extended context (1024 tokens, the size of the sliding-window ring cache):
 ```
 python -m extension.llm.export.export_llm \
   --config examples/models/spark_x2_5/config/spark_x2_5_xnnpack_q8da4w.yaml \
@@ -53,7 +55,7 @@ python -m extension.llm.export.export_llm \
   +export.output_name="spark_x2_5_1_7b_8da4w.pte"
 ```
 
-Note: the sliding-window attention layers use a ring buffer sized `2 * sliding_window` = 1024 slots, so prefill is bounded to 1024 tokens regardless of `max_seq_length`. The full-attention layers can attend to the full `max_context_length`.
+Note: the sliding-window attention layers use a ring buffer sized `2 * sliding_window` = 1024 slots. With `max_context_length` up to 1024, every position has its own slot, so `max_seq_length` can be anything up to it. With a larger `max_context_length`, `max_seq_length` must be at most 513 (the window + 1). The full-attention layers can attend to the full `max_context_length`.
 
 ### Example run
 

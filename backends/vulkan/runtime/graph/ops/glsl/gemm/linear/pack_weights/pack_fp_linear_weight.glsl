@@ -19,8 +19,7 @@ $if PACKED_STORAGE == "buffer":
 #extension GL_EXT_control_flow_attributes : require
 
 ${define_required_extensions("buffer", BUF_DTYPE)}
-$if PACKED_STORAGE != "buffer":
-  ${define_required_extensions(PACKED_STORAGE, DTYPE)}
+${define_required_extensions(PACKED_STORAGE, DTYPE)}
 
 layout(std430) buffer;
 
@@ -41,6 +40,12 @@ layout(push_constant) uniform restrict Block {
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+// When positive, buffer output is packed into panels: each group of tile_n4
+// output blocks is stored contiguously over K, so a shader computing tile_n4
+// blocks per invocation reads its panel sequentially. Output blocks past N4 in
+// the last group are left unwritten.
+${layout_declare_spec_const(C, "int", "tile_n4", "0")}
+
 // Packs fp linear weight into 4OC x 4IC blocked layout.
 //
 // Source data is contiguous row-major with no per-row padding, so scalar reads
@@ -55,7 +60,23 @@ layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 //   Scalar at (b, k, n) = t_weight_src[b * K * N + k * N + n]
 //   Already in the desired column grouping, no transpose needed.
 //
-// Output: batch-stacked blocked layout indexed by (b, k4, n4, dk).
+// Output: batch-stacked blocked layout indexed by (b, k4, n4, dk), or with
+// tile_n4 > 0, by (b, n4 / tile_n4, k4, n4 % tile_n4, dk).
+
+int packed_buffer_index(
+    const int b,
+    const int k4,
+    const int n4,
+    const int dk,
+    const int K4,
+    const int N4) {
+  if (tile_n4 > 0) {
+    const int n4_tiles = div_up(N4, tile_n4);
+    return (((b * n4_tiles + n4 / tile_n4) * K4 + k4) * tile_n4 +
+            n4 % tile_n4) * 4 + dk;
+  }
+  return ((b * K4 + k4) * N4 + n4) * 4 + dk;
+}
 
 T load_scalar(const int idx) {
   return T(t_weight_src[idx]);
@@ -99,7 +120,7 @@ void main() {
           src_rows[0][dk], src_rows[1][dk],
           src_rows[2][dk], src_rows[3][dk]);
 #ifdef OUTPUT_BUFFER
-      t_weight_packed[((b * K4 + k4) * N4 + n4) * 4 + dk] = out_val;
+      t_weight_packed[packed_buffer_index(b, k4, n4, dk, K4, N4)] = out_val;
 #else
       imageStore(t_weight_packed, ivec2(n4 * 4 + dk, b * K4 + k4), out_val);
 #endif
@@ -117,7 +138,7 @@ void main() {
         out_val = VEC4_T(0);
       }
 #ifdef OUTPUT_BUFFER
-      t_weight_packed[((b * K4 + k4) * N4 + n4) * 4 + dk] = out_val;
+      t_weight_packed[packed_buffer_index(b, k4, n4, dk, K4, N4)] = out_val;
 #else
       imageStore(t_weight_packed, ivec2(n4 * 4 + dk, b * K4 + k4), out_val);
 #endif

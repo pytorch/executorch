@@ -3,11 +3,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Tuple
+from typing import Callable, Tuple
 
 import pytest
 import torch
 from executorch.backends.arm._passes import FuseConsecutiveRescalesPass
+from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
+from executorch.backends.arm.quantizer.arm_quantizer_utils import mark_node_as_annotated
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import (
     EthosU55PipelineINT,
@@ -19,46 +21,148 @@ from executorch.backends.arm.tosa.specification import (
 )
 from executorch.exir.dialects._ops import ops as exir_ops
 
-RESCALE_TARGET = exir_ops.backend.tosa.RESCALE.default
-TOSA_INT_SPEC = TosaSpecification.create_from_string("TOSA-1.0+INT")
 
-
-class AddChain(torch.nn.Module):
-    """Two cascaded adds: (x + y) + z."""
-
-    input_t = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+class QuantizedBinaryChain(torch.nn.Module):
+    def __init__(
+        self, op: Callable, dtype: torch.dtype, io_scale: float, intermediate_zp: int
+    ):
+        super().__init__()
+        self.op = op
+        limits = torch.iinfo(dtype)
+        qrange = (limits.min, limits.max, dtype)
+        self.io_qparams = (io_scale, 0, *qrange)
+        self.unit_qparams = (1.0, 0, *qrange)
+        self.intermediate_qparams = (1.0, intermediate_zp, *qrange)
 
     def forward(self, x, y, z):
-        return (x + y) + z
+        quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        x = dequantize(x, *self.io_qparams)
+        y = dequantize(y, *self.unit_qparams)
+        z = dequantize(z, *self.unit_qparams)
+        a = quantize(self.op(x, y), *self.intermediate_qparams)
+        a = dequantize(a, *self.intermediate_qparams)
+        return quantize(self.op(a, z), *self.io_qparams)
 
-    @staticmethod
-    def get_test_inputs():
-        return (
-            torch.randn(1, 3, 8, 8),
-            torch.randn(1, 3, 8, 8),
-            torch.randn(1, 3, 8, 8),
-        )
+
+def _run_chain(
+    op: Callable,
+    dtype: torch.dtype,
+    values: tuple[int, int, int],
+    expected_ops: dict[str, int],
+    io_scale: float = 1.0,
+    intermediate_zp: int = 0,
+) -> None:
+    inputs = tuple(torch.tensor([v, -v], dtype=dtype) for v in values)
+    pipeline = TosaPipelineINT(
+        QuantizedBinaryChain(op, dtype, io_scale, intermediate_zp),
+        inputs,
+        aten_op=f"torch.ops.{op}",
+        tosa_extensions=["int16"] if dtype == torch.int16 else [],
+        atol=0,
+        rtol=0,
+        qtol=0,
+    )
+
+    def annotate_ops():
+        graph = pipeline.tester.get_artifact().graph
+        for node in graph.find_nodes(op="call_function", target=op):
+            mark_node_as_annotated(node)
+
+    # Keep the fixed Q/DQ parameters and supply the annotation needed for INT delegation.
+    pipeline.pop_stage("quantize")
+    pipeline.add_stage_after("export", annotate_ops)
+    pipeline.count_tosa_ops(expected_ops)
+    pipeline.run()
 
 
-class BranchingAdd(torch.nn.Module):
-    """(x + y) feeds two downstream adds."""
+@pytest.mark.parametrize(
+    "dtype, io_scale, intermediate_zp, values",
+    [
+        pytest.param(torch.int8, 1.0, 0, (127, 127, -127), id="int8_saturation"),
+        pytest.param(
+            torch.int16, 1.0, 0, (32767, 32767, -32767), id="int16_saturation"
+        ),
+        pytest.param(torch.int8, 1.0, 3, (125, 1, -126), id="shifted_saturation"),
+        pytest.param(torch.int8, 0.25, 0, (1, 1, -1), id="int8_rounding"),
+        pytest.param(torch.int16, 0.25, 0, (1, 1, -1), id="int16_rounding"),
+    ],
+)
+def test_consecutive_rescales_tosa_INT_add_chain(
+    dtype: torch.dtype,
+    io_scale: float,
+    intermediate_zp: int,
+    values: tuple[int, int, int],
+) -> None:
+    """Preserve requantization when the adds share an accumulator scale."""
+    _run_chain(
+        torch.ops.aten.add.Tensor,
+        dtype,
+        values,
+        {"ADD": 2, "RESCALE": 6},
+        io_scale,
+        intermediate_zp,
+    )
 
-    input_t = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
-    def forward(self, x, y, z, w):
-        a = x + y
-        b = a + z
-        c = a + w
-        return b + c
+def test_consecutive_rescales_tosa_INT_unit_scale_saturation() -> None:
+    # Both RESCALE factors are exactly one. Saturating 127 * 2 before
+    # multiplying by -1 gives -127, whereas bypassing the pair gives -128.
+    _run_chain(
+        torch.ops.aten.mul.Tensor, torch.int8, (127, 2, -1), {"MUL": 2, "RESCALE": 6}
+    )
 
-    @staticmethod
-    def get_test_inputs():
-        return (
-            torch.randn(1, 3, 8, 8),
-            torch.randn(1, 3, 8, 8),
-            torch.randn(1, 3, 8, 8),
-            torch.randn(1, 3, 8, 8),
-        )
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int16])
+@pytest.mark.parametrize(
+    "op, name",
+    [
+        (torch.ops.aten.minimum.default, "MINIMUM"),
+        (torch.ops.aten.maximum.default, "MAXIMUM"),
+    ],
+)
+def test_consecutive_rescales_tosa_INT_bounded_result(op, name, dtype) -> None:
+    limit = torch.iinfo(dtype).max
+    _run_chain(op, dtype, (limit, -limit, 1), {name: 2, "RESCALE": 4})
+
+
+@pytest.mark.parametrize("io_scale, intermediate_zp", [(4.0, 0), (1.0, 3)])
+def test_consecutive_rescales_tosa_INT_saturating_maximum(
+    io_scale: float, intermediate_zp: int
+) -> None:
+    _run_chain(
+        torch.ops.aten.maximum.default,
+        torch.int8,
+        (127, 1, 1),
+        {"MAXIMUM": 2, "RESCALE": 6},
+        io_scale,
+        intermediate_zp,
+    )
+
+
+@pytest.mark.parametrize("u55", [False, True])
+def test_fuse_consecutive_rescales_tosa_INT_shared_output(u55: bool) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    x.meta["val"] = y.meta["val"] = torch.empty(2, dtype=torch.int8)
+    lhs = create_rescale_node(graph, (x, torch.int32, [1.0], 3, 0))
+    rhs = create_rescale_node(graph, (y, torch.int32, [1.0], 3, 0))
+    maximum = graph.call_function(exir_ops.edge.aten.maximum.default, (lhs, rhs))
+    maximum.meta["val"] = torch.empty(2, dtype=torch.int32)
+    narrow = create_rescale_node(graph, (maximum, torch.int8, [1.0], 0, 3))
+    wide = create_rescale_node(graph, (narrow, torch.int32, [1.0], 3, 0))
+    shifted = create_rescale_node(graph, (narrow, torch.int32, [1.0], 4, 0))
+    scaled = create_rescale_node(graph, (narrow, torch.int32, [1.0000001], 3, 0))
+    output = graph.output((narrow, wide, shifted, scaled))
+    module = torch.fx.GraphModule({}, graph)
+
+    spec = "TOSA-1.0+INT+u55" if u55 else "TOSA-1.0+INT"
+    with TosaLoweringContext(TosaSpecification.create_from_string(spec)):
+        result = FuseConsecutiveRescalesPass().call(module)
+
+    assert result.modified == (not u55)
+    assert output.args[0] == (narrow, wide if u55 else maximum, shifted, scaled)
 
 
 class LSTMGatePattern(torch.nn.Module):
@@ -80,139 +184,6 @@ class LSTMGatePattern(torch.nn.Module):
             torch.randn(1, 3, 8, 8),
             torch.randn(1, 3, 8, 8),
         )
-
-
-def _is_rescale(node) -> bool:
-    return node.op == "call_function" and node.target == RESCALE_TARGET
-
-
-def _count_rescales(graph_module: torch.fx.GraphModule) -> int:
-    return sum(1 for node in graph_module.graph.nodes if _is_rescale(node))
-
-
-def _run_fuse_pass(graph_module: torch.fx.GraphModule):
-    with TosaLoweringContext(TOSA_INT_SPEC):
-        return FuseConsecutiveRescalesPass().call(graph_module)
-
-
-def _make_int32_placeholder(graph: torch.fx.Graph, name: str = "x") -> torch.fx.Node:
-    x = graph.placeholder(name)
-    x.meta["val"] = torch.ones((1,), dtype=torch.int32)
-    return x
-
-
-def _make_rescale(
-    graph: torch.fx.Graph,
-    input_node: torch.fx.Node,
-    output_dtype: torch.dtype,
-    scale: float,
-    input_zp: int = 0,
-    output_zp: int = 0,
-) -> torch.fx.Node:
-    return graph.create_node(
-        "call_function",
-        RESCALE_TARGET,
-        args=(input_node, output_dtype, [scale], input_zp, output_zp),
-    )
-
-
-@pytest.mark.parametrize(
-    "r1_scale,r2_scale",
-    [(0.5, 2.0), (0.25, 4.0), (0.125, 8.0)],
-    ids=["0.5x2.0", "0.25x4.0", "0.125x8.0"],
-)
-def test_fuse_consecutive_rescales_tosa_INT_identity_pair_removed(
-    r1_scale: float, r2_scale: float
-) -> None:
-    """Checks that an identity RESCALE pair is removed."""
-    graph = torch.fx.Graph()
-    x = _make_int32_placeholder(graph)
-    r1 = _make_rescale(graph, x, torch.int8, r1_scale)
-    r2 = _make_rescale(graph, r1, torch.int32, r2_scale)
-    graph.output(r2)
-    graph_module = torch.fx.GraphModule({}, graph)
-    rescale_count_before = _count_rescales(graph_module)
-
-    result = _run_fuse_pass(graph_module)
-
-    assert rescale_count_before == 2
-    assert result.modified
-    assert _count_rescales(result.graph_module) == 0
-
-
-def test_fuse_consecutive_rescales_tosa_INT_non_identity_pair_preserved() -> None:
-    """Checks that a non-identity RESCALE pair is left unchanged."""
-    graph = torch.fx.Graph()
-    x = _make_int32_placeholder(graph)
-    r1 = _make_rescale(graph, x, torch.int8, 0.5)
-    r2 = _make_rescale(graph, r1, torch.int32, 3.0)
-    graph.output(r2)
-    graph_module = torch.fx.GraphModule({}, graph)
-    rescale_count_before = _count_rescales(graph_module)
-
-    result = _run_fuse_pass(graph_module)
-
-    assert not result.modified
-    assert _count_rescales(result.graph_module) == rescale_count_before
-
-
-def test_fuse_consecutive_rescales_tosa_INT_zero_point_mismatch_preserved() -> None:
-    """Checks that mismatched zero points prevent fusion."""
-    graph = torch.fx.Graph()
-    x = _make_int32_placeholder(graph)
-    r1 = _make_rescale(graph, x, torch.int8, 0.5, input_zp=0, output_zp=3)
-    r2 = _make_rescale(graph, r1, torch.int32, 2.0, input_zp=4, output_zp=0)
-    graph.output(r2)
-    graph_module = torch.fx.GraphModule({}, graph)
-    rescale_count_before = _count_rescales(graph_module)
-
-    result = _run_fuse_pass(graph_module)
-
-    assert not result.modified
-    assert _count_rescales(result.graph_module) == rescale_count_before
-
-
-def test_fuse_consecutive_rescales_tosa_INT_shared_producer_all_rescale_users_removed() -> (
-    None
-):
-    """Checks that a shared producer is removed when all users are fuseable."""
-    graph = torch.fx.Graph()
-    x = _make_int32_placeholder(graph)
-    r1 = _make_rescale(graph, x, torch.int8, 0.5)
-    r2_left = _make_rescale(graph, r1, torch.int32, 2.0)
-    r2_right = _make_rescale(graph, r1, torch.int32, 2.0)
-    graph.output((r2_left, r2_right))
-    graph_module = torch.fx.GraphModule({}, graph)
-    rescale_count_before = _count_rescales(graph_module)
-
-    result = _run_fuse_pass(graph_module)
-
-    assert rescale_count_before == 3
-    assert result.modified
-    assert _count_rescales(result.graph_module) == 0
-
-
-def test_fuse_consecutive_rescales_tosa_INT_shared_producer_non_rescale_user_preserved() -> (
-    None
-):
-    """Checks that a shared producer is kept for remaining non-RESCALE users."""
-    graph = torch.fx.Graph()
-    x = _make_int32_placeholder(graph)
-    r1 = _make_rescale(graph, x, torch.int8, 0.5)
-    r2 = _make_rescale(graph, r1, torch.int32, 2.0)
-    graph.output((r2, r1))
-    graph_module = torch.fx.GraphModule({}, graph)
-    rescale_count_before = _count_rescales(graph_module)
-
-    result = _run_fuse_pass(graph_module)
-
-    assert rescale_count_before == 2
-    assert result.modified
-    assert _count_rescales(result.graph_module) == 1
-    remaining_rescales = [
-        node for node in result.graph_module.graph.nodes if _is_rescale(node)
-    ]
-    assert remaining_rescales == [r1]
 
 
 def test_fuse_consecutive_rescales_tosa_INT_lstm_gate_pattern_pipeline() -> None:

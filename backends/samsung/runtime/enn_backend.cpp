@@ -6,7 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  *
  */
-#include <executorch/backends/samsung/runtime/enn_executor.h>
+#include <executorch/backends/samsung/runtime/enn_compile_options.h>
+#include <executorch/backends/samsung/runtime/enn_executor_allocator.h>
 #include <executorch/backends/samsung/runtime/logging.h>
 #include <executorch/backends/samsung/runtime/profile.hpp>
 
@@ -36,12 +37,19 @@ class EnnBackend final : public PyTorchBackendInterface {
       FreeableBuffer* processed,
       ArrayRef<CompileSpec> compile_specs) const override {
     EXYNOS_ATRACE_NAME_LINE("backend_init");
+    const auto chipset = enn::getChipsetFromCompileSpecs(compile_specs);
+    if (!chipset.ok()) {
+      return chipset.error();
+    }
     MemoryAllocator* runtime_allocator = context.get_runtime_allocator();
-    auto executor = runtime_allocator->allocateInstance<enn::EnnExecutor>();
-    const char* binary_buf_addr =
-        reinterpret_cast<const char*>(processed->data());
-    size_t buf_size = processed->size();
-    Error err = executor->initialize(binary_buf_addr, buf_size);
+    if (runtime_allocator == nullptr) {
+      return Error::MemoryAllocationFailed;
+    }
+    auto* executor = enn::allocateEnnExecutor(*runtime_allocator);
+    if (executor == nullptr) {
+      return Error::MemoryAllocationFailed;
+    }
+    Error err = executor->initialize(*processed, chipset.get());
     if (err != Error::Ok) {
       ENN_LOG_ERROR("Exynos backend initialize failed.");
       executor->~EnnExecutor();

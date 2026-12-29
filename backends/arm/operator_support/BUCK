@@ -10,6 +10,7 @@ fbcode_target(
     deps = [
         "//executorch/backends/arm:ao_ext",
         "//executorch/backends/arm:constants",
+        "//executorch/backends/arm/_passes:core",
         "//executorch/backends/arm/_passes:passes",
         "//executorch/backends/arm/tosa:cast_support",
         "//executorch/backends/arm/tosa:resize_utils",

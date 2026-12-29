@@ -192,7 +192,7 @@ void apply_rotary_emb_interleaved_impl(
         p.seq = static_cast<uint32_t>(d[d.size() - 2]);
         p.width = width;
         p.numel = static_cast<uint32_t>(numel);
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), p.numel, wg_size, "rope_interleaved(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

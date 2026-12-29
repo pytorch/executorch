@@ -245,6 +245,18 @@ class TestAssignStateDict(unittest.TestCase):
             assign_state_dict(model, {"a.weight": w4})
         self.assertIn("b.weight", str(ctx.exception))
 
+    def test_held_back_weight_is_not_assigned(self):
+        with torch.device("meta"):
+            model = nn.ModuleDict({"a": nn.Linear(4, 2)})
+        state_dict = {"a.weight": torch.randn(2, 4), "a.bias": torch.randn(2)}
+
+        def hold_back_bias(fqn, value):
+            return None if fqn == "a.bias" else value
+
+        with self.assertRaises(RuntimeError) as ctx:
+            assign_state_dict(model, state_dict, convert=hold_back_bias)
+        self.assertIn("a.bias", str(ctx.exception))
+
 
 class TestFuseAlongOutput(unittest.TestCase):
     """fuse_along_output concatenates weights along the output-channel dim."""
@@ -273,6 +285,28 @@ class TestFuseAlongOutput(unittest.TestCase):
 
         raw = torch.randint(0, 256, (rows, _Q4_K_BLOCK_BYTES), dtype=torch.uint8)
         return ExportableGGUFTensor(raw, "q4_k", torch.bfloat16)
+
+    def test_nvfp4_fuses_equal_scalar_scales_and_rejects_differing(self):
+        from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+        def nvfp4(rows, pts):
+            q = torch.randint(0, 256, (rows, 64), dtype=torch.uint8)
+            s = torch.randint(0x20, 0x40, (rows, 8), dtype=torch.uint8)
+            return ExportableNVFP4Tensor(
+                q.view(torch.uint32), s, torch.tensor(pts), 16, torch.bfloat16
+            )
+
+        a, b = nvfp4(8, 0.5), nvfp4(24, 0.5)
+        fused = fuse_along_output([a, b])
+        self.assertIsInstance(fused, ExportableNVFP4Tensor)
+        self.assertEqual(fused.per_tensor_scale.item(), 0.5)
+        self.assertTrue(
+            torch.equal(fused.dequantize(), torch.cat([a.dequantize(), b.dequantize()]))
+        )
+        # One scalar cannot hold different global scales; the CUDA path fuses
+        # those after packing instead.
+        with self.assertRaises(ValueError):
+            fuse_along_output([a, nvfp4(24, 0.25)])
 
     def test_plain_tensor(self):
         a = torch.randn(8, 16)

@@ -194,7 +194,7 @@ void grid_sampler_2d_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.channels = static_cast<uint32_t>(id[1]);
         p.numel = static_cast<uint32_t>(
             static_cast<uint64_t>(id[0]) * id[1] * p.out_h * p.out_w);
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), p.numel, wg_size, "grid_sampler_2d(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

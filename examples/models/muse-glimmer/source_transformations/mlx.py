@@ -27,7 +27,9 @@ from executorch.examples.models.muse_glimmer.model.dflash_model import (
 )
 from executorch.examples.models.muse_glimmer.model.model import (
     apply_rotary_emb,
+    fractional_q4_qdq,
     MuseGlimmerAttention,
+    scale_query,
 )
 from executorch.extension.llm.cache.update_and_attend import update_and_attend
 
@@ -58,7 +60,9 @@ class MLXMuseGlimmerAttention(nn.Module):
         m.use_rope = attn.use_rope
         m.is_sliding = attn.is_sliding
         m.window_size = attn.window_size
+        m.kv_fq4_group_size = attn.kv_fq4_group_size
         m.use_o_gate = attn.use_o_gate
+        m.q_scale = attn.q_scale
         m.attn_scale = attn.attn_scale
         m.rope_theta = attn.rope_theta
 
@@ -140,6 +144,7 @@ class MLXMuseGlimmerAttention(nn.Module):
         if self.q_norm is not None:
             xq = self.q_norm(xq)
             xk = self.k_norm(xk)
+            xq = scale_query(xq, self.q_scale)
 
         q = xq.transpose(1, 2)
         k = xk.transpose(1, 2)
@@ -161,6 +166,11 @@ class MLXMuseGlimmerAttention(nn.Module):
             )
 
         if not self.use_offgraph_kv_cache:
+            # Off-graph exports write raw K/V; the runtime cache's storage
+            # format is their only rounding.
+            if self.kv_fq4_group_size:
+                k = fractional_q4_qdq(k, self.kv_fq4_group_size)
+                v = fractional_q4_qdq(v, self.kv_fq4_group_size)
             k_cache, v_cache = self.kv_cache.update(start_pos, k, v)
 
         if self.use_offgraph_kv_cache:
@@ -252,7 +262,7 @@ def _replace_model_forward(
     def _mlx_logits_from_embeds(
         self, inputs_embeds: torch.Tensor, input_pos: torch.Tensor
     ) -> torch.Tensor:
-        x = inputs_embeds
+        x = inputs_embeds.float() if self.config.residual_fp32 else inputs_embeds
         for layer in self.layers:
             x = layer(x, input_pos)
 
@@ -285,7 +295,7 @@ def _replace_model_forward(
             input_pos: torch.Tensor,
             logits_indices: torch.Tensor,
         ) -> torch.Tensor:
-            x = inputs_embeds
+            x = inputs_embeds.float() if self.config.residual_fp32 else inputs_embeds
             for layer in self.layers:
                 x = layer(x, input_pos)
             # Only selected rows enter normalization and the vocabulary projection.
@@ -392,10 +402,18 @@ def _replace_model_forward_with_hidden_tapping(
         logits_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x = inputs_embeds.to(self.activation_dtype)
+        if self.config.residual_fp32:
+            x = x.float()
         tapped = []
         for i, layer in enumerate(self.layers):
             if i in target_set:
-                tapped.append(x)
+                # The draft reads activation-dtype hidden states, also from an
+                # FP32 residual.
+                tapped.append(
+                    x
+                    if x.dtype == self.activation_dtype
+                    else x.to(self.activation_dtype)
+                )
             x = layer(x, input_pos)
 
         if logits_indices is not None:
@@ -636,10 +654,12 @@ def _replace_dflash_layer_forward(layer: nn.Module) -> None:
         input_pos: torch.Tensor,
         kv_order: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.self_attn(
-            self.input_layernorm(x), target_hidden, input_pos, kv_order
-        )
-        x = x + self.mlp(self.post_attention_layernorm(x))
+        h, coefficients = self.prepare_attention(x)
+        if kv_order is not None:
+            h = h.reshape(1, -1, h.shape[-1])
+        h = self.self_attn(h, target_hidden, input_pos, kv_order).reshape_as(x)
+        x = x + self.finish_attention(h, coefficients)
+        x = x + self.feed_forward(x)
         return x
 
     layer.forward = types.MethodType(_mlx_dflash_layer_forward, layer)
@@ -662,12 +682,11 @@ def _replace_dflash_model_forward(model: nn.Module) -> None:
         ctx = self.hidden_norm(self.fc(target_hidden))
 
         x = noise_embedding
-        if kv_order is not None:
-            x = x.reshape(1, -1, x.shape[-1])
         for layer in self.layers:
             x = layer(x, ctx, input_pos, kv_order)
 
-        return self.norm(x)
+        x = self.norm(x)
+        return x.reshape(1, -1, x.shape[-1]) if kv_order is not None else x
 
     model.forward = types.MethodType(_mlx_dflash_forward, model)
 

@@ -49,7 +49,7 @@ bool check_gather_args(
           (size_t)dim);
     }
   }
-  const long* index_data = index.const_data_ptr<long>();
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
   for (const auto i : c10::irange(index.numel())) {
     ET_CHECK_OR_RETURN_FALSE(
         index_data[i] >= 0 && index_data[i] < nonempty_size(in, dim),
@@ -190,7 +190,7 @@ bool check_scatter_add_args(
           (size_t)dim);
     }
   }
-  const long* index_data = index.const_data_ptr<long>();
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
   for (const auto i : c10::irange(index.numel())) {
     ET_CHECK_OR_RETURN_FALSE(
         index_data[i] >= 0 && index_data[i] < nonempty_size(self, dim),

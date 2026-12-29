@@ -8,7 +8,7 @@ import operator
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node, insert_scalar
 from executorch.backends.arm._passes.decompose_meandim_pass import DecomposeMeanDimPass
 from executorch.backends.arm._passes.decompose_var_pass import DecomposeVarPass
@@ -42,7 +42,7 @@ def get_group_norm_decomposition(op) -> tuple:
     raise RuntimeError(f"Can't get group_norm composition for op {op}")
 
 
-class DecomposeGroupNormPass(ArmPass):
+class DecomposeGroupNormPass(ArmOpTargetedPass):
     """
     groupnorm is defined as: ((x - E[x]) / sqrt(Var[x] + eps)) * weights + bias
     Decompose groupnorm(x, weight, bias, N, C, HxW, group, eps) to a sequence of:
@@ -66,7 +66,7 @@ class DecomposeGroupNormPass(ArmPass):
         SizeAdjustInputPass,
     }
 
-    _TARGET_OPS = {
+    target_ops = {
         exir_ops.edge.aten.native_group_norm.default,
         torch.ops.aten.group_norm.default,
     }
@@ -76,7 +76,7 @@ class DecomposeGroupNormPass(ArmPass):
         for node in graph_module.graph.nodes:
             if (
                 node.op != "call_function"
-                or node.target not in DecomposeGroupNormPass._TARGET_OPS
+                or node.target not in DecomposeGroupNormPass.target_ops
                 or not self.allowed_to_transform(node.meta)
             ):
                 continue
@@ -139,9 +139,17 @@ class DecomposeGroupNormPass(ArmPass):
                     from_node=node,
                 )
                 mean = create_node(
-                    graph_module.graph, mean_op, args=(x_reshaped, dims, keepdim)
+                    graph_module.graph,
+                    mean_op,
+                    args=(x_reshaped, dims, keepdim),
+                    from_node=node,
                 )
-                sub = create_node(graph_module.graph, sub_op, args=(x_reshaped, mean))
+                sub = create_node(
+                    graph_module.graph,
+                    sub_op,
+                    args=(x_reshaped, mean),
+                    from_node=node,
+                )
                 var = create_node(
                     graph_module.graph,
                     var_op,

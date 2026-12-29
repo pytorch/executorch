@@ -13,13 +13,15 @@
 namespace executorch::backends::webgpu {
 
 // @generated from fill.wgsl - DO NOT EDIT.
-// wgsl-sha256: 9acfd8079cf404b22856c157b339922911e15bb0e808aa76b5a7fb81a8505cf7
+// wgsl-sha256: 304cade6c67e1504bd4fa7693d9e3804e09b153a312e399f78c306a3d9db45bf
 inline constexpr const char* kFillWGSL = R"(
-@group(0) @binding(0) var<storage, read_write> output: array<f32>;
+// Written as u32 words: fp32 / int32 elements take the value's bits, and a
+// byte-packed bool fills whole words (4 elements each).
+@group(0) @binding(0) var<storage, read_write> output: array<u32>;
 
 struct Params {
-  num_elements: u32,
-  fill_value: f32,
+  num_words: u32,
+  fill_bits: u32,
 }
 @group(0) @binding(1) var<uniform> params: Params;
 
@@ -30,10 +32,10 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) num_workgroups: vec3<u32>) {
     let idx = gid.x + gid.y * (num_workgroups.x * wg_size);
-    if (idx >= params.num_elements) {
+    if (idx >= params.num_words) {
         return;
     }
-    output[idx] = params.fill_value;
+    output[idx] = params.fill_bits;
 }
 )";
 

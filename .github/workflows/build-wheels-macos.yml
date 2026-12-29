@@ -7,6 +7,11 @@ on:
       - .ci/**/*
       - .github/workflows/build-wheels-macos.yml
       - '**/CMakeLists.txt'
+      # The pybind preset sets the oldest macOS the wheel supports, and the MLX patches
+      # and submodule set the one its Metal library declares.
+      - CMakePresets.json
+      - backends/mlx/patches/**
+      - backends/mlx/third-party/mlx
       - examples/**/*
       - pyproject.toml
       - setup.py
@@ -45,6 +50,20 @@ jobs:
       with-rocm: disabled
       python-versions: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
 
+  save-build-matrix:
+    needs: generate-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save the build matrix
+        env:
+          MATRIX: ${{ needs.generate-matrix.outputs.matrix }}
+        run: printf '%s' "${MATRIX}" > build-matrix.json
+      - name: Upload the build matrix
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-matrix
+          path: build-matrix.json
+
   build:
     needs: generate-matrix
     permissions:
@@ -74,7 +93,7 @@ jobs:
       post-script: ${{ matrix.post-script }}
       package-name: ${{ matrix.package-name }}
       # Meta's macOS runners do not have Xcode, so use GitHub's runners.
-      runner-type: macos-14-xlarge
+      runner-type: macos-15-xlarge
       setup-miniconda: true
       smoke-test-script: ${{ matrix.smoke-test-script }}
       trigger-event: ${{ github.event_name }}

@@ -17,6 +17,19 @@ from torch import fx
 from torch.ops import aten as aten
 from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 @dataclass(frozen=True)
 class TensorConstant:
@@ -50,12 +63,16 @@ SCALAR_OPS = {
     aten.add.Tensor: TensorOpInfo(aten.add.Tensor, False, False),
     aten.div.Scalar: TensorOpInfo(aten.div.Tensor, False, False),
     aten.div.Scalar_mode: TensorOpInfo(aten.div.Tensor_mode, False, False),
+    aten.floor_divide.default: TensorOpInfo(aten.floor_divide.default, False, False),
     aten.mul.Scalar: TensorOpInfo(aten.mul.Tensor, False, False),
     aten.rsub.Scalar: TensorOpInfo(aten.rsub.Tensor, False, False),
     aten.sub.Scalar: TensorOpInfo(aten.sub.Tensor, False, False),
     aten.sub.Tensor: TensorOpInfo(aten.sub.Tensor, False, False),
     aten.pow.Tensor_Scalar: TensorOpInfo(aten.pow.Tensor_Tensor, False, False),
     aten.pow.Scalar: TensorOpInfo(aten.pow.Tensor_Tensor, False, False),
+    aten.remainder.Scalar: TensorOpInfo(aten.remainder.Tensor, False, False),
+    aten.remainder.Scalar_Tensor: TensorOpInfo(aten.remainder.Tensor, False, False),
+    aten.remainder.Tensor: TensorOpInfo(aten.remainder.Tensor, False, False),
     # The scalar number arg[1] is missing when using default. Result in a corner case to deal
     aten.leaky_relu.default: TensorOpInfo(aten.prelu.default, True, False),
     aten.leaky_relu_.default: TensorOpInfo(aten.prelu.default, True, False),
@@ -118,7 +135,7 @@ class LiftConstantScalarOperands(ExportPass):
     ) -> fx.Node:
         gm.register_buffer(tensor_constant.name, tensor_constant.tensor)
 
-        fake_mode = node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(node.meta["val"])
         with gm.graph.inserting_before(node):
             get_attr_node = gm.graph.get_attr(tensor_constant.name)
             get_attr_node.meta["val"] = fake_mode.from_tensor(tensor_constant.tensor)

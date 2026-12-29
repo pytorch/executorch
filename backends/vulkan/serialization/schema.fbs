@@ -65,6 +65,8 @@ table VkTensor {
   // dtype to use for staging buffer. This may be different from the tensor's datatype
   // if force_fp16 is enabled to force all float tensors to be represented as fp16.
   staging_datatype:VkDataType = UNSET;
+  // Mutable state retained across command buffer replays.
+  persistent:bool = false;
 }
 
 table Null {}

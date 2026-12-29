@@ -12,6 +12,7 @@ import json
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch, sentinel
 
@@ -76,6 +77,21 @@ class CheckpointContextTest(unittest.TestCase):
             _, config = loaders.load_gguf_model(path, max_seq_len=None)
         self.assertEqual(config.max_seq_len, 131072)
 
+    def test_gguf_context_override_warns_when_it_differs(self):
+        GGUFValueType = _require_gguf(self).GGUFValueType
+        path = self.write_gguf(
+            [("muse-glimmer.context_length", 131072, GGUFValueType.UINT32)]
+        )
+        with patch.object(loaders, "_atomic_sd_from_gguf", return_value={}):
+            with self.assertWarnsRegex(UserWarning, "instead of the context 131072"):
+                _, config = loaders.load_gguf_model(path, max_seq_len=4096)
+            self.assertEqual(config.max_seq_len, 4096)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                loaders.load_gguf_model(path, max_seq_len=131072)
+                # A GGUF without a context still loads with an explicit one.
+                loaders.load_gguf_model(self.write_gguf([]), max_seq_len=4096)
+
     def test_mlx_nested_context_and_fallback(self):
         for text_config, expected in (
             ({"max_position_embeddings": 131072}, 131072),
@@ -112,6 +128,18 @@ class CheckpointContextTest(unittest.TestCase):
                 self.assertIs(model, sentinel.model)
                 self.assertEqual(config.max_seq_len, 4096)
                 self.assertTrue(self.finalize.call_args.kwargs["defer_runtime_buffers"])
+
+    def test_params_context_override_warns_when_it_differs(self):
+        self.write_json("params.json", {"max_seq_len": 4096})
+        with self.assertWarnsRegex(UserWarning, "instead of the context 4096"):
+            config = loaders._prequantized_config(str(self.root), 8192)
+        self.assertEqual(config.max_seq_len, 8192)
+        for params, max_seq_len in (({"max_seq_len": 4096}, 4096), ({}, 8192)):
+            self.write_json("params.json", params)
+            with self.subTest(params=params), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                config = loaders._prequantized_config(str(self.root), max_seq_len)
+                self.assertEqual(config.max_seq_len, max_seq_len)
 
     def test_invalid_gguf_context_fails_before_weights(self):
         GGUFValueType = _require_gguf(self).GGUFValueType
@@ -326,6 +354,7 @@ class CUDAExportContextTest(unittest.TestCase):
             ) as loader,
             patch.object(export_solo, "_export_cuda") as solo,
             patch.object(export_solo, "export_cuda_batching") as batching,
+            patch.object(export_solo, "apply_nvfp4_attn_act"),
         ):
             export_solo.main()
         self.assertEqual(loader.call_args.kwargs["max_seq_len"], 32)

@@ -25,11 +25,13 @@ namespace executorch::extension::llm::serving::detail {
 inline runtime::Result<std::vector<batching::Token>> prepare_text_prompt(
     const tokenizers::Tokenizer& tokenizer,
     const PromptInput& input,
-    std::size_t max_tokens = std::numeric_limits<batching::Position>::max()) {
+    std::size_t max_tokens = std::numeric_limits<batching::Position>::max(),
+    std::size_t* num_tokens = nullptr) {
   const auto limit = std::min(
       max_tokens,
       static_cast<std::size_t>(std::numeric_limits<batching::Position>::max()));
   std::vector<batching::Token> prepared;
+  std::size_t total = 0;
   for (const auto& segment : input.segments) {
     std::vector<batching::Token> encoded;
     const std::vector<batching::Token>* ids;
@@ -45,12 +47,19 @@ inline runtime::Result<std::vector<batching::Token>> prepare_text_prompt(
     } else {
       return runtime::Error::InvalidArgument;
     }
-    if (ids->size() > limit - prepared.size()) {
+    if (ids->size() > std::numeric_limits<std::size_t>::max() - total) {
       return runtime::Error::InvalidArgument;
     }
-    prepared.insert(prepared.end(), ids->begin(), ids->end());
+    total += ids->size();
+    // Count all segments on overflow without retaining the oversized prompt.
+    if (total <= limit) {
+      prepared.insert(prepared.end(), ids->begin(), ids->end());
+    }
   }
-  if (prepared.empty()) {
+  if (num_tokens) {
+    *num_tokens = total;
+  }
+  if (total == 0 || total > limit) {
     return runtime::Error::InvalidArgument;
   }
   return prepared;
@@ -94,17 +103,22 @@ class TokenPreparedInput final : public batching::PreparedInput {
   std::size_t offset_;
 };
 
-// Owned normalized input, an error, or cancellation (monostate).
-using PreparedPromptResult =
-    std::variant<batching::PreparedInputPtr, ServingError, std::monostate>;
+// Leave the normalized source in input for the model preparation worker.
+struct BackgroundPreparation {};
+using PreparedPromptResult = std::variant<
+    batching::PreparedInputPtr,
+    ServingError,
+    std::monostate,
+    BackgroundPreparation>;
 
-// Run on control, outside runtime locks, after admission/options validation.
-// Consumes invoked callbacks before model preparation.
+// Source callbacks run once on control and release captures before selection.
+// A worker resumes with no source callback or selector.
 inline PreparedPromptResult prepare_prompt(
     const PromptPreparationContext& context,
     PromptInput& input,
     std::optional<PromptPreparation>& prepare,
-    const ModelPreparer& model_preparer = {}) {
+    const ModelPreparer& model_preparer = {},
+    const std::function<bool(const PromptInput&)>& prepare_in_background = {}) {
   if (prepare) {
     if (context.cancelled && context.cancelled()) {
       return std::monostate{};
@@ -134,10 +148,18 @@ inline PreparedPromptResult prepare_prompt(
       static_cast<std::size_t>(std::numeric_limits<batching::Position>::max()));
   ModelPreparationResult result;
   if (model_preparer) {
+    if (prepare_in_background && prepare_in_background(input)) {
+      return BackgroundPreparation{};
+    }
     result = model_preparer(context, std::move(input));
   } else {
-    auto tokens = prepare_text_prompt(context.tokenizer, input, limit);
+    std::size_t num_tokens = 0;
+    auto tokens =
+        prepare_text_prompt(context.tokenizer, input, limit, &num_tokens);
     if (!tokens.ok()) {
+      if (num_tokens > limit) {
+        return context_length_error(num_tokens, limit);
+      }
       return ServingError{
           ErrorCode::InvalidArgument, "prompt preparation failed"};
     }
@@ -152,9 +174,12 @@ inline PreparedPromptResult prepare_prompt(
   }
   const auto size = prepared ? prepared->size() : 0;
   const auto identity = prepared ? prepared->prefix_identity() : nullptr;
-  if (!size || size > limit || (identity && identity->size() != size)) {
+  if (!size || (identity && identity->size() != size)) {
     return ServingError{
         ErrorCode::InvalidArgument, "invalid prepared prompt size or identity"};
+  }
+  if (size > limit) {
+    return context_length_error(size, limit);
   }
   return prepared;
 }

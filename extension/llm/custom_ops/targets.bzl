@@ -1,3 +1,7 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 load("@fbsource//xplat/executorch/build:build_variables.bzl", "EXTENSION_LLM_CUSTOM_OPS_BUCK_SRCS")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "is_xplat", "runtime")
 load(
@@ -92,6 +96,13 @@ def define_common_targets():
     The directory containing this targets.bzl file should also contain both
     TARGETS and BUCK files that call this function.
     """
+    runtime.cxx_library(
+        name = "row_exact_sdpa",
+        srcs = ["row_exact_sdpa.cpp"],
+        exported_headers = ["row_exact_sdpa.h"],
+        visibility = ["PUBLIC"],
+    )
+
     for mkl_dep in ["", "_mkl_noomp"]:
         runtime.cxx_library(
             name = "custom_ops" + mkl_dep,
@@ -110,6 +121,7 @@ def define_common_targets():
                 _get_quantized_preproc_flags() +
                 _get_quantized_moe_preproc_flags(),
             exported_deps = [
+                ":row_exact_sdpa",
                 "//executorch/runtime/kernel:kernel_includes",
                 "//executorch/kernels/portable/cpu:scalar_utils",
                 "//executorch/kernels/optimized:libblas{}".format(mkl_dep),

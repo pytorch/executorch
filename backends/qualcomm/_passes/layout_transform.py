@@ -16,11 +16,16 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_QUANT_ATTRS,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import (
+    ExportedProgramPassBase,
+    ExportedProgramPassResult,
+    ExportPass,
+)
+from executorch.exir.program._program import _update_exported_program_graph_module
 from executorch.exir.sym_util import eval_shape
 
 
-class LayoutTransform(ExportPass):
+class LayoutTransform(ExportedProgramPassBase):
     """
     QNN delegate requires channel last layout format, this pass aims to
     help generate the correct transformation by inserting fewest amount of
@@ -47,6 +52,7 @@ class LayoutTransform(ExportPass):
         exir_ops.edge.aten.avg_pool2d.default,
         exir_ops.edge.aten.avg_pool3d.default,
         exir_ops.edge.aten.convolution.default,
+        exir_ops.edge.aten.convolution_backward.default,
         exir_ops.edge.aten.grid_sampler_2d.default,
         exir_ops.edge.aten.grid_sampler_3d.default,
         exir_ops.edge.aten.instance_norm.default,
@@ -82,6 +88,7 @@ class LayoutTransform(ExportPass):
         exir_ops.edge.aten.constant_pad_nd.default,
         exir_ops.edge.aten.cumsum.default,
         exir_ops.edge.aten.div.Tensor,
+        exir_ops.edge.aten.div.Tensor_mode,
         exir_ops.edge.aten.elu.default,
         exir_ops.edge.aten.eq.Tensor,
         exir_ops.edge.aten.exp.default,
@@ -156,26 +163,25 @@ class LayoutTransform(ExportPass):
             old_layout, new_layout = new_layout, old_layout
         return tuple(old_layout.find(x) for x in new_layout)
 
-    def __init__(
-        self, edge_program: torch.export.ExportedProgram, insert_permute=False
-    ):
-        super(LayoutTransform, self).__init__()
-        self.edge_program = edge_program
+    def __init__(self, insert_permute=False):
+        super().__init__()
         self.insert_permute = insert_permute
         self.transformed_tag = QCOM_AXIS_ORDER
 
     def mark_as_transformed(self, node: torch.fx.Node) -> None:
         if isinstance(node.meta["val"], (tuple, list)):
-            getitem_node = list(node.users.keys())[0]
-            if getitem_node.target.__name__ != "getitem":
-                raise AssertionError(
-                    "Expected node's user to be getitem, "
-                    f"got {getitem_node.target.__name__}"
-                )
-            index = getitem_node.args[1]
-            node.meta[self.transformed_tag] = self.get_axis_order(
-                eval_shape(node.meta["val"][index].shape)
-            )
+            for getitem_node in node.users:
+                if getitem_node.target.__name__ != "getitem":
+                    raise AssertionError(
+                        f"Expected tuple-output node {node.name} ({node.target}) to have a "
+                        f"getitem user, got {getitem_node.target.__name__}"
+                    )
+                tensor = node.meta["val"][getitem_node.args[1]]
+                if tensor is not None:
+                    node.meta[self.transformed_tag] = self.get_axis_order(
+                        eval_shape(tensor.shape)
+                    )
+                    return
         else:
             node.meta[self.transformed_tag] = self.get_axis_order(
                 eval_shape(node.meta["val"].shape)
@@ -202,7 +208,7 @@ class LayoutTransform(ExportPass):
                 return False
         return node.target in self.layout_agnostic_ops
 
-    def is_edge_condition(self, node):
+    def is_edge_condition(self, node, exported_program: torch.export.ExportedProgram):
         if not isinstance(node, torch.fx.Node):
             return True
 
@@ -219,39 +225,54 @@ class LayoutTransform(ExportPass):
                     and not isinstance(node.meta["val"], (tuple, list))
                     and len(node.meta["val"].shape) == 0
                 ),
-                is_parameter(node, self.edge_program),
+                is_parameter(node, exported_program),
             ]
         ):
             return True
 
         return False
 
-    def insert_node(self, graph_module, node, revert_layout: bool) -> None:
+    def insert_node(
+        self, graph_module, node, revert_layout: bool, layout_node=None
+    ) -> None:
         if not self.insert_permute:
             return
-        with graph_module.graph.inserting_after(node):
-            users = node.users.copy()
-            if isinstance(node.meta["val"], tuple):
-                getitem_node = list(node.users.keys())[0]
+        if layout_node is None:
+            layout_node = node
+        if isinstance(node.meta["val"], tuple):
+            getitem_nodes = list(node.users)
+            for getitem_node in getitem_nodes:
                 if getitem_node.target.__name__ != "getitem":
                     raise AssertionError(
-                        f"Expected bn node's user to be getitem, got {getitem_node.target.__name__}"
+                        f"Expected tuple-output node {node.name} ({node.target}) to have a "
+                        f"getitem user, got {getitem_node.target.__name__}"
                     )
-                index = getitem_node.args[1]
-                tensor = node.meta["val"][index]
-            else:
-                tensor = node.meta["val"]
+            for getitem_node in getitem_nodes:
+                tensor = node.meta["val"][getitem_node.args[1]]
+                if tensor is not None:
+                    self.insert_node(
+                        graph_module,
+                        getitem_node,
+                        revert_layout,
+                        layout_node,
+                    )
+            return
 
+        tensor = node.meta["val"]
+        permute_input = node
+        users = node.users.copy()
+
+        with graph_module.graph.inserting_after(permute_input):
             permute = self.create_call_function_node(
                 graph_module,
                 exir_ops.edge.aten.permute_copy.default,
                 (
-                    node,
+                    permute_input,
                     self.get_axis_order(eval_shape(tensor.shape), revert_layout),
                 ),
             )
             permute.meta["val"] = tensor
-            permute.meta[QCOM_QUANT_ATTRS] = node.meta.get(QCOM_QUANT_ATTRS)
+            permute.meta[QCOM_QUANT_ATTRS] = permute_input.meta.get(QCOM_QUANT_ATTRS)
             # we need this to check the annotation boundary
             permute.meta[QCOM_INSERTED_PERMUTE] = True
 
@@ -264,14 +285,14 @@ class LayoutTransform(ExportPass):
             #               └--------------------------------------> qnn_premute -┙
             # i.e. insert permute by condition between user and current node
             #      if there are multiple users included
-            is_node_transformed = self.is_transformed_node(node)
+            is_node_transformed = self.is_transformed_node(layout_node)
             for user in users:
                 is_user_transformed = (
                     self.is_transformed_node(user) or QCOM_LAYOUT_CHANGE in user.meta
                 )
                 # insert permute only in exclusive condition
                 if is_node_transformed != is_user_transformed:
-                    user.replace_input_with(node, permute)
+                    user.replace_input_with(permute_input, permute)
 
     def create_call_function_node(
         self,
@@ -285,27 +306,39 @@ class LayoutTransform(ExportPass):
             args=args,
         )
 
-    def traverse(self, node: torch.fx.Node, graph_module: torch.fx.GraphModule) -> None:
-        for arg in node.args:
+    def traverse(
+        self, node: torch.fx.Node, exported_program: torch.export.ExportedProgram
+    ) -> None:
+        for index, arg in enumerate(node.args):
+            if (
+                node.target == exir_ops.edge.aten.convolution_backward.default
+                and index == 1
+            ):
+                continue
             if isinstance(arg, list):
                 for arg_node in arg:
-                    self.annotate_layout(arg_node, graph_module, revert_layout=False)
+                    self.annotate_layout(
+                        arg_node, exported_program, revert_layout=False
+                    )
             else:
-                self.annotate_layout(arg, graph_module, revert_layout=False)
+                self.annotate_layout(arg, exported_program, revert_layout=False)
 
         node_users = set(node.users.keys())
         for user in node_users:
-            self.annotate_layout(user, graph_module, revert_layout=True)
+            self.annotate_layout(user, exported_program, revert_layout=True)
 
     def annotate_layout(
-        self, node: torch.fx.Node, graph_module: torch.fx.GraphModule, revert_layout
+        self,
+        node: torch.fx.Node,
+        exported_program: torch.export.ExportedProgram,
+        revert_layout,
     ) -> None:
-
-        if self.is_edge_condition(node):
+        graph_module = exported_program.graph_module
+        if self.is_edge_condition(node, exported_program):
             return
         elif self.is_layout_agnostic(node) or self.is_layout_sensitive(node):
             self.mark_as_transformed(node)
-            self.traverse(node, graph_module)
+            self.traverse(node, exported_program)
         else:
 
             def check_arg(arg):
@@ -337,7 +370,10 @@ class LayoutTransform(ExportPass):
                 return True
         return False
 
-    def call(self, graph_module: torch.fx.GraphModule):
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        graph_module = exported_program.graph_module
         graph = graph_module.graph
         sensitive_nodes = [
             node
@@ -351,7 +387,7 @@ class LayoutTransform(ExportPass):
             for node in sensitive_nodes:
                 if not self.is_transformed_node(node):
                     self.mark_as_transformed(node)
-                    self.traverse(node, graph_module)
+                    self.traverse(node, exported_program)
             self.insert_permute, self.transformed_tag = True, QCOM_AXIS_ORDER
 
             for node in graph.nodes:
@@ -365,9 +401,11 @@ class LayoutTransform(ExportPass):
         for node in sensitive_nodes:
             if not self.is_transformed_node(node):
                 self.mark_as_transformed(node)
-                self.traverse(node, graph_module)
+                self.traverse(node, exported_program)
 
         graph_module.recompile()
         if not self.insert_permute:
-            graph_module = super().call(graph_module).graph_module
-        return PassResult(graph_module, True)
+            exported_program = _update_exported_program_graph_module(
+                exported_program, ExportPass()(graph_module).graph_module
+            )
+        return ExportedProgramPassResult(exported_program, True)

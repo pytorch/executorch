@@ -63,6 +63,10 @@ class DecomposeStridedSliceCopyPass(ArmOpTargetedPass):
     _passes_required_after: Set[Type[ExportPass]] = set()
     target_ops = {exir_ops.edge.aten.slice_copy.Tensor}
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        args = node.args
+        return len(args) == 5 and (type(args[4]) is not int or args[4] != 1)
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)

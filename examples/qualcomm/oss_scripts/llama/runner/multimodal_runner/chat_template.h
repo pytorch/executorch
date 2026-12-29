@@ -9,233 +9,145 @@
 #pragma once
 
 #include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/audio_chat_template.h>
-#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/multimodal_runner.h>
+#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/model_version.h>
 #include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/vision_chat_template.h>
-#include <executorch/runtime/platform/log.h>
+#include <executorch/extension/llm/runner/multimodal_input.h>
+#include <executorch/runtime/platform/assert.h>
 #include <string>
+#include <utility>
 #include <vector>
+
+namespace example {
 
 using executorch::extension::llm::MultimodalInput;
 
-/**
- * Message structure for multi-turn conversations
- */
-struct Message {
-  size_t id;
-  std::string text;
-  std::vector<std::string> files_path;
+struct ModalityFile {
+  Modality modality;
+  std::string path;
 };
 
-/**
- * Prepare messages for multi-turn simulation
- * This function validates that the number of image tokens matches the number of
- * images, and distributes images across messages based on image token
- * positions.
- */
+struct Message {
+  std::string text;
+  std::vector<ModalityFile> files;
+};
+
 inline std::vector<Message> prepare_messages(
-    std::vector<std::string>& prompts,
+    std::vector<std::string> prompts,
     const std::vector<std::string>& image_paths,
     const std::vector<std::string>& audio_paths) {
-  size_t num_images = image_paths.size();
-  size_t num_audios = audio_paths.size();
-  size_t total_image_tokens = 0;
-  size_t total_audio_tokens = 0;
-
-  // Count total image and audio tokens across all prompts
-  for (const auto& prompt : prompts) {
-    size_t pos = 0;
-    while ((pos = prompt.find(IMG_TOKEN, pos)) != std::string::npos) {
-      total_image_tokens++;
-      pos += IMG_TOKEN.length();
-    }
-    pos = 0;
-    while ((pos = prompt.find(AUDIO_TOKEN, pos)) != std::string::npos) {
-      total_audio_tokens++;
-      pos += AUDIO_TOKEN.length();
-    }
-  }
-
-  auto repeat_token = [](const std::string& token, size_t n) -> std::string {
-    std::string result;
-    result.reserve(n * token.size());
-    for (size_t i = 0; i < n; ++i)
-      result += token;
-    return result;
-  };
-
-  // Prepend tokens if paths are provided but tokens are missing
-  if (total_image_tokens == 0 && num_images > 0) {
-    prompts[0] = repeat_token(IMG_TOKEN, num_images) + prompts[0];
-    total_image_tokens = num_images; // Update count
-  }
-  if (total_audio_tokens == 0 && num_audios > 0) {
-    prompts[0] = repeat_token(AUDIO_TOKEN, num_audios) + prompts[0];
-    total_audio_tokens = num_audios; // Update count
-  }
-
-  // Validate token counts against provided paths
-  ET_CHECK_MSG(
-      total_image_tokens == num_images,
-      "Number of %s tokens (%zu) does not match number of images (%zu). Please check your prompts and image paths.",
-      IMG_TOKEN.c_str(),
-      total_image_tokens,
-      num_images);
-
-  ET_CHECK_MSG(
-      total_audio_tokens == num_audios,
-      "Number of %s tokens (%zu) does not match number of audios (%zu). Please check your prompts and audio paths.",
-      AUDIO_TOKEN.c_str(),
-      total_audio_tokens,
-      num_audios);
-
-  // Build messages and dispatch images/audios.
-  // A model may support both vision and audio modalities simultaneously (e.g.,
-  // omni models). Files are dispatched in prompt order: for each turn, we scan
-  // for IMG_TOKEN and AUDIO_TOKEN tokens and assign the next available
-  // image/audio path respectively, preserving interleaved ordering.
-  std::vector<Message> messages;
-  size_t img_idx = 0;
-  size_t audio_idx = 0;
-  ET_LOG(Info, "Simulation multi-turn:");
-  for (size_t i = 0; i < prompts.size(); ++i) {
-    Message msg;
-    msg.id = i;
-    msg.text = prompts[i];
-    std::string& current_prompt = msg.text;
-
-    // Collect positions of each token type separately
-    std::vector<size_t> audio_positions, img_positions;
-    size_t pos = 0;
-    while ((pos = current_prompt.find(AUDIO_TOKEN, pos)) != std::string::npos) {
-      audio_positions.push_back(pos);
-      pos += AUDIO_TOKEN.length();
-    }
-    pos = 0;
-    while ((pos = current_prompt.find(IMG_TOKEN, pos)) != std::string::npos) {
-      img_positions.push_back(pos);
-      pos += IMG_TOKEN.length();
-    }
-
-    // Merge into (position, Modality) and sort by position
-    std::vector<std::pair<size_t, example::Modality>>
-        ordered_modality_token_ids;
-    ordered_modality_token_ids.reserve(
-        img_positions.size() + audio_positions.size());
-    for (size_t p : audio_positions) {
-      ordered_modality_token_ids.emplace_back(p, example::Modality::kAudio);
-    }
-    for (size_t p : img_positions) {
-      ordered_modality_token_ids.emplace_back(p, example::Modality::kVision);
-    }
-    std::sort(
-        ordered_modality_token_ids.begin(), ordered_modality_token_ids.end());
-
-    // Push file paths in order
-    for (const auto& [_, modality] : ordered_modality_token_ids) {
-      if (modality == example::Modality::kAudio) {
-        msg.files_path.push_back(audio_paths[audio_idx++]);
-      } else if (modality == example::Modality::kVision) {
-        msg.files_path.push_back(image_paths[img_idx++]);
+  auto count_tokens = [&](const std::string& token) {
+    size_t count = 0;
+    for (const auto& prompt : prompts) {
+      for (size_t pos = prompt.find(token); pos != std::string::npos;
+           pos = prompt.find(token, pos + token.size())) {
+        ++count;
       }
     }
-
-    // Log message info
-    std::string paths_str = "[";
-    for (size_t j = 0; j < msg.files_path.size(); ++j) {
-      paths_str += "'";
-      paths_str += msg.files_path[j];
-      paths_str += "'";
-      if (j < msg.files_path.size() - 1)
-        paths_str += ", ";
+    return count;
+  };
+  auto prepare_tokens = [&](const std::string& token, size_t paths) {
+    const size_t count = count_tokens(token);
+    if (count == 0 && paths > 0) {
+      ET_CHECK_MSG(!prompts.empty(), "At least one prompt is required");
+      std::string prefix;
+      prefix.reserve(paths * token.size());
+      for (size_t i = 0; i < paths; ++i) {
+        prefix += token;
+      }
+      prompts.front().insert(0, prefix);
+    } else {
+      ET_CHECK_MSG(
+          count == paths,
+          "Number of %s tokens (%zu) does not match number of paths (%zu)",
+          token.c_str(),
+          count,
+          paths);
     }
-    paths_str += "]";
-    ET_LOG(
-        Info,
-        "Turn-%zu: {id: %zu, text: \"%s\", files_path: %s}",
-        i,
-        i,
-        msg.text.c_str(),
-        paths_str.c_str());
+  };
+  prepare_tokens(IMG_TOKEN, image_paths.size());
+  prepare_tokens(AUDIO_TOKEN, audio_paths.size());
 
-    messages.emplace_back(std::move(msg));
+  std::vector<Message> messages;
+  size_t image_idx = 0;
+  size_t audio_idx = 0;
+  for (auto& prompt : prompts) {
+    Message message{std::move(prompt), {}};
+    size_t image_pos = message.text.find(IMG_TOKEN);
+    size_t audio_pos = message.text.find(AUDIO_TOKEN);
+    while (image_pos != std::string::npos || audio_pos != std::string::npos) {
+      if (image_pos < audio_pos) {
+        message.files.push_back({Modality::kVision, image_paths[image_idx++]});
+        image_pos = message.text.find(IMG_TOKEN, image_pos + IMG_TOKEN.size());
+      } else {
+        message.files.push_back({Modality::kAudio, audio_paths[audio_idx++]});
+        audio_pos =
+            message.text.find(AUDIO_TOKEN, audio_pos + AUDIO_TOKEN.size());
+      }
+    }
+    messages.push_back(std::move(message));
   }
-
   return messages;
 }
 
 inline std::string apply_chat_template(
     const std::string& prompt,
     const std::string& system_prompt,
-    example::ModelVersion model_version) {
-  return std::visit(
-      [&](const auto& model) {
-        return apply_chat_template(system_prompt, prompt, model);
-      },
-      model_version);
-}
+    ModelVersion model_version) {
+  if (model_version == ModelVersion::kGraniteSpeech) {
+    return apply_granite_chat_template(system_prompt, prompt);
+  }
+  if (!is_lfm3(model_version)) {
+    return ::apply_chat_template(system_prompt, prompt, model_version);
+  }
 
-std::vector<MultimodalInput> dispatch_inputs(
-    const std::vector<MultimodalInput>& inputs,
-    const std::string& formatted_prompt) {
-  // Dispatch a formatted prompt into text and multimodal inputs at each
-  // placeholder token position.
-  //
-  // VLM example (SmolVLM):
-  //   inputs:  [cat.jpg (image)]
-  //   prompt:  "<|im_start|>User:<fake_token_around_image><global-img><image>"
-  //            "<fake_token_around_image>Can you describe this image?
-  //            "<end_of_utterance>\nAssistant:"
-  //   returns: ["<|im_start|>User:<fake_token_around_image><global-img>",
-  //             cat.jpg,
-  //             "<fake_token_around_image>Can you describe this image?
-  //             "<end_of_utterance>\nAssistant:"]
-  //
-  // ALM example (Granite Speech):
-  //   inputs:  [speech.wav (audio)]
-  //   prompt:  "<|start_of_role|>user<|end_of_role|><audio>can you transcribe
-  //   the speech into a written format?"
-  //            "<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
-  //   returns: ["<|start_of_role|>user<|end_of_role|>",
-  //             speech.wav,
-  //             "can you transcribe the speech into a written format?
-  //             "<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"]
-  std::vector<MultimodalInput> dispatched_inputs;
-  size_t prompt_pos = 0;
-
-  for (const auto& input : inputs) {
-    if (input.is_image()) {
-      size_t img_token_pos = formatted_prompt.find(IMG_TOKEN, prompt_pos);
-      if (img_token_pos != std::string::npos) {
-        // Add text before the image token
-        if (img_token_pos > prompt_pos) {
-          dispatched_inputs.emplace_back(
-              formatted_prompt.substr(prompt_pos, img_token_pos - prompt_pos));
-        }
-        // Add the image input
-        dispatched_inputs.emplace_back(input);
-        // Move position over the image token
-        prompt_pos = img_token_pos + IMG_TOKEN.length();
-      }
-    } else if (input.is_audio()) {
-      size_t audio_token_pos = formatted_prompt.find(AUDIO_TOKEN, prompt_pos);
-      if (audio_token_pos != std::string::npos) {
-        // Add text before the audio token
-        if (audio_token_pos > prompt_pos) {
-          dispatched_inputs.emplace_back(formatted_prompt.substr(
-              prompt_pos, audio_token_pos - prompt_pos));
-        }
-        // Add the audio input
-        dispatched_inputs.emplace_back(input);
-        // Move position over the audio token
-        prompt_pos = audio_token_pos + AUDIO_TOKEN.length();
-      }
+  std::string expanded = prompt;
+  auto wrap = [&](const std::string& token) {
+    const std::string wrapped = "<|vision_start|>" + token + "<|vision_end|>";
+    for (size_t pos = expanded.find(token); pos != std::string::npos;
+         pos = expanded.find(token, pos + wrapped.size())) {
+      expanded.replace(pos, token.size(), wrapped);
     }
+  };
+  if (accepts_vision(model_version)) {
+    wrap(IMG_TOKEN);
+  }
+  if (accepts_audio(model_version)) {
+    wrap(AUDIO_TOKEN);
   }
 
-  // Add any remaining text after the last token
-  if (prompt_pos < formatted_prompt.length()) {
-    dispatched_inputs.emplace_back(formatted_prompt.substr(prompt_pos));
+  // The multimodal runner does not add BOS during tokenization.
+  std::string formatted = "<|startoftext|>";
+  if (!system_prompt.empty()) {
+    formatted += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
   }
-
-  return dispatched_inputs;
+  return formatted + "<|im_start|>user\n" + expanded +
+      "<|im_end|>\n<|im_start|>assistant\n<think></think>";
 }
+
+inline std::vector<MultimodalInput> dispatch_inputs(
+    std::vector<MultimodalInput> inputs,
+    const std::string& formatted_prompt) {
+  std::vector<MultimodalInput> result;
+  size_t pos = 0;
+  for (auto& input : inputs) {
+    ET_CHECK_MSG(
+        input.is_image() || input.is_audio(), "Expected a modality input");
+    const auto& token = input.is_image() ? IMG_TOKEN : AUDIO_TOKEN;
+    const size_t next = formatted_prompt.find(token, pos);
+    ET_CHECK_MSG(
+        next != std::string::npos,
+        "No %s placeholder for input",
+        token.c_str());
+    if (next > pos) {
+      result.emplace_back(formatted_prompt.substr(pos, next - pos));
+    }
+    result.push_back(std::move(input));
+    pos = next + token.size();
+  }
+  if (pos < formatted_prompt.size()) {
+    result.emplace_back(formatted_prompt.substr(pos));
+  }
+  return result;
+}
+
+} // namespace example

@@ -1,0 +1,40 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+name: Check CMSIS Pack components
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/check-cmsis-pack-components.yml
+      - backends/arm/cmsis_pack/scripts/op_guards.py
+      - backends/cortex_m/ops/op_*.cpp
+      - kernels/portable/cpu/op_*.cpp
+      - kernels/quantized/cpu/op_*.cpp
+
+permissions:
+  contents: read
+
+jobs:
+  check-component-names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check PDSC operator component names
+        env:
+          PYTHONPATH: backends/arm/cmsis_pack/scripts
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          from op_guards import component_csub, discover_components
+
+          components = discover_components(Path.cwd())
+          for component in components:
+              component_csub(component.category, component.name)
+          print(f"Checked {len(components)} operator component names")
+          PY

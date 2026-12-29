@@ -16,12 +16,17 @@ from executorch.backends.arm._passes import (
 )
 
 from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
 )
+from executorch.backends.transforms.fuse_identical_input_transforms_pass import (
+    FuseIdenticalInputTransformsPass,
+)
+from executorch.backends.transforms.utils import get_param_tensor
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -49,6 +54,15 @@ CAT = exir_ops.edge.aten.cat.default
 SLICE = exir_ops.edge.aten.slice_copy.Tensor
 SUM = exir_ops.edge.aten.sum.dim_IntList
 MEAN = exir_ops.edge.aten.mean.dim
+BINARY_OPS = sorted(FuseIdenticalInputTransformsPass._BINARY_ELEMENTWISE_OPS, key=str)
+COMPARISON_OPS = {
+    exir_ops.edge.aten.eq.Tensor,
+    exir_ops.edge.aten.gt.Tensor,
+    exir_ops.edge.aten.ge.Tensor,
+    exir_ops.edge.aten.lt.Tensor,
+    exir_ops.edge.aten.le.Tensor,
+    exir_ops.edge.aten.ne.Tensor,
+}
 
 
 def _assert_call_targets(
@@ -299,20 +313,37 @@ class StopAtSharedTransformInput(torch.nn.Module):
 class StopAtParameter(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(1, 2, 3, 4))
+        self.weight = torch.nn.Parameter(torch.randn(2, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return (x + self.weight).permute(0, 2, 3, 1)
+        return (self.weight - x).permute(0, 2, 3, 1)
 
     data = (torch.randn(1, 2, 3, 4),)
 
 
 def test_propagate_moves_before_parameter_tosa_FP() -> None:
     def predicate(targets: list[object]) -> None:
-        assert targets.index(ADD) < targets.index(PERMUTE)
+        assert targets.index(PERMUTE) < targets.index(SUB)
+
+    module = StopAtParameter()
+    expected_weight = module.weight.detach().reshape(1, 2, 1, 1).permute(0, 2, 3, 1)
+
+    def check_parameter(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        sub = next(node for node in exported_program.graph.nodes if node.target == SUB)
+        assert sub.args[0] is parameter
+        assert sub.args[1].target == PERMUTE
+        return exported_program
 
     pipeline = PassPipeline[input_t](
-        StopAtParameter(),
+        module,
         StopAtParameter.data,
         quantize=False,
         ops_before_pass={
@@ -322,7 +353,384 @@ def test_propagate_moves_before_parameter_tosa_FP() -> None:
             "executorch_exir_dialects_edge__ops_aten_permute_copy_default": 1,
         },
         pass_list=[PropagateViewCopyPermuteUpPass],
+        pass_functions=[_assert_call_targets(predicate), check_parameter],
+    )
+    pipeline.run()
+
+
+class RepeatedParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor([[0.0, 1.0], [2.0, 3.0]]))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (self.weight + self.weight).permute(1, 0) + x
+
+    data = (torch.zeros(2, 2),)
+
+
+def test_propagate_up_stops_at_repeated_parameter_tosa_FP() -> None:
+    module = RepeatedParameter()
+    expected_weight = module.weight.detach().clone()
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        inner_add = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.target == ADD and node.args == (parameter, parameter)
+        )
+        permute = next(
+            node for node in exported_program.graph.nodes if node.target == PERMUTE
+        )
+        nodes = list(exported_program.graph.nodes)
+        assert nodes.index(inner_add) < nodes.index(permute)
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        RepeatedParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteUpPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class DownwardParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.permute(0, 2, 3, 1) - self.weight
+
+    data = (torch.randn(1, 2, 3, 4),)
+
+
+def test_propagate_down_moves_before_parameter_tosa_FP() -> None:
+    module = DownwardParameter()
+    expected_weight = module.weight.detach().reshape(1, 1, 1, 2).permute(0, 3, 1, 2)
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        call_targets = [
+            node.target
+            for node in exported_program.graph.nodes
+            if node.op == "call_function"
+        ]
+        assert call_targets.index(SUB) < call_targets.index(PERMUTE)
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        sub = next(node for node in exported_program.graph.nodes if node.target == SUB)
+        assert sub.args[0].name == "x"
+        assert sub.args[1] is parameter
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        DownwardParameter.data,
+        quantize=False,
+        ops_before_pass={
+            "executorch_exir_dialects_edge__ops_aten_permute_copy_default": 1,
+        },
+        ops_after_pass={
+            "executorch_exir_dialects_edge__ops_aten_permute_copy_default": 1,
+        },
+        pass_list=[PropagateViewCopyPermuteDownPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class RankExpandingDownwardParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(1, 1, 3, 2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.permute(1, 0) - self.weight
+
+    data = (torch.randn(2, 3),)
+
+
+def test_propagate_down_lifts_permute_for_rank_expanding_parameter_tosa_FP() -> None:
+    module = RankExpandingDownwardParameter()
+    expected_weight = module.weight.detach().permute(0, 1, 3, 2)
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        sub = next(node for node in exported_program.graph.nodes if node.target == SUB)
+        moved_permute = next(
+            node for node in exported_program.graph.nodes if node.target == PERMUTE
+        )
+        assert sub.args[0].name == "x"
+        assert sub.args[1] is parameter
+        assert moved_permute.args[1] == [0, 1, 3, 2]
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        RankExpandingDownwardParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteDownPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class RankExpandingUpwardParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(1, 1, 2, 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (self.weight - x).permute(0, 1, 3, 2)
+
+    data = (torch.randn(2, 3),)
+
+
+def test_propagate_up_projects_permute_for_rank_expanding_parameter_tosa_FP() -> None:
+    module = RankExpandingUpwardParameter()
+    expected_weight = module.weight.detach().permute(0, 1, 3, 2)
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        sub = next(node for node in exported_program.graph.nodes if node.target == SUB)
+        moved_permute = next(
+            node for node in exported_program.graph.nodes if node.target == PERMUTE
+        )
+        assert sub.args[0] is parameter
+        assert sub.args[1] is moved_permute
+        assert moved_permute.args[1] == [1, 0]
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        RankExpandingUpwardParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteUpPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class UnprojectableRankExpandingUpwardParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(4, 1, 2, 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (self.weight - x).permute(2, 1, 0, 3)
+
+    data = (torch.randn(2, 3),)
+
+
+def test_propagate_up_rejects_permute_mixing_added_dims_tosa_FP() -> None:
+    module = UnprojectableRankExpandingUpwardParameter()
+    expected_weight = module.weight.detach().clone()
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        targets = [
+            node.target
+            for node in exported_program.graph.nodes
+            if node.op == "call_function"
+        ]
+        assert targets.index(SUB) < targets.index(PERMUTE)
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        UnprojectableRankExpandingUpwardParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteUpPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class DownwardForkParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor([10.0, 20.0]))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = x.permute(0, 2, 3, 1)
+        return y - self.weight, -y
+
+    data = (torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2),)
+
+
+def test_propagate_down_updates_parameter_when_splitting_fork_tosa_FP() -> None:
+    module = DownwardForkParameter()
+    expected_weight = module.weight.detach().reshape(1, 1, 1, 2).permute(0, 3, 1, 2)
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        call_targets = [
+            node.target
+            for node in exported_program.graph.nodes
+            if node.op == "call_function"
+        ]
+        assert call_targets.count(PERMUTE) == 2
+        assert call_targets.index(SUB) < call_targets.index(PERMUTE)
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        DownwardForkParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteDownPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class RankExpandingDownwardForkParameter(torch.nn.Module):
+    def __init__(self, leading_size: int) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(leading_size, 3, 4, 2))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = x.permute(1, 2, 0)
+        return y - self.weight, -y
+
+    data = (torch.randn(2, 3, 4),)
+
+
+@pytest.mark.parametrize("leading_size", [1, 5])
+def test_propagate_down_updates_rank_expanding_parameter_at_fork_tosa_FP(
+    leading_size: int,
+) -> None:
+    module = RankExpandingDownwardForkParameter(leading_size)
+    expected_weight = module.weight.detach().permute(0, 3, 1, 2)
+
+    def check(exported_program: ExportedProgram) -> ExportedProgram:
+        parameter = next(
+            node
+            for node in exported_program.graph.nodes
+            if node.name in exported_program.graph_signature.inputs_to_parameters
+        )
+        torch.testing.assert_close(
+            get_param_tensor(exported_program, parameter), expected_weight
+        )
+        sub = next(node for node in exported_program.graph.nodes if node.target == SUB)
+        neg = next(node for node in exported_program.graph.nodes if node.target == NEG)
+        assert sub.args[0].name == "x"
+        assert sub.args[1] is parameter
+        assert neg.args[0].name == "x"
+        permutes = {
+            node.args[0]: node.args[1]
+            for node in exported_program.graph.nodes
+            if node.target == PERMUTE
+        }
+        assert permutes == {sub: [0, 2, 3, 1], neg: [1, 2, 0]}
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        module,
+        RankExpandingDownwardForkParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteDownPass],
+        pass_functions=[check],
+    )
+    pipeline.run()
+
+
+class SharedDownwardParameter(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(2))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return x.permute(0, 2, 3, 1) - self.weight, self.weight
+
+    data = (torch.randn(1, 2, 3, 4),)
+
+
+def test_propagate_down_stops_at_shared_parameter_tosa_FP() -> None:
+    def predicate(targets: list[object]) -> None:
+        assert targets.index(PERMUTE) < targets.index(SUB)
+
+    pipeline = PassPipeline[input_t](
+        SharedDownwardParameter(),
+        SharedDownwardParameter.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteDownPass],
         pass_functions=[_assert_call_targets(predicate)],
+    )
+    pipeline.run()
+
+
+class MutableDownwardBuffer(torch.nn.Module):
+    offset: torch.Tensor
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("offset", torch.randn(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.offset.add_(1.0)
+        return x.permute(0, 2, 3, 1) - self.offset
+
+    data = (torch.randn(1, 2, 3, 4),)
+
+
+def test_propagate_down_stops_at_mutable_buffer_tosa_FP() -> None:
+    def predicate(targets: list[object]) -> None:
+        assert targets.index(PERMUTE) < targets.index(SUB)
+
+    def check_mutation(exported_program: ExportedProgram) -> ExportedProgram:
+        assert exported_program.graph_signature.buffers_to_mutate
+        return exported_program
+
+    pipeline = PassPipeline[input_t](
+        MutableDownwardBuffer(),
+        MutableDownwardBuffer.data,
+        quantize=False,
+        pass_list=[PropagateViewCopyPermuteDownPass],
+        pass_functions=[_assert_call_targets(predicate), check_mutation],
     )
     pipeline.run()
 
@@ -733,6 +1141,221 @@ def test_up_pass_keeps_scatter_input_view_after_slice() -> None:
     assert scatter.args[0] is view
 
 
+@pytest.mark.parametrize(
+    "width, shared, metadata, hoist",
+    [
+        (2, True, "static", False),
+        (6, True, "static", False),
+        (7, True, "static", True),
+        (4, False, "static", True),
+        (4, True, "symbolic", False),
+        (7, True, "int48", False),
+    ],
+)
+def test_up_pass_permute_across_slice(
+    width: int, shared: bool, metadata: str, hoist: bool
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    part = graph.call_function(SLICE, args=(x, 2, 0, width))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    graph.output((permute, x) if shared else (permute,))
+
+    dtype = torch.int32 if metadata == "int48" else torch.float32
+    shape_env = ShapeEnv()
+    batch = (
+        shape_env.create_symintnode(sympy.Symbol("batch"), hint=2)
+        if metadata == "symbolic"
+        else 2
+    )
+    if isinstance(batch, torch.SymInt):
+        shape_env.constrain_symbol_range(
+            batch.node.expr, compiler_min=2, compiler_max=8
+        )
+    with FakeTensorMode(shape_env=shape_env):
+        x.meta["val"] = torch.empty((batch, 5, 12), dtype=dtype)
+        part.meta["val"] = torch.empty((batch, 5, width), dtype=dtype)
+        permute.meta["val"] = torch.empty((batch, width, 5), dtype=dtype)
+    if metadata == "int48":
+        x.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    (moved,) = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    (source,) = moved.all_input_nodes
+    assert source.target == ("x" if hoist else SLICE)
+    for size in (2, 3) if metadata == "symbolic" else (2,):
+        data = torch.arange(size * 5 * 12, dtype=dtype).reshape(size, 5, 12)
+        expected = data[:, :, :width].transpose(1, 2)
+        torch.testing.assert_close(
+            gm(data), (expected, data) if shared else (expected,)
+        )
+
+
+def test_up_pass_does_not_block_slice_with_missing_metadata() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    part = graph.call_function(SLICE, args=(x, 2, 0, 4))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    graph.output((permute, x))
+
+    # Canonicalization needs complete metadata before propagation starts.
+    assert not PropagateViewCopyPermuteUpPass().blocks_moving(permute, permute, [part])
+
+
+@pytest.mark.parametrize(
+    "layouts, full, local",
+    [
+        ((None, (0, 2, 1), None), 0, 1),
+        (((0, 2, 1), (2, 0, 1), None), 0, 2),
+        # A shared transpose plus a local one costs 160 elements, versus 120.
+        (((0, 2, 1), (2, 0, 1), (0, 2, 1)), 0, 3),
+        (((0, 2, 1),) * 3, 1, 0),
+    ],
+)
+def test_up_pass_shares_only_matching_slice_permutations(
+    layouts: tuple[tuple[int, ...] | None, ...], full: int, local: int
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(120, dtype=torch.float32).reshape(2, 5, 12)
+    x.meta["val"] = data
+    outputs = []
+    expected = []
+    for i, layout in enumerate(layouts):
+        start = 4 * i
+        node = graph.call_function(SLICE, args=(x, 2, start, start + 4))
+        value = data[:, :, start : start + 4].contiguous()
+        node.meta["val"] = value
+        if layout is not None:
+            node = graph.call_function(PERMUTE, args=(node, list(layout)))
+            value = value.permute(layout).contiguous()
+            node.meta["val"] = value
+        outputs.append(node)
+        expected.append(value)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == full + local
+    assert sum(n.meta["val"].numel() for n in permutes) == sum(
+        value.numel() for layout, value in zip(layouts, expected) if layout is not None
+    )
+    assert sum(n.all_input_nodes[0].target == SLICE for n in permutes) == local
+    if full:
+        (shared,) = [n for n in permutes if n.all_input_nodes[0].op == "placeholder"]
+        assert len(shared.users) == layouts.count((0, 2, 1))
+
+
+@pytest.mark.parametrize(
+    "widths, hoist",
+    [
+        ((1, 1), False),  # Two 1% slices would cost 50x as much if hoisted.
+        ((60, 39), False),
+        ((39, 60), False),
+        ((40, 60), True),  # Equal volume, one fewer transpose.
+        ((45, 60), True),  # Overlapping slices count once per local transpose.
+    ],
+)
+def test_up_pass_compares_matching_slice_volume(
+    widths: tuple[int, int], hoist: bool
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(1000, dtype=torch.float32).reshape(2, 5, 100)
+    x.meta["val"] = data
+    outputs = []
+    expected = []
+    for start, end in ((0, widths[0]), (100 - widths[1], 100)):
+        part = graph.call_function(SLICE, args=(x, 2, start, end))
+        part.meta["val"] = data[:, :, start:end].contiguous()
+        permute = graph.call_function(PERMUTE, args=(part, [1, 0, 2]))
+        value = data[:, :, start:end].transpose(0, 1).contiguous()
+        permute.meta["val"] = value
+        outputs.append(permute)
+        expected.append(value)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == (1 if hoist else 2)
+    target = "x" if hoist else SLICE
+    assert all(n.all_input_nodes[0].target == target for n in permutes)
+    assert sum(n.meta["val"].numel() for n in permutes) == min(
+        data.numel(), sum(value.numel() for value in expected)
+    )
+
+
+@pytest.mark.parametrize("sibling", ["full", "multiple_users", "int48", "missing"])
+def test_up_pass_counts_only_reusable_slice_permutations(sibling: str) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((2, 5, 12))
+    part = graph.call_function(SLICE, args=(x, 2, 0, 4))
+    part.meta["val"] = torch.empty((2, 5, 4))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    other = x
+    if sibling != "full":
+        other = graph.call_function(SLICE, args=(x, 2, 4, 12))
+        if sibling != "missing":
+            other.meta["val"] = torch.empty((2, 5, 8))
+        if sibling == "int48":
+            other.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
+    peer = graph.call_function(PERMUTE, args=(other, [0, 2, 1]))
+    graph.output(
+        (permute, peer, other) if sibling == "multiple_users" else (permute, peer)
+    )
+
+    blocked = PropagateViewCopyPermuteUpPass().blocks_moving(permute, permute, [part])
+    assert blocked == (sibling != "full")
+
+
+@pytest.mark.parametrize(
+    "width, extra_user, hoist",
+    [
+        (6, False, True),  # Both slices feed multiple users in the same layout.
+        (8, False, False),  # A full transpose would double the volume.
+        (6, True, False),  # Another consumer needs the original layout.
+    ],
+)
+def test_up_pass_shares_matching_slice_fanouts(
+    width: int, extra_user: bool, hoist: bool
+) -> None:
+    """Check placement and values when both slice permutations fan out."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(10 * width, dtype=torch.float32).reshape(2, 5, width)
+    x.meta["val"] = data
+    outputs: list[torch.fx.Node] = []
+    expected: list[torch.Tensor] = []
+    for start in (0, 2):
+        part = graph.call_function(SLICE, args=(x, 2, start, start + 2))
+        part.meta["val"] = data[:, :, start : start + 2].contiguous()
+        permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+        value = part.meta["val"].transpose(1, 2).contiguous()
+        permute.meta["val"] = value
+        neg = graph.call_function(NEG, args=(permute,))
+        neg.meta["val"] = -value
+        outputs.extend((permute, neg))
+        expected.extend((value, -value))
+    if extra_user:
+        outputs.append(x)
+        expected.append(data)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == (1 if hoist else 2)
+    target = "x" if hoist else SLICE
+    assert all(n.all_input_nodes[0].target == target for n in permutes)
+
+
 def test_up_pass_hoists_matching_transform_chain_across_slice_fanout() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -954,7 +1577,7 @@ def test_down_pass_keeps_permute_before_multiple_exit_pointwise_region() -> None
     assert targets.index(PERMUTE) < targets.index(FLOOR) < targets.index(SUB)
 
 
-def test_down_pass_keeps_lower_rank_singleton_input_before_binary_op() -> None:
+def test_down_pass_moves_past_lower_rank_singleton_input() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((1, 2, 3, 4))
@@ -968,7 +1591,120 @@ def test_down_pass_keeps_lower_rank_singleton_input_before_binary_op() -> None:
 
     targets = _run_pass_on_graph(graph, PropagateViewCopyPermuteDownPass)
 
+    assert targets.index(ADD) < targets.index(PERMUTE)
+
+
+def test_down_pass_lifts_permute_across_rank_expanding_binary_op() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((2, 3))
+    invariant = graph.placeholder("invariant")
+    invariant.meta["val"] = torch.empty((1, 1, 1, 1))
+    permute = graph.call_function(PERMUTE, args=(x, [1, 0]))
+    permute.meta["val"] = torch.empty((3, 2))
+    add = graph.call_function(ADD, args=(permute, invariant))
+    add.meta["val"] = torch.empty((1, 1, 3, 2))
+    graph.output(add)
+
+    graph_module = _run_pass_on_graph_module(graph, PropagateViewCopyPermuteDownPass)
+    call_nodes = [
+        node for node in graph_module.graph.nodes if node.op == "call_function"
+    ]
+    targets = [node.target for node in call_nodes]
+    moved_permute = next(node for node in call_nodes if node.target == PERMUTE)
+
+    assert targets.index(ADD) < targets.index(PERMUTE)
+    assert moved_permute.args[1] == [0, 1, 3, 2]
+    x_data = torch.randn(2, 3)
+    invariant_data = torch.randn(1, 1, 1, 1)
+    expected = x_data.permute(1, 0) + invariant_data
+    torch.testing.assert_close(graph_module(x_data, invariant_data), expected)
+
+
+def test_up_pass_projects_permute_across_rank_expanding_binary_op() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((2, 3))
+    invariant = graph.placeholder("invariant")
+    invariant.meta["val"] = torch.empty((1, 1, 1, 1))
+    add = graph.call_function(ADD, args=(x, invariant))
+    add.meta["val"] = torch.empty((1, 1, 2, 3))
+    permute = graph.call_function(PERMUTE, args=(add, [0, 1, 3, 2]))
+    permute.meta["val"] = torch.empty((1, 1, 3, 2))
+    graph.output(permute)
+
+    graph_module = _run_pass_on_graph_module(graph, PropagateViewCopyPermuteUpPass)
+    call_nodes = [
+        node for node in graph_module.graph.nodes if node.op == "call_function"
+    ]
+    targets = [node.target for node in call_nodes]
+    moved_permute = next(node for node in call_nodes if node.target == PERMUTE)
+
     assert targets.index(PERMUTE) < targets.index(ADD)
+    assert moved_permute.args[1] == [1, 0]
+    x_data = torch.randn(2, 3)
+    invariant_data = torch.randn(1, 1, 1, 1)
+    expected = (x_data + invariant_data).permute(0, 1, 3, 2)
+    torch.testing.assert_close(graph_module(x_data, invariant_data), expected)
+
+
+@pytest.mark.parametrize(
+    "binary_op",
+    BINARY_OPS,
+)
+def test_down_pass_moves_past_invariant_input_for_all_binary_ops(
+    binary_op: Callable[..., object],
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
+    invariant = graph.placeholder("invariant")
+    invariant.meta["val"] = torch.empty((1, 1), dtype=torch.int32)
+    permute = graph.call_function(PERMUTE, args=(x, [0, 2, 3, 1]))
+    permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int32)
+    binary = graph.call_function(binary_op, args=(permute, invariant))
+    output_dtype = (
+        torch.bool
+        if binary_op in COMPARISON_OPS
+        else (
+            torch.float32 if binary_op == exir_ops.edge.aten.div.Tensor else torch.int32
+        )
+    )
+    binary.meta["val"] = torch.empty((1, 3, 4, 2), dtype=output_dtype)
+    graph.output(binary)
+
+    targets = _run_pass_on_graph(graph, PropagateViewCopyPermuteDownPass)
+
+    assert targets.index(binary_op) < targets.index(PERMUTE)
+
+
+@pytest.mark.parametrize("binary_op", BINARY_OPS)
+def test_up_pass_crosses_invariant_fan_in_for_all_binary_ops(
+    binary_op: Callable[..., object],
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
+    invariant = graph.placeholder("invariant")
+    invariant.meta["val"] = torch.empty((1, 1), dtype=torch.int32)
+    neg = graph.call_function(NEG, args=(x,))
+    neg.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
+    binary = graph.call_function(binary_op, args=(invariant, neg))
+    output_dtype = (
+        torch.bool
+        if binary_op in COMPARISON_OPS
+        else (
+            torch.float32 if binary_op == exir_ops.edge.aten.div.Tensor else torch.int32
+        )
+    )
+    binary.meta["val"] = torch.empty((1, 2, 3, 4), dtype=output_dtype)
+    permute = graph.call_function(PERMUTE, args=(binary, [0, 2, 3, 1]))
+    permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=output_dtype)
+    graph.output(permute)
+
+    targets = _run_pass_on_graph(graph, PropagateViewCopyPermuteUpPass)
+
+    assert targets.index(PERMUTE) < targets.index(NEG) < targets.index(binary_op)
 
 
 def test_down_pass_keeps_sunk_view_before_rank_reducing_permute() -> None:
@@ -1192,6 +1928,44 @@ def test_down_pass_keeps_permutation_before_sum() -> None:
     assert targets.index(transform.target) < targets.index(SUM)
     assert sum_node.args[1] == [3]
     assert transform.meta["val"].shape == torch.Size((1, 3, 4, 2))
+
+
+@pytest.mark.parametrize("shape", [(3, 3), (2, 3)])
+@pytest.mark.parametrize("mean_first", [False, True])
+@pytest.mark.parametrize("run_up_pass", [False, True])
+@pytest.mark.parametrize("fork", [False, True])
+def test_down_pass_keeps_layout_invariant_frontier_on_its_branch(
+    shape: tuple[int, int], mean_first: bool, run_up_pass: bool, fork: bool
+) -> None:
+    x_data = torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape)
+    y_data = x_data + 1
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty_like(x_data)
+    y = graph.placeholder("y")
+    y.meta["val"] = torch.empty_like(y_data)
+    permute = graph.call_function(PERMUTE, args=(x, [1, 0]))
+    permute.meta["val"] = torch.empty((shape[1], shape[0]))
+    mean = graph.call_function(MEAN, args=(permute, [0, 1], True))
+    mean.meta["val"] = torch.empty((1, 1))
+    add_args = (mean, y) if mean_first else (y, mean)
+    add = graph.call_function(ADD, args=add_args)
+    add.meta["val"] = torch.empty_like(y_data)
+    if fork:
+        neg = graph.call_function(NEG, args=(mean,))
+        neg.meta["val"] = torch.empty((1, 1))
+        graph.output((add, neg))
+    else:
+        graph.output(add)
+
+    graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+    expected = graph_module(x_data, y_data)
+    graph_module = PropagateViewCopyPermuteDownPass().call(graph_module).graph_module
+    if run_up_pass:
+        graph_module = PropagateViewCopyPermuteUpPass().call(graph_module).graph_module
+
+    graph_module.graph.lint()
+    torch.testing.assert_close(graph_module(x_data, y_data), expected)
 
 
 @pytest.mark.parametrize("mean_first", [False, True])
@@ -1439,7 +2213,7 @@ def test_propagate_moves_before_dtype_changing_rescale() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(x, torch.int8, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(x, torch.int8, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 2, 3, 1]))
     permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int8)
@@ -1655,6 +2429,24 @@ def test_propagate_up_keeps_view_after_table_with_batched_singleton_spatial() ->
     assert targets.index(TABLE) < targets.index(VIEW)
 
 
+def test_propagate_up_hoists_view_through_table_for_safe_shapes() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((1, 1, 1, 64), dtype=torch.int8)
+    table = graph.placeholder("table")
+    table.meta["val"] = torch.empty((256,), dtype=torch.int8)
+    table_node = graph.call_function(TABLE, args=(x, table))
+    table_node.meta["val"] = torch.empty((1, 1, 1, 64), dtype=torch.int8)
+    view = graph.call_function(VIEW, args=(table_node, [1, 64]))
+    view.meta["val"] = torch.empty((1, 64), dtype=torch.int8)
+    graph.output(view)
+
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+INT")):
+        targets = _run_pass_on_graph(graph, PropagateViewCopyPermuteUpPass)
+
+    assert targets.index(VIEW) < targets.index(TABLE)
+
+
 def test_propagate_down_still_sinks_view_through_table_for_safe_shapes() -> None:
     """The guard is limited to [N, 1, 1, C] with N > 1; other views sink."""
     graph = torch.fx.Graph()
@@ -1678,8 +2470,8 @@ def test_propagate_stops_at_per_channel_rescale() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((2, 3, 4, 5), dtype=torch.int32)
-    rescale = graph.call_function(
-        RESCALE, args=(x, torch.int8, [1.0, 1.0, 1.0, 1.0, 1.0], 0, 0)
+    rescale = create_rescale_node(
+        graph, args=(x, torch.int8, [1.0, 1.0, 1.0, 1.0, 1.0], 0, 0)
     )
     rescale.meta["val"] = torch.empty((2, 3, 4, 5), dtype=torch.int8)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 3, 1, 2]))
@@ -1697,7 +2489,7 @@ def test_propagate_stops_at_rescale_changing_special_dtype() -> None:
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((1, 1, 1, 15), dtype=torch.int32)
     x.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
-    rescale = graph.call_function(RESCALE, args=(x, torch.int32, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(x, torch.int32, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 1, 1, 15), dtype=torch.int32)
     view = graph.call_function(VIEW, args=(rescale, [15]))
     view.meta["val"] = torch.empty((15,), dtype=torch.int32)
@@ -1714,7 +2506,7 @@ def test_propagate_up_stops_at_shared_rescale_producer() -> None:
     x.meta["val"] = torch.empty((10, 80, 16), dtype=torch.int8)
     y = graph.placeholder("y")
     y.meta["val"] = torch.empty((10, 80, 16), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(x, torch.int32, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(x, torch.int32, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((10, 80, 16), dtype=torch.int32)
     permute = graph.call_function(PERMUTE, args=(rescale, [1, 0, 2]))
     permute.meta["val"] = torch.empty((80, 10, 16), dtype=torch.int32)
@@ -1737,7 +2529,7 @@ def test_smaller_dtype_pass_restores_permute_after_narrowing_rescale_fed_by_bina
     y.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
     add = graph.call_function(ADD, args=(x, y))
     add.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(add, torch.int8, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(add, torch.int8, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 2, 3, 1]))
     permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int8)
@@ -1763,7 +2555,7 @@ def test_propagate_up_crosses_same_width_rescale_fed_by_binary_op() -> None:
     y.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
     add = graph.call_function(ADD, args=(x, y))
     add.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(add, torch.int32, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(add, torch.int32, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 2, 3, 1]))
     permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int32)
@@ -1781,7 +2573,7 @@ def test_smaller_dtype_pass_restores_permute_after_narrowing_rescale_from_shared
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(x, torch.int8, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(x, torch.int8, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
     other = graph.call_function(NEG, args=(x,))
     other.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
@@ -1809,7 +2601,7 @@ def test_propagate_up_crosses_widening_rescale_fed_by_binary_op() -> None:
     y.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
     add = graph.call_function(ADD, args=(x, y))
     add.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
-    rescale = graph.call_function(RESCALE, args=(add, torch.int32, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(add, torch.int32, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 2, 3, 1]))
     permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int32)
@@ -1829,7 +2621,7 @@ def test_smaller_dtype_pass_restores_permute_after_narrowing_rescale_behind_unar
     x.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
     clone = graph.call_function(CLONE, args=(x,))
     clone.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int32)
-    rescale = graph.call_function(RESCALE, args=(clone, torch.int8, [1.0], 0, 0))
+    rescale = create_rescale_node(graph, args=(clone, torch.int8, [1.0], 0, 0))
     rescale.meta["val"] = torch.empty((1, 2, 3, 4), dtype=torch.int8)
     permute = graph.call_function(PERMUTE, args=(rescale, [0, 2, 3, 1]))
     permute.meta["val"] = torch.empty((1, 3, 4, 2), dtype=torch.int8)
@@ -1870,7 +2662,7 @@ def test_permute_does_not_cross_int48_rescale_input() -> None:
     x = graph.placeholder("x")
     x.meta["val"] = torch.empty((2, 3, 5), dtype=torch.int32)
     x.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
-    rescale = graph.call_function(RESCALE, args=(x, torch.int8, [0.25], 0, 0))
+    rescale = create_rescale_node(graph, args=(x, torch.int8, [0.25], 0, 0))
     rescale.meta["val"] = torch.empty((2, 3, 5), dtype=torch.int8)
     permute = graph.call_function(PERMUTE, args=(rescale, [1, 0, 2]))
     permute.meta["val"] = torch.empty((3, 2, 5), dtype=torch.int8)

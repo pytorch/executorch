@@ -14,6 +14,7 @@ from typing import Any, List
 import torch
 import tosa_serializer as ts
 
+from executorch.backends.arm.tosa.mapping import MX_DTYPES
 from executorch.backends.arm.tosa.specification import Tosa_1_00, TosaSpecification
 
 
@@ -37,16 +38,20 @@ def supported_data_layout_dtypes(
                 supported_dtypes.append(ts.DType.INT16)
     if tosa_spec.support_float():
         supported_dtypes.extend([ts.DType.FP16, ts.DType.FP32])
-    if tosa_spec.support_extension("bf16"):
-        supported_dtypes.append(ts.DType.BF16)
-    if tosa_spec.support_extension("fp8e4m3"):
-        supported_dtypes.append(ts.DType.FP8E4M3)
-    if tosa_spec.support_extension("fp8e5m2"):
-        supported_dtypes.append(ts.DType.FP8E5M2)
-    if include_mxfp and tosa_spec.support_extension("mxfp"):
-        for dtype in (ts.DType.FP8E4M3, ts.DType.FP8E5M2):
-            if dtype not in supported_dtypes:
-                supported_dtypes.append(dtype)
+    for extension, dtype in (
+        ("int64", ts.DType.INT64),
+        ("bf16", ts.DType.BF16),
+        ("fp8e4m3", ts.DType.FP8E4M3),
+        ("fp8e5m2", ts.DType.FP8E5M2),
+    ):
+        if tosa_spec.support_extension(extension):
+            supported_dtypes.append(dtype)
+    if include_mxfp and tosa_spec.support_extension("mx_common"):
+        supported_dtypes.extend(
+            dtype
+            for mx_type, dtype in MX_DTYPES.items()
+            if tosa_spec.support_extension(mx_type.format_extension)
+        )
     return supported_dtypes
 
 
@@ -151,7 +156,7 @@ def validate_valid_dtype(
     Example:
         from executorch.backends.arm.operators.operator_validation_utils import \
             validate_valid_dtype
-        import serializer.tosa_serializer as ts
+        from tosa_tools import tosa_serializer as ts
 
         validate_valid_dtype(
             self.target,
@@ -224,6 +229,9 @@ def adjust_pooling_pad_if_needed(
         int | torch.SymInt: Post-padding to satisfy the TOSA formula.
 
     """
+    if not ceil_mode and pad == 0:
+        return 0
+
     numerator = input_size - kernel_size + 2 * pad
     if ceil_mode:
         output_size = (numerator + stride - 1) // stride + 1

@@ -24,6 +24,7 @@ Generating a JSON report:
 # quantized_decomposed::dequantize_per_tensor / quantize_per_tensor are available.
 import executorch.extension.pybindings.portable_lib  # noqa: F401
 import executorch.kernels.quantized  # noqa: F401
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 from executorch.backends.nxp.tests.tester import NeutronTester
 from executorch.backends.test.suite.flow import TestFlow
 
@@ -31,15 +32,10 @@ from executorch.backends.test.suite.flow import TestFlow
 # Tests known to fail on Neutron due to known bugs. Marked as xfail
 # (strict=True) so that an unexpected pass is also reported.
 _NEUTRON_XFAILS = [
-    # Operator failures:
-    "test_lstm_return_hidden_states",  # Accuracy error.
-    "test_lstm_seq_lengths",  # Timeout.
-    "test_lstm_num_layers",  # Timeout.
     # Model failures:
     "dynamic_shapes",  # EIEX-1136
     "test_convnext_small",  # AIR-15298
-    "test_densenet161",  # EIEX-1102
-    "test_inception_v3",  # EIEX-1103
+    "test_inception_v3",  # Accuracy error.
     "test_maxvit_t",  # EIEX-1104
     "test_resnet50",  # EIEX-1105
     "test_resnext50_32x4d",  # EIEX-1106
@@ -51,7 +47,9 @@ _NEUTRON_XFAILS = [
 ]
 
 
-def _create_neutron_int8_ptq_flow(target: str = "imxrt700") -> TestFlow:
+def _create_neutron_int8_ptq_flow(
+    target: str = DEFAULT_TARGET,
+) -> TestFlow:
     """Create the standard INT8 PTQ flow for the Neutron backend.
 
     The tester_factory receives (model, example_inputs) from the suite

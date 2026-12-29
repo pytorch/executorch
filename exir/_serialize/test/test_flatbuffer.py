@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from typing import Dict, Optional, Sequence
 from unittest.mock import patch
 
@@ -41,11 +42,11 @@ class TestResourceFiles(unittest.TestCase):
         Args:
             files: Mapping of filename to contents.
         """
-        with patch.object(
-            _flatbuffer.importlib.resources, "read_binary"
-        ) as mock_read_binary:
-            # Use the fake resource files when looking up resources.
-            mock_read_binary.side_effect = lambda _, name: files[name]
+        with tempfile.TemporaryDirectory() as resource_dir, patch.object(
+            _flatbuffer.importlib.resources, "files", return_value=Path(resource_dir)
+        ):
+            for name, data in files.items():
+                Path(resource_dir, name).write_bytes(data)
             return _ResourceFiles(tuple(files.keys()))
 
     def test_load_and_write(self) -> None:
@@ -115,11 +116,11 @@ class TestPrepareSchema(unittest.TestCase):
         """Calls _prepare_schema(), using `files` to get the original contents
         of the schema files.
         """
-        with patch.object(
-            _flatbuffer.importlib.resources, "read_binary"
-        ) as mock_read_binary:
-            # Use the fake resource files when looking up resources.
-            mock_read_binary.side_effect = lambda _, name: schema_files[name]
+        with tempfile.TemporaryDirectory() as resource_dir, patch.object(
+            _flatbuffer.importlib.resources, "files", return_value=Path(resource_dir)
+        ):
+            for name, data in schema_files.items():
+                Path(resource_dir, name).write_bytes(data)
             return _flatbuffer._prepare_schema(
                 out_dir=out_dir,
                 constant_tensor_alignment=constant_tensor_alignment,
@@ -309,3 +310,32 @@ class TestReplaceNonFiniteInJson(unittest.TestCase):
         result = json.loads(_replace_non_finite_in_json(content))
         self.assertEqual(result["name"], "a:Infinity,b")
         self.assertEqual(result["v"], "inf")
+
+
+class TestGetFlatcPath(unittest.TestCase):
+    def assert_finds_packaged_flatc(self, platform: str, filename: str) -> None:
+        """Checks that flatc is found in executorch.data.bin under its wheel name."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            (bin_dir / filename).touch()
+            packages = {
+                _flatbuffer.__package__: Path(tmp),
+                "executorch.data.bin": bin_dir,
+            }
+            with patch.object(
+                _flatbuffer.importlib.resources,
+                "files",
+                side_effect=packages.__getitem__,
+            ), patch("sys.platform", platform), patch.multiple(
+                _flatbuffer, _flatc_cached_path=None, _flatc_exit_stack=None
+            ):
+                self.assertEqual(_flatbuffer._get_flatc_path(), str(bin_dir / filename))
+
+    def test_windows_wheel_flatc_exe(self) -> None:
+        self.assert_finds_packaged_flatc("win32", "flatc.exe")
+
+    def test_non_windows_wheel_flatc(self) -> None:
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                self.assert_finds_packaged_flatc(platform, "flatc")

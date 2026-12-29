@@ -30,7 +30,7 @@ into the core graph.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, final, List, Optional
+from typing import Any, Dict, final, List, Optional
 
 import torch
 
@@ -104,6 +104,27 @@ def _parse_compile_specs(
     return external_tag, serialize_as_ptn
 
 
+def serialize_native_graph(
+    graph_module: torch.fx.GraphModule,
+    graph_signature: object,
+    state_dict: dict[str, Any],
+    constants: dict[str, Any],
+    range_constraints: dict[Any, Any],
+) -> tuple[bytes, dict[str, torch.Tensor]]:
+    """The native graph and constants preprocess serializes for one method:
+    `graph_module`, which this rewrites in place to make view copies aliases,
+    over the method's signature and data."""
+    pass_result = ReplaceCopyWithAliasPass()(graph_module)
+    assert pass_result is not None
+    return serialize_graph(
+        pass_result.graph_module,
+        graph_signature,
+        state_dict,
+        constants,
+        range_constraints,
+    )
+
+
 @final
 class NativeBackend(BackendDetails):
     @staticmethod
@@ -111,12 +132,8 @@ class NativeBackend(BackendDetails):
         edge_program: ExportedProgram,
         module_compile_spec: List[CompileSpec],
     ) -> PreprocessResult:
-        pass_result = ReplaceCopyWithAliasPass()(edge_program.graph_module)
-        assert pass_result is not None
-        graph_module = pass_result.graph_module
-
-        flatbuffer_bytes, constant_data = serialize_graph(
-            graph_module,
+        flatbuffer_bytes, constant_data = serialize_native_graph(
+            edge_program.graph_module,
             edge_program.graph_signature,
             edge_program.state_dict,
             edge_program.constants,

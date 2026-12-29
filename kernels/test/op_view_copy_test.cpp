@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -146,6 +147,39 @@ TEST_F(OpViewTest, EmptyInputSupported) {
 #undef TEST_ENTRY
 }
 
+TEST_F(OpViewTest, ChannelsLastInputPreservesLogicalOrder) {
+  TensorFactory<ScalarType::Float> tf;
+  for (const auto& shape :
+       std::vector<std::vector<int32_t>>{{1, 2, 1, 3}, {1, 2, 1, 1, 3}}) {
+    Tensor input = tf.make_channels_last(shape, {0, 3, 1, 4, 2, 5});
+    Tensor out = tf.zeros({2, 3});
+    Tensor expected = tf.make({2, 3}, {0, 1, 2, 3, 4, 5});
+    const int64_t size[] = {-1, 3};
+    op_view_copy_out(input, size, out);
+    EXPECT_TENSOR_EQ(out, expected);
+  }
+}
+
+TEST_F(OpViewTest, EmptyChannelsLastInput) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input = tf.make_channels_last({1, 2, 0, 3}, {});
+  Tensor out = tf.zeros({2, 0});
+  const int64_t size[] = {2, 0};
+  op_view_copy_out(input, size, out);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 0}));
+}
+
+TEST_F(OpViewTest, ChannelsLastInputResizesOutput) {
+  TensorFactory<ScalarType::Int> tf;
+  Tensor input = tf.make_channels_last({1, 2, 1, 3}, {0, 3, 1, 4, 2, 5});
+  Tensor out =
+      tf.zeros({4, 4}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+  Tensor expected = tf.make({2, 3}, {0, 1, 2, 3, 4, 5});
+  const int64_t size[] = {2, 3};
+  op_view_copy_out(input, size, out);
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
 TEST_F(OpViewTest, InputOutputMismatchedSizesDie) {
   TensorFactory<ScalarType::Int> tf;
   std::vector<int32_t> size_in = {3, 1, 1, 2};
@@ -248,7 +282,58 @@ TEST_F(OpViewTest, SizeInfer) {
           out));
 }
 
+TEST_F(OpViewTest, SizeInferEmptyInput) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input = tf.zeros({0});
+  Tensor out = tf.zeros({2, 0});
+  const int64_t size[] = {2, -1};
+  op_view_copy_out(input, size, out);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 0}));
+}
+
+TEST_F(OpViewTest, SizeInferRejectsAmbiguousEmptyShape) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input = tf.zeros({0});
+  Tensor out = tf.zeros({0, 0});
+  const int64_t size[] = {0, -1};
+  ET_EXPECT_KERNEL_FAILURE(context_, op_view_copy_out(input, size, out));
+}
+
 #if !defined(USE_ATEN_LIB)
+TEST_F(OpViewTest, SizeInferRejectsNonDivisibleShapeWithoutResizing) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input = tf.ones({5});
+  Tensor out =
+      tf.zeros({2, 3}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+  const int64_t size[] = {2, -1};
+  ET_EXPECT_KERNEL_FAILURE(context_, op_view_copy_out(input, size, out));
+  EXPECT_EQ(
+      context_.failure_state(), executorch::runtime::Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 3}));
+}
+
+TEST_F(OpViewTest, DTypeMismatchDoesNotResizeOutput) {
+  TensorFactory<ScalarType::Float> tf_in;
+  TensorFactory<ScalarType::Int> tf_out;
+  Tensor input = tf_in.ones({2, 2});
+  Tensor out =
+      tf_out.zeros({2, 3}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+  const int64_t size[] = {2, 2};
+  ET_EXPECT_KERNEL_FAILURE(context_, op_view_copy_out(input, size, out));
+  EXPECT_TENSOR_EQ(out, tf_out.zeros({2, 3}));
+}
+
+TEST_F(OpViewTest, SizeInferRejectsOverflowingShape) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input = tf.ones({1});
+  Tensor out = tf.zeros({1, 1, 1, 1});
+  constexpr int64_t large_dim = 2'000'000'001;
+  const int64_t size[] = {large_dim, large_dim, 5, -1};
+  ET_EXPECT_KERNEL_FAILURE(context_, op_view_copy_out(input, size, out));
+  EXPECT_EQ(
+      context_.failure_state(), executorch::runtime::Error::InvalidArgument);
+}
+
 TEST_F(OpViewTest, UpperBoundOutTensor) {
   TensorFactory<ScalarType::Float> tf;
   Tensor input = tf.make(/*sizes=*/{2, 4}, /*data=*/{0, 1, 1, 1, 0, 1, 0, 1});

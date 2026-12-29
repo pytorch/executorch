@@ -211,10 +211,8 @@ void resize_rope(WebGPUGraph& graph, const RotaryResizeContext& context) {
   RotaryParams k_params = q_params;
   k_params.n_heads = context.n_heads_k;
   k_params.num_pairs = static_cast<uint32_t>(k_numel / 2u);
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.q_uniform, 0, &q_params, sizeof(q_params));
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.k_uniform, 0, &k_params, sizeof(k_params));
+  graph.write_params(context.q_uniform, 0, &q_params, sizeof(q_params));
+  graph.write_params(context.k_uniform, 0, &k_params, sizeof(k_params));
   graph.set_cur_dims(context.xq_out_id, q_dims);
   graph.set_cur_dims(context.xk_out_id, k_dims);
 }
@@ -502,10 +500,8 @@ void resize_rope_hf(WebGPUGraph& graph, const RotaryHfResizeContext& context) {
   RotaryHfParams k_params = q_params;
   k_params.n_heads = context.n_heads_k;
   k_params.num_pairs = static_cast<uint32_t>(k_numel / 2u);
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.q_uniform, 0, &q_params, sizeof(q_params));
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.k_uniform, 0, &k_params, sizeof(k_params));
+  graph.write_params(context.q_uniform, 0, &q_params, sizeof(q_params));
+  graph.write_params(context.k_uniform, 0, &k_params, sizeof(k_params));
   graph.set_cur_dims(context.xq_out_id, q_dims);
   graph.set_cur_dims(context.xk_out_id, k_dims);
 }
@@ -626,7 +622,10 @@ void apply_rotary_emb_hf_impl(
   graph.add_tensor_resize_hook(xq_id, resize_rope_hf, resize_context);
   graph.add_tensor_resize_hook(xk_id, resize_rope_hf, resize_context);
   if (dynamic_pos) {
-    graph.add_resize_hook(start_pos_id, resize_rope_hf, resize_context);
+    // SymInt hooks run before tensor hooks, so xq's dims can still be the
+    // previous call's here; re-run through the tensor pass instead.
+    graph.add_resize_hook(
+        start_pos_id, [xq_id](WebGPUGraph& g) { g.mark_tensor_dirty(xq_id); });
   }
 }
 

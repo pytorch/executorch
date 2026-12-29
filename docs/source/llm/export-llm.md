@@ -43,7 +43,7 @@ python -m executorch.extension.llm.export.export_llm \
 
 To perform a basic export of Llama3.2, we will first need to download the checkpoint file (`consolidated.00.pth`) and params file (`params.json`). You can find these from the [Llama website](https://www.llama.com/llama-downloads/) or [Hugging Face](https://huggingface.co/meta-llama/Llama-3.2-1B/tree/main/original).
 
-Then, we specify the `model_class`, `checkpoint` (path to checkpoint file), and `params` (path to params file) as arguments. Additionally, later when we run the exported .pte with our runner APIs, the runner will need to know about the bos and eos ids for this model to know when to terminate. These are exposed through bos and eos getter methods in the .pte, which we can add by specifying bos and eos ids in a `metadata` argument. The values for these tokens can usually be found in the model's `tokenizer_config.json` on Hugging Face.
+Then, we specify the `model_family`, `checkpoint` (path to checkpoint file), and `params` (path to params file) as arguments. Additionally, later when we run the exported .pte with our runner APIs, the runner will need to know about the bos and eos ids for this model to know when to terminate. These are exposed through bos and eos getter methods in the .pte, which we can add by specifying bos and eos ids in a `metadata` argument. The values for these tokens can usually be found in the model's `tokenizer_config.json` on Hugging Face.
 
 Save the following YAML as `path/to/config.yaml`, replacing the placeholder file
 paths. Paths inside the configuration are relative to your current working
@@ -52,7 +52,7 @@ directory unless you use absolute paths. Run the shell command separately.
 ```yaml
 # path/to/config.yaml
 base:
-  model_class: llama3_2
+  model_family: llama3_2
   checkpoint: path/to/consolidated.00.pth
   params: path/to/params.json
   metadata: '{"get_bos_id":128000, "get_eos_ids":[128009, 128001]}'
@@ -68,7 +68,10 @@ We only require manually specifying a checkpoint path for the Llama model family
 For the other supported LLMs, the checkpoint will be downloaded from Hugging Face automatically, and the param files can be found in their respective directories under `executorch/examples/models`, for instance `executorch/examples/models/qwen3/config/0_6b_config.json`.
 
 ## Export settings
-[ExportConfig](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py) contains settings for the exported `.pte`, such as `max_seq_length` (max length of the prompt) and `max_context_length` (max length of the model's memory/cache).
+[ExportConfig](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py) contains settings for the exported `.pte`, such as `max_seq_length` and `max_context_length`.
+
+- `max_context_length` is the max length of the model's memory/cache. The RoPE (rotary position embedding) table has `max_context_length` rows, or twice that when the params set `ffn_dim_multiplier`, as Llama 3 params do. A sliding window cache holds 2 x window size entries, and an attention sink cache holds sink size + 2 x window size. With attention sink, the C++ runner's generate() takes a prompt of at most `max_context_length - 1` tokens and stops each call after at most `max_context_length` new tokens. A model with a plain sliding window on every attention layer reads its RoPE table by absolute position, so every position, across all calls, must stay below `max_context_length`. The runner does not check this for such a model.
+- `max_seq_length` bounds the tokens in one call. A KV-cache model exported with dynamic shapes takes up to `max_seq_length` tokens per call, and the C++ runner prefills longer prompts in chunks of that size. A KV-cache model exported with static shapes takes one token per call. A model without a KV cache takes up to `max_seq_length - 1` tokens with dynamic shapes, and exactly `max_seq_length` with static shapes.
 
 ## Adding optimizations
 `export_llm` performs a variety of optimizations to the model before export, during export, and during lowering. Quantization and delegation to accelerator backends are the main ones and will be covered in the next two sections. All other optimizations can be found under [`ModelConfig`](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L120). We will go ahead and add a few optimizations.
@@ -76,7 +79,7 @@ For the other supported LLMs, the checkpoint will be downloaded from Hugging Fac
 ```yaml
 # path/to/config.yaml
 base:
-  model_class: llama3_2
+  model_family: llama3_2
   checkpoint: path/to/consolidated.00.pth
   params: path/to/params.json
   metadata: '{"get_bos_id":128000, "get_eos_ids":[128009, 128001]}'
@@ -92,9 +95,9 @@ python -m executorch.extension.llm.export.export_llm \
 
 `use_kv_cache` and `use_sdpa_with_kv_cache` are recommended to export any LLM, while other options are useful situationally. For example:
 - `use_shared_embedding` can help for models with tied input/output embedding layers, given that you quantize using TorchAO low bit ops (`quantization.qmode: torchao:8da(\\d+)w` or `quantization.qmode: torchao:fpa(\d+)w`), see more [here](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L307).
-- `use_attention_sink` to extend generation by removing from the beginning of the KV cache when the max context length is reached.
-- `quantize_kv_cache` quantizes the KV cache in int8.
-- `local_global_attention` implements [Local-Global Attention](https://arxiv.org/abs/2411.09604), making specific attention layers use a much smaller localized sliding window KV cache.
+- `use_attention_sink` (sink size, window size) keeps the first sink size tokens and a window of the latest tokens, so generation can go on past the window. Its RoPE table needs at least sink size + 2 x window size rows. One call can take at most the window size + 1 tokens.
+- `quantize_kv_cache` quantizes the KV cache in int8. It keeps sliding windows, and export refuses it with an attention sink size above 0.
+- `local_global_attention` implements [Local-Global Attention](https://arxiv.org/abs/2411.09604), making specific attention layers use a much smaller localized sliding window KV cache. One call can take at most the smallest window + 1 tokens, unless some layers keep full attention and `max_context_length` is at most twice that window. The same limit applies to sliding windows set in the model's params.
 
 ## Quantization
 Quantization options are defined by [`QuantizationConfig`](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L283). ExecuTorch does quantization in two ways:
@@ -122,7 +125,7 @@ To quantize embeddings, specify either `embedding_quantize: <bitwidth>,<groupsiz
 ```yaml
 # path/to/config.yaml
 base:
-  model_class: llama3_2
+  model_family: llama3_2
   checkpoint: path/to/consolidated.00.pth
   params: path/to/params.json
   metadata: '{"get_bos_id":128000, "get_eos_ids":[128009, 128001]}'
@@ -153,7 +156,7 @@ Backend options are defined by [`BackendConfig`](https://github.com/pytorch/exec
 ```yaml
 # path/to/config.yaml
 base:
-  model_class: llama3_2
+  model_family: llama3_2
   checkpoint: path/to/consolidated.00.pth
   params: path/to/params.json
   metadata: '{"get_bos_id":128000, "get_eos_ids":[128009, 128001]}'

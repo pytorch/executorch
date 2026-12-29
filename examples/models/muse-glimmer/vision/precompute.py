@@ -8,13 +8,16 @@
 
 This module computes the data-dependent inputs to the exported graph and is
 mirrored by ``vision/preprocess.h`` for the C++ runtime.
+
+For video, the caller samples, resizes, and normalizes the frame pair before
+building its patch inputs.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
@@ -40,6 +43,10 @@ class MuseGlimmerVisionConfig:
     encoder_output_dim: int = 6144  # latent_dim * downsample_factor**2
     hidden_size: int = 6656  # text hidden size (vision_projection output)
     rms_norm_eps: float = 1e-5
+    # Muse Glimmer 1.5 samples the learned position grid with row-major (ij)
+    # coordinates; 1.0 uses the transposed (xy) meshgrid.
+    pos_emb_ij: bool = False
+    enable_video: bool = False
 
     @property
     def head_dim(self) -> int:
@@ -101,16 +108,22 @@ def interpolate_pos_emb(
     gh, gw = config.pos_emb_grid_h, config.pos_emb_grid_w
     latent = config.latent_dim
     dtype = pos_embed_table.dtype
+    # Contiguous on purpose: for 16-bit dtypes the CPU grid_sample kernel uses
+    # int16 gather offsets, which overflow on the permuted view's strides.
     pos_emb = (
-        pos_embed_table.view(gh, gw, latent).permute(2, 0, 1).unsqueeze(0)
+        pos_embed_table.view(gh, gw, latent).permute(2, 0, 1).unsqueeze(0).contiguous()
     )  # [1, latent, gh, gw]
     inv_h = 1.0 / grid_h
     inv_w = 1.0 / grid_w
     ys = torch.linspace(-1 + inv_h, 1 - inv_h, grid_h, dtype=dtype)
     xs = torch.linspace(-1 + inv_w, 1 - inv_w, grid_w, dtype=dtype)
-    pos_xy = torch.stack(torch.meshgrid(ys, xs, indexing="xy"), dim=-1).reshape(-1, 2)[
-        None, None
-    ]
+    if config.pos_emb_ij:
+        pos_yx = torch.stack(torch.meshgrid(ys, xs, indexing="ij"), dim=-1)
+        pos_xy = pos_yx[..., [1, 0]].reshape(-1, 2)[None, None]
+    else:
+        pos_xy = torch.stack(torch.meshgrid(ys, xs, indexing="xy"), dim=-1).reshape(
+            -1, 2
+        )[None, None]
     sampled = F.grid_sample(pos_emb, pos_xy, mode="bilinear", align_corners=False)
     pos = sampled[0, :, 0, :].T  # [n_tokens, latent]
     return pos.unsqueeze(0).contiguous()  # [1, n_tokens, latent]
@@ -201,7 +214,7 @@ class VisionEncoderInputs:
     inv_perm: torch.Tensor  # [P] i64
     global_mask: torch.Tensor  # [1, 1, P, P] bool
     sparse_mask: torch.Tensor  # [1, 1, P, P] bool
-    pixel_perm: torch.Tensor  # [P] i64
+    pixel_perm: torch.Tensor  # [P] or [N, f*f, K] i64
 
     def as_args(self) -> tuple[torch.Tensor, ...]:
         return (
@@ -226,7 +239,8 @@ def precompute_vision_inputs(
 
     ``image`` must already be resized so H and W are multiples of
     ``patch_size * downsample_factor`` (28) and normalized to [-1, 1] (mean/std
-    0.5). Returns a :class:`VisionEncoderInputs` bundle.
+    0.5). The pixel permutation is flat for legacy image encoders and has a
+    singleton sample axis for shared image/video encoders.
     """
     if config is None:
         config = MuseGlimmerVisionConfig()
@@ -248,6 +262,8 @@ def precompute_vision_inputs(
     sparse_mask = block_diag_mask(sp_slens).unsqueeze(0).unsqueeze(0).contiguous()
 
     pixel_perm = pixel_shuffle_perm(grid_h, grid_w, config)
+    if config.enable_video:
+        pixel_perm = pixel_perm.view(-1, config.downsample_factor**2, 1)
 
     return VisionEncoderInputs(
         patches=patches,
@@ -259,6 +275,40 @@ def precompute_vision_inputs(
         global_mask=global_mask,
         sparse_mask=sparse_mask,
         pixel_perm=pixel_perm,
+    )
+
+
+def precompute_video_inputs(
+    frames: torch.Tensor,  # [2, 3, H, W], normalized to [-1, 1]
+    pos_embed_table: torch.Tensor,
+    config: MuseGlimmerVisionConfig,
+) -> VisionEncoderInputs:
+    """Build the shared encoder inputs for one sampled frame pair."""
+    if frames.ndim != 4 or frames.shape[:2] != (2, 3) or config.patch_temporal != 2:
+        raise ValueError("Glimmer video preprocessing requires two RGB frames")
+    height, width = frames.shape[-2:]
+    p = config.patch_size
+    f = config.downsample_factor
+    cell = 2 * f * p
+    if height <= 0 or width <= 0 or height % cell or width % cell:
+        raise ValueError(f"Video frame dimensions must be positive multiples of {cell}")
+    grid_h, grid_w = height // p, width // p
+    patches = (
+        frames.reshape(2, 3, grid_h, p, grid_w, p)
+        .permute(2, 4, 0, 1, 3, 5)
+        .reshape(1, grid_h * grid_w, config.patch_dim)
+        .float()
+    )
+    plan = (
+        torch.arange(grid_h * grid_w)
+        .view(grid_h // (2 * f), f, 2, grid_w // (2 * f), f, 2)
+        .permute(0, 3, 1, 4, 2, 5)
+        .reshape(-1, f * f, 4)
+    )
+    return replace(
+        precompute_vision_inputs(frames[0], pos_embed_table, config),
+        patches=patches,
+        pixel_perm=plan,
     )
 
 

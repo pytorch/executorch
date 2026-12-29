@@ -65,6 +65,12 @@ namespace extension {
 namespace llm {
 namespace batching {
 
+enum class ET_EXPERIMENTAL IdleMaintenanceResult {
+  Ok,
+  Failed,
+  FailedKeepPolling,
+};
+
 class ET_EXPERIMENTAL Executor {
  public:
   virtual ~Executor() = default;
@@ -84,6 +90,18 @@ class ET_EXPERIMENTAL Executor {
   // scheduler's batch budget to it. 0 = no preference.
   virtual std::size_t preferred_batch_tokens() const {
     return 0;
+  }
+
+  // Engine-thread maintenance when no batch or queued command is ready,
+  // outside the Runner's control mutex. While idle, Runner polls every 20 ms.
+  // Ok includes no work, unsupported maintenance, and work not yet due.
+  // Failed records a failure and pauses polling until a batch runs or a
+  // command releases an owner. FailedKeepPolling also records a failure;
+  // a composite executor may use it when it has already paused a failing
+  // component but still needs to poll its other components. Preserve every
+  // still-open session. Executor decorators must forward this hook.
+  virtual IdleMaintenanceResult on_idle() {
+    return IdleMaintenanceResult::Ok;
   }
 
   // A session to route tasks to. nullopt = at capacity. Every successful id
@@ -170,7 +188,10 @@ class ET_EXPERIMENTAL Executor {
   //
   // false = the batch failed as a whole; there is no partial success. The
   // runner completes every task in it as Failed and poisons their sessions,
-  // because what was written before the failure is unknown.
+  // because what was written before the failure is unknown. An executor that
+  // refused the batch before running any of it, for lack of device memory,
+  // sets out.refused: the runner then fails the tasks without poisoning their
+  // sessions, which keep their committed state.
   virtual bool execute(const BatchInput& batch, BatchOutput& out) = 0;
 };
 

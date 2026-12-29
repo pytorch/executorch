@@ -203,6 +203,32 @@ class XNNStaticTranspose:
 
 
 @dataclass
+class XNNDepthToSpace2d:
+    block_size: int
+    input_id: int
+    output_id: int
+    flags: int
+
+
+@dataclass
+class XNNStaticReduce:
+    reduction_axes: List[int]
+    input_id: int
+    output_id: int
+    flags: int
+
+
+@dataclass
+class XNNStaticMean(XNNStaticReduce):
+    pass
+
+
+@dataclass
+class XNNStaticMax(XNNStaticReduce):
+    pass
+
+
+@dataclass
 class XNNStaticSlice:
     num_dims: int
     offsets: List[int]
@@ -427,6 +453,9 @@ XNodeUnion = Union[
     XNNCopy,
     XNNCos,
     XNNApproxGelu,
+    XNNDepthToSpace2d,
+    XNNStaticMean,
+    XNNStaticMax,
 ]
 
 
@@ -459,6 +488,7 @@ class XNNDatatype(IntEnum):
     xnn_datatype_int32 = 12
     xnn_datatype_pfp32 = 13
     xnn_datatype_bf16 = 14
+    xnn_datatype_qcint2 = 15
 
 
 @dataclass

@@ -187,7 +187,6 @@ message(
 # each patch file under patches/ for its rationale.
 set(_mlx_patches
     ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_sdk_per_platform.patch
-    ${CMAKE_CURRENT_SOURCE_DIR}/patches/mlx_metal_remove_addrspace_compat.patch
 )
 
 # Prefer the preset's per-slice DEPLOYMENT_TARGET; fall back to the toolchain
@@ -252,6 +251,9 @@ ExternalProject_Add(
              -DMLX_BUILD_CPU=OFF
              -DMLX_BUILD_CUDA=OFF
              -DMLX_BUILD_SHARED_LIBS=OFF
+             # Shared delegates must expose the runtime they bundle to
+             # consumers.
+             -DMLX_EXPORT_ALL_SYMBOLS=${EXECUTORCH_BUILD_SHARED}
              -DMLX_BUILD_PYTHON_BINDINGS=OFF
              -DMLX_BUILD_PYTHON_STUBS=OFF
              -DMLX_BUILD_TESTS=OFF
@@ -316,6 +318,10 @@ set_target_properties(
   PROPERTIES INTERFACE_LINK_LIBRARIES
              "${METAL_FRAMEWORK};${FOUNDATION_FRAMEWORK};${QUARTZ_FRAMEWORK}"
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+  target_link_libraries(mlx INTERFACE ${IOKIT_FRAMEWORK})
+endif()
 
 # -----------------------------------------------------------------------------
 # MLX Backend library
@@ -337,6 +343,21 @@ set(_mlx_backend__srcs
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXBackend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlx_mutable_state.cpp
 )
+
+# Pinned attention kernel chains of the off-graph KV cache to build in: sources
+# backends/mlx/helion/tools/generate_cache_kernels.py generated from Helion
+# targets, relative to the ExecuTorch root. Each registers its chains when the
+# backend loads, and they run on the chip they were pinned for
+# (runtime/MLXCacheKernels.h).
+set(ET_MLX_CACHE_KERNEL_SOURCES
+    ""
+    CACHE STRING "Generated cache kernel sources to build into the MLX backend"
+)
+foreach(_src IN LISTS ET_MLX_CACHE_KERNEL_SOURCES)
+  get_filename_component(_src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}")
+  list(APPEND _mlx_backend__srcs "${_src}")
+endforeach()
+
 if(EXECUTORCH_MLX_SWIFTPM_RESOURCES)
   if(NOT APPLE)
     message(

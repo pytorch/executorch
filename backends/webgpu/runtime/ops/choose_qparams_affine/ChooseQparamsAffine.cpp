@@ -174,7 +174,7 @@ void choose_qparams_affine_impl(
       &wg_size_constant,
       1);
 
-  graph.add_dispatch(
+  const size_t dispatch_idx = graph.add_dispatch(
       {bundle.pipeline,
        bundle.bind_group,
        workgroup_count.x,
@@ -182,6 +182,46 @@ void choose_qparams_affine_impl(
        workgroup_count.y});
 
   graph.own_uniform_buffer(params_buf);
+
+  // Dynamic shapes: the row count follows the live input; scale/zp take the
+  // live leading dims (buffers stay at their max allocation).
+  auto recompute =
+      [in_id, scale_id, zp_id, reduce_size, params, params_buf, dispatch_idx](
+          WebGPUGraph& g) {
+        const std::vector<int64_t> in_dims = g.cur_dims(in_id);
+        if (static_cast<uint64_t>(in_dims.back()) != reduce_size) {
+          throw std::runtime_error(
+              "choose_qparams_affine(resize): reduced dim must stay static");
+        }
+        uint64_t rows = 1;
+        for (size_t d = 0; d + 1 < in_dims.size(); d++) {
+          rows *= static_cast<uint64_t>(in_dims[d]);
+        }
+        for (int id : {scale_id, zp_id}) {
+          const size_t rank = g.get_tensor(id).dims.size();
+          std::vector<int64_t> od;
+          if (rank + 1 == in_dims.size()) {
+            od.assign(in_dims.begin(), in_dims.end() - 1);
+          } else if (rank == 1) {
+            od = {static_cast<int64_t>(rows)};
+          } else {
+            throw std::runtime_error(
+                "choose_qparams_affine(resize): unsupported scale/zp rank");
+          }
+          g.set_cur_dims(id, od);
+        }
+        ChooseQParamsParams p = params;
+        p.num_rows = static_cast<uint32_t>(rows);
+        g.write_params(params_buf, 0, &p, sizeof(p));
+        const utils::WgCount wg = utils::compute_2d_workgroup_count(
+            g.device(),
+            static_cast<uint32_t>((rows + 3) / 4),
+            1,
+            "choose_qparams_affine(resize)");
+        g.dispatch_at(dispatch_idx).workgroup_count_x = wg.x;
+        g.dispatch_at(dispatch_idx).workgroup_count_y = wg.y;
+      };
+  graph.add_tensor_resize_hook(in_id, recompute);
 }
 
 } // namespace

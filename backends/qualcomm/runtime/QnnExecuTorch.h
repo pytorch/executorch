@@ -25,6 +25,7 @@
 #define QNN_RUNTIME_LPAI_CLIENT_PERF_TYPE "qnn_runtime_lpai_client_perf_type"
 #define QNN_RUNTIME_LPAI_AFFINITY "qnn_runtime_lpai_affinity"
 #define QNN_RUNTIME_LPAI_CORE_SELECTION "qnn_runtime_lpai_core_selection"
+#define QNN_RUNTIME_LPAI_PRIORITY "qnn_runtime_lpai_priority"
 #define QNN_RUNTIME_HEAP_PROFILING_PATH "qnn_runtime_heap_profiling_path"
 
 #if defined(_MSC_VER)
@@ -89,7 +90,8 @@ QNN_EXECUTORCH_EXPORT void QnnExecuTorchAddCustomMemTensorAddr(
     void* tensor_addr,
     void* custom_mem);
 
-/// Free the allocated shared memory.
+/// Free the allocated shared memory. The caller must wait for all registration
+/// and execution using this allocation or its tensor aliases to finish.
 QNN_EXECUTORCH_EXPORT void QnnExecuTorchFreeCustomMem(void* buffer_ptr);
 
 /// Register the QNN backend with the ExecuTorch runtime living in the caller's

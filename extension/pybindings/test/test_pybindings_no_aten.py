@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import ctypes
 import gc
 import importlib
 import importlib.util
@@ -134,7 +135,7 @@ else:
     import os
 
     assert Path(runtime.__file__).resolve() == Path(sys.argv[1]).resolve()
-    assert runtime._tensor_output == "executorch"
+    assert runtime._tensor_output is None
     with open(os.environ["EXECUTORCH_PYBIND_TEST_PTE"], "rb") as source:
         data = source.read()
     module = runtime._load_for_executorch_from_buffer(data)
@@ -203,13 +204,28 @@ else:
 
         copy = output.to_host()
 
-        self.assertEqual(output.dtype_name, "float32")
-        self.assertEqual(output.dtype, np.dtype(np.float32))
+        self.assertIsInstance(output.dtype, str)
+        self.assertEqual(output.dtype, "float32")
         self.assertEqual(
             repr(copy), "ExecuTorchResult(shape=(1,), dtype=float32, device=cpu)"
         )
         self.assertFalse(np.shares_memory(np.asarray(copy), np.asarray(output)))
         np.testing.assert_array_equal(np.asarray(copy), np.array([3.0]))
+
+    def test_executorch_result_is_not_a_bool_or_number(self) -> None:
+        if runtime._tensor_output != "executorch":
+            self.skipTest("ExecuTorchResult output was not selected")
+        with open(os.environ["EXECUTORCH_PYBIND_TEST_PTE"], "rb") as program_file:
+            program_data = program_file.read()
+        module = runtime._load_for_executorch_from_buffer(program_data)
+        output = module(
+            (np.array([1.0], dtype=np.float32), np.array([2.0], dtype=np.float32))
+        )[0]
+
+        for convert in (bool, int, float):
+            with self.subTest(convert=convert.__name__):
+                with self.assertRaisesRegex(TypeError, r"numpy\.asarray\(result\)"):
+                    convert(output)
 
     def test_executorch_result_from_host_requires_cuda(self) -> None:
         # A build with CUDA support uploads instead; the CUDA suite covers it.
@@ -219,6 +235,40 @@ else:
             with self.subTest(shape=shape):
                 with self.assertRaisesRegex(RuntimeError, "CUDA support"):
                     runtime.ExecuTorchResult.from_host(np.ones(shape, dtype=np.float32))
+
+    def test_executorch_result_from_host_checks_dtype(self) -> None:
+        # The checks come before the upload, so they need no CUDA.
+        words = np.zeros((2, 3), dtype=np.uint16)
+        for source, dtype, message in (
+            (words.view(np.float16), "bfloat16", "cannot read a buffer of float16"),
+            (words.view(np.uint8), "bfloat16", "cannot read a buffer of uint8"),
+            (words, "int16", "cannot read a buffer of uint16"),
+            (words.view(np.uint8), "qint8", "cannot read a buffer of uint8"),
+        ):
+            with self.subTest(source=source.dtype, dtype=dtype):
+                with self.assertRaisesRegex(ValueError, message):
+                    runtime.ExecuTorchResult.from_host(source, dtype=dtype)
+        # Data that comes the way results of the dtype export it passes the
+        # checks, so bindings without CUDA support stop at the upload.
+        if "CudaBackend" not in runtime._get_registered_backend_names():
+            for source, dtype in (
+                (words, "uint16"),
+                (words, "bfloat16"),
+                (words.view(np.int8), "qint8"),
+                (np.zeros(2, dtype=np.int32), "qint32"),
+            ):
+                with self.subTest(source=source.dtype, dtype=dtype):
+                    with self.assertRaisesRegex(RuntimeError, "CUDA support"):
+                        runtime.ExecuTorchResult.from_host(source, dtype=dtype)
+        with open(os.environ["EXECUTORCH_PYBIND_TEST_PTE"], "rb") as program_file:
+            program_data = program_file.read()
+        module = runtime._load_for_executorch_from_buffer(program_data)
+        output = module(
+            (np.array([1.0], dtype=np.float32), np.array([2.0], dtype=np.float32))
+        )[0]
+        if isinstance(output, runtime.ExecuTorchResult):
+            with self.assertRaisesRegex(ValueError, "does not match the result's"):
+                runtime.ExecuTorchResult.from_host(output, dtype="bfloat16")
 
     def test_borrowed_result_does_not_create_method_cycle(self) -> None:
         if runtime._tensor_output != "executorch":
@@ -291,6 +341,21 @@ else:
         self.assertIn(
             '"dltensor_versioned"', repr(result.__dlpack__(max_version=(1, 0)))
         )
+        # Versioned capsules say 1.1, the DLPack version that added the float8
+        # codes they can carry, also for a consumer that asks for at most 1.0.
+        get_pointer = ctypes.PYFUNCTYPE(
+            ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p
+        )(("PyCapsule_GetPointer", ctypes.pythonapi))
+
+        def capsule_version(capsule):
+            return tuple(
+                (ctypes.c_uint32 * 2).from_address(
+                    get_pointer(capsule, b"dltensor_versioned")
+                )
+            )
+
+        self.assertEqual(capsule_version(result.__dlpack__(max_version=(1, 0))), (1, 1))
+        self.assertEqual(capsule_version(result.__dlpack__(max_version=(1, 1))), (1, 1))
         self.assertIn('"dltensor"', repr(result.__dlpack__()))
         with self.assertRaises(BufferError):
             result.__dlpack__(dl_device=(2, 0), copy=False)
@@ -318,7 +383,8 @@ else:
                     output = executor(capsules)[0]
                     np.testing.assert_array_equal(np.from_dlpack(output), [3.0])
 
-        # A producer that knows DLPack 1.0 is asked for a versioned capsule.
+        # A producer that takes max_version is asked for a versioned capsule, up
+        # to DLPack 1.1.
         class VersionedProducer:
             def __init__(self, array: np.ndarray) -> None:
                 self.array = array
@@ -335,7 +401,7 @@ else:
         np.testing.assert_array_equal(
             np.from_dlpack(method((first, producer))[0]), [3.0]
         )
-        self.assertEqual(producer.requests, [(1, 0)])
+        self.assertEqual(producer.requests, [(1, 1)])
         # A capsule gives its tensor away once.
         used = first.__dlpack__()
         method((used, second))
@@ -354,18 +420,18 @@ else:
         for executor in (module, method):
             with self.subTest(executor=type(executor)):
                 output = executor((one, one))[0]
+                # NumPy has no bfloat16, so the buffer shows unsigned integers
+                # of the same width in the real shape.
                 raw = memoryview(output)
-                self.assertEqual(raw.format, "B")
-                self.assertEqual(raw.shape, (8,))
+                self.assertEqual(raw.format, "H")
+                self.assertEqual(raw.shape, (2, 2))
                 self.assertEqual(raw.tobytes(), bytes((0x00, 0x40)) * 4)
                 self.assertEqual(output.shape, (2, 2))
                 self.assertEqual(output.__dlpack_device__(), (1, 0))
                 if isinstance(output, runtime.ExecuTorchResult):
-                    # NumPy has no bfloat16, so only the name says how to read
-                    # these bytes.
-                    self.assertEqual(output.dtype_name, "bfloat16")
-                    with self.assertRaisesRegex(RuntimeError, "dtype_name"):
-                        output.dtype
+                    self.assertEqual(output.dtype, "bfloat16")
+                    # NumPy reads the buffer first, so call __array__ directly.
+                    self.assertEqual(output.__array__().dtype, np.uint16)
                 for noncontiguous in (
                     np.arange(16, dtype=np.uint8)[::2],
                     np.arange(8, dtype=np.uint8)[::-1],
@@ -383,9 +449,8 @@ else:
 
     def test_bfloat16_result_in_another_layout_feeds_back_correctly(self) -> None:
         # The method takes contiguous inputs and returns a channels-last result.
-        # A bfloat16 result exports flat bytes through the buffer protocol, so
-        # read that way it would take the method's dim order and come out
-        # permuted, with no error.
+        # Fed back, it must be read in its own layout, or its values come back
+        # permuted.
         if runtime._tensor_output != "executorch":
             self.skipTest("ExecuTorchResult output was not selected")
         with open(
@@ -398,12 +463,13 @@ else:
             np.uint16
         )
         zeros = bytes(values.nbytes)
-        channels_last = values.reshape(1, 2, 2, 2).transpose(0, 2, 3, 1).tobytes()
 
         result = method((values.tobytes(), zeros))[0]
         self.assertEqual(result.strides, (16, 2, 8, 4))
+        expected = values.reshape(1, 2, 2, 2)
+        np.testing.assert_array_equal(np.asarray(memoryview(result)), expected)
         fed_back = method((result, zeros))[0]
-        self.assertEqual(memoryview(fed_back).tobytes(), channels_last)
+        np.testing.assert_array_equal(np.asarray(memoryview(fed_back)), expected)
 
     def test_input_errors_name_the_input(self) -> None:
         class FailingProducer:
@@ -475,9 +541,9 @@ else:
         output = module((torch.tensor([1.0]), torch.tensor([2.0])))[0]
 
         expected_type = (
-            torch.Tensor
-            if runtime._tensor_output == "torch"
-            else runtime.ExecuTorchResult
+            runtime.ExecuTorchResult
+            if runtime._tensor_output == "executorch"
+            else torch.Tensor
         )
         self.assertIsInstance(output, expected_type)
         np.testing.assert_array_equal(np.asarray(output), np.array([3.0]))
