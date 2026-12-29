@@ -28,6 +28,15 @@ from torch._guards import detect_fake_mode
 from torch.export.exported_program import ExportedProgram
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
 
 _QAT_CONV_TARGETS: tuple[Any, ...] = (
     torch.ops.aten.conv1d.default,
@@ -85,7 +94,7 @@ def _write_param_or_buffer(
         )
         if fake_mode is not None:
             node.meta["val"] = fake_mode.from_tensor(value, static_shapes=True)
-            node.meta["val"].constant = value
+            set_fake_constant(node.meta["val"], value)
         return True
     return False
 

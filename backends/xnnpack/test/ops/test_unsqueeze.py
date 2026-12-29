@@ -11,7 +11,7 @@ from executorch.backends.xnnpack.test.tester import Tester
 
 
 class TestUnsqueeze(unittest.TestCase):
-    def test_dynamic_trailing_unsqueeze(self):
+    def test_dynamic_unsqueeze(self):
         class Unsqueeze(torch.nn.Module):
             def __init__(self, dim):
                 super().__init__()
@@ -20,7 +20,7 @@ class TestUnsqueeze(unittest.TestCase):
             def forward(self, x):
                 return x.unsqueeze(self.dim)
 
-        for dim in (-1, 2):
+        for dim in range(-3, 3):
             for dynamic_dims in (1, 2):
                 with self.subTest(dim=dim, dynamic_dims=dynamic_dims):
                     shapes = {
@@ -48,3 +48,32 @@ class TestUnsqueeze(unittest.TestCase):
                     for batch, width in ((1, 1), (8, 8), (4, 2)):
                         inputs = torch.randn(batch, width if dynamic_dims == 2 else 3)
                         tester.run_method_and_compare_outputs(inputs=(inputs,))
+
+    def test_quantized_unsqueeze(self):
+        class QuantizedUnsqueeze(torch.nn.Module):
+            def __init__(self, dim, output_scale):
+                super().__init__()
+                self.dim = dim
+                self.output_scale = output_scale
+
+            def forward(self, x):
+                ops = torch.ops.quantized_decomposed
+                x = ops.dequantize_per_tensor.default(x, 0.25, 0, -128, 127, torch.int8)
+                return ops.quantize_per_tensor.default(
+                    x.unsqueeze(self.dim), self.output_scale, 0, -128, 127, torch.int8
+                )
+
+        inputs = (torch.arange(-16, 16, dtype=torch.int8).reshape(4, 8),)
+        unsqueeze = "executorch_exir_dialects_edge__ops_aten_unsqueeze_copy_default"
+        for dim in (0, 1, 2):
+            for scale, portable_unsqueezes in ((0.25, 0), (0.5, 1)):
+                with self.subTest(dim=dim, scale=scale):
+                    (
+                        Tester(QuantizedUnsqueeze(dim, scale), inputs)
+                        .export()
+                        .to_edge_transform_and_lower()
+                        .check_count({unsqueeze: portable_unsqueezes})
+                        .to_executorch()
+                        .serialize()
+                        .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+                    )

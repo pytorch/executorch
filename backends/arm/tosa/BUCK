@@ -22,6 +22,7 @@ fbcode_target(_kind = runtime.python_library,
     srcs = ["schemas/__init__.py"],
     resources = [
         "schemas/tosa_1.0.fbs",
+        "schemas/tosa_1.1.fbs",
     ],
     visibility = ["PUBLIC"],
 )

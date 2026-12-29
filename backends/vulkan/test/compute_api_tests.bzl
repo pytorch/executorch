@@ -1,3 +1,5 @@
+load("@fbsource//third-party/mesa/lavapipe:defs.bzl", "lavapipe_env_vars", "lavapipe_lsan_options_env_vars", "lavapipe_tsan_options_env_vars")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load("@fbsource//tools/build_defs:fb_xplat_cxx_binary.bzl", "fb_xplat_cxx_binary")
 load("@fbsource//tools/build_defs:fb_xplat_cxx_test.bzl", "fb_xplat_cxx_test")
@@ -8,6 +10,14 @@ load(
     "get_platforms",
     "vulkan_spv_shader_lib",
 )
+
+def vulkan_lavapipe_test(name, srcs, env = {}):
+    runtime.cxx_test(
+        name = name,
+        srcs = srcs,
+        env = lavapipe_env_vars() | lavapipe_lsan_options_env_vars() | lavapipe_tsan_options_env_vars() | env,
+        deps = ["//executorch/backends/vulkan/test:lavapipe_runtime"],
+    )
 
 def define_compute_api_test_targets():
     for no_volk in [True, False]:
@@ -24,6 +34,7 @@ def define_compute_api_test_targets():
         fb_xplat_cxx_binary(
             name = "vulkan_compute_api_test_bin{}".format(suffix),
             srcs = [
+                "float_to_half_staging_test.cpp",
                 "utils/test_utils.cpp",
                 "vulkan_compute_api_test.cpp",
             ],
@@ -49,6 +60,7 @@ def define_compute_api_test_targets():
     fb_xplat_cxx_test(
         name = "vulkan_compute_api_test{}".format(suffix),
         srcs = [
+            "float_to_half_staging_test.cpp",
             "utils/test_utils.cpp",
             "vulkan_compute_api_test.cpp",
         ],

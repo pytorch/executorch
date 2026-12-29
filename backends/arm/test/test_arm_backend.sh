@@ -601,6 +601,7 @@ test_runtime_vgf() {
     # the job instead of being hidden among unrelated C++ tests.
     cmake --build "${ctest_build_dir}" \
     --target \
+        vgf_gpu_io_contract_test \
         vgf_neural_statistics_test \
         vgf_shape_utils_test \
         vgf_vulkan_features_test \
