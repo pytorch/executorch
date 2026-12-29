@@ -27,6 +27,40 @@ class ExpandBroadcastTensorShape(ExportPass):
             exir_ops.edge.aten.expand_copy.default,
         ]
 
+    def _promote_rank(
+        self, graph_module: torch.fx.GraphModule, arg: torch.fx.Node, rank: int
+    ) -> torch.fx.Node:
+        """Prepends dims of size 1 to `arg` until it has `rank` dims."""
+        shape = arg.meta["val"].shape
+        num_new_dims = rank - len(shape)
+        if any(isinstance(dim, torch.SymInt) for dim in shape):
+            # view_copy cannot take a dynamic size as a constant argument, while
+            # unsqueeze_copy needs no sizes.
+            target = exir_ops.edge.aten.unsqueeze_copy.default
+            op_args = [0] * num_new_dims
+        else:
+            target = exir_ops.edge.aten.view_copy.default
+            op_args = [(1,) * num_new_dims + tuple(shape)]
+
+        # try skip dq_ops to get correct param node if applicable
+        meta = arg.args[0].meta if arg.target in dq_ops else arg.meta
+        node = arg
+        for op_arg in op_args:
+            with graph_module.graph.inserting_after(node):
+                node = graph_module.graph.create_node(
+                    "call_function", target, (node, op_arg)
+                )
+            # meta needs to be copied elementwisely for fake-tensor
+            # to be updated correctly and not affect meta of arg
+            for k, v in meta.items():
+                node.meta[k] = v
+            val = meta["val"]
+            node.meta["val"] = (
+                val.reshape(op_arg) if isinstance(op_arg, tuple) else val.unsqueeze(0)
+            )
+            meta = node.meta
+        return node
+
     def traverse_broadcast_node(
         self, graph_module: torch.fx.GraphModule, reshape_cache
     ):
@@ -38,39 +72,20 @@ class ExpandBroadcastTensorShape(ExportPass):
                     input_rank = len(arg.meta["val"].shape)
                     output_rank = len(node.meta["val"].shape)
                     if input_rank != output_rank:
-                        new_rank = [1] * (output_rank - input_rank) + list(
-                            arg.meta["val"].shape
-                        )
                         # Redirect ONLY the current broadcast node's input to the reshaped
                         # view, not every user of `arg`. Rewriting all users leaks the rank
                         # promotion into unrelated consumers (e.g. an in-place mutation of a
                         # rank-0 user input), producing a rank-mismatched USER_INPUT_MUTATION
                         # write-back that fails in to_executorch().
-                        # Dedupe reshapes by (arg, new_rank) so that multiple broadcast ops
+                        # Dedupe reshapes by (arg, output_rank) so that multiple broadcast ops
                         # sharing the same operand and target rank reuse a single view_copy
                         # instead of each creating their own.
-                        cache_key = (arg, tuple(new_rank))
+                        cache_key = (arg, output_rank)
                         reshape_node = reshape_cache.get(cache_key)
                         if reshape_node is None:
-                            with graph_module.graph.inserting_after(arg):
-                                reshape_node = graph_module.graph.create_node(
-                                    "call_function",
-                                    exir_ops.edge.aten.view_copy.default,
-                                    (arg, tuple(new_rank)),
-                                )
-                                # try skip dq_ops to get correct param node if applicable
-                                arg_meta = (
-                                    arg.args[0].meta
-                                    if arg.target in dq_ops
-                                    else arg.meta
-                                )
-                                # meta needs to be copied elementwisely for fake-tensor
-                                # to be updated correctly and not affect meta of arg
-                                for k, v in arg_meta.items():
-                                    reshape_node.meta[k] = v
-                                reshape_node.meta["val"] = reshape_node.meta[
-                                    "val"
-                                ].reshape(new_rank)
+                            reshape_node = self._promote_rank(
+                                graph_module, arg, output_rank
+                            )
                             reshape_cache[cache_key] = reshape_node
                         node.replace_input_with(arg, reshape_node)
 

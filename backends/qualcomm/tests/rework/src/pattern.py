@@ -4136,6 +4136,11 @@ class ExpandBroadcastTensorShape:
         def forward(self, y):
             return y.expand(3, 4)
 
+    class _DynamicAdd(torch.nn.Module):
+        def forward(self, x, y):
+            z = torch.relu(y)
+            return x + z, x - z
+
     @staticmethod
     @unpack_pass_fixtures
     def test(
@@ -4176,6 +4181,34 @@ class ExpandBroadcastTensorShape:
                 assertions.assert_target_count(
                     gm, exir_ops.edge.aten.view_copy.default, 1
                 )
+
+        # Both dims of the rank-2 operand are dynamic; the result is rank 4.
+        with subtests.test(msg="dynamic_shape"):
+            dims = {i: torch.export.Dim(f"d{i}", min=2, max=8) for i in range(2)}
+            module = ExpandBroadcastTensorShape._DynamicAdd()
+            inputs = (torch.randn(2, 3, 4, 6), torch.randn(4, 6))
+            ep = torch.export.export(
+                module,
+                inputs,
+                dynamic_shapes={"x": {2: dims[0], 3: dims[1]}, "y": dims},
+                strict=True,
+            )
+            gm = to_edge(ep).exported_program().graph_module
+            gm = target_pass()(gm).graph_module
+            gm.recompile()
+            unsqueeze = exir_ops.edge.aten.unsqueeze_copy.default
+            # One chain, shared by add and sub.
+            assertions.assert_target_count(gm, unsqueeze, 2)
+            for n in gm.graph.nodes:
+                if n.target in (
+                    exir_ops.edge.aten.add.Tensor,
+                    exir_ops.edge.aten.sub.Tensor,
+                ):
+                    assert [a.meta["val"].dim() for a in n.all_input_nodes] == [4, 4]
+            for h, w in ((4, 6), (3, 5)):
+                x, y = torch.randn(2, 3, h, w), torch.randn(h, w)
+                for out, ref in zip(gm(x, y), module(x, y)):
+                    torch.testing.assert_close(out, ref)
 
 
 class FixedLinearKeepDim:
