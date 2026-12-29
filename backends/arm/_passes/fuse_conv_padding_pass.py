@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_shape_node
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
@@ -13,7 +13,7 @@ from torch.fx import GraphModule, Node
 tosa = exir_ops.backend.tosa
 
 
-class FuseConvPaddingPass(ArmPass):
+class FuseConvPaddingPass(ArmOpTargetedPass):
     """Fold real-zero spatial padding into TOSA convolutions.
 
     The following patterns use CONV for CONV2D or DEPTHWISE_CONV2D.
@@ -36,15 +36,28 @@ class FuseConvPaddingPass(ArmPass):
     """
 
     _passes_required_after = set()
+    target_ops = (tosa.CONV2D.default, tosa.DEPTHWISE_CONV2D.default)
+
+    def should_run_pass(self, graph_module: GraphModule) -> bool:
+        """Require both an explicit PAD and a supported convolution."""
+        pads = graph_module.graph.find_nodes(
+            op="call_function", target=tosa.PAD.default, sort=False
+        )
+        return bool(pads) and super().should_run_pass(graph_module)
 
     def call(self, graph_module: GraphModule) -> PassResult:
         """Fuse eligible convolutions and remove newly unused nodes."""
         graph = graph_module.graph
         replacements: dict[Node, Node] = {}
         modified = False
-        for node in list(graph.nodes):
-            if node.target in (tosa.CONV2D.default, tosa.DEPTHWISE_CONV2D.default):
-                modified |= self._fuse(node, replacements)
+        # Insert each shared transform before its earliest eligible consumer.
+        convolutions = sorted(
+            node
+            for target in self.target_ops
+            for node in graph.find_nodes(op="call_function", target=target, sort=False)
+        )
+        for node in convolutions:
+            modified |= self._fuse(node, replacements)
         if modified:
             graph.eliminate_dead_code()
             graph.lint()

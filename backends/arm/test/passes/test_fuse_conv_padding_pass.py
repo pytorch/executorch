@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+from unittest.mock import patch
 
 import executorch.backends.arm.tosa.dialect  # noqa: F401
 import pytest
@@ -73,6 +74,25 @@ def _graph(pattern, depthwise, zero_point=79, existing=(0, 0, 0, 0), shared=Fals
     return torch.fx.GraphModule({}, graph), source, pad, transform, conv
 
 
+@pytest.mark.parametrize("missing", ["convolution", "pad"])
+def test_skips_incomplete_pattern(missing):
+    """Skip the pass when either required operator is absent."""
+    gm, source, pad, _, conv = _graph("direct", False)
+    if missing == "convolution":
+        gm.graph.output_node().args = ((pad,),)
+    else:
+        conv.update_arg(0, source)
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+
+    fusion = FuseConvPaddingPass()
+    with patch.object(fusion, "call", wraps=fusion.call) as call:
+        result = fusion(gm)
+        call.assert_not_called()
+    assert result is not None and not result.modified
+    assert result.graph_module is gm
+
+
 @pytest.mark.parametrize("pattern", ["direct", "transpose", "reshape"])
 @pytest.mark.parametrize("depthwise", [False, True])
 @pytest.mark.parametrize("zero_point", [-8, 79])
@@ -86,8 +106,8 @@ def test_fuses_padding(pattern, depthwise, zero_point, existing, shared):
     old_attributes = conv.args[4:]
     old_shape = list(conv.meta["val"].shape)
     old_qparams = copy.deepcopy(conv.meta["input_qparams"])
-    result = FuseConvPaddingPass().call(gm)
-    assert result.modified
+    result = FuseConvPaddingPass()(gm)
+    assert result is not None and result.modified
     assert list(conv.args[3]) == [a + b for a, b in zip(existing, [1, 2, 2, 1])]
     assert conv.args[4:] == old_attributes
     assert list(conv.meta["val"].shape) == old_shape
@@ -150,6 +170,34 @@ def test_reuse_unpadded_transform(pattern, depthwise, mixed):
         assert convs[-1].args[0] is transform
         assert convs[-1].args[3] == paddings[-1]
         assert transform.args[0] is pad
+
+
+@pytest.mark.parametrize("pattern", ["transpose", "reshape"])
+@pytest.mark.parametrize("depthwise_first", [False, True])
+def test_mixed_convolutions_share_transform(pattern, depthwise_first):
+    """Reuse one unpadded transform in either convolution order."""
+    gm, source, pad, transform, first = _graph(pattern, depthwise_first)
+    _, _, _, other_transform, other = _graph(pattern, not depthwise_first)
+    graph = gm.graph
+    inputs = {other_transform: transform}
+    with graph.inserting_before(pad):
+        for arg in other.args[1:3]:
+            inputs[arg] = graph.placeholder(f"other_{arg.name}")
+            inputs[arg].meta = arg.meta.copy()
+    output = graph.output_node()
+    with graph.inserting_before(output):
+        second = graph.node_copy(other, inputs.__getitem__)
+    output.args = ((first, second),)
+    gm.recompile()
+
+    result = FuseConvPaddingPass()(gm)
+    assert result is not None and result.modified
+    graph.lint()
+    (replacement,) = graph.find_nodes(op="call_function", target=transform.target)
+    assert replacement.args[0] is source
+    for conv in (first, second):
+        assert conv.args[0] is replacement
+        assert conv.args[3] == [1, 2, 2, 1]
 
 
 def test_transpose_swaps_spatial_axes():
