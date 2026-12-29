@@ -7,6 +7,7 @@
  */
 #include <executorch/backends/qualcomm/runtime/backends/QnnDlcManager.h>
 #include <executorch/backends/qualcomm/runtime/backends/ir/IrBackend.h>
+#include <executorch/backends/qualcomm/runtime/backends/ir/IrGraph.h>
 
 namespace executorch {
 namespace backends {
@@ -29,7 +30,7 @@ Error QnnDlcManager::LoadQnnIrLibrary() {
   return ret;
 }
 
-Error QnnDlcManager::Create() {
+Error QnnDlcManager::Create(uint32_t partition_index) {
   backend_bundle_ptr_->qnn_backend_ptr = std::make_unique<IrBackend>(
       backend_bundle_ptr_->implementation.get(),
       backend_bundle_ptr_->qnn_logger_ptr.get());
@@ -42,6 +43,10 @@ Error QnnDlcManager::Create() {
       std::make_unique<QnnBackendCache>(
           qnn_context_blob_, backend_bundle_ptr_->system_implementation.get());
 
+  std::string dump_qnn_graph_path = options_->dump_qnn_graph_path()
+      ? options_->dump_qnn_graph_path()->str()
+      : "";
+
   backend_params_ptr_->qnn_context_ptr_ = std::make_unique<IrContext>(
       backend_bundle_ptr_->implementation.get(),
       backend_bundle_ptr_->system_implementation.get(),
@@ -49,9 +54,11 @@ Error QnnDlcManager::Create() {
       backend_bundle_ptr_->qnn_device_ptr.get(),
       backend_params_ptr_->qnn_backend_cache_ptr_.get(),
       this,
-      QnnExecuTorchProfileLevel::kProfileOff);
+      QnnExecuTorchProfileLevel::kProfileOff,
+      dump_qnn_graph_path,
+      partition_index);
 
-  backend_params_ptr_->qnn_graph_ptr_ = std::make_unique<QnnGraph>(
+  backend_params_ptr_->qnn_graph_ptr_ = std::make_unique<IrGraph>(
       backend_bundle_ptr_->implementation.get(),
       backend_bundle_ptr_->qnn_backend_ptr.get(),
       backend_params_ptr_->qnn_context_ptr_.get(),
@@ -93,7 +100,8 @@ Error QnnDlcManager::Configure(const std::vector<std::string>& graph_names) {
 
 Error QnnDlcManager::SetUpDlcEnvironment(
     const Qnn_Version_t& coreApiVersion,
-    const std::vector<std::string>& graph_names) {
+    const std::vector<std::string>& graph_names,
+    uint32_t partition_index) {
   ET_CHECK_MSG(
       (coreApiVersion.major >= 2 && coreApiVersion.minor >= 23),
       "Qnn API version %u.%u.%u is not supported for Qnn IR backend, The minimum supported version is 2.23.0 or QNN_SDK version 2.30.0",
@@ -112,7 +120,9 @@ Error QnnDlcManager::SetUpDlcEnvironment(
       get_option(options_->log_level(), QNN_RUNTIME_LOG_LEVEL));
 
   ET_CHECK_OR_RETURN_ERROR(
-      Create() == Error::Ok, Internal, "Failed to load Qnn IR backend.");
+      Create(partition_index) == Error::Ok,
+      Internal,
+      "Failed to load Qnn IR backend.");
 
   ET_CHECK_OR_RETURN_ERROR(
       Configure(graph_names) == Error::Ok,

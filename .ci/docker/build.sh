@@ -79,6 +79,7 @@ case "${IMAGE_NAME}" in
   executorch-ubuntu-22.04-qnn-sdk)
     QNN_SDK=yes
     CLANG_VERSION=12
+    PYTHON_VERSION=3.12
     ;;
   executorch-ubuntu-22.04-nxp-sdk)
     NXP_SDK=yes
