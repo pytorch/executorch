@@ -27,6 +27,7 @@ gguf  # For extension/llm/export/test/test_gguf.py (GGUF Q4_K/Q6_K dequant tests
 expecttest
 fastapi>=0.110  # Muse Glimmer's HTTP serving tests import the server during collection.
 httpx  # Used by fastapi.testclient.TestClient in the serving tests.
+jsonschema>=4.22,<5  # Muse Glimmer's serving tests import its tool schema validator.
 hypothesis
 kgb
 parameterized
