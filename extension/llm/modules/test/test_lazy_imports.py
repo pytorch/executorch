@@ -23,11 +23,15 @@ class TestLazyImports(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_leaf_imports_do_not_load_torchtune(self):
+    def test_leaf_imports_work_without_torchtune(self):
         self._run_in_fresh_process(
             """
+            import logging
             import sys
             sys.modules["torchtune"] = None
+            root = logging.getLogger()
+            root.handlers.clear()
+            initial_level = root.level
 
             import executorch.extension.llm.modules as modules
             from executorch.extension.llm.modules import rope
@@ -40,6 +44,22 @@ class TestLazyImports(unittest.TestCase):
             for name in submodules:
                 qualified_name = f"{modules.__name__}.{name}"
                 assert qualified_name not in sys.modules, f"Loaded {qualified_name} eagerly"
+
+            import executorch.extension.llm.modules._position_embeddings
+            assert not root.handlers, f"Installed root handlers: {root.handlers}"
+            assert root.level == initial_level, f"Changed root log level to {root.level}"
+            """
+        )
+
+    @unittest.skipUnless(find_spec("torchtune"), "torchtune is not installed")
+    def test_leaf_imports_do_not_load_installed_torchtune(self):
+        self._run_in_fresh_process(
+            """
+            import sys
+            from executorch.extension.llm.modules import rope
+            from executorch.extension.llm.modules.turboquant import TurboQuantKVCache
+
+            assert "torchtune" not in sys.modules, "Loaded torchtune eagerly"
             """
         )
 
@@ -82,6 +102,7 @@ class TestLazyImports(unittest.TestCase):
                 from executorch.extension.llm.modules import KVCache  # noqa: F401
 
         self.assertIn(owner, str(caught.exception))
+        self.assertIn("KVCache", str(caught.exception))
         self.assertIsInstance(caught.exception.__cause__, AttributeError)
 
     def test_unknown_attribute(self):

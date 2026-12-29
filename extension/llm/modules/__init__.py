@@ -51,7 +51,7 @@ else:
             return module if name == owner else getattr(module, name)
         except AttributeError as exc:
             raise ImportError(
-                f"Failed to load {__name__}.{owner} while resolving {name!r}"
+                f"Could not resolve {name!r} from {__name__}.{owner}"
             ) from exc
 
     def __dir__() -> list[str]:
