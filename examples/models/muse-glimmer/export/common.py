@@ -192,6 +192,38 @@ def add_torchao_helion_argument(parser, torchao_flag: str) -> None:
     )
 
 
+def add_min_glibc_version_argument(parser) -> None:
+    parser.add_argument(
+        "--min-glibc-version",
+        metavar="MAJOR.MINOR",
+        help="CUDA: the oldest glibc the .pte must load on, such as 2.34. The export "
+        "fails if a method's compiled library needs a newer one. By default the "
+        "export only logs what each library needs.",
+    )
+
+
+def check_min_glibc_version(backend: str, min_glibc_version: str | None) -> None:
+    if min_glibc_version is None:
+        return
+    if backend != "cuda":
+        raise ValueError("min_glibc_version requires the CUDA backend")
+    from executorch.backends.cuda.utils.glibc_version import parse_glibc_version
+
+    parse_glibc_version(min_glibc_version)
+
+
+def min_glibc_version_specs(min_glibc_version: str | None) -> list:
+    """The CUDA compile specs that hold a method to ``min_glibc_version``."""
+    if min_glibc_version is None:
+        return []
+    from executorch.backends.cuda.utils.glibc_version import (
+        MIN_GLIBC_VERSION_COMPILE_SPEC,
+    )
+    from executorch.exir.backend.compile_spec_schema import CompileSpec
+
+    return [CompileSpec(MIN_GLIBC_VERSION_COMPILE_SPEC, min_glibc_version.encode())]
+
+
 def helion_8da4w_target(value: str, gpu: str) -> str:
     """The target module ``--torchao-helion-kernels`` names: ``auto`` names the
     target pinned for the GPU whose Metal device name is ``gpu``. The capture

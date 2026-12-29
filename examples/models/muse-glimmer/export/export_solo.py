@@ -34,6 +34,7 @@ linears take dequant + matmul, which ``forward_others`` runs unpadded.
 import argparse
 import gc
 import json
+import logging
 import types
 import warnings
 
@@ -156,7 +157,9 @@ def export_and_lower(  # noqa: C901
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     helion_capability: tuple[int, int] | None = None,
+    min_glibc_version: str | None = None,
 ) -> None:
+    common.check_min_glibc_version(backend, min_glibc_version)
     if helion_q4_gemm and not helion_attention:
         raise ValueError(_HELION_Q4_GEMM_ERROR)
     if helion_capability is not None and not helion_attention:
@@ -219,6 +222,7 @@ def export_and_lower(  # noqa: C901
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
+            min_glibc_version=min_glibc_version,
         )
     elif backend == "cuda":
         _export_cuda(
@@ -232,6 +236,7 @@ def export_and_lower(  # noqa: C901
             max_vision_patches=max_vision_patches,
             vision_fp32_mm=vision_fp32_mm,
             kv_cache_dtype=kv_cache_dtype,
+            min_glibc_version=min_glibc_version,
         )
     elif backend == "mlx":
         _export_mlx(
@@ -545,6 +550,7 @@ def export_cuda_batching(  # noqa: C901
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     helion_capability: tuple[int, int] | None = None,
+    min_glibc_version: str | None = None,
 ):
     """Exports the forward methods and writes the artifact.
 
@@ -881,13 +887,14 @@ def export_cuda_batching(  # noqa: C901
             programs.update(speculative_methods)
 
     def partitioner(name: str) -> CudaPartitioner:
-        if name not in cache_methods:
-            return CudaPartitioner(
-                [CudaBackend.generate_method_name_compile_spec(name)]
-            )
-        is_draft = name in draft_methods
         specs = [
             CudaBackend.generate_method_name_compile_spec(name),
+            *common.min_glibc_version_specs(min_glibc_version),
+        ]
+        if name not in cache_methods:
+            return CudaPartitioner(specs)
+        is_draft = name in draft_methods
+        specs += [
             CompileSpec("low_memory_mode", b"ON"),
             CompileSpec(
                 OFFGRAPH_KV_COMPILE_SPEC,
@@ -1017,6 +1024,7 @@ def _export_cuda(
     max_vision_patches: int = 16384,
     vision_fp32_mm: str = "none",
     kv_cache_dtype: str = "bf16",
+    min_glibc_version: str | None = None,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -1143,6 +1151,7 @@ def _export_cuda(
             [
                 CudaBackend.generate_method_name_compile_spec(name),
                 CompileSpec("low_memory_mode", b"ON"),
+                *common.min_glibc_version_specs(min_glibc_version),
             ]
         )
 
@@ -1780,10 +1789,17 @@ def main() -> None:  # noqa: C901
         help="Optional FP32-output linear implementation for vision blocks "
         "0-34. The default preserves the original all-BF16 encoder.",
     )
+    common.add_min_glibc_version_argument(parser)
     common.add_torchao_helion_argument(parser, "--torchao")
     add_nvfp4_attn_act_argument(parser)
     args = parser.parse_args()
+    logging.basicConfig()
+    logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
     _validate_nvfp4_args(parser, args)
+    try:
+        common.check_min_glibc_version(args.backend, args.min_glibc_version)
+    except ValueError as error:
+        parser.error(str(error))
 
     if args.vision_video:
         if not args.mmproj:
@@ -1905,6 +1921,7 @@ def main() -> None:  # noqa: C901
         helion_attention=args.helion_attention or args.helion_q4_gemm,
         helion_q4_gemm=args.helion_q4_gemm,
         helion_capability=args.helion_capability,
+        min_glibc_version=args.min_glibc_version,
     )
 
 
