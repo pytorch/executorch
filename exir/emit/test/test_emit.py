@@ -2869,6 +2869,26 @@ class TestEmit(unittest.TestCase):
                 )
             )
 
+    def test_emit_named_mutable_buffer_with_initial_value(self) -> None:
+        class Net(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("table", torch.ones(2))
+                self.register_buffer("cache", torch.ones(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.table + self.cache.add_(x)
+
+        x = torch.ones(2)
+        program = to_edge(export(Net(), (x,), strict=True)).to_executorch(
+            ExecutorchBackendConfig(
+                emit_mutable_buffer_names=True,
+                passes=[InitializedMutableBufferPass(["cache"])],
+            )
+        )
+        runtime = _load_for_executorch_from_buffer(program.buffer)
+        self.assertEqual(runtime.forward([x])[0].tolist(), [3.0, 3.0])
+
     def test_emit_sym_min_max(self) -> None:
         class SymMaxModel(nn.Module):
             def __init__(self, test_min=False):
