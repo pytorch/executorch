@@ -11,15 +11,16 @@ the 30B 8da4w (group 256) projections: per weight shape and row count, the
 launches in order. On Apple GPUs without NAX (such as M4 and M2), activations
 are quantized to FP16 code values with an FP32 row scale (``w4a8_quant``),
 decode runs scalar matvecs on the weights' int16 words, and larger row counts
-run FP16 fragment MMAs on codes decoded through FP16 bits. These pipelines run
+run ``w4a8_fragq2``'s FP32 fragment MMAs on the FP16 codes widened to FP32 and
+the weights dequantized in FP32. These pipelines run
 only where the runtime finds no NAX (``REQUIRES_NAX``); every other row count,
 and every GPU with NAX, runs the operator's lowering.
 
 Configs are selected jointly across Apple M4 Max and Apple M2 Air so a single
 non-NAX target speeds up M4 without regressing M2 (every kept pipeline is faster
 than the operator's lowering on both chips). Row counts where M2 regresses and
-M4 gains little (``lm_head`` at 16 rows, ``qkv`` at 508 and 512, and ``down``
-and ``gate_up`` at 256, 508 and 512) keep the operator's lowering. Compiled for
+M4 gains little (``qkv`` at 508 and 512, and ``down`` and ``gate_up`` at 256,
+508 and 512) keep the operator's lowering. Compiled for
 exact rows, a pipeline serves no other row count. ``test_helion_8da4w_kernels.py``
 checks against the 8da4w formula, on whatever Apple GPU runs it, the pipelines
 of ``o`` at every row count, of ``down`` at 1 and 70 rows and of ``gate_up`` at
@@ -38,7 +39,7 @@ MPS device), or export with ``--torchao-helion-kernels auto`` on an M4 Max::
 
 #: The Helion commit these pipelines are captured and checked with (on
 #: pytorch/helion main).
-HELION = "90bede6d53a68e0d348f56514de0903759748db5"
+HELION = "d357bab86926e11943b3556cffc6d0168043a813"
 #: The Metal device name of the GPU these pipelines are pinned for, which is
 #: also the GPU that must capture them.
 GPU = "Apple M4 Max"
@@ -204,6 +205,36 @@ KERNELS = {
                 },
             ],
         },
+        12: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([12, 4096], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 16, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([16, 6656], "float16", "offset"),
+                        "s": ([12], "float32", "launch0.s_out"),
+                        "sc": ([16, 6656], "float16", "scale"),
+                        "w16": ([6656, 1024], "int16", "codes"),
+                        "xq": ([12, 4096], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
         16: {
             "output": "launch1.out",
             "launches": [
@@ -220,14 +251,9 @@ KERNELS = {
                 {
                     "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
                     "config": {
-                        "block_sizes": [16, 16, 64],
-                        "loop_orders": [[0, 1]],
+                        "block_sizes": [16, 32, 64],
                         "metal_matmul": "fragment",
-                        "metal_tabulate_max_entries": 0,
-                        "num_threads": [1, 1, 32],
-                        "num_warps": 2,
-                        "pid_type": "flat",
-                        "range_num_stages": [0],
+                        "num_warps": 8,
                     },
                     "args": {
                         "off": ([16, 6656], "float16", "offset"),
@@ -235,6 +261,36 @@ KERNELS = {
                         "sc": ([16, 6656], "float16", "scale"),
                         "w16": ([6656, 1024], "int16", "codes"),
                         "xq": ([16, 4096], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        24: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([24, 4096], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [32, 16, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([16, 6656], "float16", "offset"),
+                        "s": ([24], "float32", "launch0.s_out"),
+                        "sc": ([16, 6656], "float16", "scale"),
+                        "w16": ([6656, 1024], "int16", "codes"),
+                        "xq": ([24, 4096], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -265,6 +321,36 @@ KERNELS = {
                         "sc": ([16, 6656], "float16", "scale"),
                         "w16": ([6656, 1024], "int16", "codes"),
                         "xq": ([32, 4096], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        48: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([48, 4096], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([16, 6656], "float16", "offset"),
+                        "s": ([48], "float32", "launch0.s_out"),
+                        "sc": ([16, 6656], "float16", "scale"),
+                        "w16": ([6656, 1024], "int16", "codes"),
+                        "xq": ([48, 4096], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -608,6 +694,36 @@ KERNELS = {
                 },
             ],
         },
+        12: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([12, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([26, 8704], "float16", "offset"),
+                        "s": ([12], "float32", "launch0.s_out"),
+                        "sc": ([26, 8704], "float16", "scale"),
+                        "w16": ([8704, 1664], "int16", "codes"),
+                        "xq": ([12, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
         16: {
             "output": "launch1.out",
             "launches": [
@@ -624,14 +740,9 @@ KERNELS = {
                 {
                     "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
                     "config": {
-                        "block_sizes": [16, 16, 16],
-                        "loop_orders": [[0, 1]],
+                        "block_sizes": [16, 32, 64],
                         "metal_matmul": "fragment",
-                        "metal_tabulate_max_entries": 0,
-                        "num_threads": [1, 4, 8],
                         "num_warps": 8,
-                        "pid_type": "flat",
-                        "range_num_stages": [0],
                     },
                     "args": {
                         "off": ([26, 8704], "float16", "offset"),
@@ -639,6 +750,36 @@ KERNELS = {
                         "sc": ([26, 8704], "float16", "scale"),
                         "w16": ([8704, 1664], "int16", "codes"),
                         "xq": ([16, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        24: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([24, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [32, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([26, 8704], "float16", "offset"),
+                        "s": ([24], "float32", "launch0.s_out"),
+                        "sc": ([26, 8704], "float16", "scale"),
+                        "w16": ([8704, 1664], "int16", "codes"),
+                        "xq": ([24, 6656], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -669,6 +810,36 @@ KERNELS = {
                         "sc": ([26, 8704], "float16", "scale"),
                         "w16": ([8704, 1664], "int16", "codes"),
                         "xq": ([32, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        48: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([48, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([26, 8704], "float16", "offset"),
+                        "s": ([48], "float32", "launch0.s_out"),
+                        "sc": ([26, 8704], "float16", "scale"),
+                        "w16": ([8704, 1664], "int16", "codes"),
+                        "xq": ([48, 6656], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -947,6 +1118,36 @@ KERNELS = {
                 },
             ],
         },
+        12: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([12, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([26, 39936], "float16", "offset"),
+                        "s": ([12], "float32", "launch0.s_out"),
+                        "sc": ([26, 39936], "float16", "scale"),
+                        "w16": ([39936, 1664], "int16", "codes"),
+                        "xq": ([12, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
         16: {
             "output": "launch1.out",
             "launches": [
@@ -977,6 +1178,36 @@ KERNELS = {
                 },
             ],
         },
+        24: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([24, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [32, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([26, 39936], "float16", "offset"),
+                        "s": ([24], "float32", "launch0.s_out"),
+                        "sc": ([26, 39936], "float16", "scale"),
+                        "w16": ([39936, 1664], "int16", "codes"),
+                        "xq": ([24, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
         32: {
             "output": "launch1.out",
             "launches": [
@@ -1003,6 +1234,36 @@ KERNELS = {
                         "sc": ([26, 39936], "float16", "scale"),
                         "w16": ([39936, 1664], "int16", "codes"),
                         "xq": ([32, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        48: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([48, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([26, 39936], "float16", "offset"),
+                        "s": ([48], "float32", "launch0.s_out"),
+                        "sc": ([26, 39936], "float16", "scale"),
+                        "w16": ([39936, 1664], "int16", "codes"),
+                        "xq": ([48, 6656], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -1257,6 +1518,36 @@ KERNELS = {
                 },
             ],
         },
+        12: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([12, 19968], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 16, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([78, 6656], "float16", "offset"),
+                        "s": ([12], "float32", "launch0.s_out"),
+                        "sc": ([78, 6656], "float16", "scale"),
+                        "w16": ([6656, 4992], "int16", "codes"),
+                        "xq": ([12, 19968], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
         16: {
             "output": "launch1.out",
             "launches": [
@@ -1273,14 +1564,9 @@ KERNELS = {
                 {
                     "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
                     "config": {
-                        "block_sizes": [16, 16, 32],
-                        "loop_orders": [[1, 0]],
+                        "block_sizes": [16, 16, 64],
                         "metal_matmul": "fragment",
-                        "metal_tabulate_max_entries": 0,
-                        "num_threads": [4, 1, 8],
                         "num_warps": 16,
-                        "pid_type": "flat",
-                        "range_num_stages": [0],
                     },
                     "args": {
                         "off": ([78, 6656], "float16", "offset"),
@@ -1288,6 +1574,36 @@ KERNELS = {
                         "sc": ([78, 6656], "float16", "scale"),
                         "w16": ([6656, 4992], "int16", "codes"),
                         "xq": ([16, 19968], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        24: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([24, 19968], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [32, 16, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([78, 6656], "float16", "offset"),
+                        "s": ([24], "float32", "launch0.s_out"),
+                        "sc": ([78, 6656], "float16", "scale"),
+                        "w16": ([6656, 4992], "int16", "codes"),
+                        "xq": ([24, 19968], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -1318,6 +1634,36 @@ KERNELS = {
                         "sc": ([78, 6656], "float16", "scale"),
                         "w16": ([6656, 4992], "int16", "codes"),
                         "xq": ([32, 19968], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        48: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([48, 19968], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([78, 6656], "float16", "offset"),
+                        "s": ([48], "float32", "launch0.s_out"),
+                        "sc": ([78, 6656], "float16", "scale"),
+                        "w16": ([6656, 4992], "int16", "codes"),
+                        "xq": ([48, 19968], "float16", "launch0.xq"),
                     },
                 },
             ],
@@ -1568,6 +1914,126 @@ KERNELS = {
                         "sc": ([26, 202048], "float16", "scale"),
                         "w16": ([202048, 1664], "int16", "codes"),
                         "xq": ([8, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        12: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([12, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([26, 202048], "float16", "offset"),
+                        "s": ([12], "float32", "launch0.s_out"),
+                        "sc": ([26, 202048], "float16", "scale"),
+                        "w16": ([202048, 1664], "int16", "codes"),
+                        "xq": ([12, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        16: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([16, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([26, 202048], "float16", "offset"),
+                        "s": ([16], "float32", "launch0.s_out"),
+                        "sc": ([26, 202048], "float16", "scale"),
+                        "w16": ([202048, 1664], "int16", "codes"),
+                        "xq": ([16, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        24: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([24, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [32, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 4,
+                    },
+                    "args": {
+                        "off": ([26, 202048], "float16", "offset"),
+                        "s": ([24], "float32", "launch0.s_out"),
+                        "sc": ([26, 202048], "float16", "scale"),
+                        "w16": ([202048, 1664], "int16", "codes"),
+                        "xq": ([24, 6656], "float16", "launch0.xq"),
+                    },
+                },
+            ],
+        },
+        48: {
+            "output": "launch1.out",
+            "launches": [
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_quant",
+                    "config": {
+                        "block_sizes": [1024],
+                        "num_warps": 32,
+                    },
+                    "args": {
+                        "x": ([48, 6656], "bfloat16", "x"),
+                    },
+                },
+                {
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "config": {
+                        "block_sizes": [16, 32, 64],
+                        "metal_matmul": "fragment",
+                        "num_warps": 8,
+                    },
+                    "args": {
+                        "off": ([26, 202048], "float16", "offset"),
+                        "s": ([48], "float32", "launch0.s_out"),
+                        "sc": ([26, 202048], "float16", "scale"),
+                        "w16": ([202048, 1664], "int16", "codes"),
+                        "xq": ([48, 6656], "float16", "launch0.xq"),
                     },
                 },
             ],

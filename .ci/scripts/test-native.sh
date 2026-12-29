@@ -122,8 +122,8 @@ case "${component}" in
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
       -DEXECUTORCH_VULKAN_SHADER_COMPILE_NTHREADS="${build_jobs}"
     )
-    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan native_vulkan_passes_test native_runner_utils_test)
-    test_regex='^native_(vulkan_passes|runner_utils)_test$'
+    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan native_vulkan_engine_test native_vulkan_passes_test native_runner_utils_test)
+    test_regex='^native_((vulkan_passes|runner_utils)_test|vulkan_engine_test(_writeback)?)$'
     ;;
   *)
     echo "Unknown native component: ${component}" >&2

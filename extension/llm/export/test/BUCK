@@ -59,3 +59,16 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/extension/llm/export:quant",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_quantize",
+    srcs = ["test_quantize.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/export_util:nvfp4",
+        "//executorch/extension/export_util:quantization",
+        "//executorch/extension/llm/export:export_lib",
+        "//executorch/extension/llm/export:nvfp4",
+    ],
+)

@@ -13,6 +13,19 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch._export.utils import is_buffer, is_param
 from torch.export.graph_signature import InputKind
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 class UnsqueezeScalarPlaceholdersPass(ArmPass):
     """Placeholders that have node.meta["val"].shape = () cause issues later in
@@ -79,7 +92,7 @@ class UnsqueezeScalarPlaceholdersPass(ArmPass):
 
                 # update or create entry in state_dict, recreate fake
                 self.exported_program.state_dict[name] = tensor
-                node.meta["val"] = node.meta["val"].fake_mode.from_tensor(
+                node.meta["val"] = get_fake_mode(node.meta["val"]).from_tensor(
                     tensor, static_shapes=True
                 )
                 modified = True
