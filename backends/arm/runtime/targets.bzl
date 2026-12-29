@@ -201,6 +201,7 @@ def define_common_targets():
         headers = ["VGFGpuIOContract.h"],
         exported_headers = [
             "VGFBoundaryIO.h",
+            "VGFBorrowedViews.h",
             "VGFCommandStream.h",
             "VGFExecutionStats.h",
             "VGFMutableAlias.h",

@@ -516,13 +516,12 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, 'exir/passes/propagate_device_pass.py') ||
       contains(needs.changed-files.outputs.changed-files, 'exir/passes/replace_complex_with_real_pass.py') ||
       needs.run-decision.outputs.is-full-run == 'true'
-    # kernel: Triton kernels and their autotuning. system: lowering passes, op
-    # dispatch, export/runtime, and model tests. Together they do not fit the
-    # timeout.
+    # The slow variable-length SDPA suite has its own shard so the system
+    # shard has room for the lowering, export/runtime, and model tests.
     strategy:
       fail-fast: false
       matrix:
-        shard: [kernel, system]
+        shard: [kernel, system, attention]
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
@@ -538,8 +537,8 @@ jobs:
         set -eux
         SHARD="${{ matrix.shard }}"
 
-        # The system shard runs everything under backends/cuda/tests that is not
-        # listed here, so a new test lands there unless it is added to this list.
+        # Tests not assigned to another shard or job default to system.
+        ATTENTION_TEST=backends/cuda/tests/test_sdpa_varlen.py
         KERNEL_TESTS=(
           backends/cuda/tests/test_triton_sdpa.py
           backends/cuda/tests/test_triton_sdpa_splitk.py
@@ -580,13 +579,37 @@ jobs:
           backends/cuda/tests/test_q4_zpf16_a8_linear.py
         )
 
+        # These tests spend most of their time compiling Triton kernels on one CPU
+        # core, so four workers share the GPU. Tests that rank measured times, or
+        # that skip without most of the GPU's memory free, run on their own.
+        ALONE="test_autotune_inputs or test_autotune_launch_params or RealMeasurementTest"
+        ALONE+=" or 64_bit_indexing or exceed_int32 or exceeds_int32 or past_32_bit_offsets"
+        gpu_pytest() {
+          local status=0
+          python -m pytest "$@" -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+          python -m pytest "$@" -k "${ALONE}" -v -rs -o "addopts=" --durations=20 || status=$?
+          return "${status}"
+        }
+
         # Install executorch in editable mode so custom op libs land in-tree
-        bash ./install_executorch.sh
+        TIMEFORMAT='CUDA CI: ExecuTorch install: %3R s'
+        time bash ./install_executorch.sh
 
         # The Triton-compiled .so files in the CUDA backend require GLIBCXX_3.4.29
         # which the default system libstdc++ doesn't have. Install a newer one.
-        conda install -y -c conda-forge 'libstdcxx-ng>=12'
-        export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
+        TIMEFORMAT='CUDA CI: libstdc++ install: %3R s'
+        time conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        export LD_LIBRARY_PATH="/opt/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+        if [ "${SHARD}" = "attention" ]; then
+          if ! python -c 'import torch; raise SystemExit(not torch.cuda.is_available())'; then
+            echo '::error::PyTorch cannot see a CUDA device; the attention shard would skip all tests'
+            exit 1
+          fi
+          TIMEFORMAT='CUDA CI: variable-length SDPA tests: %3R s'
+          time python -m pytest "${ATTENTION_TEST}" -n 4 --dist worksteal -v -o "addopts=" --durations=20
+          exit 0
+        fi
 
         if [ "${SHARD}" = "system" ]; then
           # The pybindings loader only asks for device memory on a build that has
@@ -638,19 +661,23 @@ jobs:
           # Helion's own requirements come after it. The probe covers the private
           # modules the pass reads outside the test's skip guard and the C
           # export, so a renamed module is a collection error, not a skip.
-          pip install --no-deps "helion==1.6.5"
-          # Helion's own requirements, from its installed metadata
-          python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
-          pip install -r /tmp/helion_requirements.txt
-          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel, helion.experimental.cute_export"
+          TIMEFORMAT='CUDA CI: Helion install and import: %3R s'
+          time {
+            pip install --no-deps "helion==1.6.5"
+            # Helion's own requirements, from its installed metadata
+            python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
+            pip install -r /tmp/helion_requirements.txt
+            python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel, helion.experimental.cute_export"
+          }
 
           # With Helion installed on this job's runner, the only skips left in
           # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
           # skipped only under the internal Buck runner), and pytest exits 0
           # on a skip. Run them here, before the long builds, and treat a
           # skip as a failure like the device placement test above.
+          TIMEFORMAT='CUDA CI: Helion lowering tests: %3R s'
           set +e
-          python -m pytest backends/cuda/tests/test_lower_helion.py -v -rs -o "addopts=" \
+          time python -m pytest backends/cuda/tests/test_lower_helion.py -v -rs -o "addopts=" \
             2>&1 | tee /tmp/lower_helion_test.log
           lower_helion_status=${PIPESTATUS[0]}
           set -e
@@ -687,41 +714,47 @@ jobs:
           fi
         fi
 
-        # Build ExecuTorch with CUDA support
-        cmake --workflow --preset llm-release-cuda
-
-        if [ "${SHARD}" = "system" ]; then
-          # Build and run CUDA shim tests (C++)
-          pushd backends/cuda/runtime/shims/tests
-          cmake --workflow --preset default
-          popd
-        fi
+        # The native e2e tests in the kernel and system shards use cmake-out/executor_runner.
+        TIMEFORMAT='CUDA CI: executor_runner configure and build: %3R s'
+        time {
+          cmake --preset llm-release-cuda
+          cmake --build cmake-out --target executor_runner --parallel "$(nproc)"
+          test -x cmake-out/executor_runner
+        }
 
         # Install FLA's kernels for the chunk_gated_delta_rule triton kernel tests and the
         # Qwen3.5 tests below, which import that kernel. Releases before 0.6.0 fail to
         # import under the triton 3.9 that torch 2.15 requires.
-        pip install -r examples/models/qwen3_5_moe/requirements.txt
-
-        # Build executor_runner (needed by CUDA backend e2e tests in both shards)
-        cmake --build cmake-out --target executor_runner
+        TIMEFORMAT='CUDA CI: Qwen requirements install: %3R s'
+        time pip install -r examples/models/qwen3_5_moe/requirements.txt
 
         if [ "${SHARD}" = "kernel" ]; then
-          python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
+          TIMEFORMAT='CUDA CI: backend kernel tests: %3R s'
+          time gpu_pytest "${KERNEL_TESTS[@]}"
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
-          pip install gguf
-          IGNORES=("--ignore=${NVFP4_PLAN_TEST}")
+          TIMEFORMAT='CUDA CI: GGUF install: %3R s'
+          time pip install gguf
+          # The metadata and merge tests run in unittest-cuda-runtime.
+          IGNORES=(
+            "--ignore=${NVFP4_PLAN_TEST}"
+            "--ignore=${ATTENTION_TEST}"
+            --ignore=backends/cuda/tests/test_cuda_weight_metadata.py
+            --ignore=backends/cuda/tests/test_merge_ptes.py
+          )
           for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
-          python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
-            "${IGNORES[@]}"
+          TIMEFORMAT='CUDA CI: backend system and pass tests: %3R s'
+          time gpu_pytest backends/cuda/tests backends/cuda/passes/tests "${IGNORES[@]}"
 
           # Run Qwen 3.5 MoE tests (quantize roundtrip + TurboQuant KV cache + sampler)
-          python -m pytest examples/models/qwen3_5_moe/test_quantize_roundtrip.py examples/models/qwen3_5_moe/test_turboquant.py examples/models/qwen3_5_moe/test_sampler.py -v -o "addopts="
+          TIMEFORMAT='CUDA CI: Qwen 3.5 MoE tests: %3R s'
+          time python -m pytest examples/models/qwen3_5_moe/test_quantize_roundtrip.py examples/models/qwen3_5_moe/test_turboquant.py examples/models/qwen3_5_moe/test_sampler.py -v -o "addopts="
 
           # Run Gemma 4 31B tests (quant unit tests + pipeline integration tests)
-          python -m pytest examples/models/gemma4_31b/tests/ --ignore=examples/models/gemma4_31b/tests/test_mlx_pipeline.py -v -o "addopts="
+          TIMEFORMAT='CUDA CI: Gemma 4 31B tests: %3R s'
+          time python -m pytest examples/models/gemma4_31b/tests/ --ignore=examples/models/gemma4_31b/tests/test_mlx_pipeline.py -v -o "addopts="
         fi
 
   unittest-cuda-muse-glimmer-batching:
@@ -759,8 +792,16 @@ jobs:
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
-        export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
+        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        # FFmpeg gets a prefix of its own: the image's conda does not finish
+        # solving it into the base environment within this job's timeout.
+        # Its libraries find their own dependencies at run time, but the linker
+        # looks those up among the image's older ones, hence the flag below.
+        CONDA_TOOLS="${RUNNER_TEMP:-/tmp}/conda_tools"
+        conda create -y -p "${CONDA_TOOLS}/micromamba" --override-channels -c conda-forge micromamba
+        "${CONDA_TOOLS}/micromamba/bin/micromamba" create -y -p "${CONDA_TOOLS}/ffmpeg" \
+          --override-channels -c conda-forge 'ffmpeg=8.0.*'
+        export LD_LIBRARY_PATH="/opt/conda/lib:${CONDA_TOOLS}/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_workload.py' -v
@@ -772,8 +813,9 @@ jobs:
         cmake -S "${PWD}/examples/models/muse-glimmer" \
           -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
           -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
-          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
-          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR="${CONDA_TOOLS}/ffmpeg/include" \
+          -DCMAKE_LIBRARY_PATH="${CONDA_TOOLS}/ffmpeg/lib" \
+          -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
           -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
@@ -793,13 +835,29 @@ jobs:
         # CUDA pipeline (inference, chunked prefill, export).
         pip install gguf safetensors
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        # The exports here and below mostly compile on one CPU core each, so they
+        # run side by side. Each needs an Inductor cache of its own (see
+        # conftest.py); the Triton cache is safe to share.
+        export TRITON_CACHE_DIR="${RUNNER_TEMP:-/tmp}/triton_cache"
+        pids=()
+        background() {
+          TORCHINDUCTOR_CACHE_DIR="$(mktemp -d)" "$@" &
+          pids+=($!)
+        }
+        wait_all() {
+          local pid status=0
+          for pid in "${pids[@]}"; do wait "${pid}" || status=1; done
+          pids=()
+          return "${status}"
+        }
         for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
-          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+          background python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
             --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
             --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
         done
+        wait_all
 
-        python -m pytest -v -o "addopts=" \
+        python -m pytest -n 4 --dist worksteal -v -o "addopts=" --durations=20 \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
@@ -832,17 +890,18 @@ jobs:
         # CUDA DFlash executor on a tiny exported target + draft. The native
         # tests skip without the artifact, so fail if any skipped.
         export ET_MUSE_DFLASH_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_TINY_DIR}"
         export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
         export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
         export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
-        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+        background python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        wait_all
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
@@ -864,11 +923,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: int4
-            tests: backends/cuda/tests/test_int4_quantized_gemm.py
-          # The int4 shard alone takes ~60 min, so the large-M suites go here.
-          - shard: large-int5-int6-int8-graph-timing
+          - shard: int4-int5-int6-int8-graph-timing
             tests: >-
+              backends/cuda/tests/test_int4_quantized_gemm.py
               backends/cuda/tests/test_int4_large_quantized_gemm.py
               backends/cuda/tests/test_int5_quantized_gemm.py
               backends/cuda/tests/test_int6_quantized_gemm.py
@@ -903,19 +960,34 @@ jobs:
         conda install -y -c conda-forge 'libstdcxx-ng>=12'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
-        python -m pytest ${{ matrix.tests }} -v -o "addopts=" --durations=20
+        # Four workers share the GPU, as in unittest-cuda. Tests that rank
+        # measured times run on their own; not every shard has one (exit code 5).
+        ALONE="test_cuda_graph_timing or Int4AutotunePickTest"
+        status=0
+        python -m pytest ${{ matrix.tests }} -k "not (${ALONE})" -n 4 --dist worksteal -v -o "addopts=" --durations=20 || status=$?
+        python -m pytest ${{ matrix.tests }} -k "${ALONE}" -v -o "addopts=" --durations=20 || test $? -eq 5 || status=1
+        exit "${status}"
 
   unittest-cuda-runtime:
     name: unittest-cuda-runtime
     needs: [changed-files, run-decision]
+    # Include the system shard's paths: the metadata, merge and shim tests
+    # now run only here.
     if: |
       contains(needs.changed-files.outputs.changed-files, 'backends/cuda') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/aoti') ||
-        contains(needs.changed-files.outputs.changed-files, 'extension/cuda') ||
+      contains(needs.changed-files.outputs.changed-files, 'extension/cuda') ||
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda.yml') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test-cuda-build.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/export_model_artifact.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test_model_e2e.sh') ||
+      contains(needs.changed-files.outputs.changed-files, 'extension/pybindings') ||
+      contains(needs.changed-files.outputs.changed-files, 'runtime/__init__.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/passes/convert_constant_dim_order_pass.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/passes/insert_write_back_for_buffers_pass.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/passes/propagate_device_config.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/passes/propagate_device_pass.py') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/passes/replace_complex_with_real_pass.py') ||
       needs.run-decision.outputs.is-full-run == 'true'
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
@@ -930,43 +1002,92 @@ jobs:
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
-        bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12'
-        export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
+        TIMEFORMAT='CUDA CI: ExecuTorch install: %3R s'
+        time bash ./install_executorch.sh
+        TIMEFORMAT='CUDA CI: libstdc++ install: %3R s'
+        time conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        export LD_LIBRARY_PATH="/opt/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        python -m pytest \
-          backends/cuda/tests/test_cuda_weight_metadata.py \
-          backends/cuda/tests/test_merge_ptes.py \
-          -v -o "addopts="
+        # These suites previously ran in separate jobs. Keep each fail-fast
+        # and cap the first so a hang cannot consume the whole job timeout.
+        set +e
+        TIMEFORMAT='CUDA CI: shim/package suite total: %3R s'
+        time timeout --kill-after=30s 45m bash -eux <<'SHIM_SUITE'
+        # The standalone shims link against the installed CMake package.
+        # Install with tests disabled to avoid building unrelated tests.
+        TIMEFORMAT='CUDA CI: native package configure and install: %3R s'
+        time {
+          cmake --preset llm-release-cuda -DEXECUTORCH_BUILD_TESTS=OFF
+          cmake --build --preset llm-release-cuda-install
+        }
 
-        cmake --preset llm-release-cuda -DEXECUTORCH_BUILD_TESTS=ON
-        cmake --build cmake-out --target test_cuda_allocator test_cuda_allocator_exit test_cuda_mutable_state test_cuda_weight_cache test_cuda_output_copy test_cuda_backend_execute test_cuda_sort_rand test_cuda_current_stream test_cuda_kv_cache test_cuda_guard test_cuda_stream_guard test_step_plan test_cuda_executor -j$(nproc)
-        ctest --test-dir cmake-out -R test_cuda_allocator --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_mutable_state --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_weight_cache --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_output_copy --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_backend_execute --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_sort_rand --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_current_stream --output-on-failure -V
-        ctest --test-dir cmake-out -R '^test_cuda_kv_cache$' --output-on-failure --no-tests=error -V > /tmp/test_cuda_kv_cache.log 2>&1 || { cat /tmp/test_cuda_kv_cache.log; exit 1; }
-        cat /tmp/test_cuda_kv_cache.log
-        if grep -q "SKIPPED" /tmp/test_cuda_kv_cache.log; then
-          echo "::error::test_cuda_kv_cache skipped"
-          exit 1
+        TIMEFORMAT='CUDA CI: standalone CUDA shim tests: %3R s'
+        time {
+          cd backends/cuda/runtime/shims/tests
+          cmake --preset default
+          cmake --build --preset default --parallel "$(nproc)"
+          ctest --preset default --no-tests=error -V
+        }
+        SHIM_SUITE
+        shim_status=$?
+
+        (
+          set -e
+          TIMEFORMAT='CUDA CI: weight metadata and PTE merge tests: %3R s'
+          time python -m pytest \
+            backends/cuda/tests/test_cuda_weight_metadata.py \
+            backends/cuda/tests/test_merge_ptes.py \
+            -v -o "addopts="
+
+          # Reuse the same build tree and build only the runtime tests below.
+          TIMEFORMAT='CUDA CI: native runtime test build: %3R s'
+          time {
+            cmake --preset llm-release-cuda -DEXECUTORCH_BUILD_TESTS=ON
+            cmake --build cmake-out --target test_cuda_allocator test_cuda_allocator_exit test_cuda_mutable_state test_cuda_weight_cache test_cuda_output_copy test_cuda_backend_execute test_cuda_sort_rand test_cuda_current_stream test_cuda_kv_cache test_cuda_guard test_cuda_stream_guard test_step_plan test_cuda_executor -j$(nproc)
+          }
+          TIMEFORMAT='CUDA CI: native runtime tests: %3R s'
+          time {
+            ctest --test-dir cmake-out -R test_cuda_allocator --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_mutable_state --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_weight_cache --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_output_copy --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_backend_execute --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_sort_rand --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_current_stream --output-on-failure -V
+            ctest --test-dir cmake-out -R '^test_cuda_kv_cache$' --output-on-failure --no-tests=error -V > /tmp/test_cuda_kv_cache.log 2>&1 || { cat /tmp/test_cuda_kv_cache.log; exit 1; }
+            cat /tmp/test_cuda_kv_cache.log
+            if grep -q "SKIPPED" /tmp/test_cuda_kv_cache.log; then
+              echo "::error::test_cuda_kv_cache skipped"
+              exit 1
+            fi
+            ctest --test-dir cmake-out -R test_step_plan --output-on-failure -V
+            # CudaExecutor end to end on a toy decoder, against its eager greedy
+            # output. The test skips without the model, so fail if it skipped.
+            export ET_CUDA_BATCHING_TOY_DIR="${RUNNER_TEMP:-/tmp}/cuda_batching_toy"
+            python -m executorch.backends.cuda.batching.test.export_toy_decoder --output-dir "${ET_CUDA_BATCHING_TOY_DIR}"
+            ctest --test-dir cmake-out -R test_cuda_executor --output-on-failure -V > /tmp/test_cuda_executor.log 2>&1 || { cat /tmp/test_cuda_executor.log; exit 1; }
+            cat /tmp/test_cuda_executor.log
+            if grep -q "SKIPPED" /tmp/test_cuda_executor.log; then
+              echo "::error::test_cuda_executor skipped"
+              exit 1
+            fi
+            ctest --test-dir cmake-out -R test_cuda_guard --output-on-failure -V
+            ctest --test-dir cmake-out -R test_cuda_stream_guard --output-on-failure -V
+          }
+        )
+        runtime_status=$?
+        set -e
+
+        if [ "${shim_status}" -eq 124 ]; then
+          echo "::error::CUDA shim suite timed out after 45 minutes (exit ${shim_status})"
+        elif [ "${shim_status}" -ne 0 ]; then
+          echo "::error::CUDA shim suite failed (exit ${shim_status})"
         fi
-        ctest --test-dir cmake-out -R test_step_plan --output-on-failure -V
-        # CudaExecutor end to end on a toy decoder, against its eager greedy
-        # output. The test skips without the model, so fail if it skipped.
-        export ET_CUDA_BATCHING_TOY_DIR="${RUNNER_TEMP:-/tmp}/cuda_batching_toy"
-        python -m executorch.backends.cuda.batching.test.export_toy_decoder --output-dir "${ET_CUDA_BATCHING_TOY_DIR}"
-        ctest --test-dir cmake-out -R test_cuda_executor --output-on-failure -V > /tmp/test_cuda_executor.log 2>&1 || { cat /tmp/test_cuda_executor.log; exit 1; }
-        cat /tmp/test_cuda_executor.log
-        if grep -q "SKIPPED" /tmp/test_cuda_executor.log; then
-          echo "::error::test_cuda_executor skipped"
-          exit 1
+        if [ "${runtime_status}" -ne 0 ]; then
+          echo "::error::CUDA runtime suite failed (exit ${runtime_status})"
+          exit "${runtime_status}"
         fi
-        ctest --test-dir cmake-out -R test_cuda_guard --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_stream_guard --output-on-failure -V
+        exit "${shim_status}"
 
   test-cuda-phonon:
     name: test-cuda-phonon

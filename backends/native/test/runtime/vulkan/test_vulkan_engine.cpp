@@ -4216,6 +4216,12 @@ TEST(VulkanStateWritebackTest, RejectsReshapedAliasBeforeLowering) {
         std::string::npos)
         << e.what();
   }
+  exec.resize_input(0, {4});
+  exec.set_input(0, x.data(), x.size(), ScalarType::Float);
+  exec.execute();
+  std::vector<float> result(x.size());
+  exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+  EXPECT_EQ(result, x);
 }
 
 TEST(
