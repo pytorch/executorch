@@ -9,6 +9,7 @@
 import copy
 import io
 import logging
+import operator
 import os
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
@@ -94,6 +95,7 @@ from executorch.exir.verification.verifier import (
 from torch._export.passes import ReplaceViewOpsWithViewCopyOpsPass
 from torch._export.utils import _detect_fake_mode_from_gm
 from torch._export.verifier import Verifier
+from torch._prims_common import is_contiguous_or_false
 from torch.export import ExportedProgram
 from torch.export._remove_auto_functionalized_pass import (
     unsafe_remove_auto_functionalized_pass,
@@ -689,7 +691,49 @@ def _get_aten_to_edge_passes(config: EdgeCompileConfig):
     return pre_op_replace_passes, post_op_replace_passes
 
 
+def _check_as_strided(gm: torch.fx.GraphModule, marked=()) -> List[bool]:
+    # PyTorch stores a nonzero result in columns, the Edge program in rows. A view keeps
+    # that order, and so does an operator if its result is not contiguous. marked says
+    # which inputs of gm are stored like that, the result says which outputs are.
+    aten, named = torch.ops.aten, dict(gm.named_modules())
+    copy, scatter = aten.as_strided_copy.default, aten.as_strided_scatter.default
+    marks = {n for n, m in zip(gm.graph.find_nodes(op="placeholder"), marked) if m}
+    for node in gm.graph.nodes:
+        op, inputs = node.target, node.all_input_nodes
+        if op in (aten.as_strided.default, copy, scatter) and inputs[0] in marks:
+            raise RuntimeError(
+                f"The input of {op} comes from torch.nonzero. PyTorch stores that in "
+                "columns, the Edge program in rows. Use indexing instead.\n"
+                f"{node.meta.get('stack_trace', '')}"
+            )
+        found = op == aten.nonzero.default or not marks.isdisjoint(inputs)
+        for n in inputs:
+            if isinstance(body := named.get(n.target), torch.fx.GraphModule):
+                # cond, map, scan and while_loop pass the inputs of a body last.
+                size = len(body.graph.find_nodes(op="placeholder"))
+                args = pytree.tree_leaves(node.args)[-size:]
+                outputs = _check_as_strided(body, [arg in marks for arg in args])
+                marks |= {(node, i) for i, m in enumerate(outputs) if m}
+                found = (node, 0) in marks and torch.is_tensor(node.meta["val"])
+        if op is operator.getitem:
+            op, found = inputs[0].target, found or node.args in marks
+        is_view = isinstance(op, torch._ops.OpOverload) and (
+            op.is_view or torch.Tag.view_copy in op.tags
+        )
+        if found and not is_view:
+            # The strides of an index result are wrong in the exported program if an
+            # index is not contiguous. A column of a nonzero result is contiguous.
+            nodes = [node, *(node.args[1] if op == aten.index.Tensor else ())]
+            vals = pytree.tree_leaves([n.meta.get("val") for n in nodes if n])
+            tensors = [v for v in vals if isinstance(v, torch.Tensor)]
+            found = not all(map(is_contiguous_or_false, tensors))
+        if found:
+            marks.add(node)
+    return [n in marks for n in pytree.tree_leaves(gm.graph.output_node().args)]
+
+
 def _to_edge(ep, config: EdgeCompileConfig) -> "ExirExportedProgram":
+    _check_as_strided(ep.exported_program.graph_module)
     if config._check_ir_validity:
         try:
             EXIRATenDialectVerifier()(ep.exported_program.graph_module)
@@ -858,6 +902,7 @@ def _generate_edge_program(
     Returns:
         An ExportedProgram in edge dialect.
     """
+    _check_as_strided(program.graph_module)
     # Remove unused parameters
     program = remove_unused_parameters_pass(program)
 
