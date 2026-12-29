@@ -43,8 +43,8 @@ Error register_external_io(const char* name, const ExternalIO& io) {
   if (CallbackScope::active()) {
     return Error::InvalidState;
   }
-  if (!valid_name(name) || !io.provider || !io.state || !io.device ||
-      !io.device->is_valid()) {
+  if (!valid_name(name) || !io.provider || !io.record || !io.state ||
+      !io.device || !io.device->is_valid()) {
     return Error::InvalidArgument;
   }
   const auto& device_name = io.device->key().device_name;
@@ -201,11 +201,38 @@ Decision ApplicationLoad::claim(
   const auto& registered = entry_->io.slots;
   const Slot slots[] = {
       registered[0].tensor, registered[1].tensor, registered[2].tensor};
-  const auto decision =
+  decision_ =
       binding_.claim(context, handle, actual, expected, slots, resources);
-  phase_ = decision.error == Error::Ok ? Phase::Claimed : Phase::Failed;
-  failed_argument_ = decision.argument;
-  return decision;
+  phase_ = decision_.error == Error::Ok ? Phase::Claimed : Phase::Failed;
+  return decision_;
+}
+
+Decision ApplicationLoad::fail(size_t index, const char* reason, Error error) {
+  decision_ = {error, static_cast<int>(index)};
+  phase_ = Phase::Failed;
+  const auto& slot = entry_->io.slots[index];
+  ET_LOG(
+      Error,
+      "VGF external_io %s %zu (resource %lld): %s",
+      index ? "output" : "input",
+      slot.index,
+      static_cast<long long>(slot.tensor.resource),
+      reason);
+  return decision_;
+}
+
+bool ApplicationLoad::record(
+    void* opaque,
+    const VgfFusedDeviceContext& context,
+    VkCommandBuffer* producer,
+    VkCommandBuffer* consumer) noexcept {
+  const auto& load = *static_cast<ApplicationLoad*>(opaque);
+  const auto& io = load.entry_->io;
+  CallbackScope callback;
+  return callback.entered() && load.phase_ == Phase::Complete &&
+      io.device->device() == context.device &&
+      io.device->queue_family_index() == context.queue_family_index &&
+      io.record(io.state.get(), context, producer, consumer);
 }
 
 Decision ApplicationLoad::provide(
@@ -220,22 +247,56 @@ Decision ApplicationLoad::provide(
   }
   phase_ = Phase::Failed;
   const auto& io = entry_->io;
+  // All tensor requirements are known before the first provider call.
+  // Reject an incompatible later slot before the app allocates earlier ones.
+  for (size_t i = 0; i < io.slots.size(); ++i) {
+    const auto& req = requirements[i];
+    if (dedicated[i] || !req.size || !req.alignment || !req.memoryTypeBits) {
+      return fail(i, "tensor cannot share a buffer allocation");
+    }
+  }
   for (size_t i = 0; i < io.slots.size(); ++i) {
     const AllocationRequest request{
         io.slots[i], io.device->device(), requirements[i], dedicated[i]};
     auto& out = allocations_[i];
+    const auto& req = requirements[i];
     const Error status = io.provider(io.state.get(), request, out);
-    if (status != Error::Ok || !out.owner || !out.memory) {
-      ET_LOG(
-          Error,
-          "VGF external_io provider failed at %s %zu (resource %lld)",
-          i == 0 ? "input" : "output",
-          io.slots[i].index,
-          static_cast<long long>(io.slots[i].tensor.resource));
-      failed_argument_ = static_cast<int>(i);
-      return {
-          status == Error::Ok ? Error::InvalidArgument : status,
-          failed_argument_};
+    if (status != Error::Ok) {
+      return fail(i, "allocation provider returned an error", status);
+    }
+    if (!out.owner || !out.memory || !out.buffer) {
+      return fail(i, "missing allocation owner, memory or buffer");
+    }
+    if (out.device != request.device) {
+      return fail(i, "device mismatch");
+    }
+    if (out.dedicated) {
+      return fail(i, "dedicated buffer cannot alias tensor");
+    }
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (i == 2) {
+      usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    }
+    if ((out.usage & usage) != usage) {
+      return fail(i, "missing required buffer usage");
+    }
+    if (out.memory_type_index >= 32 ||
+        !(req.memoryTypeBits & (1u << out.memory_type_index))) {
+      return fail(i, "incompatible tensor memory type");
+    }
+    if (out.offset != out.buffer_offset || out.offset % req.alignment) {
+      return fail(i, "mismatched buffer offset or tensor alignment");
+    }
+    if (out.buffer_bytes < request.slot.tensor.logical_bytes ||
+        out.offset > out.capacity || req.size > out.capacity - out.offset ||
+        out.buffer_bytes > out.capacity - out.offset) {
+      return fail(i, "insufficient buffer or allocation capacity");
+    }
+    for (size_t j = 0; j < i; ++j) {
+      if (out.memory == allocations_[j].memory ||
+          out.buffer == allocations_[j].buffer) {
+        return fail(i, "cross-slot alias");
+      }
     }
   }
   phase_ = Phase::Complete;
