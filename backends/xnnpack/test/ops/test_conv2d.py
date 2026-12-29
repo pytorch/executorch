@@ -25,6 +25,7 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
+    XNNPACKQuantizer,
 )
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
     QuantizationConfig,
@@ -36,9 +37,11 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_graphs,
     xnnpack_node_types,
 )
+from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.export.utils import is_fbcode
 from executorch.runtime import Runtime
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 
 
 class Conv2d(torch.nn.Module):
@@ -1398,6 +1401,65 @@ class TestConv2d(unittest.TestCase):
         model = Conv2dDQParallel()
         conv_count = sum(1 for m in model.modules() if type(m) is torch.nn.Conv2d)
         self._test_dq(model, conv_count)
+
+    def test_dq_conv2d_shared_input(self) -> None:
+        class SharedInput(torch.nn.Module):
+            def __init__(self, stride, pointwise_first):
+                super().__init__()
+                self.spatial = torch.nn.Conv2d(8, 8, 3)
+                self.pointwise = torch.nn.Conv2d(8, 8, 1, stride=stride)
+                self.pointwise_first = pointwise_first
+
+            def forward(self, x):
+                if self.pointwise_first:
+                    return self.pointwise(x), self.spatial(x)
+                return self.spatial(x), self.pointwise(x)
+
+        config = get_symmetric_quantization_config(is_per_channel=True, is_dynamic=True)
+        # These pixel values are representable at both image and pixel granularity.
+        inputs = (
+            torch.arange(256, dtype=torch.float32).repeat(8, 1).reshape(1, 8, 16, 16),
+        )
+        for stride, pointwise_first in itertools.product((1, 2), (False, True)):
+            with self.subTest(stride=stride, pointwise_first=pointwise_first):
+                model = SharedInput(stride, pointwise_first).eval()
+                prepared = prepare_pt2e(
+                    torch.export.export(model, inputs).module(),
+                    XNNPACKQuantizer().set_global(config),
+                )
+                prepared(*inputs)
+                quantized = convert_pt2e(prepared)
+                program = to_edge_transform_and_lower(
+                    torch.export.export(quantized, inputs),
+                    partitioner=[XnnpackPartitioner()],
+                )
+                # Both convolutions must share a delegate to exercise this case.
+                (graph,) = xnnpack_graphs(program.exported_program().graph_module)
+                method = (
+                    Runtime.get()
+                    .load_program(program.to_executorch().buffer)
+                    .load_method("forward")
+                )
+                actual = method.execute(inputs)
+                expected = quantized(*inputs)
+                torch.testing.assert_close(
+                    tuple(actual), expected, atol=1e-3, rtol=1e-3
+                )
+                converts = [
+                    n["xnode_union"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNConvert"
+                ]
+                self.assertEqual(len(converts), 2 if stride == 1 else 1)
+                self.assertEqual(len({n["input_id"] for n in converts}), 1)
+                self.assertEqual(len(graph["input_ids"]), 1)
+                conv_inputs = [
+                    n["xnode_union"]["input1_id"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNConv2d"
+                ]
+                self.assertEqual(len(conv_inputs), 2)
+                self.assertEqual(set(conv_inputs), {n["output_id"] for n in converts})
 
     def test_dq_conv2d_transpose(self) -> None:
         model = Conv2d(

@@ -26,6 +26,9 @@ from executorch.backends.xnnpack.operators.node_visitor import (
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     ConstantDataOffset,
     PerTensorQuant,
+    PerTokenDynamicQuant,
+    XNNConv2d,
+    XNNConvert,
     XNNGraph,
     XNNQuantizedTensorValue,
     XNNStaticTranspose,
@@ -138,6 +141,63 @@ def get_external_dim_orders(
                 tuple(int(d) for d in dim_order_from_stride(val.stride(), val.shape))
             )
     return dim_orders
+
+
+def _split_shared_dynamic_conv_inputs(graph: XNNGraph) -> None:
+    """Keep per-image and per-pixel quantization on separate internal values."""
+    # xnn_define_convolution_2d lowers eligible 1x1 convolutions to fully
+    # connected and changes the input's num_nonbatch_dims from 3 to 1 in place.
+    # Use the final padding and stride, after all layout and fusion passes.
+    pointwise: Dict[int, List[XNNConv2d]] = {}
+    spatial = set()
+    for node in graph.xnodes:
+        conv = node.xnode_union
+        if not isinstance(conv, XNNConv2d):
+            continue
+        value = graph.xvalues[conv.input1_id].xvalue_union
+        if not isinstance(value, XNNQuantizedTensorValue) or not isinstance(
+            value.quant_params, PerTokenDynamicQuant
+        ):
+            continue
+        if (
+            conv.groups == 1
+            and conv.kernel_height == conv.kernel_width == 1
+            and conv.subsampling_height == conv.subsampling_width == 1
+            and conv.padding_top == conv.padding_bottom == 0
+            and conv.padding_left == conv.padding_right == 0
+            and conv.group_input_channels + conv.group_output_channels > 2
+        ):
+            pointwise.setdefault(conv.input1_id, []).append(conv)
+        else:
+            spatial.add(conv.input1_id)
+
+    shared = spatial.intersection(pointwise)
+    if not shared:
+        return
+
+    # Duplicate the conversion, not its floating-point source. All pointwise
+    # consumers of the same input can reuse the new value in either branch order.
+    nodes = []
+    for node in graph.xnodes:
+        nodes.append(node)
+        convert = node.xnode_union
+        if not isinstance(convert, XNNConvert) or convert.output_id not in shared:
+            continue
+        value = graph.xvalues[convert.output_id].xvalue_union
+        assert isinstance(value, XNNQuantizedTensorValue)
+        new_id = len(graph.xvalues)
+        graph.xvalues.append(
+            XValue(
+                XNNQuantizedTensorValue(
+                    tensor_value=replace(value.tensor_value, id_out=new_id),
+                    quant_params=PerTokenDynamicQuant(num_nonbatch_dims=1),
+                )
+            )
+        )
+        nodes.append(replace(node, xnode_union=replace(convert, output_id=new_id)))
+        for conv in pointwise[convert.output_id]:
+            conv.input1_id = new_id
+    graph.xnodes = nodes
 
 
 def define_externals_in_memory_order(
@@ -293,6 +353,7 @@ class XnnpackBackend(BackendDetails):
             else:
                 raise RuntimeError(f"{node.op} is not supported in XNNPACK")
 
+        _split_shared_dynamic_conv_inputs(xnnpack_graph)
         define_externals_in_memory_order(xnnpack_graph, external_dim_orders)
         return PreprocessResult(
             processed_bytes=serialize_xnnpack_binary(
