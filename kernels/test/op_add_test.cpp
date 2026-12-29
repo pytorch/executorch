@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -479,6 +480,69 @@ class OpAddScalarOutKernelTest : public OperatorTest {
     expect_bad_alpha_value_dies<DTYPE>(bad_value);
   }
 };
+
+TEST_F(OpAddOutKernelTest, SameShapeDifferentLayouts) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_add_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({1, 2, 1, 2}, {4, 8, 8, 16});
+  auto b = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 4, 6, 8}));
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {6, 12, 14, 24});
+  EXPECT_TENSOR_EQ(op_add_out(a, b, 1, out), expected);
+}
+
+TEST_F(OpAddOutKernelTest, ChannelsLastWithWidthVector) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_add_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 9, 6, 3}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.zeros_channels_last({1, 2, 1, 2});
+  auto expected = tf.channels_last_like(tf.make({1, 2, 1, 2}, {6, 11, 10, 5}));
+  EXPECT_TENSOR_EQ(op_add_out(a, b, 1, out), expected);
+  auto reversed = tf.zeros_channels_last({1, 2, 1, 2});
+  EXPECT_TENSOR_EQ(op_add_out(b, a, 1, reversed), expected);
+}
+
+TEST_F(OpAddOutKernelTest, ColumnMajorBroadcast) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_add_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({2, 3}, {1, 4, 2, 5, 3, 6}, {1, 2});
+  auto b = tf.make({3}, {10, 20, 30});
+  auto out = tf.zeros({2, 3});
+  auto expected = tf.make({2, 3}, {11, 22, 33, 14, 25, 36});
+  EXPECT_TENSOR_EQ(op_add_out(a, b, 1, out), expected);
+}
+
+TEST_F(OpAddOutKernelTest, ChannelsLastPerChannelBroadcast) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_add_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  // Cross the parallel grain size so a worker can start mid-channel.
+  const std::vector<int32_t> shape = {2, 3, 73, 77};
+  const std::vector<float> bias_values = {2, 4, 8};
+  std::vector<float> input;
+  std::vector<float> values;
+  for (int batch = 0; batch < shape[0]; ++batch) {
+    for (float bias : bias_values) {
+      for (int i = 0; i < shape[2] * shape[3]; ++i) {
+        input.push_back(static_cast<float>(input.size()));
+        values.push_back(input.back() + bias);
+      }
+    }
+  }
+  auto a = tf.channels_last_like(tf.make(shape, input));
+  auto bias = tf.make({3, 1, 1}, bias_values);
+  auto out = tf.zeros_channels_last(shape);
+  auto expected = tf.channels_last_like(tf.make(shape, values));
+  EXPECT_TENSOR_EQ(op_add_out(a, bias, 1, out), expected);
+}
 
 /**
  * Uses the function templates above to test all valid combinations of inputs

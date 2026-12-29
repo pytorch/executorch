@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -486,6 +487,32 @@ class OpMulScalarOutTest : public OperatorTest {
 //
 // Correctness Tests
 //
+
+TEST_F(OpMulOutTest, SameShapeDifferentLayouts) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_mul_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({1, 2, 1, 2}, {4, 8, 8, 16});
+  auto b = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 4, 6, 8}));
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {8, 32, 48, 128});
+  EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+}
+
+TEST_F(OpMulOutTest, ChannelsLastWithWidthVector) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_mul_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 9, 6, 3}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.zeros_channels_last({1, 2, 1, 2});
+  auto expected = tf.channels_last_like(tf.make({1, 2, 1, 2}, {8, 18, 24, 6}));
+  EXPECT_TENSOR_EQ(op_mul_out(a, b, out), expected);
+  auto reversed = tf.zeros_channels_last({1, 2, 1, 2});
+  EXPECT_TENSOR_EQ(op_mul_out(b, a, reversed), expected);
+}
 
 /**
  * Uses the function templates above to test all valid combinations of

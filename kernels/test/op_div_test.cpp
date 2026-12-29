@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -21,6 +22,7 @@ using namespace ::testing;
 using executorch::aten::Scalar;
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
+using torch::executor::testing::SupportedFeatures;
 using torch::executor::testing::TensorFactory;
 
 namespace {
@@ -203,6 +205,67 @@ class OpDivScalarOutTest : public OperatorTest {
 //
 // Correctness Tests
 //
+
+TEST_F(OpDivOutTest, SameShapeDifferentLayouts) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_div_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({1, 2, 1, 2}, {4, 8, 8, 16});
+  auto b = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 4, 8, 8}));
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {2, 2, 1, 2});
+  EXPECT_TENSOR_EQ(op_div_out(a, b, out), expected);
+}
+
+TEST_F(OpDivOutTest, ChannelsLastWithWidthVector) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_div_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 9, 6, 3}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.zeros_channels_last({1, 2, 1, 2});
+  auto expected =
+      tf.channels_last_like(tf.make({1, 2, 1, 2}, {0.5, 4.5, 1.5, 1.5}));
+  EXPECT_TENSOR_EQ(op_div_out(a, b, out), expected);
+  auto floored = tf.channels_last_like(tf.make({1, 2, 1, 2}, {0, 4, 1, 1}));
+  EXPECT_TENSOR_EQ(
+      torch::executor::aten::div_outf(context_, a, b, "floor", out), floored);
+}
+
+TEST_F(OpDivOutTest, ChannelsLast5DMixedDtypeBroadcast) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_div_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Int> ti;
+  TensorFactory<ScalarType::Float> tf;
+  auto a =
+      ti.channels_last_like(ti.make({1, 2, 2, 1, 2}, {2, 8, 4, 1, 8, 4, 1, 2}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.channels_last_like(tf.zeros({1, 2, 2, 1, 2}));
+  auto expected = [&](std::vector<float> values) {
+    return tf.channels_last_like(tf.make({1, 2, 2, 1, 2}, values));
+  };
+
+  EXPECT_TENSOR_EQ(
+      op_div_out(a, b, out), expected({0.5, 4, 1, 0.5, 2, 2, 0.25, 1}));
+  EXPECT_TENSOR_EQ(
+      op_div_out(b, a, out), expected({2, 0.25, 1, 2, 0.5, 0.5, 4, 1}));
+}
+
+TEST_F(OpDivOutTest, ComplexDivisionBroadcast) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_div_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::ComplexFloat> tf;
+  auto a = tf.channels_last_like(
+      tf.make({1, 2, 1, 2}, {{2, 4}, {9, 6}, {6, 2}, {3, 9}}));
+  auto b = tf.make({2}, {{2, 0}, {3, 0}});
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {{1, 2}, {3, 2}, {3, 1}, {1, 3}});
+  EXPECT_TENSOR_EQ(op_div_out(a, b, out), expected);
+}
 
 /**
  * Uses the function templates above to test all valid combinations of inputs

@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -246,6 +247,50 @@ class OpSubScalarOutTest : public OperatorTest {
     return torch::executor::aten::sub_outf(context_, self, other, alpha, out);
   }
 };
+
+TEST_F(OpSubOutTest, SameShapeDifferentLayouts) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_sub_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({1, 2, 1, 2}, {4, 8, 8, 16});
+  auto b = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 4, 6, 8}));
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {2, 4, 2, 8});
+  EXPECT_TENSOR_EQ(op_sub_out(a, b, 1, out), expected);
+}
+
+TEST_F(OpSubOutTest, ChannelsLastWithWidthVector) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_sub_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 9, 6, 3}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.zeros_channels_last({1, 2, 1, 2});
+  auto expected = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, -7, -2, -1}));
+  EXPECT_TENSOR_EQ(op_sub_out(b, a, 1, out), expected);
+}
+
+TEST_F(OpSubOutTest, ChannelsLast5DMixedDtypeBroadcast) {
+  ET_SKIP_IF(
+      !SupportedFeatures::get()->op_sub_mixed_dim_order,
+      "Mixed dimension orders are unsupported");
+  TensorFactory<ScalarType::Int> ti;
+  TensorFactory<ScalarType::Float> tf;
+  auto a =
+      ti.channels_last_like(ti.make({1, 2, 2, 1, 2}, {2, 8, 4, 1, 8, 4, 1, 2}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.channels_last_like(tf.zeros({1, 2, 2, 1, 2}));
+  auto expected = [&](std::vector<float> values) {
+    return tf.channels_last_like(tf.make({1, 2, 2, 1, 2}, values));
+  };
+
+  EXPECT_TENSOR_EQ(
+      op_sub_out(a, b, 1, out), expected({-2, 6, 0, -1, 4, 2, -3, 0}));
+  EXPECT_TENSOR_EQ(
+      op_sub_out(b, a, 1, out), expected({2, -6, 0, 1, -4, -2, 3, 0}));
+}
 
 /**
  * Uses the function templates above to test all valid combinations of inputs
