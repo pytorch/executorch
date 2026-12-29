@@ -640,6 +640,18 @@ _SMALL_M_CONFIGS += [
     triton.Config(
         {"BM": 32, "BN": 32, "BK": 512, "GROUP_M": 1}, num_warps=2, num_stages=1
     ),
+    triton.Config(
+        {"BM": 16, "BN": 32, "BK": 1024, "GROUP_M": 1}, num_warps=2, num_stages=1
+    ),
+    triton.Config(
+        {"BM": 16, "BN": 32, "BK": 2048, "GROUP_M": 1}, num_warps=2, num_stages=1
+    ),
+    triton.Config(
+        {"BM": 16, "BN": 16, "BK": 1024, "GROUP_M": 1}, num_warps=2, num_stages=1
+    ),
+    triton.Config(
+        {"BM": 16, "BN": 16, "BK": 1024, "GROUP_M": 1}, num_warps=2, num_stages=3
+    ),
 ]
 
 
@@ -690,6 +702,8 @@ def _prune_w4a4(configs, named_args, **kwargs):
             (128, 256, 128, 32, 8, 3),
             (32, 32, 128, 1, 4, 1),
             (32, 64, 128, 1, 4, 1),
+            (32, 64, 1024, 1, 4, 2),
+            (64, 32, 512, 1, 4, 2),
         ]
     ]
     + _SMALL_M_CONFIGS,
@@ -1084,6 +1098,7 @@ def _gemv_original(
             (16, 512, 8),
             (16, 1024, 8),
             (32, 256, 4),
+            (8, 2048, 4),
         ]
         for half in (False, True)
         for st in (1, 2, 3)
