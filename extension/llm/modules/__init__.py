@@ -28,7 +28,9 @@ if TYPE_CHECKING:
     from .kv_cache import KVCache
 
 else:
-    # Importing .turboquant or .rope should not require torchtune.
+    # Keep __getattr__ hidden from type checkers so they reject misspelled imports.
+    # Importing .rope or .turboquant should load neither torchtune nor the
+    # distributed tensor dependencies of _position_embeddings.
     _LAZY_IMPORTS = {
         "TilePositionalEmbedding": "_position_embeddings",
         "TiledTokenPositionalEmbedding": "_position_embeddings",
@@ -41,15 +43,16 @@ else:
     _LAZY_SUBMODULES = set(_LAZY_IMPORTS.values())
 
     def __getattr__(name: str) -> object:
+        owner = _LAZY_IMPORTS.get(name, name)
+        if owner not in _LAZY_SUBMODULES:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
         try:
-            if name in _LAZY_SUBMODULES:
-                return importlib.import_module(f".{name}", __name__)
-            if name in _LAZY_IMPORTS:
-                module = importlib.import_module(f".{_LAZY_IMPORTS[name]}", __name__)
-                return getattr(module, name)
+            module = importlib.import_module(f".{owner}", __name__)
+            return module if name == owner else getattr(module, name)
         except AttributeError as exc:
-            raise ImportError(f"Failed to import {__name__}.{name}") from exc
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+            raise ImportError(
+                f"Failed to load {__name__}.{owner} while resolving {name!r}"
+            ) from exc
 
     def __dir__() -> list[str]:
         return sorted(set(globals()).union(__all__, _LAZY_SUBMODULES))

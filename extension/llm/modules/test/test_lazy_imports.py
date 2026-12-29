@@ -4,12 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import importlib
 import subprocess
 import sys
 import textwrap
 import unittest
 from importlib.util import find_spec
+from types import ModuleType
 from unittest.mock import patch
 
 
@@ -73,13 +73,16 @@ class TestLazyImports(unittest.TestCase):
             """
         )
 
-    def test_from_import_chains_dependency_attribute_error(self):
-        error = AttributeError("missing dependency attribute")
-        with patch.object(importlib, "import_module", side_effect=error):
+    def test_from_import_chains_missing_export_attribute_error(self):
+        from executorch.extension.llm import modules
+
+        owner = f"{modules.__name__}.kv_cache"
+        with patch.dict(sys.modules, {owner: ModuleType(owner)}):
             with self.assertRaises(ImportError) as caught:
                 from executorch.extension.llm.modules import KVCache  # noqa: F401
 
-        self.assertIs(caught.exception.__cause__, error)
+        self.assertIn(owner, str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, AttributeError)
 
     def test_unknown_attribute(self):
         from executorch.extension.llm import modules

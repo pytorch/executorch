@@ -19,8 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed._tensor import distribute_tensor, DTensor
 
-FORMAT = "[%(levelname)s %(asctime)s %(filename)s:%(lineno)s] %(message)s"
-logging.basicConfig(level=logging.INFO, format=FORMAT)
+logger = logging.getLogger(__name__)
 
 
 class TilePositionalEmbedding(nn.Module):
@@ -670,7 +669,7 @@ def replace_tile_positional_embedding(model: nn.Module) -> nn.Module:
 
     for name, module in model.named_children():
         if isinstance(module, TuneTilePositionalEmbedding):
-            logging.info(
+            logger.info(
                 f"Replacing tile positional embedding in {name} with export-friendly one."
             )
             max_num_tiles, _, _, embed_dim = module.embedding.shape
@@ -706,7 +705,7 @@ def replace_tiled_token_positional_embedding(model: nn.Module) -> nn.Module:
 
     for name, module in model.named_children():
         if isinstance(module, TuneTiledTokenPositionalEmbedding):
-            logging.info(
+            logger.info(
                 f"Replacing tiled token positional embedding in {name} with export-friendly one."
             )
             max_num_tiles, _, n_tokens_per_tile, embed_dim = (
