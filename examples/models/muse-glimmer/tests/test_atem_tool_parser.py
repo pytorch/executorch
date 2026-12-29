@@ -808,7 +808,30 @@ def test_delimited_reserved_recipient_does_not_start_a_tool(name, separator, pre
     assert [c.name for c in result.calls] == ["add"]
 
 
-@pytest.mark.parametrize("tail", ["", " t", " to", " to=edit!", "Use to=u"])
+@pytest.mark.parametrize("tail", ["", " \n", " t", " to"])
+def test_length_cut_after_call_eom_withholds_until_next_message(tail):
+    call = _atem("add", [])
+    result = _parse(call + _EOM + tail, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
+    ended = _parse(call + _EOT + tail, finish_reason="length")
+    assert not ended.incomplete and [c.name for c in ended.calls] == ["add"]
+    assert ended.normal_text == tail.strip()
+
+
+@pytest.mark.parametrize("tail", ["", " t", " to"])
+def test_eom_only_implies_a_continuation_after_an_actual_call(tail):
+    call = _atem("add", [])
+    for literal in (f"to=user{_MESSAGE}{call}", f"```xml\n{call}", "Plain text"):
+        text = literal + _EOM + tail
+        result = _parse(text, finish_reason="length")
+        assert not result.incomplete and not result.calls and result.normal_text == text
+    text = call + _EOM + f"to=user{_MESSAGE}Done." + _EOM + tail
+    result = _parse(text, finish_reason="length")
+    assert not result.incomplete and [c.name for c in result.calls] == ["add"]
+    assert result.normal_text.endswith("Done." + _EOM + tail.rstrip())
+
+
+@pytest.mark.parametrize("tail", [" to=edit!", "Use to=u", " to "])
 def test_cutoff_without_a_viable_header_keeps_earlier_call(tail):
     result = _parse(_atem("add", []) + _EOM + tail, finish_reason="length")
     assert not result.incomplete and [call.name for call in result.calls] == ["add"]

@@ -374,45 +374,6 @@ def test_recipient_continuations_at_every_split(suffix):
     _check_chunks(trace, _extract_muse_glimmer_reasoning(trace))
 
 
-@pytest.mark.parametrize("started", [False, True])
-@pytest.mark.parametrize(
-    "name,constraint", [("user", ""), ("user.Tools-v2._3d", " constrain=9-json")]
-)
-def test_pending_recipient_header_at_every_cut(started, name, constraint):
-    """At cutoff a reserved name may still grow into a tool name until delimited."""
-    from executorch.examples.models.muse_glimmer.serving.framing import (
-        ASSISTANT_HEADER,
-        CONTROLS,
-        pending_recipient_header,
-        PendingHeader,
-        START_CONTROL,
-    )
-
-    boundary = CONTROLS[-1] + "\n "
-    intro = (ASSISTANT_HEADER + "\x1c" if started else "") + "to="
-    header = intro + name + constraint + CONTROLS[1]
-    first_pending = len(START_CONTROL if started else "to=")
-    for cut in range(len(header) + 1):
-        text = boundary + header[:cut]
-        delimited = cut > len(intro) + len(name)
-        expected = (
-            PendingHeader(len(boundary), not (delimited and name == "user"))
-            if first_pending <= cut < len(header)
-            else None
-        )
-        assert pending_recipient_header(text, ()) == expected, text
-
-
-@pytest.mark.parametrize("name", [".edit", "edit..v2", "edit. ", "edit.é"])
-def test_invalid_dotted_recipient_is_not_pending(name):
-    """More input cannot complete a header once a name segment is invalid."""
-    from executorch.examples.models.muse_glimmer.serving.framing import (
-        pending_recipient_header,
-    )
-
-    assert pending_recipient_header("to=" + name, ()) is None
-
-
 def test_immediate_emission_and_truncated_framing():
     parser = MuseGlimmerStreamParser()
     assert list(parser.feed(" to=se")) == []

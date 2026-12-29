@@ -136,13 +136,15 @@ _EDIT_HEADER = _EDIT_RECIPIENT + "<|message|>"
 _GOOD_EDIT = _EDIT_HEADER + _atem("edit.edit", [])
 
 
-def _cutoff_response(raw, stream, *, stop=None, split=1, expect_cancel=False):
+def _cutoff_response(
+    raw, stream, *, stop=None, split=1, expect_cancel=False, worker_finish="length"
+):
     from unittest.mock import patch
 
     client, serving = client_for(raw, split)
-    # Only a real request-stop match can override the worker's length finish.
+    # An empty matched_stop distinguishes natural EOS from a native request stop.
     serving._runtime._outputs[0].update(
-        finish_reason="length", matched_stop="", gen_ids=[41, 42]
+        finish_reason=worker_finish, matched_stop="", gen_ids=[41, 42]
     )
     body = request({}, stream)
     body["tools"].append(
@@ -200,16 +202,64 @@ def test_cutoff_at_tool_opener_is_not_replayable(stream, tail, stop):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("example", ["", "Example:\n```\n<|eom|>" + _EDIT_RECIPIENT])
-def test_cutoff_without_a_new_tool_header_keeps_completed_call(stream, example):
-    raw = _GOOD_EDIT + "<|eom|>"
-    if example:
-        raw += " to=user<|message|>" + example
-    message, finish, ids = _cutoff_response(raw, stream)
+@pytest.mark.parametrize("suffix", ["", " \n", " t", " to"])
+def test_length_at_continuing_tool_message_withholds_call_set(stream, suffix):
+    message, finish, ids = _cutoff_response(_GOOD_EDIT + "<|eom|>" + suffix, stream)
+    assert finish == "length"
+    assert not message.get("tool_calls")
+    assert not message.get("content") and not message.get("reasoning_content")
+    assert ids is None
+
+
+_FENCED_HEADER = "Example:\n```\n<|eom|>" + _EDIT_RECIPIENT
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "suffix,content",
+    [
+        ("", ""),
+        ("<|eot|>", ""),
+        ("<|eom|> to=user<|message|>Done.<|eom|>", "Done."),
+        ("<|eom|> to=user<|message|>" + _FENCED_HEADER, _FENCED_HEADER),
+    ],
+    ids=["no-delimiter", "turn-ended", "completed-user-message", "fenced-header"],
+)
+def test_cutoff_without_a_new_tool_header_keeps_completed_call(stream, suffix, content):
+    message, finish, ids = _cutoff_response(_GOOD_EDIT + suffix, stream)
     assert finish == "tool_calls"
     assert [c["function"]["name"] for c in message["tool_calls"]] == ["edit"]
-    assert (message.get("content") or "") == example
+    assert (message.get("content") or "") == content
     assert ids == [41, 42]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "tail,stop,worker_finish,content,expect_cancel",
+    [
+        (" to=edit!", "!", "length", "to=edit", True),
+        ("<|start|>assistant to=us", "assistant", "stop", "", False),
+    ],
+    ids=["disqualified-by-punctuation", "visible-at-natural-eos"],
+)
+def test_client_stop_does_not_create_a_pending_header(
+    stream, tail, stop, worker_finish, content, expect_cancel
+):
+    message, finish, ids = _cutoff_response(
+        _GOOD_EDIT + "<|eom|>" + tail,
+        stream,
+        stop=stop,
+        worker_finish=worker_finish,
+        expect_cancel=expect_cancel,
+    )
+    assert finish == "tool_calls"
+    assert [
+        (c["function"]["name"], json.loads(c["function"]["arguments"]))
+        for c in message["tool_calls"]
+    ] == [("edit", {})]
+    assert (message.get("content") or "") == content
+    assert not message.get("reasoning_content")
+    assert ids is None
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -292,19 +342,39 @@ def test_request_stop_in_recipient_header_does_not_cancel(
     assert ids == ([41, 42] if names else None)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_earlier_visible_stop_discards_a_later_genuine_tool_boundary(stream):
+    from executorch.examples.models.muse_glimmer.serving.framing import (
+        ASSISTANT_HEADER,
+        EOM,
+        MESSAGE_CONTROL,
+    )
+
+    raw = (
+        _GOOD_EDIT
+        + f"{EOM} to=user{MESSAGE_CONTROL}Ready!later{EOM}{ASSISTANT_HEADER} to=edit"
+    )
+    message, finish, ids = _cutoff_response(
+        raw, stream, split=len(raw), stop="!", expect_cancel=True
+    )
+    assert finish == "tool_calls" and message["content"] == "Ready"
+    assert [call["function"]["name"] for call in message["tool_calls"]] == ["edit"]
+    assert ids is None
+
+
 def _post_pending_recipient(body, *, worker_finish, live_deltas=False):
     from unittest.mock import patch
 
     from executorch.examples.models.muse_glimmer.serving.framing import (
         ASSISTANT_HEADER,
-        CONTROLS,
-        TERMINATORS,
+        EOM,
+        MESSAGE_CONTROL,
     )
     from executorch.examples.models.muse_glimmer.serving.stream_parser import (
         MuseGlimmerStreamParser,
     )
 
-    raw = f" to=user{CONTROLS[1]}Ready.{TERMINATORS[0]}{ASSISTANT_HEADER} to=us"
+    raw = f" to=user{MESSAGE_CONTROL}Ready.{EOM}{ASSISTANT_HEADER} to=us"
     client, serving = client_for(raw)
     if live_deltas:
         serving._streaming_parser_factory = MuseGlimmerStreamParser
@@ -370,9 +440,12 @@ def test_request_stop_in_literal_recipient_text_still_cancels(stream, split):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("split", [1, 10000])
-@pytest.mark.parametrize("tail,stop", [(" to", "to"), (" to=not@literal", "not")])
+@pytest.mark.parametrize(
+    "tail,stop,content",
+    [(" to", "to", "Ready."), (" to=not@literal", "not", "Ready. to=")],
+)
 def test_stop_in_disqualified_header_is_applied_at_finalization(
-    stream, split, tail, stop
+    stream, split, tail, stop, content
 ):
     raw = " to=user<|message|>Ready.<|eom|>" + tail
     if "@" in tail:
@@ -386,7 +459,7 @@ def test_stop_in_disqualified_header_is_applied_at_finalization(
     response = client.post("/v1/chat/completions", json=body)
     assert response.status_code == 200
     message, finish = response_message(response, stream)
-    assert finish == "stop" and message["content"] == "Ready."
+    assert finish == "stop" and message["content"] == content
     assert not message.get("reasoning_content") and not message.get("tool_calls")
     assert serving._transcript._turns["late-stop"][0]["ids"] is None
 

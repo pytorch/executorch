@@ -7,10 +7,10 @@
 
 import re
 from bisect import bisect_left
-from dataclasses import dataclass
 from itertools import chain
 
 import regex
+from executorch.examples.llm_server.python.tool_parsers.types import ToolTurnCutoff
 
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
@@ -37,12 +37,15 @@ HEADER_RE = re.compile(_header_pattern(RECIPIENT))
 # Neither '.' nor an identifier character can begin the header suffix. The
 # partial matcher can commit to each segment and never reconsider earlier ones.
 _HEADER_PREFIX_RE = regex.compile(_header_pattern(_recipient_pattern(possessive=True)))
+MESSAGE_CONTROL = "<|message|>"
 START_CONTROL = "<|start|>"
 ASSISTANT_HEADER = START_CONTROL + "assistant"
-TERMINATORS = ("<|eom|>", "<|eot|>")
+EOM, EOT = "<|eom|>", "<|eot|>"
+TERMINATORS = (EOM, EOT)
 CONTROLS = (
     START_CONTROL,
-    *(f"<|{name}|>" for name in ("message", "channel", "constrain", "end")),
+    MESSAGE_CONTROL,
+    *(f"<|{name}|>" for name in ("channel", "constrain", "end")),
     *TERMINATORS,
 )
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
@@ -172,14 +175,8 @@ def clean_body(text):
     return "".join(text[start:end] for start, end in body_spans(text))
 
 
-@dataclass(frozen=True)
-class PendingHeader:
-    start: int
-    withhold_calls: bool
-
-
-def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
-    """Recognize an unfinished recipient header at cutoff, after START or `to=`."""
+def pending_recipient_header(text, protected_spans) -> ToolTurnCutoff | None:
+    """Check for an unfinished START_CONTROL or `to=` header after the last terminator."""
     if protected_spans and protected_spans[-1][1] == len(text):
         return None
     start = 0
@@ -201,7 +198,7 @@ def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
     withhold_calls = match.group(1) not in RESERVED_RECIPIENTS
     for header in recipient_headers(text, protected_spans, trailing=match):
         if header is match:
-            return PendingHeader(start, withhold_calls)
+            return ToolTurnCutoff(start, withhold_calls)
     return None
 
 

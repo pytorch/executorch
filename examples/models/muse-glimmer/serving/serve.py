@@ -46,7 +46,6 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     clean_body,
     CONTROLS,
     HEADER_RE,
-    pending_recipient_header,
     recipient_bodies,
     wire_tool_name,
 )
@@ -397,16 +396,16 @@ class MuseGlimmerServingChat(ServingChat):
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
 
-    def _tool_cutoff_text(self, text: str) -> str:
+    def _tool_cutoff_boundary(self, text: str):
         if self._tool_detector_cls is not None and issubclass(
             self._tool_detector_cls, AtemToolCallDetector
         ):
-            pending = pending_recipient_header(text, parameter_value_spans(text))
-            if pending is not None:
-                return text[: pending.start]
-        return text
+            return self._tool_detector_cls.cutoff_boundary(text)
+        return super()._tool_cutoff_boundary(text)
 
-    def _parse_tool_turn(self, req, finish_reason, raw_text, context, request_stopped):
+    def _parse_tool_turn(
+        self, req, finish_reason, raw_text, context, request_stopped, boundary
+    ):
         if self._tool_detector_cls is not None and issubclass(
             self._tool_detector_cls, AtemToolCallDetector
         ):
@@ -416,19 +415,18 @@ class MuseGlimmerServingChat(ServingChat):
                 context.schemas,
                 finish_reason=finish_reason,
                 truncated=request_stopped,
+                boundary=boundary,
             )
-            if parsed.pending_header_start is not None or any(
+            if boundary.start is not None or any(
                 emitted != self._format_tool_name(resolved)
                 for emitted, resolved in getattr(detector, "emitted_names", ())
             ):
                 context.skip_replay = True
-            reasoning, _ = self._split_reasoning(
-                raw_text[: parsed.pending_header_start]
-            )
+            reasoning, _ = self._split_reasoning(raw_text[: boundary.start])
             parsed.normal_text = self._split_reasoning(parsed.normal_text)[1]
             return reasoning, parsed
         return super()._parse_tool_turn(
-            req, finish_reason, raw_text, context, request_stopped
+            req, finish_reason, raw_text, context, request_stopped, boundary
         )
 
     @staticmethod

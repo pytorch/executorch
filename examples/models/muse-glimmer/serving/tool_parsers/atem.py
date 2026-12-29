@@ -18,10 +18,12 @@ from typing import Optional
 from executorch.examples.llm_server.python.tool_parsers.types import (
     ParseResult,
     ToolCallItem,
+    ToolTurnCutoff,
 )
 
 from ..framing import (
     _masked_text,
+    EOM,
     FenceTracker,
     pending_recipient_header,
     recipient_headers,
@@ -136,7 +138,7 @@ class _Syntax:
                 )
             self._active = None
 
-    def mark_partial_opener(self):
+    def mark_incomplete_tool_body(self):
         text = self.text
         # An EOF marker represents an empty body only if the framing scan
         # confirms an adjacent recipient header outside quoted text.
@@ -271,12 +273,6 @@ class IncompleteToolOutputError(ToolOutputError):
     pass
 
 
-@dataclass
-class AtemParseResult(ParseResult):
-    # Original source offset, shared by visible and reasoning extraction.
-    pending_header_start: int | None = None
-
-
 class AtemToolCallDetector:
     """Parse one request's Muse Glimmer ATEM tool calls."""
 
@@ -289,18 +285,45 @@ class AtemToolCallDetector:
         self._next_index = 0
         self.emitted_names: list[tuple[str, str]] = []
 
+    @staticmethod
+    def cutoff_boundary(text, syntax=None) -> ToolTurnCutoff:
+        syntax = syntax if syntax is not None else _Syntax(text)
+        pending = pending_recipient_header(text, syntax.parameters)
+        if pending is not None:
+            return pending
+        # EOM continues the turn. Before the next header has even started,
+        # withhold only if this EOM actually terminates an eligible call block.
+        eom = text.rfind(EOM)
+        if eom >= 0 and text[eom + len(EOM) :].lstrip() in ("", "t", "to"):
+            block_end = len(text[:eom].rstrip())
+            if any(end == block_end for _, end, _ in _tool_blocks(text, syntax)):
+                return ToolTurnCutoff(eom, True)
+        return ToolTurnCutoff()
+
     def detect_and_parse(
-        self, text: str, tools: dict, *, finish_reason=None, truncated=False
-    ) -> AtemParseResult:
+        self,
+        text: str,
+        tools: dict,
+        *,
+        finish_reason=None,
+        truncated=False,
+        boundary=None,
+    ) -> ParseResult:
+        cutoff = finish_reason == "length" or truncated
+        syntax = _Syntax(text)
+        if boundary is None:
+            boundary = (
+                self.cutoff_boundary(text, syntax) if cutoff else ToolTurnCutoff()
+            )
+        if cutoff and boundary.start is None:
+            syntax.mark_incomplete_tool_body()
+        return self._parse_blocks(text, tools, syntax, cutoff, boundary)
+
+    def _parse_blocks(self, text, tools, syntax, cutoff, boundary):
         normal, calls = [], []
         offset = 0
         incomplete = False
         budget = ToolOutputBudget()
-        cutoff = finish_reason == "length" or truncated
-        syntax = _Syntax(text)
-        pending = pending_recipient_header(text, syntax.parameters) if cutoff else None
-        if cutoff and pending is None:
-            syntax.mark_partial_opener()
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
@@ -309,7 +332,8 @@ class AtemToolCallDetector:
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
                 terminator = _TERMINATOR_RE.match(text, offset)
-                offset = terminator.end() if terminator else offset
+                if terminator:
+                    offset = terminator.end()
                 if end is None:
                     raise IncompleteToolOutputError("Incomplete ATEM tool call")
                 if start in syntax.nested_wrappers:
@@ -330,14 +354,12 @@ class AtemToolCallDetector:
             incomplete = True
         except (ValueError, RecursionError) as error:
             raise ToolOutputError("Malformed ATEM tool call") from error
-        if pending is not None and pending.withhold_calls:
+        if boundary.withhold_calls:
             calls = []
             incomplete = True
-        pending_start = pending.start if pending is not None else None
-        normal.append(text[offset:pending_start])
+        normal.append(text[offset : boundary.start])
         normal_text = "".join(normal)
-        return AtemParseResult(
-            pending_header_start=pending_start,
+        return ParseResult(
             normal_text=normal_text.strip() if calls or incomplete else normal_text,
             calls=calls,
             incomplete=incomplete,

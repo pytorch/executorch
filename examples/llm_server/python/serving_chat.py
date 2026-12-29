@@ -56,6 +56,7 @@ from .session_runtime import (
     SessionRuntime,
 )
 from .tool_parsers import HermesDetector, ToolCallItem
+from .tool_parsers.types import ToolTurnCutoff
 from .worker_client import WorkerError
 
 logger = logging.getLogger(__name__)
@@ -584,9 +585,9 @@ class ServingChat:
             and bool(self._request_stops(req))
         )
 
-    def _tool_cutoff_text(self, text: str) -> str:
-        """Prefix eligible for request stops when the tool parser handles a cutoff."""
-        return text
+    def _tool_cutoff_boundary(self, text: str) -> ToolTurnCutoff:
+        """Classify the worker's original framed output, before any local stop cut."""
+        return ToolTurnCutoff()
 
     def _content_stop_match(
         self,
@@ -595,8 +596,6 @@ class ServingChat:
         preamble: Optional[str],
         start: int = 0,
         end: Optional[int] = None,
-        *,
-        tool_cutoff: bool = False,
     ) -> tuple[Optional[int], Optional[str]]:
         """Earliest raw request stop in [start, end) within visible content.
 
@@ -608,9 +607,6 @@ class ServingChat:
             return None, None
         prefix = self._preamble_for_parser(preamble)
         framed = prefix + text
-        if tool_cutoff:
-            framed = self._tool_cutoff_text(framed)
-            end = min(end, len(framed) - len(prefix))
         spans = self._visible_spans(framed)
         if spans is not None:
             at, stop = _stop_in_spans(
@@ -770,8 +766,10 @@ class ServingChat:
                 break
         return text, stopped
 
-    def _parse_tool_turn(self, req, finish_reason, raw_text, context, request_stopped):
-        """A model adapter may bound reasoning and tool parsing at the same offset."""
+    def _parse_tool_turn(
+        self, req, finish_reason, raw_text, context, request_stopped, boundary
+    ):
+        """Return (reasoning, ParseResult); raw_text already includes the parser preamble."""
         reasoning, text = self._split_reasoning(raw_text)
         return reasoning, self._tool_detector_cls().detect_and_parse(
             text, self._tool_schemas(req)
@@ -802,13 +800,22 @@ class ServingChat:
             matched_stop and matched_stop.startswith(stop) for stop in request_stops
         ) or (matched_stop is None and finish_reason == "stop" and bool(request_stops))
         tools_active = self._tools_active(req)
+        prefix = self._preamble_for_parser(preamble)
+        boundary = (
+            self._tool_cutoff_boundary(prefix + text)
+            if tools_active and (finish_reason == "length" or worker_request_stop)
+            else ToolTurnCutoff()
+        )
         content_match = (
             self._content_stop_match(
                 text,
                 req,
                 preamble,
-                tool_cutoff=tools_active
-                and (finish_reason == "length" or worker_request_stop),
+                end=(
+                    max(0, boundary.start - len(prefix))
+                    if boundary.start is not None
+                    else None
+                ),
             )
             if self._content_stops_only(req)
             else None
@@ -831,14 +838,15 @@ class ServingChat:
         raw_text = self._truncate_raw(
             text, req, stopped, matched_stop, preamble, content_match
         )
-        prefix = self._preamble_for_parser(preamble)
-        if prefix:
-            raw_text = prefix + raw_text
+        raw_text = prefix + raw_text
+        if boundary.start is not None and len(raw_text) <= boundary.start:
+            # A real, earlier stop won. Its cut must not introduce a new header.
+            boundary = ToolTurnCutoff()
         tool_calls = None
         if tools_active:
             try:
                 reasoning, parsed = self._parse_tool_turn(
-                    req, finish_reason, raw_text, context, request_stopped
+                    req, finish_reason, raw_text, context, request_stopped, boundary
                 )
             except APIError as error:
                 if error.code == _INVALID_TOOL_OUTPUT:
