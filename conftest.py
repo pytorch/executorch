@@ -1,4 +1,5 @@
 import hashlib
+import os
 import platform
 import sys
 
@@ -7,6 +8,16 @@ import torch
 from tools.pytest_torchci import pytest_configure  # noqa: F401
 
 collect_ignore_glob: list[str] = []
+
+# AOTInductor names a build directory after the generated code and deletes files from it when it is
+# done, so two pytest-xdist workers building the same code break each other. Give each worker its
+# own Inductor cache; the Triton cache, which is safe to share, stays common to them.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
+    _cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or default_cache_dir()
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(_cache, "triton"))
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(_cache, _worker)
 
 # Skip Apple tests on Windows. Note that some Core ML tests can run on Linux, as the AOT flow
 # is available. Tests will manage this internally. However, the coremltools import is not available

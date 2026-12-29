@@ -46,8 +46,7 @@ class FuseConsecutiveClampsPass(ArmPass):
     carry ``input_qparams`` / ``output_qparams`` in their meta. The surviving
     clamp takes the first clamp's input qparams and keeps the second clamp's
     output qparams, dropping the intermediate requantization. Bypassing that
-    requant can differ by at most ~1 quantization step at the clamp boundary
-    (same tradeoff as ``FuseConsecutiveRescalesPass``; tests use qtol=1).
+    requant can differ by at most ~1 quantization step at the clamp boundary.
 
     """
 
