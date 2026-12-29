@@ -106,6 +106,20 @@ class CastIntComparisonInputsPass(ArmOpTargetedPass):
             )
         return cast_dtype
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        values = []
+        for arg in node.args:
+            value = self._tensor_value(arg)
+            if value is None or value.dtype == torch.bool:
+                return True
+            values.append(value)
+        try:
+            dtype = self._decide_cast_dtype(values, get_context_spec())
+        except ValueError:
+            # Control-flow subgraphs can have stale dtypes until retracing.
+            return True
+        return any(value.dtype != dtype for value in values)
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)

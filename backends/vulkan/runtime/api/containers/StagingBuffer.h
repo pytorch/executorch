@@ -123,6 +123,8 @@ class StagingBuffer final {
       const uint16_t* src,
       const size_t numel);
 
+  void cast_float_to_half_and_copy_from(const float* src, const size_t numel);
+
   void cast_float_to_half_and_copy_to(uint16_t* dst, const size_t numel);
 
   inline void copy_to(void* dst, const size_t nbytes) {

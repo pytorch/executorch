@@ -142,6 +142,9 @@ class InsertRescaleInt32Pass(ArmPass):
     points are in place here because the affected TOSA ops have naive
     implementations that do not account for the quantization parameters.
 
+    Between consecutive operators, narrowing to INT8 or INT16 can round or
+    saturate the result even when the next rescale uses the reciprocal scale.
+
     """
 
     # SUM must be decomposed after this pass to prevent insertion of RESCALE
