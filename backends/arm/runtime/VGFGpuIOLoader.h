@@ -9,6 +9,8 @@
 
 // The opt-in loader consumes program_schema. Keep serialization dependencies
 // out of the VGF backend and the ordinary CPU I/O path.
+#include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
+#include <executorch/backends/arm/runtime/VGFExternalIO.h>
 #include <executorch/backends/arm/runtime/VGFGpuIOContract.h>
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/runtime/backend/backend_options_map.h>
@@ -127,7 +129,7 @@ class DirectMethod final {
     binding_.invalidate();
   }
 
-  // Register this entry under the chosen name before calling load().
+  // Borrowed views use the original binding interface.
   Binding& binding() {
     return binding_;
   }
@@ -138,7 +140,11 @@ class DirectMethod final {
       runtime::MemoryManager& manager,
       const char* registration,
       Storage storage,
-      runtime::EventTracer* tracer = nullptr) {
+      runtime::EventTracer* tracer = nullptr,
+      int* failed_argument = nullptr) {
+    if (failed_argument) {
+      *failed_argument = -1;
+    }
     if (CallbackScope::active() || busy_.test_and_set()) {
       return Error::InvalidState;
     }
@@ -165,7 +171,11 @@ class DirectMethod final {
       return program.error();
     }
     program_.emplace(std::move(program.get()));
-    auto error = options_.set_option("external_io", registration);
+    options_ = {};
+    auto error = options_.set_option(kExternalIOOption, registration);
+    if (error == Error::Ok && storage == Storage::ApplicationMemory) {
+      error = application_.emplace(binding_).reserve(registration, options_);
+    }
     if (error != Error::Ok) {
       return error;
     }
@@ -187,7 +197,12 @@ class DirectMethod final {
     binding_.pending_ = options_.view().data();
     auto method = program_->load_method(name, &manager, tracer, nullptr, &map_);
     binding_.pending_ = nullptr;
-    if (!method.ok() || !binding_.handle_) {
+    if (!method.ok() || !binding_.handle_ ||
+        (application_ &&
+         application_->phase_ != detail::ApplicationLoad::Phase::Complete)) {
+      if (failed_argument && application_) {
+        *failed_argument = application_->failed_argument_;
+      }
       binding_.invalidate();
       return method.ok() ? Error::InvalidState : method.error();
     }
@@ -196,9 +211,43 @@ class DirectMethod final {
     return binding_.generation_;
   }
 
+  // Keep user data and app command resources valid through the last frame.
+  // Release descriptors referencing the views before destroying this Method.
+  [[nodiscard]] runtime::Result<uint64_t> load_borrowed(
+      Span<const uint8_t> bytes,
+      const char* name,
+      runtime::MemoryManager& manager,
+      vulkan_shared::SharedVulkanDevicePtr device,
+      RecordViews record,
+      void* user,
+      runtime::EventTracer* tracer = nullptr) {
+    if (CallbackScope::active()) {
+      return Error::InvalidState;
+    }
+    if (!device || !record) {
+      return Error::InvalidArgument;
+    }
+    detail::BorrowedLoad pending(binding_, std::move(device), record, user);
+    if (!pending.active()) {
+      return Error::InvalidState;
+    }
+    return load(
+        bytes,
+        name,
+        manager,
+        detail::kBorrowedKey,
+        Storage::BorrowedViews,
+        tracer);
+  }
+
   // Set the required input metadata through the ordinary runtime API.
   // The direct delegate leaves the caller's CPU tensor contents untouched.
-  [[nodiscard]] Error execute(uint64_t token, const runtime::EValue& input) {
+  // Optional CPU output backing is for checking that direct execution leaves
+  // storage untouched. It must remain alive while attached to the Method.
+  [[nodiscard]] Error execute(
+      uint64_t token,
+      const runtime::EValue& input,
+      Span<uint8_t> output_storage = {}) {
     if (CallbackScope::active() || busy_.test_and_set()) {
       return Error::InvalidState;
     }
@@ -209,6 +258,17 @@ class DirectMethod final {
     }
     if (logs_values(method_->get_event_tracer())) {
       return Error::NotSupported;
+    }
+    if (output_storage.size()) {
+      if (!output_storage.data() ||
+          binding_.storage_ != Storage::BorrowedViews) {
+        return Error::InvalidArgument;
+      }
+      const auto output = method_->set_output_data_ptr(
+          output_storage.data(), output_storage.size(), 0);
+      if (output != Error::Ok) {
+        return output;
+      }
     }
     const auto status = method_->set_input(input, 0);
     if (status != Error::Ok) {
@@ -230,13 +290,18 @@ class DirectMethod final {
     ~EndOperation() {
       owner.binding_.pending_ = nullptr;
       owner.binding_.executing_ = nullptr;
+      if (!owner.method_) {
+        owner.application_.reset();
+      }
       owner.busy_.clear();
     }
   };
 
   std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
   Binding binding_;
-  runtime::BackendOptions<1> options_;
+  runtime::BackendOptions<4> options_;
+  // Reverse destruction tears down the Method before releasing the claim.
+  std::optional<detail::ApplicationLoad> application_;
   runtime::LoadBackendOptionsMap map_;
   std::optional<extension::BufferDataLoader> loader_;
   std::optional<runtime::Program> program_;

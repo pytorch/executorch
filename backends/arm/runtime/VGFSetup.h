@@ -20,6 +20,7 @@ using executorch::runtime::CompileSpec;
 
 #include <volk.h>
 
+#include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
 #include <executorch/backends/arm/runtime/VGFBoundaryIO.h>
 #include <executorch/backends/arm/runtime/VGFNeuralStatistics.h>
 #include <executorch/backends/arm/runtime/VGFSharedDevice.h>
@@ -30,6 +31,19 @@ using executorch::runtime::CompileSpec;
 namespace executorch {
 namespace backends {
 namespace vgf {
+
+namespace gpu_io {
+class Binding;
+}
+
+// Temporary registration data in Method argument order. No graph storage
+// is allocated when process_vgf is asked to describe the boundary.
+struct VgfExternalIoPlan {
+  std::array<uint32_t, 3> resources{};
+  std::vector<VgfZeroCopyIoMetadata> metadata;
+  std::array<VkMemoryRequirements, 3> requirements{};
+  std::array<bool, 3> dedicated{};
+};
 
 class VgfRepr;
 
@@ -144,7 +158,8 @@ class VgfRepr {
       const char* vgf_data,
       size_t vgf_size,
       ArrayRef<CompileSpec> specs,
-      executorch::runtime::EventTracer* event_tracer = nullptr);
+      executorch::runtime::EventTracer* event_tracer = nullptr,
+      VgfExternalIoPlan* external_plan = nullptr);
 
   /*
    * Execute the VGF we've previously processed.
@@ -168,6 +183,7 @@ class VgfRepr {
    * input and outputs from the VGF - these are memory mapped and populated
    * with the EValues coming the backend execute call
    */
+  gpu_io::detail::BorrowedIO borrowed;
   vector<IO> IOs;
   vector<VkDeviceMemory> intermediates;
   vector<int> model_input_io_index;
@@ -181,6 +197,10 @@ class VgfRepr {
   // later from the model boundary mapping and
   // must not be assumed from the IO index.
   std::vector<VgfZeroCopyIoMetadata> zero_copy_io_metadata;
+
+  // Borrowed from DirectMethod. The registration path stops before binding.
+  gpu_io::Binding* application_binding = nullptr;
+  runtime::Error query_external_io(VgfExternalIoPlan& plan);
 
   // Mapping to persistent IO memory
   static bool map_io(IO* io, void** handle) {

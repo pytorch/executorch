@@ -165,6 +165,8 @@ print(_return.allowed_types)
 
 These constraints are helpful for someone who wants to write a custom kernel for this operator. Also inside EXIR, we offer a validator to check if the graph is still complying with these dtype constraints, after custom transformations.
 
+The Edge operator `nonzero` stores its result row by row in memory, but the ATen operator stores it column by column. A kernel or a backend that implements the Edge operator must write rows, and a custom operator that reads such a result gets rows. For the same reason, `to_edge` and `to_edge_transform_and_lower` refuse `torch.as_strided` of a `nonzero` result with 2 or more columns, of its views, and of values computed from it that PyTorch does not store row by row, like `nonzero(x) + 1`. They treat `as_strided_copy`, `as_strided_scatter` and `fill_diagonal_` in the same way. The check is not complete: an accepted `torch.as_strided` of a value computed from `nonzero` can still read other elements than in PyTorch, so use indexing instead.
+
 ### Op Set (WIP)
 
 Check out

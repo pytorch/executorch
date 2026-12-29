@@ -68,6 +68,8 @@ using executorch::runtime::EventTracerEntry;
 
 #include <executorch/backends/arm/runtime/VGFBoundaryIO.h>
 #include <executorch/backends/arm/runtime/VGFExecutionStats.h>
+#include <executorch/backends/arm/runtime/VGFExternalIO.h>
+#include <executorch/backends/arm/runtime/VGFGpuIOContract.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFSharedDevice.h>
 #if defined(EXECUTORCH_VGF_SHARED_DEVICE) && EXECUTORCH_VGF_SHARED_DEVICE
@@ -448,6 +450,106 @@ Error dump_vgf_delegate_inputs(
   return Error::Ok;
 }
 
+namespace gpu_io::detail {
+namespace {
+thread_local const BorrowedLoad* pending_load = nullptr;
+} // namespace
+
+BorrowedLoad::BorrowedLoad(
+    Binding& binding,
+    vulkan_shared::SharedVulkanDevicePtr requested,
+    RecordViews record,
+    void* user) noexcept
+    : device(std::move(requested)), io{&binding, record, user, {}} {
+  if (!pending_load && !CallbackScope::active() && device && record) {
+    pending_load = this;
+  }
+}
+
+bool BorrowedLoad::active() const noexcept {
+  return pending_load == this;
+}
+
+BorrowedLoad::~BorrowedLoad() {
+  if (active()) {
+    pending_load = nullptr;
+  }
+}
+
+static Context identity(const vulkan_shared::SharedVulkanDevice& device) {
+  return {&device, device.device(), device.queue_family_index()};
+}
+
+static Error bind_views(
+    BackendInitContext& context,
+    const BorrowedLoad& load,
+    const vulkan_shared::SharedVulkanDevice& device,
+    VgfRepr& repr) {
+  if (repr.model_input_io_index.size() != 1 ||
+      repr.model_output_io_index.size() != 1 ||
+      repr.IOs.size() != repr.zero_copy_io_metadata.size()) {
+    return Error::NotSupported;
+  }
+  const int indices[] = {
+      repr.model_input_io_index[0], repr.model_output_io_index[0]};
+  Slot slots[2]{};
+  BoundSlot bound[2]{};
+  for (size_t i = 0; i < 2; ++i) {
+    const int index = indices[i];
+    if (index < 0 || static_cast<size_t>(index) >= repr.IOs.size()) {
+      return Error::NotSupported;
+    }
+    const auto& io = repr.IOs[index];
+    if (!io.owns_memory || io.is_input != (i == 0) ||
+        io.descriptor_type != VK_DESCRIPTOR_TYPE_TENSOR_ARM ||
+        repr.is_import_active(index)) {
+      return Error::NotSupported;
+    }
+    slots[i] = {index, io.allocation_size};
+    bound[i] = {io.memory, io.tensor, io.tensor_view};
+  }
+  const auto storage = check_storage(Storage::BorrowedViews, bound);
+  if (storage.error != Error::Ok) {
+    return storage.error;
+  }
+  const auto& metadata = repr.zero_copy_io_metadata;
+  const auto claim = load.io.binding->claim(
+      context,
+      &repr,
+      identity(device),
+      identity(*load.device),
+      slots,
+      {metadata.data(), metadata.size()});
+  if (claim.error != Error::Ok) {
+    return claim.error;
+  }
+  // No imports or descriptor switches are allowed on this representation.
+  // Copy only handles and shape metadata, never the graph payload.
+  repr.borrowed = load.io;
+  for (size_t i = 0; i < 2; ++i) {
+    auto& tensor = repr.borrowed.tensors[i];
+    tensor.tensor = bound[i].tensor;
+    tensor.view = bound[i].view;
+    tensor.logical_nbytes = slots[i].logical_bytes;
+    const auto& dimensions = metadata[indices[i]].dimensions;
+    std::copy_n(dimensions.begin(), 4, tensor.dimensions.begin());
+  }
+  return Error::Ok;
+}
+
+static bool record_views(
+    void* user,
+    const VgfFusedDeviceContext& device,
+    VkCommandBuffer* producer,
+    VkCommandBuffer* consumer) noexcept {
+  const auto& io = *static_cast<BorrowedIO*>(user);
+  CallbackScope scope;
+  return scope.entered() &&
+      io.record(
+          io.user, device, io.tensors[0], io.tensors[1], producer, consumer);
+}
+} // namespace gpu_io::detail
+
 class VGFBackend final : public ::executorch::runtime::BackendInterface {
  public:
   VGFBackend() = default;
@@ -457,6 +559,9 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       bool input,
       size_t argument_index,
       VgfMappedBoundaryBuffer* buffer) const noexcept {
+    if (gpu_io::CallbackScope::active()) {
+      return Error::InvalidState;
+    }
     if (method_allocator == nullptr || buffer == nullptr) {
       return Error::InvalidArgument;
     }
@@ -580,6 +685,9 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
   ~VGFBackend() override = default;
 
   bool is_available() const override {
+    if (gpu_io::CallbackScope::active()) {
+      return false;
+    }
     // Preserve the real VGF capability probe in combined builds too.
     auto* self = const_cast<VGFBackend*>(this);
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -595,15 +703,46 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       BackendInitContext& context,
       FreeableBuffer* processed,
       ArrayRef<CompileSpec> compile_specs) const override {
+    if (gpu_io::CallbackScope::active()) {
+      return Error::InvalidState;
+    }
+
+    const gpu_io::detail::BorrowedLoad* load = nullptr;
+    gpu_io::detail::ApplicationLoad* app = nullptr;
+    const auto key =
+        context.get_runtime_spec<const char*>(gpu_io::kExternalIOOption);
+
+    if (!key.ok() && key.error() != Error::NotFound) {
+      return key.error();
+    }
+
+    if (key.ok() && context.runtime_specs().size() == 1 &&
+        std::strcmp(key.get(), gpu_io::detail::kBorrowedKey) == 0) {
+      load = gpu_io::detail::pending_load;
+      if (!load || !load->io.binding->matches_pending(context)) {
+        return Error::InvalidState;
+      }
+    } else {
+      auto selected = gpu_io::detail::ApplicationLoad::select(context);
+      if (!selected.ok()) {
+        return selected.error();
+      }
+      app = selected.get();
+    }
+
     auto* self = const_cast<VGFBackend*>(this);
-    const std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     ET_LOG(Debug, "Entered VGF init");
 
-    auto resolved = resolve_vgf_shared_device_state(context);
+    auto resolved = resolve_vgf_shared_device_state(
+        context, load ? load->device.get() : nullptr);
     if (!resolved.ok()) {
       return resolved.error();
     }
     const auto shared_state = resolved.get();
+    if ((load || app) && !shared_state) {
+      return Error::NotSupported;
+    }
 
 #ifdef ET_EVENT_TRACER_ENABLED
     EventTracer* event_tracer = context.event_tracer();
@@ -687,13 +826,13 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
         /*delegate_debug_id=*/-1);
 #endif
 
-#ifdef ET_EVENT_TRACER_ENABLED
+    VgfExternalIoPlan plan;
     const bool valid_vgf = repr->process_vgf(
-        vgf_data, processed->size(), compile_specs, event_tracer);
-#else
-    const bool valid_vgf =
-        repr->process_vgf(vgf_data, processed->size(), compile_specs);
-#endif
+        vgf_data,
+        processed->size(),
+        compile_specs,
+        context.event_tracer(),
+        app ? &plan : nullptr);
 
 #ifdef ET_EVENT_TRACER_ENABLED
     event_tracer_end_profiling_delegate(event_tracer, process_vgf_event);
@@ -707,19 +846,59 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       // The runtime never receives this handle, so it cannot destroy it.
       repr->~VgfRepr();
       self->release_basics_if_unused();
-      return Error::Internal;
+      return app ? Error::NotSupported : Error::Internal;
     }
 
 #ifdef ET_EVENT_TRACER_ENABLED
     event_tracer_end_profiling_delegate(event_tracer, init_total_event);
 #endif
 
-    // init() already holds mutex_; identify the owning Method by its
-    // allocator (the client must not share it across live Methods).
-    self->mapped_boundary_reprs_.push_back(MappedBoundaryEntry{
-        context.get_runtime_allocator(),
-        repr,
-        self->next_mapped_boundary_generation_++});
+    if (load) {
+      const auto status = gpu_io::detail::bind_views(
+          context, *load, *shared_state->device, *repr);
+      if (status != Error::Ok) {
+        repr->~VgfRepr();
+        self->release_basics_if_unused();
+        return status;
+      }
+    } else if (app) {
+      const auto& device = shared_state->device;
+      auto decision = app->claim(
+          context,
+          repr,
+          {device.get(), device->device(), device->queue_family_index()},
+          {plan.metadata.data(), plan.metadata.size()});
+
+      if (decision.error == Error::Ok) {
+        decision.error = repr->query_external_io(plan);
+      }
+
+      if (decision.error == Error::Ok) {
+        // Keep the shared device and registration pinned across callbacks.
+        lock.unlock();
+        decision = app->provide(plan.requirements, plan.dedicated);
+        lock.lock();
+      }
+
+      if (decision.error != Error::Ok) {
+        ET_LOG(
+            Error,
+            "VGF external_io load failed at argument %d (error 0x%x)",
+            decision.argument,
+            static_cast<unsigned>(decision.error));
+        repr->~VgfRepr();
+        return decision.error;
+      }
+
+      repr->application_binding = &app->binding();
+    } else {
+      // Only ordinary CPU Methods may access the mapped-buffer API.
+      self->mapped_boundary_reprs_.push_back(MappedBoundaryEntry{
+          context.get_runtime_allocator(),
+          repr,
+          self->next_mapped_boundary_generation_++});
+    }
+
     ++self->live_delegates_;
     if (!shared_state) {
       ++self->live_legacy_delegates_;
@@ -731,6 +910,9 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       BackendExecutionContext& context,
       DelegateHandle* handle,
       Span<EValue*> args) const override {
+    if (gpu_io::CallbackScope::active()) {
+      return Error::InvalidState;
+    }
     const std::lock_guard<std::mutex> lock(mutex_);
     if (handle == nullptr) {
       return Error::InvalidArgument;
@@ -746,11 +928,45 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
     // Lock order: mutex_ -> shared queue mutex, never the reverse.
     // VgfRepr takes the queue mutex only for VkQueue operations.
     VgfRepr* repr = static_cast<VgfRepr*>(handle);
+    if (auto* binding = repr->application_binding) {
+      // A successful registration does not yet bind memory. Never run the
+      // CPU path or submit a graph against an unbound tensor.
+      const auto status = binding->check_execution(handle, args);
+      return status == Error::Ok ? Error::NotSupported : status;
+    }
     if (!repr->is_execution_valid()) {
       ET_LOG(
           Error,
           "VGF representation is no longer executable after terminal teardown");
       return Error::Internal;
+    }
+    if (repr->borrowed.binding) {
+      auto& io = repr->borrowed;
+      const auto status = io.binding->check_execution(handle, args);
+      if (status != Error::Ok) {
+        return status;
+      }
+      VgfFusedCommandStreamRequest request{};
+      request.prepare = gpu_io::detail::record_views;
+      request.user_data = &io;
+      VgfFusedCommandStreamScope stream(request);
+      if (!stream.active()) {
+        return Error::InvalidState;
+      }
+      VGF_STATS_EXECUTION(handle);
+      if (!dispatch(*repr, event_tracer)) {
+        if (!repr->is_execution_valid()) {
+          io.binding->invalidate();
+        }
+        return Error::Internal;
+      }
+      if (!request.attempted || !request.submitted || !request.completed) {
+        return Error::Internal;
+      }
+      VGF_STATS_ZERO_COPY_IN(io.tensors[0].logical_nbytes);
+      VGF_STATS_ZERO_COPY_OUT(io.tensors[1].logical_nbytes);
+      VGF_STATS_SUCCESS();
+      return Error::Ok;
     }
     const size_t input_count = repr->model_input_count;
     const size_t output_count = repr->model_output_count;
@@ -1084,28 +1300,11 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
 
     // execute_vgf() flushes all dirty boundary selections once immediately
     // before submission, then dispatches the existing command buffer path.
-    bool execute_ok = false;
-#ifdef ET_EVENT_TRACER_ENABLED
-    execute_ok = repr->execute_vgf(event_tracer);
-#else
-    execute_ok = repr->execute_vgf();
-#endif
-
-    if (!execute_ok) {
+    if (!dispatch(*repr, event_tracer)) {
 #ifdef ET_EVENT_TRACER_ENABLED
       event_tracer_end_profiling_delegate(event_tracer, dispatch_event);
       event_tracer_end_profiling_delegate(event_tracer, vgf_execute_event);
 #endif
-      ET_LOG(Error, "Failed to execute the VGF representation");
-      // A failed fence wait can leave work referencing the caller's EValues.
-      if (repr->is_execution_valid() &&
-          repr->wait_for_completion_locked() == VK_ERROR_DEVICE_LOST) {
-        ET_LOG(
-            Error,
-            "VGF device lost during execution; tearing down the VGF "
-            "representation before returning");
-        repr->invalidate_execution_state();
-      }
       return Error::Internal;
     }
 
@@ -1229,6 +1428,25 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
   }
 
  private:
+  static bool dispatch(
+      VgfRepr& repr,
+      executorch::runtime::EventTracer* tracer) {
+    if (repr.execute_vgf(tracer)) {
+      return true;
+    }
+    ET_LOG(Error, "Failed to execute the VGF representation");
+    // A failed fence wait can leave work referencing caller resources.
+    if (repr.is_execution_valid() &&
+        repr.wait_for_completion_locked() == VK_ERROR_DEVICE_LOST) {
+      ET_LOG(
+          Error,
+          "VGF device lost during execution; tearing down the VGF "
+          "representation before returning");
+      repr.invalidate_execution_state();
+    }
+    return false;
+  }
+
   // Call only with mutex_ held, after destroying the last VgfRepr (or
   // when a probe/initialization failed without publishing a handle).
   // Any submitted work must have been drained before freeing the repr.

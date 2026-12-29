@@ -81,6 +81,11 @@ runtime::Result<vulkan_shared::SharedVulkanDevicePtr> resolve_vgf_shared_device(
 runtime::Result<std::shared_ptr<VgfSharedDeviceState>>
 resolve_vgf_shared_device_state(const runtime::BackendInitContext& context);
 
+runtime::Result<std::shared_ptr<VgfSharedDeviceState>>
+resolve_vgf_shared_device_state(
+    const runtime::BackendInitContext& context,
+    const vulkan_shared::SharedVulkanDevice* borrowed_device);
+
 // Existing VGF device creation, with authoritative metadata and an optional
 // instance lifetime owner. A null command_pool skips per-delegate pool
 // creation.

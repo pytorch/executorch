@@ -517,6 +517,32 @@ TORCH_API inline at::Tensor & op_3(torch::executor::KernelRuntimeContext & conte
             in declarations
         )
 
+    def test_aten_lib_nonzero_writes_declared_rows(self) -> None:
+        nonzero, _ = NativeFunction.from_yaml(
+            {"func": "nonzero.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)"},
+            loc=Location(__file__, 1),
+            valid_tags=set(),
+        )
+        declarations = gen_functions_declarations(
+            native_functions=[nonzero],
+            kernel_index=self.kernel_index,  # type: ignore[arg-type]
+            selector=SelectiveBuilder.get_nop_selector(),
+            use_aten_lib=True,
+        )
+        expected = """
+TORCH_API inline at::Tensor & nonzero_outf(torch::executor::KernelRuntimeContext & context, const at::Tensor & self, at::Tensor & out) {
+    const int64_t stride = std::max<int64_t>(self.dim(), 1);
+    const bool rows = out.dim() != 2 || out.strides().equals({stride, 1});
+    at::nonzero_outf(self, out);
+    if (rows && !out.strides().equals({stride, 1})) {
+        const at::Tensor columns = out.clone();
+        out.as_strided_(columns.sizes(), {stride, 1}).copy_(columns);
+    }
+    return out;
+}
+"""
+        self.assertIn(expected, declarations)
+
 
 class TestGenUnboxing(unittest.TestCase):
     EXPECTED_EMPTY_SELECTION_CPP = [

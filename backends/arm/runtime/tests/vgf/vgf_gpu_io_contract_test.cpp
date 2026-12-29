@@ -6,15 +6,18 @@
  */
 
 #include <executorch/backends/arm/runtime/VGFGpuIOLoader.h>
+#include <executorch/backends/vulkan_shared/runtime/SharedVulkanRuntimeConfig.h>
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <executorch/schema/program_generated.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -208,6 +211,15 @@ void check_plans() {
   constexpr auto borrowed = Storage::BorrowedViews;
   constexpr auto supplied = Storage::ApplicationMemory;
   REQUIRE(evaluate(borrowed, fp, ctx).error == Error::Ok);
+  auto wrong = ctx;
+  wrong.device = reinterpret_cast<VkDevice>(&fp);
+  REQUIRE(evaluate(borrowed, fp, wrong).error == Error::NotSupported);
+  std::swap(fp[0], fp[1]);
+  REQUIRE(evaluate(borrowed, fp, ctx).argument == 0);
+  std::swap(fp[0], fp[1]);
+  out.has_alias_group = true;
+  REQUIRE(evaluate(borrowed, fp, ctx).argument == 1);
+  out.has_alias_group = false;
   REQUIRE(evaluate(supplied, app, ctx).error == Error::Ok);
   REQUIRE(
       evaluate(supplied, app, ctx, Variant::ChannelsLast).error == Error::Ok);
@@ -282,8 +294,78 @@ void check_plans() {
   REQUIRE(evaluate(borrowed, fp, ctx).argument == 1);
 }
 
-// Simulate the named registry. A direct claim needs the exact load options.
-// No external_io means ordinary CPU execution.
+template <typename T>
+T fake_handle(uintptr_t value) {
+  if constexpr (std::is_pointer_v<T>) {
+    return reinterpret_cast<T>(value);
+  } else {
+    return static_cast<T>(value);
+  }
+}
+
+namespace shared = executorch::backends::vulkan_shared;
+using gpu_io::detail::ApplicationLoad;
+
+shared::SharedVulkanDevicePtr test_device() {
+  shared::SharedVulkanDeviceCreateInfo info;
+  info.key = {"test", 5};
+  info.instance = fake_handle<VkInstance>(1);
+  info.physical_device = fake_handle<VkPhysicalDevice>(2);
+  info.device = fake_handle<VkDevice>(3);
+  info.queue = fake_handle<VkQueue>(4);
+  info.queue_family_index = 2;
+  info.lifetime_anchor = std::make_shared<int>(1);
+  return std::make_shared<shared::SharedVulkanDevice>(std::move(info));
+}
+
+struct ProviderState {
+  int calls = 0;
+  int fail_at = -1;
+  bool compete = false;
+  bool missing_owner = false;
+  Span<const uint8_t> bytes;
+  std::array<std::weak_ptr<void>, 3> owners;
+};
+
+Error allocate_slot(
+    void* opaque,
+    const AllocationRequest& request,
+    Allocation& result) noexcept {
+  auto& state = *static_cast<ProviderState*>(opaque);
+  const auto i = state.calls++ % 3;
+  const int64_t resources[] = {4, 0, 2};
+  REQUIRE(CallbackScope::active());
+  REQUIRE(request.slot.tensor.resource == resources[i]);
+  REQUIRE(request.device == fake_handle<VkDevice>(3));
+  REQUIRE(request.requirements.size == request.slot.tensor.logical_bytes);
+  REQUIRE(unregister_external_io("app") == Error::InvalidState);
+  REQUIRE(register_external_io("other", {}) == Error::InvalidState);
+  if (state.compete && i == 0) {
+    auto compete = [&]() {
+      uint8_t arena[16384]{};
+      rt::MemoryAllocator allocator(sizeof(arena), arena);
+      rt::MemoryManager manager(&allocator);
+      DirectMethod other;
+      const auto nested = other.load(
+          state.bytes, "forward", manager, "app", Storage::ApplicationMemory);
+      REQUIRE(nested.error() == Error::InvalidState);
+      REQUIRE(unregister_external_io("app") == Error::InvalidState);
+    };
+    compete();
+    // A second thread cannot rely on the same-thread callback guard.
+    std::thread contender(compete);
+    contender.join();
+  }
+  if (!state.missing_owner) {
+    result.owner = std::make_shared<int>(i);
+  }
+  state.owners[i] = result.owner;
+  result.memory = fake_handle<VkDeviceMemory>(i + 1);
+  return state.fail_at == i ? Error::MemoryAllocationFailed : Error::Ok;
+}
+
+// Simulate Vulkan resources, but exercise the production application registry,
+// Method loader, private option span, preflight and callbacks.
 class TestBackend final : public rt::BackendInterface {
  public:
   struct Entry {
@@ -308,30 +390,62 @@ class TestBackend final : public rt::BackendInterface {
     if (std::strcmp(key.get(), "unclaimed") == 0) {
       return static_cast<void*>(&cpu);
     }
+    if (context.method_meta()->num_outputs() == 2) {
+      const auto specs = context.runtime_specs();
+      REQUIRE(specs.size() == 4);
+      const auto parsed = shared::parse_shared_vulkan_runtime_config(context);
+      REQUIRE(parsed.ok() && parsed->lookup_only());
+      REQUIRE(parsed->device_name == "test" && parsed->group_id == 5);
+      std::array<rt::BackendOption, 4> copied;
+      std::copy(specs.begin(), specs.end(), copied.begin());
+      rt::BackendInitContext other(
+          context.get_runtime_allocator(),
+          nullptr,
+          "forward",
+          nullptr,
+          {copied.data(), copied.size()},
+          context.method_meta());
+      REQUIRE(ApplicationLoad::select(other).error() == Error::InvalidState);
+      auto selected = ApplicationLoad::select(context);
+      REQUIRE(selected.ok() && selected.get());
+      REQUIRE(ApplicationLoad::select(context).error() == Error::InvalidState);
+      auto* app = selected.get();
+      auto& entry = entries[2];
+      VgfZeroCopyIoMetadata metadata[5];
+      metadata[4] = boundary(0, {1, 544, 960, 12}, true);
+      metadata[0] = boundary(1, {1, 136, 240, 36}, true);
+      metadata[2] = boundary(2, {1, 544, 960, 4}, true);
+      if (ambiguous) {
+        metadata[2].bindings = metadata[0].bindings;
+      }
+      const Context actual{
+          device.get(), device->device(), device->queue_family_index()};
+      auto decision = app->claim(context, &entry, actual, metadata);
+      if (decision.error != Error::Ok) {
+        return decision.error;
+      }
+      const std::array<VkMemoryRequirements, 3> requirements{
+          {{6266880, 256, 1}, {1175040, 256, 1}, {2088960, 256, 1}}};
+      decision = app->provide(requirements, {});
+      REQUIRE(app->provide(requirements, {}).error == Error::InvalidState);
+      if (decision.error != Error::Ok) {
+        return decision.error;
+      }
+      entry.binding = &app->binding();
+      return static_cast<void*>(&entry);
+    }
     for (auto& entry : entries) {
       if (std::strcmp(key.get(), entry.name) != 0 || !entry.binding) {
         continue;
       }
-      const Context device{&cpu, reinterpret_cast<VkDevice>(&cpu), 2};
-      const bool app = context.method_meta()->num_outputs() == 2;
+      const Context borrowed_device{&cpu, reinterpret_cast<VkDevice>(&cpu), 2};
       const Slot slots[] = {{0, 65536}, {1, 65536}};
-      const Slot supplied[] = {{0, 6266880}, {1, 1175040}, {2, 2088960}};
       const VgfZeroCopyIoMetadata fp[] = {
           boundary(0, {1, 4, 64, 64}, false),
           boundary(1, {1, 4, 64, 64}, false)};
-      const VgfZeroCopyIoMetadata memory[] = {
-          boundary(0, {1, 544, 960, 12}, true),
-          boundary(1, {1, 136, 240, 36}, true),
-          boundary(2, {1, 544, 960, 4}, true)};
       const auto claim = [&](rt::BackendInitContext& candidate) {
         return entry.binding->claim(
-            candidate,
-            &entry,
-            device,
-            device,
-            app ? Span<const Slot>(supplied) : Span<const Slot>(slots),
-            app ? Span<const VgfZeroCopyIoMetadata>(memory)
-                : Span<const VgfZeroCopyIoMetadata>(fp));
+            candidate, &entry, borrowed_device, borrowed_device, slots, fp);
       };
       // A second load can have identical metadata and the same name.
       // Copying the options must not authorize it to take this binding.
@@ -392,11 +506,173 @@ class TestBackend final : public rt::BackendInterface {
       {"first", nullptr},
       {"second", nullptr},
       {"app", nullptr}};
+  shared::SharedVulkanDevicePtr device = test_device();
+  bool ambiguous = false;
   mutable int cpu = 0;
   mutable int loads = 0;
   mutable int direct_calls = 0;
   mutable int retired = 0;
 };
+
+ExternalIO registration(
+    const TestBackend& backend,
+    const std::shared_ptr<ProviderState>& state) {
+  return {
+      backend.device,
+      {{
+          {SlotType::Output, 1, {2, 2088960}},
+          {SlotType::Input, 0, {4, 6266880}},
+          {SlotType::Output, 0, {0, 1175040}},
+      }},
+      state,
+      allocate_slot};
+}
+
+void check_registration(TestBackend& backend) {
+  const auto bytes = program_bytes(true, Variant::Direct);
+  auto state = std::make_shared<ProviderState>();
+  state->bytes = {bytes.data(), bytes.size()};
+  auto io = registration(backend, state);
+  REQUIRE(register_external_io(nullptr, io) == Error::InvalidArgument);
+  REQUIRE(register_external_io("", io) == Error::InvalidArgument);
+  const std::string long_name(rt::kMaxOptionValueLength, 'a');
+  REQUIRE(
+      register_external_io(long_name.c_str(), io) == Error::InvalidArgument);
+  REQUIRE(unregister_external_io("absent") == Error::NotFound);
+  for (int fault = 0; fault < 7; ++fault) {
+    auto bad = io;
+    switch (fault) {
+      case 0:
+        bad.provider = nullptr;
+        break;
+      case 1:
+        bad.state.reset();
+        break;
+      case 2:
+        bad.device.reset();
+        break;
+      case 3:
+        bad.slots[1] = {};
+        break;
+      case 4:
+        bad.slots[0].index = 0;
+        break;
+      case 5:
+        bad.slots[1].tensor.resource = 2;
+        break;
+      case 6:
+        bad.slots[2].index = 2;
+        break;
+    }
+    REQUIRE(register_external_io("app", bad) == Error::InvalidArgument);
+  }
+  rt::BackendOptions<1> invalid;
+  REQUIRE(invalid.set_option(kExternalIOOption, true) == Error::Ok);
+  const auto bad_specs = invalid.view();
+  rt::BackendInitContext malformed(
+      nullptr, nullptr, nullptr, nullptr, {bad_specs.data(), bad_specs.size()});
+  REQUIRE(ApplicationLoad::select(malformed).error() == Error::InvalidArgument);
+  rt::BackendInitContext cpu(nullptr);
+  auto ordinary = ApplicationLoad::select(cpu);
+  REQUIRE(ordinary.ok() && !ordinary.get());
+
+  uint8_t arena[65536]{};
+  rt::MemoryAllocator allocator(sizeof(arena), arena);
+  rt::MemoryManager manager(&allocator);
+  int failed_argument = -1;
+  auto load = [&](DirectMethod& method) {
+    allocator.reset();
+    return method.load(
+        state->bytes,
+        "forward",
+        manager,
+        "app",
+        Storage::ApplicationMemory,
+        nullptr,
+        &failed_argument);
+  };
+  {
+    DirectMethod method;
+    REQUIRE(load(method).error() == Error::NotFound);
+    REQUIRE(failed_argument == -1);
+    auto swapped = io;
+    std::swap(swapped.slots[0].tensor, swapped.slots[2].tensor);
+    REQUIRE(register_external_io("app", swapped) == Error::Ok);
+    REQUIRE(load(method).error() == Error::NotSupported);
+    REQUIRE(failed_argument == 1);
+    REQUIRE(unregister_external_io("app") == Error::Ok);
+    REQUIRE(register_external_io("app", io) == Error::Ok);
+    REQUIRE(register_external_io("app", io) == Error::InvalidState);
+    for (auto variant :
+         {Variant::Reordered,
+          Variant::Missing,
+          Variant::Repeated,
+          Variant::Mixed,
+          Variant::Dynamic,
+          Variant::Planned,
+          Variant::WrongType}) {
+      const auto rejected = program_bytes(true, variant);
+      allocator.reset();
+      REQUIRE(
+          method
+              .load(
+                  {rejected.data(), rejected.size()},
+                  "forward",
+                  manager,
+                  "app",
+                  Storage::ApplicationMemory)
+              .error() == Error::NotSupported);
+    }
+    backend.ambiguous = true;
+    REQUIRE(load(method).error() == Error::NotSupported);
+    backend.ambiguous = false;
+    auto original = std::move(backend.device);
+    backend.device = test_device();
+    REQUIRE(load(method).error() == Error::NotSupported);
+    backend.device = std::move(original);
+    REQUIRE(state->calls == 0);
+    for (int i = 0; i < 3; ++i) {
+      state->calls = 0;
+      state->fail_at = i;
+      REQUIRE(load(method).error() == Error::MemoryAllocationFailed);
+      REQUIRE(failed_argument == i);
+      REQUIRE(state->calls == i + 1);
+      for (const auto& owner : state->owners) {
+        REQUIRE(owner.expired());
+      }
+    }
+    state->fail_at = -1;
+    state->calls = 0;
+    state->missing_owner = true;
+    REQUIRE(load(method).error() == Error::InvalidArgument);
+    REQUIRE(failed_argument == 0);
+    state->calls = 0;
+    state->missing_owner = false;
+    state->compete = true;
+    REQUIRE(load(method).ok());
+    REQUIRE(failed_argument == -1);
+    REQUIRE(state->calls == 3);
+    REQUIRE(unregister_external_io("app") == Error::InvalidState);
+    for (const auto& owner : state->owners) {
+      REQUIRE(!owner.expired());
+    }
+  }
+  for (const auto& owner : state->owners) {
+    REQUIRE(owner.expired());
+  }
+  {
+    DirectMethod next;
+    state->compete = false;
+    REQUIRE(load(next).ok());
+    REQUIRE(state->calls == 6);
+  }
+  std::weak_ptr<ProviderState> weak = state;
+  io.state.reset();
+  state.reset();
+  REQUIRE(!weak.expired());
+  REQUIRE(unregister_external_io("app") == Error::Ok);
+  REQUIRE(weak.expired());
+}
 
 void check_identity() {
   static TestBackend backend;
@@ -412,6 +688,7 @@ void check_identity() {
   uint8_t order[] = {0, 1, 2, 3};
   int32_t strides[] = {16384, 4096, 64, 1};
   std::vector<float> input(16384, 3.0f), output(16384, -1.0f);
+  std::vector<uint8_t> sentinel(output.size() * sizeof(float), 0xa5);
   executorch::aten::TensorImpl impl(
       executorch::aten::ScalarType::Float,
       4,
@@ -441,7 +718,10 @@ void check_identity() {
     DirectMethod app;
     backend.entries[0].binding = &first.binding();
     backend.entries[1].binding = &second.binding();
-    backend.entries[2].binding = &app.binding();
+    REQUIRE(
+        register_external_io(
+            "app", registration(backend, std::make_shared<ProviderState>())) ==
+        Error::Ok);
     auto load = [&](DirectMethod& target, const char* key) {
       return target.load(buffer, "forward", manager, key, views);
     };
@@ -467,7 +747,15 @@ void check_identity() {
       REQUIRE(first.execute(a.get(), value) == Error::InvalidState);
     }
     REQUIRE(backend.direct_calls == 0);
-    REQUIRE(first.execute(a.get(), value) == Error::Ok);
+    const auto bytes_out = sentinel.size();
+    REQUIRE(
+        first.execute(a.get(), value, {sentinel.data(), bytes_out - 1}) ==
+        Error::InvalidArgument);
+    REQUIRE(
+        first.execute(a.get(), value, {sentinel.data(), bytes_out}) ==
+        Error::Ok);
+    REQUIRE(std::all_of(
+        sentinel.begin(), sentinel.end(), [](uint8_t x) { return x == 0xa5; }));
     REQUIRE(second.execute(b.get(), value) == Error::Ok);
     REQUIRE(backend.direct_calls == 2);
     stale = a.get();
@@ -485,6 +773,7 @@ void check_identity() {
     REQUIRE(backend.direct_calls == 3);
   }
   REQUIRE(backend.retired == 3);
+  REQUIRE(unregister_external_io("app") == Error::Ok);
   // Reuse the exact same backend handle after teardown.
   {
     DirectMethod next;
@@ -504,15 +793,7 @@ void check_identity() {
           output.data(), output.size() * sizeof(float), 0) == Error::Ok);
   REQUIRE(moved.execute() == Error::Ok);
   REQUIRE(input == output);
-}
-
-template <typename T>
-T fake_handle(uintptr_t value) {
-  if constexpr (std::is_pointer_v<T>) {
-    return reinterpret_cast<T>(value);
-  } else {
-    return static_cast<T>(value);
-  }
+  check_registration(backend);
 }
 
 void check_aliases() {
@@ -523,6 +804,19 @@ void check_aliases() {
         fake_handle<VkTensorARM>(i + 4),
         fake_handle<VkTensorViewARM>(i + 7)};
   }
+  const Span<const BoundSlot> views(slots, size_t{2});
+  constexpr auto borrowed = Storage::BorrowedViews;
+  REQUIRE(check_storage(borrowed, views).error == Error::Ok);
+  const auto original = slots[1];
+  slots[1].view = slots[0].view;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
+  slots[1].tensor = slots[0].tensor;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
+  slots[1].memory = slots[0].memory;
+  REQUIRE(check_storage(borrowed, views).argument == 1);
+  slots[1] = original;
   constexpr auto storage = Storage::ApplicationMemory;
   REQUIRE(check_storage(storage, slots).error == Error::Ok);
   slots[1].memory = slots[0].memory;
