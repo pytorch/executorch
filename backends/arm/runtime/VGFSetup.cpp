@@ -1156,7 +1156,8 @@ VkResult create_tensor_unbound(
     bool image_aliasing,
     VkTensorDescriptionARM* description,
     VkTensorARM* tensor,
-    VkMemoryRequirements2* memory_requirements) {
+    VkMemoryRequirements2* memory_requirements,
+    VkMemoryDedicatedRequirements* dedicated = nullptr) {
   const VkTensorUsageFlagsARM tensor_usage =
       vgf_tensor_usage_flags(image_aliasing);
 
@@ -1197,7 +1198,7 @@ VkResult create_tensor_unbound(
 
   *memory_requirements = VkMemoryRequirements2{
       .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-      .pNext = nullptr,
+      .pNext = dedicated,
   };
 
   vkGetTensorMemoryRequirementsARM(
@@ -1785,11 +1786,137 @@ static void debug_print_modules(
   }
 }
 
+// Decode the complete boundary before creating tensors or calling a provider.
+// Keep MRT indices here. The CPU path compacts resource indices into IOs.
+static bool describe_external_io(
+    const vgflib::ModelSequenceTableDecoder& sequence,
+    unique_ptr<vgflib::ModelResourceTableDecoder>& resources,
+    const std::array<uint32_t, 3>& indices,
+    std::vector<VgfZeroCopyIoMetadata>& metadata) {
+  metadata.clear();
+  metadata.resize(resources->size());
+  for (size_t arg = 0; arg < indices.size(); ++arg) {
+    const auto index = indices[arg];
+    auto& m = metadata[index];
+    const auto category = arg == 0 ? vgflib::ResourceCategory::INPUT
+                                   : vgflib::ResourceCategory::OUTPUT;
+    if (m.mapped_to_model_boundary ||
+        resources->getCategory(index) != category) {
+      ET_LOG(
+          Error,
+          "VGF external_io: invalid or repeated resource %u at argument %zu",
+          index,
+          arg);
+      return false;
+    }
+    const auto shape = resources->getTensorShape(index);
+    const auto strides = resources->getTensorStride(index);
+    if (shape.size() != 4 || (strides.size() && strides.size() != 4)) {
+      ET_LOG(
+          Error,
+          "VGF external_io: invalid rank or strides at argument %zu",
+          arg);
+      return false;
+    }
+    m.is_model_boundary_resource = true;
+    m.mapped_to_model_boundary = true;
+    m.executorch_argument_index = static_cast<int64_t>(arg);
+    m.is_input = arg == 0;
+    m.descriptor_type = resolve_descriptor_type(resources, index);
+    m.tensor_backed = m.descriptor_type == VK_DESCRIPTOR_TYPE_TENSOR_ARM;
+    m.has_alias_group =
+        get_resource_alias_group_id(resources, index).has_value();
+    m.format = vgflib::ToVkFormat(resources->getVkFormat(index));
+    m.usage = vgf_tensor_usage_flags(false);
+    m.dimensions.assign(shape.begin(), shape.end());
+    m.has_explicit_strides = strides.size() != 0;
+    if (m.has_explicit_strides) {
+      m.strides.assign(strides.begin(), strides.end());
+    }
+  }
+  for (uint32_t segment = 0; segment < sequence.modelSequenceTableSize();
+       ++segment) {
+    if (sequence.getSegmentDescriptorSetInfosSize(segment) != 1 ||
+        sequence.getSegmentDescriptorSetIndex(segment, 0) != 0) {
+      ET_LOG(
+          Error,
+          "VGF external_io: unsupported descriptor sets in segment %u",
+          segment);
+      return false;
+    }
+    const auto slots = sequence.getDescriptorBindingSlotsHandle(segment, 0);
+    std::unordered_set<uint32_t> seen;
+    for (size_t i = 0; i < sequence.getBindingsSize(slots); ++i) {
+      const auto binding = sequence.getBindingSlotBinding(slots, i);
+      const auto resource = sequence.getBindingSlotMrtIndex(slots, i);
+      // Include collisions with internal resources as well as other slots.
+      if (!seen.insert(binding).second) {
+        ET_LOG(
+            Error,
+            "VGF external_io: ambiguous binding %u in segment %u",
+            binding,
+            segment);
+        return false;
+      }
+      auto& m =
+          metadata[resource]; // checked by validate_vgf_cross_table_references
+      if (m.mapped_to_model_boundary) {
+        m.bindings.push_back({segment, 0, binding});
+      }
+    }
+  }
+  return true;
+}
+
+runtime::Error VgfRepr::query_external_io(VgfExternalIoPlan& plan) {
+  // Binding::claim has verified every index and layout. Keep the unbound
+  // tensors in the normal teardown list, including on partial failure.
+  extra_allocs.reserve(plan.resources.size());
+  for (size_t i = 0; i < plan.resources.size(); ++i) {
+    if (plan.resources[i] >= plan.metadata.size()) {
+      return runtime::Error::InvalidArgument;
+    }
+    const auto& m = plan.metadata[plan.resources[i]];
+    VkTensorDescriptionARM description{};
+    VkMemoryRequirements2 info{};
+    VkMemoryDedicatedRequirements requirement{};
+    requirement.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+    ResourceAlloc allocation;
+    allocation.descriptor_type = VK_DESCRIPTOR_TYPE_TENSOR_ARM;
+    allocation.owns_memory = false;
+    const auto status = create_tensor_unbound(
+        vk_device,
+        m.format,
+        static_cast<uint32_t>(m.dimensions.size()),
+        m.dimensions.data(),
+        static_cast<uint32_t>(m.strides.size()),
+        m.strides.data(),
+        false,
+        &description,
+        &allocation.tensor,
+        &info,
+        &requirement);
+    if (status != VK_SUCCESS) {
+      ET_LOG(
+          Error,
+          "VGF external_io: tensor query failed at argument %zu (%d)",
+          i,
+          status);
+      return runtime::Error::Internal;
+    }
+    extra_allocs.push_back(allocation);
+    plan.requirements[i] = info.memoryRequirements;
+    plan.dedicated[i] = requirement.requiresDedicatedAllocation == VK_TRUE;
+  }
+  return runtime::Error::Ok;
+}
+
 bool VgfRepr::process_vgf(
     const char* vgf_data,
     size_t vgf_size,
     ArrayRef<CompileSpec> specs,
-    executorch::runtime::EventTracer* event_tracer) {
+    executorch::runtime::EventTracer* event_tracer,
+    VgfExternalIoPlan* external_plan) {
   VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_PROCESS_VGF");
 
   ET_LOG(Info, "Preparing VGF as Vulkan objects");
@@ -2069,6 +2196,24 @@ bool VgfRepr::process_vgf(
       }
       entry_start = entry_end + 1;
     }
+  }
+
+  if (external_plan) {
+    if (input_mrt_indices.size() != 1 || !input_mrt_indices[0] ||
+        output_mrt_indices.size() != 2 || !mutable_buffer_pairs.empty()) {
+      ET_LOG(
+          Error,
+          "VGF external_io requires one input and two outputs without mutable pairs");
+      return false;
+    }
+    // Output slots follow serialized position, not descriptor binding ID.
+    external_plan->resources = {
+        *input_mrt_indices[0], *output_mrt_indices[0], *output_mrt_indices[1]};
+    return describe_external_io(
+        *sequence_decoder,
+        resource_decoder,
+        external_plan->resources,
+        external_plan->metadata);
   }
 
   vector<uint32_t> alias_parents(IO_count);
