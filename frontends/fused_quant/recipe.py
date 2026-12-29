@@ -20,7 +20,14 @@ from executorch.exir import EdgeCompileConfig, ExportedProgram
 from executorch.exir._warnings import experimental
 from executorch.exir.pass_manager import PassType
 from executorch.export.recipe import ExportRecipe, LoweringRecipe, QuantizationRecipe
-from executorch.frontends.fused_quant.quantizer.quantizer import FusedQuantQuantizer
+from executorch.frontends.fused_quant.quantizer.quantizer import (
+    FusedQuantQuantizer,
+    get_core_aten_quantizers,
+)
+from executorch.frontends.fused_quant.quantizer.scheme import (
+    build_fused_quant_quantizer,
+    QuantizationScheme,
+)
 from torch._ops import OpOverload
 from torchao.quantization.pt2e import AffineQuantizedObserverBase, ObserverBase
 
@@ -117,12 +124,17 @@ def get_fused_quant_edge_compile_config(
 
 
 @experimental("The fused_quant recipes are experimental and may change without notice.")
-def get_fused_quant_portable_recipe(quantizer: FusedQuantQuantizer) -> ExportRecipe:
+def get_fused_quant_portable_recipe(
+    quantizer: FusedQuantQuantizer | QuantizationScheme,
+) -> ExportRecipe:
     """Quantize with ``quantizer`` into a program for the portable kernels.
 
     The fused_quant pipeline with no backend, through ``to_executorch``. Nothing
     claims anything, so every fused op decomposes back to q/dq plus core ATen.
+    A ``QuantizationScheme`` is resolved with ``get_core_aten_quantizers``.
     """
+    if isinstance(quantizer, QuantizationScheme):
+        quantizer = build_fused_quant_quantizer(quantizer, get_core_aten_quantizers)
 
     def edge_passes(method_name: str, program: ExportedProgram) -> list[PassType]:
         return [

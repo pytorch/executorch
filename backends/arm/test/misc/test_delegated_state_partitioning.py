@@ -18,9 +18,7 @@ from executorch.backends.arm.ethosu import (
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx.passes.operator_support import OperatorSupportBase
-from tosa.DType import DType  # type: ignore[import-untyped]
-from tosa.Op import Op  # type: ignore[import-untyped]
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 _HISTORY, _CHANNELS = 4, 8
 
@@ -119,23 +117,18 @@ def test_int8_state_lowers_as_persistent_variable_u85_INT(monkeypatch):
     )
 
     assert len(tosa_flatbuffers) == 1
-    graph = TosaGraph.GetRootAs(tosa_flatbuffers[0], 0)
-    block = graph.Regions(0).Blocks(0)
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_flatbuffers[0]))
+    block = graph.regions[0].basicBlocks[0]
     variables = [
-        block.Tensors(index)
-        for index in range(block.TensorsLength())
-        if block.Tensors(index).Variable()
+        block.tensors[name] for name in block.tensors if block.tensors[name].is_variable
     ]
     assert len(variables) == 1
-    assert variables[0].Type() == DType.INT8
-    assert variables[0].VariableName()
-    assert [
-        variables[0].Data(index) for index in range(variables[0].DataLength())
-    ] == list(range(_HISTORY * _CHANNELS))
-    operators = {
-        block.Operators(index).Op() for index in range(block.OperatorsLength())
-    }
-    assert {Op.VARIABLE_READ, Op.VARIABLE_WRITE} <= operators
+    assert variables[0].dtype == ts.DType.INT8
+    assert variables[0].variable_name
+    assert variables[0].data == list(range(_HISTORY * _CHANNELS))
+    operators = {op.op for op in block.operators}
+    assert {ts.Op.VARIABLE_READ, ts.Op.VARIABLE_WRITE} <= operators
 
 
 @pytest.mark.parametrize(

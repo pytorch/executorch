@@ -45,7 +45,7 @@ LOGITS_TO_KEEP_MODES = {"full": 0, "last": 1, "selected": 2}
 # TODO: the export side names format 0 by its compiled dtype ("bf16") while
 # KVStorage names it FP32; align the names once the cache layer settles on a
 # dtype-neutral name.
-OFFGRAPH_KV_FORMATS = {"bf16": 0, "q4_gs32_zpf16": 1}
+OFFGRAPH_KV_FORMATS = {"bf16": 0, "q4_gs32_zpf16": 1, "nvfp4": 3}
 
 
 def _require_positive(name: str, value: int) -> dict[str, int]:

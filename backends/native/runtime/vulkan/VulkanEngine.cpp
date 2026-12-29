@@ -8,8 +8,10 @@
 
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
+#include <executorch/backends/native/runtime/Method.h>
 #include <executorch/backends/native/runtime/vulkan/VulkanConstantMaterializationTracker.h>
 #include <executorch/backends/native/runtime/vulkan/VulkanEngineExecutable.h>
 #include <executorch/backends/vulkan/runtime/graph/GraphConfig.h>
@@ -30,6 +32,7 @@ struct VulkanEngineContext::Impl {
   GraphConfig config;
   VulkanConstantMaterializationTracker materializations;
   VulkanMutableStateOwners mutable_state_owners;
+  std::unordered_map<std::string, size_t> writeback_bytes;
 };
 
 VulkanEngineHost::VulkanEngineHost(std::unique_ptr<Impl> impl)
@@ -99,14 +102,22 @@ size_t VulkanEngineContext::materialized_constant_bytes() const {
   return impl_->materializations.materialized_constant_bytes();
 }
 
+size_t VulkanEngineContext::writeback_bytes(const std::string& method) const {
+  return impl_->writeback_bytes.at(method);
+}
+
 std::unique_ptr<EngineExecutable> VulkanEngineContext::compile_method(
     const Method& method) {
-  return create_vulkan_engine_executable(
+  size_t bytes = 0;
+  auto executable = create_vulkan_engine_executable(
       method,
       package(),
       impl_->materializations,
       impl_->mutable_state_owners,
-      impl_->config);
+      impl_->config,
+      bytes);
+  impl_->writeback_bytes[method.name] = bytes;
+  return executable;
 }
 
 } // namespace ptn

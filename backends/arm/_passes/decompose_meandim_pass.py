@@ -15,7 +15,7 @@ from executorch.backends.arm._passes.fuse_constant_ops_pass import (
     ComputeConstantOpsAOTPass,
 )
 from executorch.backends.arm._passes.size_adjust_input_pass import SizeAdjustInputPass
-from executorch.backends.arm.constants import DQ_OPS, Q_OPS
+from executorch.backends.arm.constants import DQ_OPS, MEAN_RECIPROCAL_META_KEY, Q_OPS
 from executorch.backends.transforms.symbolic_shape_utils import materialize_symints
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
@@ -184,7 +184,7 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
         output_shape = list(meta["val"].shape)
 
         dims_to_reduce = get_node_arg(args, 1, range(len(input_shape)))
-        if dims_to_reduce is None:
+        if not input_shape or not dims_to_reduce:
             dims_to_reduce = range(len(input_shape))
 
         dims_to_reduce = [dim % len(input_shape) for dim in dims_to_reduce]
@@ -288,7 +288,13 @@ class DecomposeMeanDimPass(ArmOpTargetedPass):
                 dq_op, dq_args, kwargs={}, meta=meta, updated=True
             )
 
-        return super().call_operator(mul_op, (sum, divisor), {}, meta, True)
+        result = super().call_operator(mul_op, (sum, divisor), {}, meta, True)
+        if self.is_tfa_pass:
+            # Annotation sees an ordinary mul once mean has been decomposed.
+            # Mark this use of 1/N so the quantizer can give just this operand
+            # a fixed scale. N counts only the elements reduced by this sum.
+            result.node.meta[MEAN_RECIPROCAL_META_KEY] = divisor
+        return result
 
     def _maybe_insert_q_dq_after(self, op, meta):
         """If the input node of op is a dequant node, insert a q-dq pair after

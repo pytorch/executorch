@@ -66,6 +66,66 @@ jobs:
           CI_DOCKER_HASH="$(git rev-parse HEAD:.ci/docker)"
           echo "image=308535385114.dkr.ecr.us-east-1.amazonaws.com/executorch/ci-image:executorch-ubuntu-22.04-clang12-${CI_DOCKER_HASH}" >> "$GITHUB_OUTPUT"
 
+  # The Xtensa jobs assume the Cadence artifacts role. A fork PR reaches them
+  # without approval only on a push to the author's own fork, when the author has
+  # write access and the pusher is the author, a user with write access, or a
+  # trusted bot. Open and reopen events don't say who pushed the head SHA, so they
+  # wait in xtensa-approval like every other fork PR.
+  xtensa-gate:
+    name: Check Xtensa eligibility
+    if: >-
+      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.check.outputs.mode }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
+          SENDER: ${{ github.event.sender.login }}
+          ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          has_write() {
+            case "$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/$1/permission" --jq .permission)" in
+              admin | write) return 0 ;;
+            esac
+            return 1
+          }
+          mode=trusted
+          if [ "${GITHUB_EVENT_NAME}" = pull_request_target ]; then
+            mode=approval
+            if [ "${ACTION}" = synchronize ] && [ "${HEAD_OWNER}" = "${AUTHOR}" ] && has_write "${AUTHOR}"; then
+              if [ "${SENDER}" = "${AUTHOR}" ] || [ "${SENDER}" = "meta-codesync[bot]" ] || has_write "${SENDER}"; then
+                mode=trusted
+              fi
+            fi
+            echo "Fork PR #${PR_NUMBER} (${mode}). The Xtensa jobs run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}/commits/${HEAD_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT}"
+
+  # A reviewer in the cadence-fork-approval environment approves this run. The
+  # Xtensa jobs check out the head SHA from this run's event, so a new push needs
+  # a new approval. The xtensa-gate summary links that SHA.
+  xtensa-approval:
+    name: 'Approve Xtensa jobs for PR #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}'
+    needs: xtensa-gate
+    if: needs.xtensa-gate.outputs.mode == 'approval'
+    runs-on: ubuntu-latest
+    environment: cadence-fork-approval
+    permissions: {}
+    steps:
+      - run: echo approved
+
   cpu-build:
     needs: docker-image
     if: >-
@@ -144,12 +204,10 @@ jobs:
   # lives in _xtensa_build.yml. fusion_g3 is omitted until the upstream fusion_g3
   # <-> nnlib-FusionG3 API skew is fixed (its runner does not link).
   hifi-build:
-    needs: docker-image
+    needs: [docker-image, xtensa-gate, xtensa-approval]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -165,12 +223,10 @@ jobs:
   # RTTI that the runner build disables), so this does not consume hifi-build's
   # artifact; needs: hifi-build only to fail fast when the backend cannot build.
   hifi-op-test:
-    needs: [docker-image, hifi-build]
+    needs: [docker-image, xtensa-gate, xtensa-approval, hifi-build]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && needs.hifi-build.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -182,12 +238,10 @@ jobs:
       allow-fork-checkout: ${{ github.event_name == 'pull_request_target' }}
 
   vision-build:
-    needs: docker-image
+    needs: [docker-image, xtensa-gate, xtensa-approval]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -199,12 +253,10 @@ jobs:
       allow-fork-checkout: ${{ github.event_name == 'pull_request_target' }}
 
   hifi1s-build:
-    needs: docker-image
+    needs: [docker-image, xtensa-gate, xtensa-approval]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -216,12 +268,10 @@ jobs:
       allow-fork-checkout: ${{ github.event_name == 'pull_request_target' }}
 
   hifi1s-op-test:
-    needs: [docker-image, hifi1s-build]
+    needs: [docker-image, xtensa-gate, xtensa-approval, hifi1s-build]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && needs.hifi1s-build.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -233,12 +283,10 @@ jobs:
       allow-fork-checkout: ${{ github.event_name == 'pull_request_target' }}
 
   hifi5s-build:
-    needs: docker-image
+    needs: [docker-image, xtensa-gate, xtensa-approval]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read
@@ -250,12 +298,10 @@ jobs:
       allow-fork-checkout: ${{ github.event_name == 'pull_request_target' }}
 
   hifi5s-op-test:
-    needs: [docker-image, hifi5s-build]
+    needs: [docker-image, xtensa-gate, xtensa-approval, hifi5s-build]
     if: >-
-      github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"]'), github.event.pull_request.author_association))
+      needs.docker-image.result == 'success' && needs.hifi5s-build.result == 'success' && !cancelled() &&
+      (needs.xtensa-gate.outputs.mode == 'trusted' || needs.xtensa-approval.result == 'success')
     permissions:
       id-token: write
       contents: read

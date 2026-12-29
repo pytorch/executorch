@@ -5,14 +5,20 @@
 
 import inspect
 import os
+from dataclasses import dataclass
 from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmPass
-from executorch.devtools.visualization.visualization_utils import visualize_graph
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule
+
+
+@dataclass
+class PassDebugEvents:
+    pass_name: str
+    transformed_graph: str
 
 
 class VisualizePass(ArmPass):
@@ -27,6 +33,11 @@ class VisualizePass(ArmPass):
         self.exported_program = exported_program
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        # Import here as it may not necessarily be installed
+        from executorch.devtools.visualization.visualization_utils import (
+            visualize_graph,
+        )
+
         visualize_graph(graph_module, self.exported_program)
         return PassResult(graph_module, False)
 
@@ -57,3 +68,22 @@ class PrintGraphModuleCodePass(ArmPass):
         gm_code = graph_module.code.strip()
         print(f"\n{self.label}\n{gm_code}")
         return PassResult(graph_module, False)
+
+
+class DebugInterceptPass(ArmPass):
+    """Placeholder pass inserted between pipeline passes in debug mode."""
+
+    _passes_required_after = set()
+
+    def __init__(
+        self, debug_events: list[PassDebugEvents], context: str, *args, **kwargs
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.debug_events = debug_events
+        self.context = context
+
+    def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        debug_event = PassDebugEvents(self.context, str(graph_module.graph))
+        self.debug_events.append(debug_event)
+
+        return PassResult(graph_module, modified=False)

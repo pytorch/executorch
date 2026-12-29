@@ -7,6 +7,7 @@
 
 
 import argparse
+import logging
 
 from typing import Optional, Union
 
@@ -159,11 +160,22 @@ class ETPybindEvalWrapper(EagerEvalWrapper):
 
         self._et_model = _load_for_executorch(self._model)
         self._use_kv_cache = self._et_model.run_method("use_kv_cache")[0]  # pyre-ignore
+        # Tokens per call: up to this for dynamic shapes, exactly this for static ones.
+        limit = self._et_model.method_meta("forward").input_tensor_meta(0).sizes()[1]
+        if self._use_kv_cache and limit == 1:
+            raise ValueError(
+                "A static-shape KV cache .pte takes 1 token per call, so lm-eval would "
+                "score each token from only the one before it. This eval needs a "
+                "dynamic-shape export, the default (no --disable_dynamic_shape)."
+            )
+        if limit < self._max_seq_length:
+            logging.warning("Lowering max_seq_length to %d, the .pte's limit", limit)
+            self._max_seq_length = limit
 
     def _model_call(self, inps):
         # Given inps (tokens), return the logits from a single forward call
-        # inps: Tensor of shape (1, max_seq_len - 1)
-        # logits: Tensor of shape (1, max_seq_len - 1, vocab_size)
+        # inps: Tensor of shape (1, max_length)
+        # logits: Tensor of shape (1, max_length, vocab_size)
         result = []
         if self._use_kv_cache:
             pos_tensor = torch.tensor([0], dtype=torch.int64, device=self.device)
@@ -241,9 +253,7 @@ def gen_eval_wrapper(
         return ETPybindEvalWrapper(
             model=model,
             tokenizer=tokenizer,
-            # Exported model takes at most (max_seq_length - 1) tokens.
-            # Note that the eager model takes at most max_seq_length tokens.
-            max_seq_length=llm_config.export.max_seq_length - 1,
+            max_seq_length=llm_config.export.max_seq_length,
         )
 
     pt2e_quant_params, quantizers, quant_dtype = get_quantizer_and_quant_params(
@@ -394,12 +404,28 @@ def eval_llama_with_attention_sink(model_name: str, args: argparse.ArgumentParse
     assert args.attention_sink_eval_tokens > 0
     attention_sink_params = llm_config.model.use_attention_sink.split(",")
     assert len(attention_sink_params) == 2
-    sink_size = int(attention_sink_params[0])
     window_size = int(attention_sink_params[1])
+    if llm_config.model.local_global_attention:
+        raise ValueError(
+            "The attention sink eval does not support local_global_attention, "
+            "because it sizes its chunks from the attention sink window alone."
+        )
 
-    assert llm_config.export.max_seq_length == sink_size + window_size
+    # A call longer than window_size + 1 tokens would overwrite tokens still in
+    # the window, so feed each line in chunks of at most that many. A model
+    # built with static shapes takes one token per call.
+    chunk_size = (
+        min(llm_config.export.max_seq_length, window_size + 1)
+        if llm_config.model.enable_dynamic_shape
+        else 1
+    )
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # use_sdpa_with_kv_cache and quantize_kv_cache swap in llama custom ops that
+    # run only on the CPU.
+    cpu_only_ops = (
+        llm_config.model.use_sdpa_with_kv_cache or llm_config.model.quantize_kv_cache
+    )
+    device = "cuda" if torch.cuda.is_available() and not cpu_only_ops else "cpu"
     manager: LLMEdgeManager = _prepare_for_llama_export(llm_config)
     model = manager.model.eval().to(device=device)
     tokenizer = get_tokenizer(llm_config.base.tokenizer_path)
@@ -419,19 +445,27 @@ def eval_llama_with_attention_sink(model_name: str, args: argparse.ArgumentParse
                 num_tokens = min(
                     len(tokens) - 1, args.attention_sink_eval_tokens - input_pos
                 )
-                logits = model(
-                    torch.tensor(
-                        [tokens[:num_tokens]], dtype=torch.int64, device=device
-                    ),
-                    torch.tensor([input_pos], dtype=torch.int64, device=device),
-                ).squeeze(dim=0)
-                neg_log_likelihood = loss_fn(
-                    logits,
-                    torch.tensor(
-                        [tokens[1 : num_tokens + 1]], dtype=torch.int64, device=device
-                    ).view(-1),
-                )
-                nlls.append(neg_log_likelihood)
+                for start in range(0, num_tokens, chunk_size):
+                    end = min(start + chunk_size, num_tokens)
+                    logits = model(
+                        torch.tensor(
+                            [tokens[start:end]], dtype=torch.int64, device=device
+                        ),
+                        {
+                            "input_pos": torch.tensor(
+                                [input_pos + start], dtype=torch.int64, device=device
+                            )
+                        },
+                    ).squeeze(dim=0)
+                    neg_log_likelihood = loss_fn(
+                        logits,
+                        torch.tensor(
+                            [tokens[start + 1 : end + 1]],
+                            dtype=torch.int64,
+                            device=device,
+                        ).view(-1),
+                    )
+                    nlls.append(neg_log_likelihood)
                 input_pos += num_tokens
                 progress_bar.update(num_tokens)
             if input_pos >= args.attention_sink_eval_tokens:

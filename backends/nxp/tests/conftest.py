@@ -42,6 +42,7 @@ def pytest_configure(config):
     os.environ["PROJECT_DIR"] = str(pathlib.Path(__file__).parent.parent.parent.parent)
 
     configure_neutron_target(config)
+    os.environ["NEUTRON_TARGET"] = config.getoption("--neutron-target")
 
 
 def pytest_collection_modifyitems(config, items):

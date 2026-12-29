@@ -7,9 +7,32 @@ on:
       - .github/workflows/_docker-image.yml
       - .ci/docker/**
       - .ci/scripts/test-native.sh
+      - .ci/scripts/setup-vulkan-linux-deps.sh
       - .ci/scripts/test_native_llm_runner.py
+      - .ci/scripts/test_native_muse_glimmer.py
+      - .ci/scripts/ggml_gpu_only.py
+      - examples/models/muse-glimmer/__init__.py
+      - examples/models/muse-glimmer/loaders/__init__.py
+      - examples/models/muse-glimmer/loaders/dflash_loader.py
+      - examples/models/muse-glimmer/model/__init__.py
+      - examples/models/muse-glimmer/model/dflash2.py
+      - examples/models/muse-glimmer/model/dflash_model.py
+      - examples/models/muse-glimmer/model/model.py
+      - examples/models/muse-glimmer/tests/__init__.py
+      - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
+      - examples/models/muse-glimmer/CMakeLists.txt
+      - examples/models/muse-glimmer/CMakePresets.json
+      - examples/models/muse-glimmer/runtime/**
+      - examples/models/muse-glimmer/tests/native_vision_bridge_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_encoder_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_test_fixture.h
+      - examples/models/muse-glimmer/tests/test_native_vision_inputs.cpp
+      - examples/models/muse-glimmer/vision/preprocess.h
+      - examples/llm_server/cpp/multiplexed_worker.cpp
+      - examples/llm_server/cpp/multiplexed_worker.h
       - .gitmodules
       - CMakeLists.txt
+      - CMakePresets.json
       - install_requirements.py
       - torch_pin.py
       - install_requirements.sh
@@ -45,7 +68,9 @@ on:
       - examples/models/llama/tokenizer/**
       - extension/llm/tokenizers
       - extension/llm/export/**
+      - extension/llm/runner/**
       - extension/llm/batching/**
+      - extension/llm/serving/**
       - extension/llm/cache/**
       - extension/llm/sampler/**
       - extension/tensor/**
@@ -88,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [runtime, cpu, ggml, vulkan]
+        component: [runtime, cpu, ggml-cpu, ggml-dl, vulkan]
     defaults:
       run:
         shell: bash
@@ -118,12 +143,13 @@ jobs:
           packages=(libzip)
           if [[ "${NATIVE_COMPONENT}" == "vulkan" ]]; then
             packages+=(shaderc)
+            source .ci/scripts/setup-vulkan-linux-deps.sh swiftshader-only
           fi
           conda create -y -p /tmp/native-deps -c conda-forge "${packages[@]}"
           export CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}"
           export PATH="/tmp/native-deps/bin:${PATH}"
 
-          if [[ "${NATIVE_COMPONENT}" == "ggml" || "${NATIVE_COMPONENT}" == "cpu" ]]; then
+          if [[ "${NATIVE_COMPONENT}" == ggml* || "${NATIVE_COMPONENT}" == "cpu" ]]; then
             ./install_requirements.sh --use-pt-pinned-commit
             # The LLM runner test and the op sample generator import executorch from
             # src/ without installing the wheel, so install their export-time

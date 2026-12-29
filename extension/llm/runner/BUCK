@@ -1,4 +1,4 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbcode_macros//build_defs:python_library.bzl", "python_library")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
@@ -9,8 +9,6 @@ oncall("executorch")
 load(":targets.bzl", "define_common_targets")
 
 
-non_fbcode_target(_kind = define_common_targets,)
-
 # !!!! fbcode/executorch/extension/llm/runner/TARGETS was merged into this file, see https://fburl.com/workplace/xl8l9yuo for more info !!!!
 
 # Any targets that should be shared between fbcode and xplat must be defined in
@@ -19,7 +17,7 @@ non_fbcode_target(_kind = define_common_targets,)
 load(":targets.bzl", "define_common_targets")
 
 
-fbcode_target(_kind = define_common_targets,)
+define_common_targets()
 
 # Python bindings for LLM runner
 fbcode_target(

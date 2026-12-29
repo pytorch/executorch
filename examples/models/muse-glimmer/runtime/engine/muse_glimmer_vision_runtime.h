@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,17 +21,32 @@
 
 namespace executorch::extension::llm {
 
+// <|patch|>. One row of image soft tokens is spliced over each occurrence.
+// <|image_start|> and <|image_end|> frame each image's patch run as ordinary
+// text tokens, matching the Hugging Face processor.
+inline constexpr uint64_t kMuseGlimmerVideoStartTokenId = 200082;
+inline constexpr uint64_t kMuseGlimmerVideoEndTokenId = 200083;
+inline constexpr uint64_t kMuseGlimmerVideoFrameSepTokenId = 200087;
+inline constexpr uint64_t kMuseGlimmerVideoPatchTokenId = 200091;
+inline constexpr uint64_t kMuseGlimmerImagePatchTokenId = 200092;
+inline constexpr uint64_t kMuseGlimmerImageStartTokenId = 200080;
+inline constexpr uint64_t kMuseGlimmerImageEndTokenId = 200081;
+
 // CPU-only storage: no planned tensors, masks, module, or backend lifetime.
 struct MuseGlimmerRGBImage {
   std::vector<uint8_t> rgb;
   int32_t width = 0;
   int32_t height = 0;
+  std::vector<uint8_t> second_frame;
 };
+
+inline constexpr int64_t kMaxMuseGlimmerVideoPixels = 96 * 1024 * 1024;
 
 struct MuseGlimmerImageLimits {
   size_t max_encoded_bytes = 20 * 1024 * 1024;
   int32_t max_image_dimension = 32768;
   int64_t max_image_pixels = 16 * 1024 * 1024;
+  int64_t max_video_pixels = kMaxMuseGlimmerVideoPixels;
 };
 
 struct MuseGlimmerImageGrid {
@@ -42,8 +59,11 @@ struct MuseGlimmerImageGrid {
     ::executorch::runtime::Span<const uint8_t> encoded_image,
     const MuseGlimmerImageLimits& limits);
 
-::executorch::runtime::Result<MuseGlimmerImageGrid>
-muse_glimmer_image_grid(int32_t width, int32_t height, int64_t max_soft_tokens);
+::executorch::runtime::Result<MuseGlimmerImageGrid> muse_glimmer_image_grid(
+    int32_t width,
+    int32_t height,
+    int64_t max_soft_tokens,
+    bool video = false);
 
 struct PreparedMuseGlimmerImage {
   std::vector<uint16_t> embeddings;
@@ -63,7 +83,14 @@ struct MuseGlimmerVisionRuntimeConfig {
   size_t max_encoded_bytes = 32 * 1024 * 1024;
   int32_t max_image_dimension = 32768;
   int64_t max_image_pixels = 64 * 1024 * 1024;
+  // From read_vision_pos_emb_ij; false keeps the legacy xy position grid.
+  bool pos_emb_ij = false;
+  bool shared_pooling = false;
 };
+
+// The program's optional get_vision_pos_emb_ij constant. Exports without it
+// use the legacy xy position grid.
+::executorch::runtime::Result<bool> read_vision_pos_emb_ij(Module& module);
 
 class MuseGlimmerVisionRuntime final {
  public:
@@ -87,10 +114,14 @@ class MuseGlimmerVisionRuntime final {
   ::executorch::runtime::Result<PreparedMuseGlimmerImage> prepare_decoded_image(
       const uint8_t* rgb,
       int32_t width,
-      int32_t height) const;
+      int32_t height,
+      const uint8_t* second_rgb = nullptr) const;
 
  private:
   MuseGlimmerVisionRuntimeConfig config_;
+#ifdef EXECUTORCH_BUILD_CUDA
+  std::array<std::optional<executorch::aten::Device>, 9> cuda_input_devices_;
+#endif
   std::vector<float> pos_embed_table_;
 };
 

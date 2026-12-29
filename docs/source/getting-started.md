@@ -36,6 +36,11 @@ pip install executorch torch \
 | CPU only | `cpu` |
 | NVIDIA GPU, CUDA 13.2 | `cu132` |
 | NVIDIA GPU, CUDA 13.4 | `cu134` |
+| NVIDIA GPU, CUDA 13.5 | `cu135` |
+
+The CUDA 13.5 Linux source installer requires PyTorch 2.16 or newer and uses TorchAO's
+CPU package. ExecuTorch and PyTorch still execute models on CUDA; that TorchAO
+package does not provide compiled CUDA kernels.
 
 The CUDA packages are built for Linux, on x86_64 and ARM64, and for Windows on
 x86_64. On Windows they run CUDA programs from C++, and programs for the CUDA

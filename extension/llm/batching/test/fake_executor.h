@@ -111,6 +111,12 @@ class FakeExecutor : public Executor {
           input.size,
           sampling == sampling_.end() ? std::nullopt : sampling->second.seed});
     }
+    if (refuse_batches > 0) {
+      --refuse_batches;
+      ++batches_;
+      out.refused = true;
+      return false;
+    }
     if (batches_++ >= fail_batches_from && fail_batches_from >= 0) {
       return false;
     }
@@ -141,6 +147,8 @@ class FakeExecutor : public Executor {
   std::chrono::milliseconds initialize_delay{0};
   // Batch index from which execute() starts failing. Negative never fails.
   int fail_batches_from = -1;
+  // The next batches refused for lack of device memory, before anything ran.
+  int refuse_batches = 0;
   // Once a session has produced emit_before_stop tokens, every later one is
   // stop_token. Counted per session across the whole run, so a stop can be
   // placed part way into a multi-token decode. Unset disables this; a sentinel

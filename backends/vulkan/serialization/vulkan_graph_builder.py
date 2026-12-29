@@ -21,7 +21,6 @@ from executorch.backends.vulkan.utils import (
     get_vk_datatype,
     is_constant,
     is_get_attr_node,
-    is_mutable_buffer_node,
     is_param_node,
     is_symint_node,
     TensorRepr,
@@ -57,12 +56,14 @@ class VkGraphBuilder:
         self.delegate_mapping_builder = delegate_mapping_builder
         self.downcast_64_bit = downcast_64_bit
         self.force_fp16 = force_fp16
+        self.persistent_tensors: set[Node] = set()
         self.buffer_mutation_inputs: Dict[str, Node] = {}
         self.buffer_mutation_user_outputs: set[str] = set()
         if alias_buffer_mutations:
             nodes_by_name = {
                 node.name: node for node in program.graph_module.graph.nodes
             }
+            mutated_targets = set(program.graph_signature.buffers_to_mutate.values())
             buffer_inputs_by_target: Dict[str, Node] = {}
             for name, target in program.graph_signature.inputs_to_buffers.items():
                 if name not in nodes_by_name:
@@ -77,11 +78,15 @@ class VkGraphBuilder:
                     ),
                     None,
                 )
+                if prepack is not None and target in mutated_targets:
+                    self.persistent_tensors.add(prepack)
                 buffer_inputs_by_target[target] = prepack or buffer_input
             self.buffer_mutation_inputs = {
                 output_name: buffer_inputs_by_target[target]
                 for output_name, target in program.graph_signature.buffers_to_mutate.items()
                 if target in buffer_inputs_by_target
+                and output_name in nodes_by_name
+                and nodes_by_name[output_name].op != "placeholder"
             }
             self.buffer_mutation_user_outputs = set(
                 program.graph_signature.user_outputs
@@ -217,7 +222,9 @@ class VkGraphBuilder:
         spec = node.meta.get("spec")
         if isinstance(spec, TensorSpec):
             constant_id = self.maybe_add_constant_tensor(node)
-            new_id = self.create_tensor_value(spec, constant_id)
+            new_id = self.create_tensor_value(
+                spec, constant_id, persistent=node in self.persistent_tensors
+            )
             self.node_to_value_ids[node] = new_id
             return new_id
         elif isinstance(spec, list) or isinstance(spec, tuple):
@@ -280,7 +287,9 @@ class VkGraphBuilder:
         else:
             return dtype
 
-    def create_tensor_value(self, spec: TensorSpec, constant_id: int = -1) -> int:
+    def create_tensor_value(
+        self, spec: TensorSpec, constant_id: int = -1, *, persistent: bool = False
+    ) -> int:
         # Negative id indicates that this tensor will have its own dedicated memory.
         mem_obj_id = -1
         if spec.mem_obj_id is not None:
@@ -316,6 +325,7 @@ class VkGraphBuilder:
                     storage_type=storage_type,
                     memory_layout=memory_layout,
                     staging_datatype=staging_datatype,
+                    persistent=persistent,
                 )
             )
         )
@@ -569,8 +579,26 @@ class VkGraphBuilder:
                     if out_node.name in emitted_mutation_aliases:
                         continue
                     emitted_mutation_aliases.add(out_node.name)
-            elif is_mutable_buffer_node(out_node, self.program):
-                continue
+            elif out_node.op == "placeholder":
+                if idx is not None:
+                    output_spec = self.program.graph_signature.output_specs[idx]
+                    target = (
+                        output_spec.target
+                        if output_spec.kind == OutputKind.BUFFER_MUTATION
+                        else None
+                    )
+                else:
+                    target = self.program.graph_signature.buffers_to_mutate.get(
+                        out_node.name
+                    )
+                if (
+                    target is not None
+                    and self.program.graph_signature.inputs_to_buffers.get(
+                        out_node.name
+                    )
+                    == target
+                ):
+                    continue
 
             self.output_ids.append(self.node_to_value_ids[out_node])
 

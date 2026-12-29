@@ -21,11 +21,11 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_QUANT_ATTRS,
     QCOM_QUANTIZED_IO,
 )
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
 
 
-class InsertIOQDQ(ExportPass):
+class InsertIOQDQ(ExportedProgramPassBase):
     """
     For delegated QNN subgraph, no more QDQ operators will appear after
     'fold_qdq pass'.
@@ -33,11 +33,8 @@ class InsertIOQDQ(ExportPass):
     right before outputs according to stored quantization encodings.
     """
 
-    def __init__(self, edge_program: torch.export.ExportedProgram):
-        super(InsertIOQDQ, self).__init__()
-        self.edge_program = edge_program
-
-    def _insert(self, graph_module: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    def _insert(self, exported_program: torch.export.ExportedProgram) -> None:
+        graph_module = exported_program.graph_module
         # Snapshot nodes: inserting Q/DQ nodes mutates the graph's linked list,
         # so iterating the live list can revisit newly inserted nodes.
         for n in list(graph_module.graph.nodes):
@@ -50,8 +47,8 @@ class InsertIOQDQ(ExportPass):
                 n.op == "placeholder"
                 and n.meta.get(QCOM_QUANT_ATTRS)
                 and (
-                    not is_parameter(n, self.edge_program)
-                    or is_mutable_buffer_input(n, self.edge_program)
+                    not is_parameter(n, exported_program)
+                    or is_mutable_buffer_input(n, exported_program)
                 )
             ):
                 # Insert a single Q node and connect single Q node to all users
@@ -79,7 +76,9 @@ class InsertIOQDQ(ExportPass):
                         target=to_dq_op(n.meta[QCOM_QUANT_ATTRS][QCOM_ENCODING]),
                     )
 
-    def call(self, graph_module: torch.fx.GraphModule):
-        self._insert(graph_module)
-        dead_code_elimination_pass(graph_module)
-        return PassResult(graph_module, True)
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        self._insert(exported_program)
+        dead_code_elimination_pass(exported_program.graph_module)
+        return ExportedProgramPassResult(exported_program, True)

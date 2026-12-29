@@ -53,6 +53,11 @@ def truediv(a: _SymScalar, b: _SymScalar) -> _SymScalar:
     return a / b  # pyre-ignore
 
 
+@bind_pattern_to_op(executorch_prims_lib, "pow.Scalar(Scalar a, Scalar b) -> Scalar")
+def builtin_pow(a: _SymScalar, b: _SymScalar) -> _SymScalar:
+    return a**b  # pyre-ignore
+
+
 @bind_pattern_to_op(executorch_prims_lib, "sym_float.Scalar(Scalar a) -> Scalar")
 def sym_float(a: _SymScalar) -> _SymScalar:
     return float(a)  # pyre-ignore
@@ -151,6 +156,7 @@ _PYTHON_SYM_OPS_TO_EXECUTORCH_SYM_OPS: Dict[Any, OpOverload] = {
     math.ceil: ops.backend.executorch_prim.ceil.Scalar,
     math.floor: ops.backend.executorch_prim.floor.Scalar,
     math.trunc: ops.backend.executorch_prim.trunc.Scalar,
+    operator.pow: ops.backend.executorch_prim.pow.Scalar,
     operator.sub: ops.backend.executorch_prim.sub.Scalar,
     operator.mul: ops.backend.executorch_prim.mul.Scalar,
     operator.add: ops.backend.executorch_prim.add.Scalar,

@@ -22,6 +22,7 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
     FixedQParamsQuantizationSpec,
+    QuantizationAnnotation,
     QuantizationConfig,
     QuantizationSpec,
     SharedQuantizationSpec,
@@ -203,6 +204,11 @@ def _share_read_qparams(
             output = _output_qspec(source)
             if not isinstance(output, (QuantizationSpec, FixedQParamsQuantizationSpec)):
                 continue
+            # Other cat inputs can exceed a fixed producer's range.
+            if node.target == torch.ops.aten.cat.default and isinstance(
+                output, FixedQParamsQuantizationSpec
+            ):
+                continue
             if source is arg and not isinstance(output, FixedQParamsQuantizationSpec):
                 continue
             if (
@@ -215,6 +221,64 @@ def _share_read_qparams(
                 annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
 
 
+def _annotate_cat(node: torch.fx.Node, input_qspec: QuantizationSpec) -> None:
+    inputs = node.args[0]
+    if Q_ANNOTATION_KEY in node.meta or not all(
+        isinstance(arg.meta.get("val"), torch.Tensor)
+        and arg.meta["val"].dtype == torch.float32
+        for arg in inputs
+    ):
+        return
+    source = next(
+        (
+            arg
+            for arg in inputs
+            if isinstance(_output_qspec(_moved_from(arg)), QuantizationSpec)
+        ),
+        inputs[0],
+    )
+    shared = SharedQuantizationSpec((source, node))
+    node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+        input_qspec_map={
+            arg: input_qspec if arg is source else shared for arg in inputs
+        },
+        output_qspec=shared,
+        _annotated=True,
+    )
+
+
+def _annotate_state_updates(
+    model: torch.fx.GraphModule, input_qspec: QuantizationSpec
+) -> None:
+    buffers = dict(model.named_buffers())
+    for node in model.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.copy_.default
+    ):
+        destination, value = node.args[:2]
+        if (
+            destination.op != "get_attr"
+            or destination.target not in buffers
+            or buffers[destination.target].dtype != torch.float32
+            or Q_ANNOTATION_KEY in node.meta
+            or Q_ANNOTATION_KEY in value.meta
+        ):
+            continue
+        source = _moved_from(value)
+        if source.target == torch.ops.aten.cat.default:
+            _annotate_cat(source, input_qspec)
+        qspec = _output_qspec(source)
+        if (
+            source is not value
+            and isinstance(qspec, (QuantizationSpec, FixedQParamsQuantizationSpec))
+            and not qspec.is_dynamic
+            and qspec.dtype == input_qspec.dtype
+            and qspec.qscheme in (torch.per_tensor_affine, torch.per_tensor_symmetric)
+        ):
+            value.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                output_qspec=SharedQuantizationSpec(source), _annotated=True
+            )
+
+
 class _EspFusedQuantizer(FusedQuantQuantizer):
     """Fused Quant quantizer for the Espressif operator-library backend.
 
@@ -224,6 +288,7 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
 
     def __init__(self) -> None:
         config = get_symmetric_quantization_config(is_per_channel=False)
+        self._activation_qspec = config.input_activation
         weighted_config = get_symmetric_quantization_config(is_per_channel=True)
         softmax_config = QuantizationConfig(
             input_activation=config.input_activation,
@@ -328,6 +393,7 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 # Observe the pattern's output, without rounding its internal edge.
                 producer_annotation.output_qspec = None
                 activation_annotation.input_qspec_map[producer] = None
+        _annotate_state_updates(model, self._activation_qspec)
         _share_read_qparams(model, existing_annotations)
         return model
 

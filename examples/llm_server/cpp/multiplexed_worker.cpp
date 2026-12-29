@@ -54,6 +54,8 @@ const char* error_code(serving::ErrorCode code) {
       return "internal";
     case serving::ErrorCode::ContextLengthExceeded:
       return "context_length_exceeded";
+    case serving::ErrorCode::DeviceMemoryExhausted:
+      return "device_memory_exhausted";
   }
   return "internal";
 }
@@ -64,6 +66,9 @@ Json failure(const char* code, const std::string& message) {
 
 Json failure(const serving::ServingError& error) {
   auto out = failure(error_code(error.code), error.message);
+  if (!error.reason.empty()) {
+    out["reason"] = error.reason;
+  }
   if (error.context_overflow) {
     const auto& counts = *error.context_overflow;
     out["context_overflow"] = {
@@ -158,6 +163,14 @@ serving::GenerationOptions generation_options(const Json& request) {
     }
     options.ignore_eos = value.get<bool>();
   }
+  if (request.contains("max_new_tokens_is_default")) {
+    const auto& value = request.at("max_new_tokens_is_default");
+    if (!value.is_boolean()) {
+      throw std::invalid_argument(
+          "max_new_tokens_is_default must be a boolean");
+    }
+    options.max_new_tokens_is_default = value.get<bool>();
+  }
   if (request.contains("max_new_tokens")) {
     const auto& value = request.at("max_new_tokens");
     const bool in_range = value.is_number_unsigned()
@@ -250,6 +263,8 @@ Json terminal_json(const serving::TerminalEvent& event) {
 struct Operation {
   Id id;
   bool control = false;
+  // A session close or reset: it frees capacity, so it has its own budget.
+  bool session_control = false;
   bool terminal = false;
   bool cancelled = false;
   bool overflow = false;
@@ -303,19 +318,26 @@ class Worker {
       return 1;
     }
     try {
+      // Readiness uses the ET_EXPERIMENTAL serving types.
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
       const auto info = runtime_.info();
       const auto stops = runtime_.default_stop_strings();
-      queue_.push_back(
-          {nullptr,
-           Json({{"ready", true},
-                 {"supports_ignore_eos", true},
-                 {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
-                 {"multiplexed", true},
-                 {"max_named_sessions", info.max_sessions},
-                 {"max_inflight_requests", config_.max_inflight_requests}})
-                   .dump() +
-               "\n",
-           false});
+      Json ready(
+          {{"ready", true},
+           {"supports_ignore_eos", true},
+           {"supports_video", config_.supports_video},
+           {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
+           {"multiplexed", true},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_named_sessions", info.max_sessions},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_inflight_requests", config_.max_inflight_requests}});
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      if (config_.supports_image.has_value()) {
+        // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+        ready["supports_image"] = *config_.supports_image;
+      }
+      queue_.push_back({nullptr, ready.dump() + "\n", false});
       writer_ = std::thread([this] { write_loop(); });
       read_loop();
     } catch (...) {
@@ -415,21 +437,23 @@ class Worker {
     } catch (...) {
     }
     op->control = name == "cancel";
+    op->session_control = name == "close" || name == "reset";
     {
       std::lock_guard<std::mutex> lock(mutex_);
       // Duplicate identity cannot safely receive a second terminal on this
       // wire.
       if (operations_.count(id))
         throw std::invalid_argument("duplicate in-flight request_id");
-      if (requests_ >= config_.max_inflight_requests && !op->control) {
+      if (!op->control && budget(*op) >= config_.max_inflight_requests) {
         op->control = true;
+        op->session_control = false;
         name = "overloaded";
       }
       if (op->control && controls_ >= config_.max_inflight_requests) {
         throw std::invalid_argument("control response budget exhausted");
       }
       operations_.emplace(id, op);
-      ++(op->control ? controls_ : requests_);
+      ++budget(*op);
     }
     checkpoint(Checkpoint::Admitted, id);
     try {
@@ -453,7 +477,8 @@ class Worker {
              "top_k",
              "seed",
              "stop",
-             "ignore_eos"});
+             "ignore_eos",
+             "max_new_tokens_is_default"});
         std::optional<std::string> key;
         if (message.contains("session_id"))
           key = session_key(message);
@@ -668,7 +693,7 @@ class Worker {
               if (count == 1) {
                 const auto& op = frame.operation;
                 operations_.erase(op->id);
-                --(op->control ? controls_ : requests_);
+                --budget(*op);
               }
             }
           } else {
@@ -699,7 +724,14 @@ class Worker {
   std::condition_variable changed_;
   std::unordered_map<Id, std::shared_ptr<Operation>> operations_;
   std::deque<Frame> queue_;
-  std::size_t requests_ = 0, controls_ = 0;
+  std::size_t requests_ = 0, session_controls_ = 0, controls_ = 0;
+
+  // mutex_ held.
+  std::size_t& budget(const Operation& op) {
+    return op.control        ? controls_
+        : op.session_control ? session_controls_
+                             : requests_;
+  }
   std::atomic<bool> failed_{false};
   bool drained_ = false;
   std::thread writer_;

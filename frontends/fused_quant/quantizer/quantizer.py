@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import dataclasses
 import re
 from abc import ABC, abstractmethod
@@ -22,6 +23,7 @@ from torch import fx
 from torch._ops import OpOverload
 from torch.export import ExportedProgram
 from torch.fx.passes.tools_common import stable_topological_sort
+from torchao.quantization.pt2e import MinMaxObserver
 from torchao.quantization.pt2e.quantizer import (
     ComposableQuantizer,
     QuantizationConfig,
@@ -254,6 +256,21 @@ class NoopQuantizer(OpQuantizer):
         return False
 
 
+class UpsampleNearest2dQuantizer(OpQuantizer):
+    """Fuses aten.upsample_nearest2d.vec into fused_quant.upsample_nearest2d
+    without inserting observers in PTQ (and absorbing existing q/dq in both PTQ
+    and QAT, or leaving qparams null when absent)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            torch.ops.aten.upsample_nearest2d.vec,
+            torch.ops.fused_quant.upsample_nearest2d.default,
+            QuantizationConfig(None, None, None, None),
+            activation_names=(),
+            other_names=("input",),
+        )
+
+
 class MaxPoolQuantizer(OpQuantizer):
     """max_pool2d_with_indices: output 0 (the pooled values, via getitem 0) shares
     the input's observer; the indices output is left unquantized."""
@@ -468,9 +485,28 @@ class GroupedTransposedConvolutionQuantizer(OpQuantizer):
         )
 
 
+def _with_per_tensor_weight(config: QuantizationConfig) -> QuantizationConfig:
+    weight = config.weight
+    if weight is None or weight.qscheme not in _PER_CHANNEL_QSCHEMES:
+        return config
+    return dataclasses.replace(
+        config,
+        weight=dataclasses.replace(
+            weight,
+            qscheme=(
+                torch.per_tensor_symmetric
+                if weight.qscheme == torch.per_channel_symmetric
+                else torch.per_tensor_affine
+            ),
+            ch_axis=None,
+            observer_or_fake_quant_ctr=MinMaxObserver,
+        ),
+    )
+
+
 def get_core_aten_quantizers(
     config: QuantizationConfig,
-    weighted_config: QuantizationConfig,
+    weighted_config: Optional[QuantizationConfig] = None,
 ) -> list[QuantizerBase]:
     """Op quantizers that every backend can share.
 
@@ -487,9 +523,14 @@ def get_core_aten_quantizers(
     channel it uses ``config``, whose weights must then be per tensor (see
     ``GroupedTransposedConvolutionQuantizer``).
 
+    Without ``weighted_config``, convolution uses ``config``, and a grouped
+    transposed convolution gets ``config``'s weight dtype and range per tensor.
+
     An op with a rule of its own has a named quantizer; every other op is a
     plain ``OpQuantizer``.
     """
+    if weighted_config is None:
+        config, weighted_config = _with_per_tensor_weight(config), config
     aten, fused_quant = torch.ops.aten, torch.ops.fused_quant
     return [
         OpQuantizer(
@@ -541,6 +582,7 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.relu.default, fused_quant.relu.default, config),
         MaxPoolQuantizer(config),
         OpQuantizer(aten.avg_pool2d.default, fused_quant.avg_pool2d.default, config),
+        UpsampleNearest2dQuantizer(),
         TransposedConvolutionQuantizer(weighted_config),
         GroupedTransposedConvolutionQuantizer.from_configs(config, weighted_config),
         ConvolutionQuantizer(weighted_config),
@@ -548,6 +590,7 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.tanh.default, fused_quant.tanh.default, config),
         OpQuantizer(aten.hardtanh.default, fused_quant.hard_tanh.default, config),
         OpQuantizer(aten.gelu.default, fused_quant.gelu.default, config),
+        OpQuantizer(aten.elu.default, fused_quant.elu.default, config),
         OpQuantizer(aten.leaky_relu.default, fused_quant.leaky_relu.default, config),
         OpQuantizer(aten.rsqrt.default, fused_quant.rsqrt.default, config),
         OpQuantizer(aten.sqrt.default, fused_quant.sqrt.default, config),
@@ -568,6 +611,50 @@ def get_core_aten_quantizers(
     ]
 
 
+def _op_quantizers(quantizers: Iterable[QuantizerBase]) -> list[OpQuantizer]:
+    op_quantizers = list(quantizers)
+    for quantizer in op_quantizers:
+        if not isinstance(quantizer, OpQuantizer):
+            raise TypeError(f"{type(quantizer).__name__} is not an OpQuantizer")
+    return cast(list[OpQuantizer], op_quantizers)
+
+
+def with_node_filter(
+    quantizers: Iterable[QuantizerBase], node_filter: Callable[[fx.Node], bool]
+) -> list[OpQuantizer]:
+    """Shallow copies of quantizers that own only the nodes node_filter accepts.
+
+    A quantizer's own node_filter still applies: its copy owns a node only if
+    both accept it. The inputs are left as they are, so one list of quantizers
+    can give both a scoped override and the defaults it overrides.
+    """
+    scoped = []
+    for quantizer in _op_quantizers(quantizers):
+        own_filter = quantizer.node_filter
+        copied = copy.copy(quantizer)
+        copied.node_filter = (
+            node_filter
+            if own_filter is None
+            else lambda node, own_filter=own_filter: own_filter(node)
+            and node_filter(node)
+        )
+        scoped.append(copied)
+    return scoped
+
+
+def keep_in_float(
+    quantizers: Iterable[QuantizerBase], node_filter: Callable[[fx.Node], bool]
+) -> list[NoopQuantizer]:
+    """One NoopQuantizer per op of quantizers, claiming the nodes node_filter
+    accepts so that they stay in float.
+
+    Meant as overrides, listed before the quantizers they suppress. Like any
+    NoopQuantizer, it only suppresses quantizers that annotate their own op.
+    """
+    ops = dict.fromkeys(q.op for q in _op_quantizers(quantizers))
+    return [NoopQuantizer(op, node_filter) for op in ops]
+
+
 # =============================================================================
 # node_filter predicates
 # =============================================================================
@@ -582,6 +669,22 @@ def module_fqn_filter(pattern: str) -> Callable[[fx.Node], bool]:
         return any(
             regex.search(fqn) is not None
             for fqn, _ in node.meta.get("nn_module_stack", {}).values()
+        )
+
+    return _filter
+
+
+def module_type_filter(module_type: type) -> Callable[[fx.Node], bool]:
+    """A node_filter matching nodes under a module of exactly module_type (not a
+    subclass), from nn_module_stack."""
+    name = f"{module_type.__module__}.{module_type.__qualname__}"
+
+    def _filter(node: fx.Node) -> bool:
+        # torch.export records the type as its qualified name, older captures
+        # as the type itself.
+        return any(
+            (t if isinstance(t, str) else f"{t.__module__}.{t.__qualname__}") == name
+            for _, t in node.meta.get("nn_module_stack", {}).values()
         )
 
     return _filter

@@ -7,12 +7,20 @@
 # pyre-unsafe
 
 import copy
+import os
+import tempfile
 import unittest
 from typing import Any, Dict
 from unittest.mock import patch
 
 import torch
-from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir import (
+    capture,
+    EdgeCompileConfig,
+    ExecutorchBackendConfig,
+    ExecutorchProgram,
+)
+from executorch.exir._serialize._cord import Cord, FileBackedData
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -33,6 +41,7 @@ from executorch.exir.program._program import (
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 
+from executorch.extension.export_util.utils import save_pte_program
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -1321,6 +1330,160 @@ class TestProgramManagers(unittest.TestCase):
         et = edge.to_executorch()
         with self.assertRaises(ValueError):
             _ = et.save("/tmp/test_save.pt")
+
+    def test_save_raises_when_the_write_fails(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(Cord, "write_to_file", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    et.save(os.path.join(directory, "model.pte"))
+
+    def test_save_pte_program_still_writes_a_legacy_program(self):
+        model = TestLinear()
+        # The deprecated ExecutorchProgram, which has no save.
+        legacy = capture(model, model._get_random_inputs()).to_edge().to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_pte_program(legacy, "model", directory)
+            with open(path, "rb") as f:
+                self.assertEqual(legacy.buffer, f.read())
+            with patch.object(
+                ExecutorchProgram, "write_to_file", side_effect=OSError("disk full")
+            ), self.assertRaises(OSError):
+                save_pte_program(legacy, "model", directory)
+
+    def test_save_pte_program_writes_the_data_files_and_raises_on_failure(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(external_constants=True))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.pte")
+            # An old file at the path must be replaced, not appended to.
+            with open(path, "wb") as f:
+                f.write(b"old")
+            self.assertEqual(path, save_pte_program(et, path, directory))
+            self.assertEqual(
+                set(et.tensor_data_filenames),
+                set(os.listdir(directory)) - {"model.pte"},
+            )
+            written = {}
+            for name in os.listdir(directory):
+                with open(os.path.join(directory, name), "rb") as f:
+                    written[name] = f.read()
+            self.assertEqual(
+                {
+                    "model.pte": et.buffer,
+                    **{
+                        f"{name}.ptd": bytes(cord)
+                        for name, cord in et._tensor_data.items()
+                    },
+                },
+                written,
+            )
+            failures = {
+                "pte": (ExecutorchProgramManager, "save"),
+                "ptd": (ExecutorchProgramManager, "write_tensor_data_to_file"),
+            }
+            for name, (owner, method) in failures.items():
+                with self.subTest(write=name), patch.object(
+                    owner, method, side_effect=OSError("disk full")
+                ):
+                    with self.assertRaises(OSError):
+                        save_pte_program(et, path, directory)
+
+    def test_save_raises_before_it_writes_if_data_changed(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            names = ("in_pte", "in_ptd", "in_ptd_first")
+            paths = [os.path.join(directory, n) for n in names]
+            # Old times, so a later write changes them, and one per file, so a check that
+            # mixes up the files fails. Even seconds after 1980 hold on FAT too.
+            times = [1_000_000_000, 1_000_000_002, 1_000_000_004]
+
+            def write_unchanged(i: int) -> None:
+                with open(paths[i], "wb") as f:
+                    f.write(b"FileBacked")
+                os.utime(paths[i], (times[i], times[i]))
+
+            for i in range(len(paths)):
+                write_unchanged(i)
+            et._tensor_data["first"] = Cord(b"First")
+            # Two buffers, so a check of only the first one in a Cord fails.
+            et._tensor_data["weights"] = Cord(FileBackedData(paths[2]))
+            et._tensor_data["weights"].append(FileBackedData(paths[1]))
+            pte = os.path.join(directory, "model.pte")
+            save_pte_program(et, pte, directory)
+            with open(os.path.join(directory, "weights.ptd"), "rb") as f:
+                self.assertEqual(b"FileBacked" * 2, f.read())
+            outputs = [pte] + [
+                os.path.join(directory, n) for n in ("first.ptd", "weights.ptd")
+            ]
+
+            def write_old_outputs() -> None:
+                for output in outputs:
+                    with open(output, "wb") as f:
+                        f.write(b"old")
+
+            def check_old_outputs() -> None:
+                for output in outputs:
+                    with open(output, "rb") as f:
+                        self.assertEqual(b"old", f.read(), output)
+
+            os.truncate(paths[1], 4)
+            write_old_outputs()
+            with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
+                et.write_tensor_data_to_file(directory)
+            # Cut short, so it fails to load, unlike the old .ptd next to a new .pte.
+            with open(outputs[2], "rb") as f:
+                self.assertEqual(b"FileBacked", f.read())
+            write_unchanged(1)
+            # Until the last case, file-backed data is only in a .ptd, as with CUDA. The
+            # last case fails if save_pte_program writes the .ptd files first.
+            for name, i in (("second", 1), ("first", 2), (".pte", 0)):
+                if i == 0:
+                    et._pte_data.append(FileBackedData(paths[0]))
+                os.truncate(paths[i], 4)
+                write_old_outputs()
+                with self.subTest(changed=name):
+                    with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
+                        save_pte_program(et, pte, directory)
+                    check_old_outputs()
+                write_unchanged(i)
+            os.rename(paths[1], paths[1] + "~")
+            with self.assertRaises(FileNotFoundError):
+                save_pte_program(et, pte, directory)
+            check_old_outputs()
+            # A new inode number alone, as FAT and FUSE mounts can give after a remount.
+            write_unchanged(1)
+            save_pte_program(et, pte, directory)
+            with open(pte, "rb") as f:
+                self.assertTrue(f.read().endswith(b"FileBacked"))
+            write_old_outputs()
+            # An older copy of the same size put back.
+            with open(paths[1], "r+b") as f:
+                f.write(b"Rewritten!")
+            os.utime(paths[1], (times[0], times[0]))
+            with self.assertRaisesRegex(RuntimeError, "in_ptd changed"):
+                save_pte_program(et, pte, directory)
+            check_old_outputs()
+
+    def test_tensor_data_filenames_preserve_existing_suffix(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch(
+            ExecutorchBackendConfig(external_constants=lambda _: "weights.ptd")
+        )
+        self.assertEqual(("weights.ptd",), et.tensor_data_filenames)
+        with tempfile.TemporaryDirectory() as directory:
+            et.write_tensor_data_to_file(directory)
+            self.assertEqual(["weights.ptd"], os.listdir(directory))
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""

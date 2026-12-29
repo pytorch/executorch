@@ -9,12 +9,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 from examples.arm.QAT_example.rife_vgf.passes import pad_rife_block0_concat as pad
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
-)
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     compute_multiplier_and_shift,
     create_rescale_node,
+)
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
 )
 from executorch.backends.transforms.utils import create_constant_placeholder
 from torch.export.graph_signature import InputKind
@@ -79,7 +79,7 @@ def _program(factor=2):
     concat.meta["val"] = inputs[0].meta["val"].new_empty((1, 4, 6, 15))
     conv = graph.call_function(
         TOSA.CONV2D.default,
-        (concat, *constants[:2], [1, 1], [0, 0, 0, 0], [1, 1]),
+        (concat, *constants[:2], [0, 0, 0, 0], [1, 1], [1, 1], -11, 0),
     )
     conv.meta["val"] = inputs[0].meta["val"].new_empty((1, 4, 6, 3), dtype=torch.int32)
     conv.meta["input_qparams"] = {0: SimpleNamespace(zp=-11), 1: SimpleNamespace(zp=0)}
@@ -98,7 +98,7 @@ def test_pads_concat_and_preserves_convolution(adapted, zero_point, factor):
     output_value = conv.meta["val"]
     conv.meta["input_qparams"][0].zp = zero_point
     result = (
-        _ExportedProgramGraphPassAdapter(pad.PadRifeBlock0ConcatPass()).call(program)
+        ExportedProgramGraphPassAdapter(pad.PadRifeBlock0ConcatPass()).call(program)
         if adapted
         else pad.PadRifeBlock0ConcatPass(program)(program.graph_module)
     )

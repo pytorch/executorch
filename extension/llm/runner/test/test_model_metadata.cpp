@@ -100,7 +100,7 @@ TEST(ModelMetadataTest, ReadsPerLayerOffGraphKVFormats) {
   EXPECT_EQ(
       *formats,
       (std::vector<KVStorage>{
-          KVStorage::Q4_GS32_ZPF16, KVStorage::FP32, KVStorage::FP32}));
+          KVStorage::Q4_GS32_ZPF16, KVStorage::FP32, KVStorage::NVFP4}));
 
   for (const char* fixture :
        {"ET_MODEL_METADATA_OFFGRAPH_KV_FORMATS_EMPTY_PATH",

@@ -16,6 +16,19 @@ from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
 
 class ConvertDivToMulPass(PassBase):
     """
@@ -123,7 +136,7 @@ class ConvertDivToMulPass(PassBase):
             _AttrKind.PARAMETER,
         )
 
-        fake_mode = div_node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(div_node.meta["val"])
         with self.graph_module.graph.inserting_before(div_node):
             get_attr_node = self.graph_module.graph.create_node(
                 "get_attr", tensor_name, (), {}

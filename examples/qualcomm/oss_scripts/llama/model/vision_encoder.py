@@ -25,74 +25,47 @@ from transformers.models.internvl.modeling_internvl import (
 )
 
 
-# Custom implementation based on `transformers/models/idefics3/modeling_idefics3/Idefics3VisionEmbeddings.py` (Transformers v5.0.0rc1)
+# Custom implementation based on `transformers/models/idefics3/modeling_idefics3/Idefics3VisionEmbeddings.py` (Transformers v5.11.0)
 #
 # Qualcomm optimization:
 # Precompute and register positional IDs as a buffer to avoid computation during forward passes.
 class CustomIdefics3VisionEmbeddings(Idefics3VisionEmbeddings):
     def __init__(self, config: Idefics3VisionConfig):
         super().__init__(config)
-        self.embed_dim = config.hidden_size
-        self.image_size = config.image_size
-        self.patch_size = config.patch_size
-
-        self.patch_embedding = nn.Conv2d(
-            in_channels=config.num_channels,
-            out_channels=self.embed_dim,
-            kernel_size=self.patch_size,
-            stride=self.patch_size,
-            padding="valid",
-        )
-
-        self.num_patches_per_side = self.image_size // self.patch_size
-        self.num_patches = self.num_patches_per_side**2
-        self.num_positions = self.num_patches
-        self.position_embedding = nn.Embedding(self.num_positions, self.embed_dim)
 
         # ========================== Qualcomm Changed: Precompute position ids ==========================
-        S = self.num_patches_per_side
-        H = self.image_size // self.patch_size
-        W = self.image_size // self.patch_size
+        # Same as HF forward with a full patch attention mask. Position ids are input-independent,
+        # so they are computed once and expanded to the batch size in forward.
+        patch_attention_mask = torch.ones(
+            (1, self.num_patches_per_side, self.num_patches_per_side), dtype=torch.bool
+        )
+        boundaries = torch.arange(
+            1 / self.num_patches_per_side, 1.0, 1 / self.num_patches_per_side
+        )
 
-        # Assume batch size of 1 for precomputation
-        B = 1
+        nb_patches_h = patch_attention_mask[:, :, 0].sum(dim=1)
+        nb_patches_w = patch_attention_mask[:, 0, :].sum(dim=1)
 
-        # Create boundaries for bucketize
-        boundaries = torch.arange(1.0 / S, 1.0, 1.0 / S)  # [S-1]
+        step_h = 1.0 / nb_patches_h
+        step_w = 1.0 / nb_patches_w
 
-        # Assume full attention mask (all True) for precomputation
-        patch_attention_mask = torch.ones((B, H, W), dtype=torch.bool)
+        h_indices = torch.arange(patch_attention_mask.size(1), dtype=torch.float32)
+        w_indices = torch.arange(patch_attention_mask.size(2), dtype=torch.float32)
 
-        # Calculate nb_h and nb_w (number of True values in first column/row)
-        nb_h = patch_attention_mask[:, :, 0].sum(dim=1)  # [B]
-        nb_w = patch_attention_mask[:, 0, :].sum(dim=1)  # [B]
-        nb_h_clamped = torch.clamp(nb_h, min=1).float()  # [B]
-        nb_w_clamped = torch.clamp(nb_w, min=1).float()  # [B]
+        fractional_coords_h = h_indices[None, :] * step_h[:, None]
+        fractional_coords_w = w_indices[None, :] * step_w[:, None]
 
-        # Create indices
-        h_idx = torch.arange(H, dtype=torch.float32).unsqueeze(0)  # [1, H]
-        w_idx = torch.arange(W, dtype=torch.float32).unsqueeze(0)  # [1, W]
+        fractional_coords_h = torch.clamp(fractional_coords_h, max=(1.0 - 1e-6))
+        fractional_coords_w = torch.clamp(fractional_coords_w, max=(1.0 - 1e-6))
 
-        # Calculate fractional positions
-        frac_h = (h_idx / nb_h_clamped.unsqueeze(1)) * (1.0 - 1e-6)  # [B, H]
-        frac_w = (w_idx / nb_w_clamped.unsqueeze(1)) * (1.0 - 1e-6)  # [B, W]
+        bucket_coords_h = torch.bucketize(fractional_coords_h, boundaries, right=True)
+        bucket_coords_w = torch.bucketize(fractional_coords_w, boundaries, right=True)
 
-        # Bucketize to get position indices
-        bucket_h = torch.bucketize(frac_h, boundaries, right=True)  # [B, H]
-        bucket_w = torch.bucketize(frac_w, boundaries, right=True)  # [B, W]
-
-        # Create position grid: pos = h * S + w
-        pos_grid = bucket_h.unsqueeze(2) * S + bucket_w.unsqueeze(1)  # [B, H, W]
-        pos_full = pos_grid.reshape(B, H * W)  # [B, H*W]
-
-        # Apply attention mask
-        mask_flat = patch_attention_mask.view(B, H * W)  # [B, H*W]
-        position_ids = torch.where(
-            mask_flat, pos_full, torch.zeros_like(pos_full)
-        )  # [B, H*W]
-
-        # Register the precomputed position_ids
-        self.register_buffer("position_ids", position_ids, persistent=False)
+        pos_ids = (
+            bucket_coords_h[:, :, None] * self.num_patches_per_side
+            + bucket_coords_w[:, None, :]
+        )
+        self.register_buffer("position_ids", pos_ids.reshape(1, -1), persistent=False)
         # ===============================================================================================
 
     def forward(self, pixel_values: torch.FloatTensor) -> torch.Tensor:

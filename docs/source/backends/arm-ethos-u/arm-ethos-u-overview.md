@@ -64,12 +64,13 @@ Args:
         memory planning. Defaults to False.
 
 ```python
-def EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None):
+def EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None):
 ```
 Dump debugging information into the intermediates path.
 
 Args:
-- **debug_mode**: The debug mode to use for dumping debug information.
+- **debug_mode (DebugMode | list[DebugMode] | None)**: The debug mode
+        or modes to use for dumping debug information.
 
 ```python
 def EthosUCompileSpec.dump_intermediate_artifacts_to(self, output_path: str | None):
@@ -137,6 +138,8 @@ For more information on quantization, see [Quantization](arm-ethos-u-quantizatio
 An example runtime application is available in [examples/arm/executor_runner](https://github.com/pytorch/executorch/blob/main/examples/arm/executor_runner/), with a standalone CMake entry point in `examples/arm/executor_runner/standalone`. The steps required for building and deploying it on an FVP are explained in the previously mentioned [Arm Ethos-U Backend Tutorial](tutorials/ethos-u-getting-started.md). <!-- @lint-ignore -->
 The example application is recommended to use for testing basic functionality of your lowered models, as well as a starting point for developing runtime integrations for your own targets.
 For an in-depth explanation of the architecture of the executor_runner and the steps required for doing such an integration, please refer to [Ethos-U porting guide](https://github.com/pytorch/executorch/blob/main/examples/arm/ethos-u-porting-guide.md).
+
+For a Cortex-M application that uses the Ethos-U backend with CMSIS or Zephyr, see {doc}`/cortex-m-deployment`.
 
 ### Example: Image classification flow
 

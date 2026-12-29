@@ -334,7 +334,7 @@ def _test_qwen3_vl_text_model_tosa_mxfp8_bf16(
             cosine_threshold=cosine_threshold,
             mxfp_config=mxfp_config,
             tosa_version="1.1",
-            tosa_extensions=["bf16", "mxfp"],
+            tosa_extensions=["bf16", "mx_common", "mx_fp8e4m3fn", "matmul_t"],
         )
         # Check all linear layers are converted to MXFP
         linear_count = sum(

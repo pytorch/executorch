@@ -17,6 +17,10 @@ import logging
 from typing import final, List
 
 from executorch.backends.arm.arm_vela import vela_compile, VelaCompileResult
+from executorch.backends.arm.common.debug import (
+    preprocess_arm_multimethod,
+    TosaDebugArtifact,
+)
 from executorch.backends.arm.ethosu.compile_spec import EthosUCompileSpec
 
 from executorch.backends.arm.tosa.backend import TOSABackend
@@ -88,6 +92,15 @@ class EthosUBackend(BackendDetails):
             max_scratch_size=compile_spec.max_scratch_size,
         )
 
+    @classmethod
+    def preprocess_multimethod(
+        cls,
+        edge_programs: dict[str, list[ExportedProgram]],
+        compile_specs: dict[str, list[list[CompileSpec]]],
+    ) -> dict[str, list[PreprocessResult]]:
+        """Pass each method's identity to the TOSA debug writer."""
+        return preprocess_arm_multimethod(cls._preprocess, edge_programs, compile_specs)
+
     @staticmethod
     def preprocess(
         edge_program: ExportedProgram,
@@ -104,10 +117,21 @@ class EthosUBackend(BackendDetails):
             PreprocessResult: Result containing the compiled Ethos-U binary.
 
         """
+        return EthosUBackend._preprocess(edge_program, compile_specs, None)
+
+    @staticmethod
+    def _preprocess(
+        edge_program: ExportedProgram,
+        compile_specs: List[CompileSpec],
+        debug_artifact: TosaDebugArtifact | None,
+    ) -> PreprocessResult:
+        """Lower one partition with optional TOSA debug naming information."""
         logger.debug(f"{EthosUBackend.__name__} preprocess")
 
         compile_spec = EthosUCompileSpec._from_list(compile_specs)
         tosa_compile_spec = TOSABackend.filter_tosa_compile_specs(compile_spec)
+        if debug_artifact is not None:
+            tosa_compile_spec._debug_artifact = debug_artifact
         pipeline_config = tosa_compile_spec._get_pass_pipeline_config()
         pipeline_config.large_stride_pool_padding = any(
             flag.lower().startswith("--accelerator-config=ethos-u85-")

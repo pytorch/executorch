@@ -16,6 +16,7 @@ from functools import partial
 from typing import Any, Callable, cast, Optional
 
 import torch
+from executorch.backends.arm.constants import MEAN_RECIPROCAL_META_KEY
 from torch.fx import Node
 from torchao.quantization.pt2e import ObserverOrFakeQuantize
 
@@ -444,6 +445,32 @@ class TOSAQuantizationConfig(QuantizationConfig):
 
         if node is None or input_node is None:
             return super().get_input_act_qspec(node, input_node)
+
+        if (
+            node.target == torch.ops.aten.mul.Tensor
+            and input_node is node.args[1]
+            and MEAN_RECIPROCAL_META_KEY in node.meta
+        ):
+            spec = super().get_input_act_qspec(node, input_node)
+            if (
+                isinstance(spec, QuantizationSpec)
+                and spec.dtype == torch.int8
+                and not spec.is_dynamic
+                and (spec.quant_min is None or spec.quant_min <= 0)
+                and (spec.quant_max is None or spec.quant_max >= 1)
+            ):
+                # Below half the observer's minimum scale, 1/N rounds to the
+                # zero point and even a nonzero sum produces a mean of zero.
+                # With scale 1/N and zero point 0, integer 1 represents 1/N.
+                return FixedQParamsQuantizationSpec(
+                    dtype=spec.dtype,
+                    scale=node.meta[MEAN_RECIPROCAL_META_KEY],
+                    zero_point=0,
+                    quant_min=spec.quant_min,
+                    quant_max=spec.quant_max,
+                    qscheme=spec.qscheme,
+                )
+            return spec
 
         if node.target in self.SHARED_INPUT_ACT_QSPEC_PATTERNS:
             if input_node == node.args[0]:

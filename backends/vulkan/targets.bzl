@@ -419,6 +419,7 @@ def define_common_targets(is_fbcode = False):
             ],
             visibility = ["PUBLIC"],
             deps = [
+                ":op_registry",
                 "//executorch/backends/transforms:addmm_mm_to_linear",
                 "//executorch/backends/transforms:fuse_batch_norm_with_conv",
                 "//executorch/backends/transforms:fuse_conv_with_clamp",

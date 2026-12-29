@@ -163,12 +163,18 @@ def _tool_blocks(text, syntax=None):
         adjacent = header is not None and not header_text
         if (
             fences.in_fence
-            or (header is not None and header.group(1) in ("self", "user"))
+            or (
+                header is not None and header.group(1) in ("self", "user", "commentary")
+            )
             or (not adjacent and line_text)
         ):
-            # An ineligible wrapper owns its children, including bare invokes.
+            # An ineligible wrapper owns its children, including bare invokes,
+            # but only within its own message: an unclosed opener quoted in
+            # reasoning must not hide a later message's call.
             if text.startswith(_FUNCTION_CALLS_OPEN, start):
                 excluded_until = syntax.block_end(start) or len(text)
+                if following is not None:
+                    excluded_until = min(excluded_until, following.start())
             continue
         end = syntax.block_end(start)
         yield start, end, header.start() if adjacent else start
@@ -205,6 +211,7 @@ class AtemToolCallDetector:
 
     def __init__(self):
         self._next_index = 0
+        self.emitted_names: list[tuple[str, str]] = []
 
     def detect_and_parse(
         self, text: str, tools: dict, *, finish_reason=None, truncated=False
@@ -262,6 +269,8 @@ class AtemToolCallDetector:
             cursor = invocation.end
             name = invocation.name
             if name not in tools:
+                # Retain the name.name -> name fallback even under --preserve-tool-names
+                # so Muse Glimmer 1.0's qualified-name prior still resolves when unambiguous.
                 matches = [key for key in tools if wire_tool_name(key) == name]
                 if len(matches) == 1:
                     name = matches[0]
@@ -276,6 +285,7 @@ class AtemToolCallDetector:
                     raise ValueError("Duplicate parameter")
                 args[key] = text[begin:stop]
             args = schema.coerce_arguments(name, args, budget=budget)
+            self.emitted_names.append((invocation.name, name))
             calls.append(self._make_item(name, args, tools))
         if "atem:" in text[cursor:end].replace("</atem:function_calls>", ""):
             raise ToolOutputError("Malformed invocation in closed ATEM block")

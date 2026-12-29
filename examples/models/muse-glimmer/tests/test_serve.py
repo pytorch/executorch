@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ import pytest
 pytest.importorskip("pydantic", reason="requires llm_server serving dependencies")
 pytest.importorskip("jsonschema", reason="requires llm_server serving dependencies")
 pytest.importorskip("regex", reason="requires llm_server serving dependencies")
+pytest.importorskip("fastapi", reason="requires llm_server serving dependencies")
 
 from executorch.examples.llm_server.python import chat_template  # noqa: E402
 from executorch.examples.llm_server.python.errors import APIError  # noqa: E402
@@ -30,6 +32,7 @@ from executorch.examples.llm_server.python.protocol import (  # noqa: E402
 from executorch.examples.llm_server.python.serving_chat import ServingChat  # noqa: E402
 from executorch.examples.llm_server.python.session_runtime import (  # noqa: E402
     PromptInput,
+    SessionRuntime,
 )
 from executorch.examples.models.muse_glimmer.serving import serve  # noqa: E402
 
@@ -210,13 +213,199 @@ def test_spawn_defaults_worker_bin_and_omits_empty_data_path(monkeypatch):
     assert "--warm_resume=false" in cmd
 
 
-def test_build_app_uses_muse_glimmer_options(monkeypatch):
+def test_legacy_invalid_external_template_does_not_spawn_worker(tmp_path, monkeypatch):
+    import sys
+
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    monkeypatch.setattr(
+        serve,
+        "_spawn",
+        lambda _: pytest.fail("worker started before template validation"),
+    )
+    path = tmp_path / "unfinished.jinja"
+    path.write_text("{% if tools %}", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "unused.pte",
+            "--tokenizer-path",
+            "unused.json",
+            "--hf-tokenizer",
+            "fixture",
+            "--chat-template-file",
+            str(path),
+        ],
+    )
+    with pytest.raises(ValueError, match="Invalid chat template"):
+        serve.main()
+
+
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+def test_muse_glimmer_rejects_reserved_chat_template_kwargs(key):
+    from executorch.examples.llm_server.python.server import build_app
+    from fastapi.testclient import TestClient
+
+    runtime = _FakeRuntime([{"text": "never"}])
+    chat = serve.MuseGlimmerServingChat(runtime, _StubTemplate(), "muse_glimmer")
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {key: "override"},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not runtime.prompts
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_muse_glimmer_replays_message_dependent_generation_prefix(monkeypatch, stream):
+    from executorch.examples.llm_server.python.server import build_app
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from fastapi.testclient import TestClient
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<s>"
+        all_special_tokens = []
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, bos_token=self.bos_token, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    question_template = (
+        "{{ bos_token }}"
+        "{% for m in messages %}"
+        "<|start|>{{ m.role }}{% if m.role == 'assistant' %} to=user{% endif %}<|message|>{{ m.content }}<|eot|>"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant"
+        "{% if messages[-1].content.endswith('?') %} to=self<|message|>{% endif %}{% endif %}"
+    )
+    template = MuseGlimmerChatTemplate(
+        "fixture",
+        chat_template=question_template,
+        assistant_header="<|start|>assistant",
+        strip_rendered_bos=True,
+    )
+    runtime = _FakeRuntime(
+        [
+            {
+                "text": "Think.<|eom|><|start|>assistant to=user<|message|>42.<|eot|>",
+                "gen_ids": [777],
+            },
+            {"text": " to=user<|message|>Done.<|eot|>", "gen_ids": [888]},
+        ]
+    )
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    chat = serve.MuseGlimmerServingChat(
+        runtime,
+        template,
+        "muse_glimmer",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        streaming_parser_factory=MuseGlimmerStreamParser,
+    )
+    client = TestClient(build_app(chat, "muse_glimmer"))
+    messages = [{"role": "user", "content": "Why?"}]
+    r1 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    if stream:
+        import json
+
+        chunks = [
+            json.loads(line[6:])
+            for line in r1.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        reasoning = "".join(
+            c["choices"][0]["delta"].get("reasoning_content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        content = "".join(
+            c["choices"][0]["delta"].get("content") or ""
+            for c in chunks
+            if c["choices"]
+        )
+        assert reasoning == "Think."
+        assert content == "42."
+    else:
+        msg = r1.json()["choices"][0]["message"]
+        assert msg["reasoning_content"] == "Think."
+        assert msg["content"] == "42."
+    messages += [
+        {"role": "assistant", "content": "42."},
+        {"role": "user", "content": "Next"},
+    ]
+    r2 = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "muse_glimmer",
+            "messages": messages,
+            "session_id": "s",
+            "stream": stream,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert runtime.prompts[1].segments == [
+        {
+            "text": "<|start|>user<|message|>Why?<|eot|><|start|>assistant to=self<|message|>"
+        },
+        {"ids": [777]},
+        {"text": "<|eot|><|start|>user<|message|>Next<|eot|><|start|>assistant"},
+    ]
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
+    import sys
+
     assert issubclass(serve.MuseGlimmerServingChat, serve.ServingChat)
     captured = {}
 
     class _FakeTemplate:
         def __init__(self, *args, **kwargs):
             captured["template_kwargs"] = kwargs
+
+        def generation_preamble(self):
+            captured["preflight"] = True
+            return ""
 
         def count_reasoning_tokens(self, ids):
             return None
@@ -240,17 +429,30 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch):
 
     monkeypatch.setattr(serve, "MuseGlimmerServingChat", fake_serving)
     monkeypatch.setattr(serve, "build_app", lambda serving, model_id: _FakeApp())
-    serve.build_app_from_args(
-        SimpleNamespace(
-            hf_tokenizer="hf",
-            model_id="muse_glimmer",
-            max_context=10,
-            max_image_bytes=1234,
-            tool_parser="none",
-        )
+    monkeypatch.setitem(
+        sys.modules, "uvicorn", SimpleNamespace(run=lambda *args, **kwargs: None)
     )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "serve.py",
+            "--model-path",
+            "m.pte",
+            "--tokenizer-path",
+            "t.json",
+            "--hf-tokenizer",
+            "hf",
+            "--max-image-bytes",
+            "1234",
+        ]
+        + (["--preserve-tool-names"] if preserve else []),
+    )
+    serve.main()
 
     assert captured["template_kwargs"] == {
+        "preserve_tool_names": preserve,
+        "reasoning_efforts": ("low", "medium", "high"),
         "assistant_header": "<|start|>assistant",
         "strip_rendered_bos": True,
         "append_generation_prompt_after_tool_response": True,
@@ -373,7 +575,7 @@ def test_normalize_image_request_rejects_multiple_images():
         serve._normalize_image_request(request, 1024)
 
     assert error.value.code == "invalid_image"
-    assert "Only one" in error.value.message
+    assert "accepts one image per conversation" in error.value.message
 
 
 class _ImageTemplate:
@@ -444,6 +646,70 @@ def test_muse_glimmer_serving_injects_image_segment_into_runtime(stream):
         ]
     )
     assert len(request.messages[0].content) == 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("supports_image", [False, None, True])
+def test_muse_glimmer_gates_images_before_generation(stream, supports_image):
+    runtime = _ImageRuntime()
+    runtime.supports_image = supports_image
+    serving = serve.MuseGlimmerServingChat(runtime, _ImageTemplate(), "muse_glimmer")
+    req = _image_request("data:image/png;base64,eA==").model_copy(
+        update={"stream": stream}
+    )
+    if supports_image is False:
+        with pytest.raises(APIError, match="does not support image inputs") as exc:
+            asyncio.run(serving.create(req))
+        assert exc.value.status == 400
+        assert runtime.prompt is None
+        text = ChatCompletionRequest(
+            model="muse_glimmer",
+            messages=[{"role": "user", "content": "text alone"}],
+            stream=stream,
+        )
+        assert asyncio.run(_create_message(serving, text))["content"] == "answer"
+        assert runtime.prompt is not None
+    else:
+        assert asyncio.run(_create_message(serving, req))["content"] == "answer"
+        assert runtime.prompt is not None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_base_server_refuses_an_image_its_worker_does_not_support(stream):
+    # A plain ServingChat, so the gate is the one in its own _create.
+    runtime = _ImageRuntime()
+    runtime.supports_image = False
+    serving = ServingChat(runtime, _ImageTemplate(), "muse_glimmer")
+    req = _image_request("data:image/png;base64,eA==").model_copy(
+        update={"stream": stream}
+    )
+    with pytest.raises(APIError, match="does not support image inputs") as exc:
+        asyncio.run(serving.create(req))
+    assert exc.value.status == 400
+    assert runtime.prompt is None
+
+
+@pytest.mark.parametrize("advertised", [False, None, True, "absent"])
+def test_image_capability_reaches_the_gate_through_the_session_runtime(advertised):
+    worker = (
+        SimpleNamespace()
+        if advertised == "absent"
+        else SimpleNamespace(supports_image=advertised)
+    )
+    serving = serve.MuseGlimmerServingChat(
+        SessionRuntime(worker), _ImageTemplate(), "muse_glimmer"
+    )
+    serving._reject_unsupported_images(
+        ChatCompletionRequest(
+            model="muse_glimmer", messages=[{"role": "user", "content": "a"}]
+        )
+    )
+    image = _image_request("data:image/png;base64,eA==")
+    if advertised is False:
+        with pytest.raises(APIError, match="does not support image inputs"):
+            serving._reject_unsupported_images(image)
+    else:
+        serving._reject_unsupported_images(image)
 
 
 def test_muse_glimmer_prompt_count_defers_images_to_native_worker():
@@ -1100,6 +1366,7 @@ def test_openrouter_reasoning_effort_reaches_template(control):
             )
         )
     )
+    assert template.seen["reasoning_effort"] == "low"
     assert template.seen["reasoning_strength"] == "low"
 
 
@@ -1325,3 +1592,118 @@ def test_changed_model_context_cannot_restore_old_generated_tokens(
         ) == (not changed)
 
     asyncio.run(scenario())
+
+
+def _muse_stop_message(stream, parser, answer, stop, reasoning="Think."):
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    raw = (
+        f" to=self<|message|>{reasoning}<|eom|>"
+        f"<|start|>assistant to=user<|message|>{answer}<|eot|>"
+    )
+    serving = serve.MuseGlimmerServingChat(
+        _FakeRuntime([{"text": raw}]),
+        _StubTemplate(),
+        "test-model",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        content_filter_specials=serve._MUSE_GLIMMER_HEADER_SPECIALS,
+        streaming_parser_factory=MuseGlimmerStreamParser if parser else None,
+    )
+    return asyncio.run(
+        _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="Answer.")],
+                stream=stream,
+                stop=[stop],
+                chat_template_kwargs={"return_reasoning": True},
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize("stream,parser", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "answer,stop",
+    [
+        ("Answer: 42\n\nQuestion: next?\n\nAnswer: 7", "\n\n"),
+        ("Answer: 42\nMore", "\n"),
+    ],
+)
+def test_request_stop_cuts_the_answer_where_it_lies(stream, parser, answer, stop):
+    # The visible body is stripped and bodies are joined with blank lines, so
+    # only a stop's raw position tells whether it lies in the answer.
+    message = _muse_stop_message(stream, parser, answer, stop)
+    assert message.get("content", "").strip() == "Answer: 42"
+
+
+def test_request_stop_splits_the_turn_once_however_many_matches(monkeypatch):
+    calls = []
+    recipient_bodies = serve.recipient_bodies
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return recipient_bodies(*args, **kwargs)
+
+    monkeypatch.setattr(serve, "recipient_bodies", counted)
+    reasoning = "step\n" * 2000
+    message = _muse_stop_message(False, False, "Answer: 42\nMore", "\n", reasoning)
+    assert message.get("content", "").strip() == "Answer: 42"
+    # Splitting once per newline in the reasoning would take thousands.
+    assert len(calls) < 20
+
+
+@pytest.mark.parametrize("stream,parser", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "answer,content",
+    [
+        ("1, 2, 3, 4, 5, 6, 8, 9, 10", "1, 2, 3, 4, 5, 6, 8, 9, 10"),
+        ("1, 2, 3, 4, 5, 6, 7, 8, 9, 10", "1, 2, 3, 4, 5, 6,"),
+    ],
+)
+def test_request_stop_matches_only_the_visible_answer(stream, parser, answer, content):
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    reasoning = "Count: 1, 2, 3, 4, 5, 6, 7, 8."
+    raw = (
+        f" to=self<|message|>{reasoning}<|eom|>"
+        f"<|start|>assistant to=user<|message|>{answer}<|eot|>"
+    )
+
+    class Runtime(_FakeRuntime):
+        async def generate_stream(
+            self, session_id, prompt, options, stats=None, *, observer=None
+        ):
+            self.worker_stops = list(options.stop)
+            async for token in super().generate_stream(
+                session_id, prompt, options, stats
+            ):
+                yield token
+
+    runtime = Runtime([{"text": raw}])
+    serving = serve.MuseGlimmerServingChat(
+        runtime,
+        _StubTemplate(),
+        "test-model",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        content_filter_specials=serve._MUSE_GLIMMER_HEADER_SPECIALS,
+        streaming_parser_factory=MuseGlimmerStreamParser if parser else None,
+    )
+    message = asyncio.run(
+        _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="Count to ten.")],
+                stream=stream,
+                stop=["7"],
+                chat_template_kwargs={"return_reasoning": True},
+            ),
+        )
+    )
+    assert message["reasoning_content"] == reasoning
+    assert message.get("content", "").strip() == content
+    assert "7" not in runtime.worker_stops
