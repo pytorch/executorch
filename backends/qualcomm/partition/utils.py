@@ -319,7 +319,9 @@ def find_nodes_left_on_cpu(
     - the only QNN ops that read a runtime value are getitems of CPU ops,
       since the partitioner moves those getitems out of their partitions;
     - such a getitem follows a QNN op, and no chain of QNN ops links the op
-      to a QNN op that reads a runtime value.
+      to a QNN op that reads a runtime value;
+    - an op outside `qnn` reads it, or reads a QNN op that reads it, since
+      QNN would fold such a value into a static tensor with no output.
     Ops that QNN rejects or removes later are not known here.
     """
     runtime, after_qnn = set(), set()
@@ -341,7 +343,15 @@ def find_nodes_left_on_cpu(
             for user in node.users
         ):
             before_cpu.add(node)
-    left_on_cpu = (qnn - runtime) & before_cpu
+    read_outside, stack = set(), [
+        node for node in qnn - runtime if any(user not in qnn for user in node.users)
+    ]
+    while stack:
+        node = stack.pop()
+        if node not in read_outside:
+            read_outside.add(node)
+            stack.extend(arg for arg in node.all_input_nodes if arg in qnn)
+    left_on_cpu = ((qnn - runtime) & before_cpu) | read_outside
     cpu_getitems = {
         node
         for node in runtime

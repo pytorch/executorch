@@ -309,6 +309,7 @@ class QnnPartitioner(Partitioner):
             edge_program.graph_module,
             op_support=self.op_support_checker,
         )
+        partitions = self._drop_constant_outputs(partitions, edge_program)
         partitions = self._drop_orphaned_parameter_dequants(partitions, edge_program)
         # LPAI places its CPU fallback boundaries before partitioning, and GPU
         # accepts graphs without inputs, so only HTP partitions are dropped.
@@ -317,6 +318,42 @@ class QnnPartitioner(Partitioner):
                 partitions, edge_program
             )
         return partitions
+
+    @staticmethod
+    def _drop_constant_outputs(
+        partitions: List[Partition], edge_program: torch.export.ExportedProgram
+    ) -> List[Partition]:
+        """
+        QNN folds a value computed only from constants into a static tensor, so
+        the context binary has no output for it. Such a node stays on CPU when
+        a node outside its partition reads it.
+        """
+        constant_inputs = QnnPartitioner._constant_inputs(edge_program)
+        order = {node: i for i, node in enumerate(edge_program.graph.nodes)}
+        for partition in partitions:
+            constant = set()
+            for node in sorted(partition.nodes, key=order.__getitem__):
+                if all(
+                    (
+                        arg in constant
+                        if arg in partition.nodes
+                        else not QnnPartitioner._is_runtime_input(arg, constant_inputs)
+                    )
+                    for arg in node.all_input_nodes
+                ):
+                    constant.add(node)
+            stack = [
+                node
+                for node in constant
+                if any(user not in partition.nodes for user in node.users)
+            ]
+            while stack:
+                node = stack.pop()
+                if node not in partition.nodes:
+                    continue
+                partition.remove_node(node)
+                stack.extend(arg for arg in node.all_input_nodes if arg in constant)
+        return [partition for partition in partitions if partition.nodes]
 
     @staticmethod
     def _drop_orphaned_parameter_dequants(
@@ -512,11 +549,11 @@ class QnnPartitioner(Partitioner):
         Determines which op should not be decomposed during partitioning.
         The list of operators is obtained from `get_skip_decomp_table()`.
         The filter function (`filter_fn`) can be used to further refine which nodes are not decomposed. (advanced use case)
-        On HTP, kept-whole ops that `_drop_partitions_without_runtime_inputs`
-        would leave on CPU, as far as can be told before they are decomposed,
-        are decomposed too. Quantized ops stay whole, and exir cannot
-        decompose some ops, such as elu and the scatter variants, so such an op
-        still fails as before.
+        On HTP, kept-whole ops that `_drop_constant_outputs` or
+        `_drop_partitions_without_runtime_inputs` would leave on CPU, as far as
+        can be told before they are decomposed, are decomposed too. Quantized
+        ops stay whole, and exir cannot decompose some ops, such as elu and the
+        scatter variants, so such an op still fails as before.
         """
         do_not_decompose = get_skip_decomp_table()
         # On the lowered program exir reports every kept-whole op left there
