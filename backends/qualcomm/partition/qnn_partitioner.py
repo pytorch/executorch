@@ -64,6 +64,7 @@ from .utils import (
     filter_fn,
     find_nodes_left_on_cpu,
     generate_qnn_executorch_option,
+    get_backend_info,
     get_htp_skip_reason,
     get_skip_decomp_table,
     has_data_dependent_shape,
@@ -285,14 +286,11 @@ class QnnPartitioner(Partitioner):
             skip_mutable_buffer (bool, optional): If True, mutable buffers are not delegated to QNN.
         """
         self.compiler_specs_snapshot = copy.deepcopy(compiler_specs)
-        backend_options = flatbuffer_to_option(
+        self.backend = flatbuffer_to_option(
             generate_qnn_executorch_option(self.compiler_specs_snapshot)
-        ).backend_options
-        self.backend = backend_options.backend_type
-        self.is_quantized_htp = self.backend == QnnExecuTorchBackendType.kHtpBackend and (
-            backend_options.htp_options is None
-            or backend_options.htp_options.precision != QnnExecuTorchHtpPrecision.kHtpFp16
-        )
+        ).backend_options.backend_type
+        is_htp, is_htp_fp16, _ = get_backend_info(self.compiler_specs_snapshot)
+        self.is_quantized_htp = is_htp and not is_htp_fp16
 
         self.delegation_spec = DelegationSpec(
             QnnBackend.__name__, self.compiler_specs_snapshot
