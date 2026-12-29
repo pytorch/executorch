@@ -716,6 +716,29 @@ def test_image_capability_reaches_the_gate_through_the_session_runtime(advertise
         serving._reject_unsupported_images(image)
 
 
+@pytest.mark.parametrize("checked", [0, 2])
+def test_muse_glimmer_context_check_can_be_left_to_the_worker(checked):
+    runtime = _ImageRuntime()
+    runtime.checked_context_length = checked
+    serving = serve.MuseGlimmerServingChat(
+        runtime,
+        _ImageTemplate(),
+        "muse_glimmer",
+        max_context=2,
+        prompt_token_offset=1,
+    )
+    request = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="two tokens")]
+    )
+    if checked:
+        assert asyncio.run(_create_message(serving, request))["content"] == "answer"
+        assert runtime.prompt is not None
+    else:
+        with pytest.raises(APIError, match="request has 3 prompt tokens"):
+            asyncio.run(_create_message(serving, request))
+        assert runtime.prompt is None
+
+
 def test_muse_glimmer_prompt_count_defers_images_to_native_worker():
     serving = serve.MuseGlimmerServingChat(object(), _ImageTemplate(), "muse_glimmer")
     prompt = PromptInput(

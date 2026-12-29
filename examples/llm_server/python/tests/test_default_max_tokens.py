@@ -113,5 +113,5 @@ def test_an_uncounted_prompt_leaves_the_clamp_to_the_worker(make_client):
     # Without a tokenizer, as with an image prompt, the prompt is not counted.
     client, fake = make_client(max_context=10, default_max_tokens=100)
     assert _post(client).status_code == 200
-    assert fake.captured_config.max_new_tokens == 100
+    assert fake.captured_config.max_new_tokens == 10
     assert fake.captured_config.max_new_tokens_is_default is True

@@ -44,6 +44,10 @@ class _WorkerOutputClosed(WorkerError):
     pass
 
 
+class RequestFrameTooLarge(WorkerError):
+    """The encoded request exceeds the frame limit and was never sent."""
+
+
 def _validate_wire_values(value):
     # JSON permits escaped surrogates and arbitrary integers that the native
     # parser cannot represent. Check keys and nested values, not just prompts.
@@ -279,6 +283,7 @@ class MultiplexedWorkerClient:
         *,
         supports_image: bool | None = None,
         supports_video: bool = False,
+        checked_context_length: int = 0,
     ):
         _validate_limits(
             max_named_sessions=max_named_sessions,
@@ -302,6 +307,8 @@ class MultiplexedWorkerClient:
         self.supports_ignore_eos = supports_ignore_eos
         self.supports_image = supports_image
         self.supports_video = supports_video
+        # The context length the worker enforces, or 0 when it does not say.
+        self.checked_context_length = checked_context_length
         self.max_named_sessions = max_named_sessions
         self.max_inflight_requests = max_inflight_requests
         self._mailbox_capacity = mailbox_capacity
@@ -549,7 +556,7 @@ class MultiplexedWorkerClient:
                 f"invalid worker request: {error}", code="invalid_argument"
             ) from error
         if len(payload) > max_request_bytes:
-            raise WorkerError(
+            raise RequestFrameTooLarge(
                 f"worker request exceeds the {max_request_bytes} byte frame limit",
                 code="invalid_argument",
             )
@@ -956,6 +963,11 @@ async def spawn_multiplexed_worker(
                 else None
             ),
             supports_video=msg.get("supports_video") is True,
+            checked_context_length=(
+                msg.get("checked_context_length")
+                if type(msg.get("checked_context_length")) is int
+                else 0
+            ),
             default_stop_strings=msg.get("default_stop_strings"),
             max_inflight_requests=msg.get("max_inflight_requests", 64),
             mailbox_capacity=mailbox_capacity,

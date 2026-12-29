@@ -1043,10 +1043,14 @@ struct ServingRuntime::Impl {
     if (std::holds_alternative<std::monostate>(prepared)) {
       return std::nullopt;
     }
+    // A default budget is clamped, so an overflow reserves no more than an
+    // unset one.
+    const auto reserved = options.max_new_tokens_is_default
+        ? 1
+        : options.max_new_tokens.value_or(1);
     if (auto* error = std::get_if<ServingError>(&prepared)) {
       if (error->context_overflow) {
-        error->context_overflow->completion_tokens =
-            options.max_new_tokens.value_or(1);
+        error->context_overflow->completion_tokens = reserved;
       }
       return std::move(*error);
     }
@@ -1058,9 +1062,7 @@ struct ServingRuntime::Impl {
         text.prepared->initial_detokenization_token();
     if (text.terminal.stats.prompt_tokens >= context_limit) {
       return context_length_error(
-          text.terminal.stats.prompt_tokens,
-          context_limit,
-          options.max_new_tokens.value_or(1));
+          text.terminal.stats.prompt_tokens, context_limit, reserved);
     }
     const auto available = context_limit - text.terminal.stats.prompt_tokens;
     if (config_.reject_truncated_completion && options.max_new_tokens &&
@@ -1953,7 +1955,8 @@ struct ServingRuntime::Impl {
         sessions_.size(),
         !valid_config_ ||
             runner_->initialization_state() ==
-                batching::InitializationState::Failed};
+                batching::InitializationState::Failed,
+        config_.reject_truncated_completion};
   }
 
   void stop_workers() {

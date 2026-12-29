@@ -18,8 +18,10 @@ from unittest.mock import patch
 import pytest
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     MultiplexedWorkerClient,
+    RequestFrameTooLarge,
     spawn_multiplexed_worker,
 )
+from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.llm_server.python.tests.test_worker_client import _FakeProc
 from executorch.examples.llm_server.python.worker_client import (
     _UINT64_MAX,
@@ -1371,7 +1373,9 @@ def test_configurable_request_limit_keeps_response_bound_independent(extra_bytes
             overhead = len((json.dumps(seed) + "\n").encode())
             prompt = "x" * (limit - overhead + extra_bytes)
             if extra_bytes:
-                with pytest.raises(WorkerError, match=f"{limit} byte") as error:
+                with pytest.raises(
+                    RequestFrameTooLarge, match=f"{limit} byte"
+                ) as error:
                     client.generate(prompt, SimpleNamespace())
                 assert error.value.code == "invalid_argument"
                 assert not client._requests and not client._writes
@@ -1862,6 +1866,33 @@ def test_client_and_generation_reject_cross_loop_use():
     finally:
         owner.run_until_complete(client.close())
         owner.close()
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({}, 0),
+        ({"checked_context_length": 0}, 0),
+        ({"checked_context_length": 4096}, 4096),
+        ({"checked_context_length": True}, 0),
+        ({"checked_context_length": 4096.0}, 0),
+        ({"checked_context_length": "4096"}, 0),
+        ({"checked_context_length": None}, 0),
+    ],
+)
+def test_checked_context_length_comes_from_native_readiness(fields, expected):
+    async def scenario():
+        frame = {"ready": True, "multiplexed": True, **fields}
+        async with _real_client(
+            f"print({json.dumps(frame)!r}, flush=True)", negotiate=True
+        ) as client:
+            for length in (
+                client.checked_context_length,
+                SessionRuntime(client).checked_context_length,
+            ):
+                assert type(length) is int and length == expected
+
+    _run(scenario())
 
 
 @pytest.mark.parametrize("advertised", [None, False, True])

@@ -569,6 +569,7 @@ class SessionRuntime:
         self._native = isinstance(worker, MultiplexedWorkerClient)
         self.supports_ignore_eos = getattr(worker, "supports_ignore_eos", False) is True
         self.supports_image = getattr(worker, "supports_image", None)
+        self.checked_context_length = getattr(worker, "checked_context_length", 0)
         self.default_stop_strings = getattr(worker, "default_stop_strings", None)
         self.supports_multiplexing = (
             getattr(worker, "supports_multiplexing", False) is True

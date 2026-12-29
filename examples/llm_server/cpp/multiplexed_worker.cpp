@@ -326,6 +326,10 @@ class Worker {
           {{"ready", true},
            {"supports_ignore_eos", true},
            {"supports_video", config_.supports_video},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"checked_context_length",
+            // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+            info.rejects_truncated_completion ? info.max_context_length : 0},
            {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
            {"multiplexed", true},
            // @lint-ignore CLANGTIDY facebook-hte-Deprecated

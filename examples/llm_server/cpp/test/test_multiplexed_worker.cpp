@@ -129,7 +129,8 @@ class ProtocolTest : public ::testing::Test {
     ASSERT_EQ(pipe(output_), 0);
     serving::ServingRuntimeConfig runtime_config;
     runtime_config.max_sessions = max_sessions;
-    runtime_config.max_context_length = 8192;
+    runtime_config.max_context_length = max_context_length_;
+    runtime_config.reject_truncated_completion = reject_truncated_completion_;
     runtime_config.max_requests = max_requests;
     runtime_config.max_pending_operations = max_pending_operations;
     runtime_config.max_events_per_request = 128;
@@ -148,6 +149,9 @@ class ProtocolTest : public ::testing::Test {
     ASSERT_TRUE(ready.value("ready", false));
     ASSERT_TRUE(ready.value("multiplexed", false));
     ASSERT_TRUE(ready.value("supports_ignore_eos", false));
+    ASSERT_EQ(
+        ready.at("checked_context_length"),
+        reject_truncated_completion_ ? max_context_length_ : 0);
     ASSERT_FALSE(ready.contains("request_id"));
     ASSERT_EQ(ready.at("max_named_sessions"), max_sessions);
     ASSERT_EQ(ready.at("max_inflight_requests"), config.max_inflight_requests);
@@ -277,6 +281,8 @@ class ProtocolTest : public ::testing::Test {
   std::vector<std::shared_ptr<CheckpointGate>> gates_;
   Tokenizer tokenizer_;
   Executor executor_;
+  std::size_t max_context_length_ = 8192;
+  bool reject_truncated_completion_ = false;
   std::unique_ptr<serving::ServingRuntime> runtime_;
   std::future<int> result_;
   int input_[2]{-1, -1}, output_[2]{-1, -1};
@@ -1465,6 +1471,19 @@ TEST_F(ProtocolTest, AcceptsBothDefaultBudgetMarks) {
     } while (done.contains("token"));
     EXPECT_TRUE(done.value("done", false));
   }
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, AdvertisesTheContextLengthItChecks) {
+  reject_truncated_completion_ = true;
+  start();
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, AdvertisesNoCheckOfAnUnknownContextLength) {
+  reject_truncated_completion_ = true;
+  max_context_length_ = 0;
+  start();
   EXPECT_EQ(finish(), 0);
 }
 

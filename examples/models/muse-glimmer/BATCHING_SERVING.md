@@ -256,9 +256,19 @@ chunk. Both formats honor `stream_options.include_usage`.
 The `openrouter` mode also supplies the error metadata and message counts Muse
 needs for reactive context-overflow recovery, including worker-detected overflow
 when using an updated native worker. Worker counts include image positions and
-numeric BOS. Image prompts bypass Python token-count preflight so only the
-worker publishes their image-expanded count; older unstructured worker errors
-cannot provide recovery counts.
+numeric BOS. The worker checks every prompt against the context, so the server
+does not tokenize it a second time. The server still counts text prompts itself:
+
+- when the worker's `checked_context_length` differs from `--max-context` or is
+  missing, as with an older worker;
+- for a streaming request with a finite `--streaming-preflight-timeout`, so an
+  overflow is an HTTP 400 rather than a late SSE error;
+- for a `max_tokens` at or above the context length;
+- for a prompt that exceeds `--max-request-bytes` once encoded for the worker,
+  which never receives it.
+
+Only the worker counts image prompts; older unstructured worker errors cannot
+provide recovery counts.
 Counts describe the input prompt and
 its available budget after reserving completion space; metadata retains the full
 model window. A completion reservation consuming the entire window cannot be
