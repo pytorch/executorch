@@ -6,6 +6,7 @@
  */
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,17 +33,19 @@ namespace executorch {
 namespace backends {
 namespace vgf {
 
-namespace gpu_io {
-class Binding;
-}
+namespace gpu_io::detail {
+class ApplicationLoad;
+} // namespace gpu_io::detail
 
-// Temporary registration data in Method argument order. No graph storage
-// is allocated when process_vgf is asked to describe the boundary.
+// Temporary registration data in Method argument order. The synchronous
+// prepare hook runs after decoding, before any ordinary boundary allocations.
 struct VgfExternalIoPlan {
   std::array<uint32_t, 3> resources{};
   std::vector<VgfZeroCopyIoMetadata> metadata;
   std::array<VkMemoryRequirements, 3> requirements{};
   std::array<bool, 3> dedicated{};
+  std::array<VkTensorDescriptionARM, 3> descriptions{};
+  std::function<bool()> prepare;
 };
 
 class VgfRepr;
@@ -198,8 +201,10 @@ class VgfRepr {
   // must not be assumed from the IO index.
   std::vector<VgfZeroCopyIoMetadata> zero_copy_io_metadata;
 
-  // Borrowed from DirectMethod. The registration path stops before binding.
-  gpu_io::Binding* application_binding = nullptr;
+  // DirectMethod owns the claim until the delegate has released its views.
+  gpu_io::detail::ApplicationLoad* application = nullptr;
+  size_t application_input_bytes = 0;
+  size_t application_output_bytes = 0;
   runtime::Error query_external_io(VgfExternalIoPlan& plan);
 
   // Mapping to persistent IO memory

@@ -201,7 +201,7 @@ class DirectMethod final {
         (application_ &&
          application_->phase_ != detail::ApplicationLoad::Phase::Complete)) {
       if (failed_argument && application_) {
-        *failed_argument = application_->failed_argument_;
+        *failed_argument = application_->decision_.argument;
       }
       binding_.invalidate();
       return method.ok() ? Error::InvalidState : method.error();

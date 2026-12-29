@@ -323,6 +323,8 @@ struct ProviderState {
   int fail_at = -1;
   bool compete = false;
   bool missing_owner = false;
+  int corrupt = -1;
+  int position = 0;
   Span<const uint8_t> bytes;
   std::array<std::weak_ptr<void>, 3> owners;
 };
@@ -361,6 +363,65 @@ Error allocate_slot(
   }
   state.owners[i] = result.owner;
   result.memory = fake_handle<VkDeviceMemory>(i + 1);
+  result.buffer = fake_handle<VkBuffer>(i + 4);
+  result.device = request.device;
+  result.memory_type_index = 0;
+  result.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  if (i == 2) {
+    result.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  }
+  result.offset = result.buffer_offset = 256;
+  result.buffer_bytes = request.slot.tensor.logical_bytes;
+  result.capacity = result.offset + request.requirements.size;
+  if (i == state.position) {
+    switch (state.corrupt) {
+      case 0:
+        result.device = fake_handle<VkDevice>(42);
+        break;
+      case 1:
+        result.usage = i == 2 ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0;
+        break;
+      case 2:
+        result.buffer = VK_NULL_HANDLE;
+        break;
+      case 3:
+        result.memory_type_index = 1;
+        break;
+      case 4:
+        result.memory_type_index = 32;
+        break;
+      case 5:
+        --result.capacity;
+        break;
+      case 6:
+        --result.buffer_bytes;
+        break;
+      case 7:
+        result.buffer_offset = result.offset = 1;
+        break;
+      case 8:
+        result.buffer_offset = 0;
+        break;
+      case 9:
+        result.dedicated = true;
+        break;
+      case 10:
+        result.memory = VK_NULL_HANDLE;
+        break;
+      case 11:
+        result.offset = result.buffer_offset = UINT64_MAX - 255;
+        break;
+      case 12:
+        result.memory = fake_handle<VkDeviceMemory>(1);
+        break;
+      case 13:
+        result.buffer = fake_handle<VkBuffer>(4);
+        break;
+      case 14:
+        result.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        break;
+    }
+  }
   return state.fail_at == i ? Error::MemoryAllocationFailed : Error::Ok;
 }
 
@@ -426,10 +487,18 @@ class TestBackend final : public rt::BackendInterface {
       }
       const std::array<VkMemoryRequirements, 3> requirements{
           {{6266880, 256, 1}, {1175040, 256, 1}, {2088960, 256, 1}}};
-      decision = app->provide(requirements, {});
+      decision = app->provide(requirements, dedicated);
       REQUIRE(app->provide(requirements, {}).error == Error::InvalidState);
       if (decision.error != Error::Ok) {
         return decision.error;
+      }
+      if (fail_after_provide >= 0) {
+        // Simulate a failed buffer check after all allocations succeeded.
+        REQUIRE(app->process_error() == Error::NotSupported);
+        app->fail(
+            static_cast<size_t>(fail_after_provide),
+            "buffer memory requirements mismatch");
+        return app->process_error();
       }
       entry.binding = &app->binding();
       return static_cast<void*>(&entry);
@@ -508,6 +577,8 @@ class TestBackend final : public rt::BackendInterface {
       {"app", nullptr}};
   shared::SharedVulkanDevicePtr device = test_device();
   bool ambiguous = false;
+  int fail_after_provide = -1;
+  std::array<bool, 3> dedicated{};
   mutable int cpu = 0;
   mutable int loads = 0;
   mutable int direct_calls = 0;
@@ -525,7 +596,11 @@ ExternalIO registration(
           {SlotType::Output, 0, {0, 1175040}},
       }},
       state,
-      allocate_slot};
+      allocate_slot,
+      [](void*,
+         const VgfFusedDeviceContext&,
+         VkCommandBuffer*,
+         VkCommandBuffer*) noexcept { return false; }};
 }
 
 void check_registration(TestBackend& backend) {
@@ -539,7 +614,7 @@ void check_registration(TestBackend& backend) {
   REQUIRE(
       register_external_io(long_name.c_str(), io) == Error::InvalidArgument);
   REQUIRE(unregister_external_io("absent") == Error::NotFound);
-  for (int fault = 0; fault < 7; ++fault) {
+  for (int fault = 0; fault < 8; ++fault) {
     auto bad = io;
     switch (fault) {
       case 0:
@@ -562,6 +637,9 @@ void check_registration(TestBackend& backend) {
         break;
       case 6:
         bad.slots[2].index = 2;
+        break;
+      case 7:
+        bad.record = nullptr;
         break;
     }
     REQUIRE(register_external_io("app", bad) == Error::InvalidArgument);
@@ -631,6 +709,14 @@ void check_registration(TestBackend& backend) {
     REQUIRE(load(method).error() == Error::NotSupported);
     backend.device = std::move(original);
     REQUIRE(state->calls == 0);
+    // A later dedicated-only tensor must prevent all provider side effects.
+    for (int i = 0; i < 3; ++i) {
+      backend.dedicated[i] = true;
+      REQUIRE(load(method).error() == Error::InvalidArgument);
+      REQUIRE(failed_argument == i);
+      REQUIRE(state->calls == 0);
+      backend.dedicated[i] = false;
+    }
     for (int i = 0; i < 3; ++i) {
       state->calls = 0;
       state->fail_at = i;
@@ -648,6 +734,37 @@ void check_registration(TestBackend& backend) {
     REQUIRE(failed_argument == 0);
     state->calls = 0;
     state->missing_owner = false;
+    for (int i = 0; i < 3; ++i) {
+      state->position = i;
+      // Alias checks need a previous slot. Only the final output requires
+      // both storage and transfer-source usage.
+      const int fault_count[] = {12, 14, 15};
+      for (int fault = 0; fault < fault_count[i]; ++fault) {
+        state->calls = 0;
+        state->corrupt = fault;
+        REQUIRE(load(method).error() == Error::InvalidArgument);
+        REQUIRE(failed_argument == i);
+        for (const auto& owner : state->owners) {
+          REQUIRE(owner.expired());
+        }
+        state->calls = 0;
+        state->corrupt = -1;
+        DirectMethod retry;
+        REQUIRE(load(retry).ok());
+      }
+    }
+    for (int i = 0; i < 3; ++i) {
+      state->calls = 0;
+      backend.fail_after_provide = i;
+      REQUIRE(load(method).error() == Error::InvalidArgument);
+      REQUIRE(failed_argument == i);
+      REQUIRE(state->calls == 3);
+      for (const auto& owner : state->owners) {
+        REQUIRE(owner.expired());
+      }
+    }
+    backend.fail_after_provide = -1;
+    state->calls = 0;
     state->compete = true;
     REQUIRE(load(method).ok());
     REQUIRE(failed_argument == -1);
