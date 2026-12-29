@@ -5,10 +5,20 @@
     "url": "https://docs.pytorch.org/executorch/main/"
   },
   {
-    "name": "v1.5.1 (stable)",
-    "version": "1.5",
-    "url": "https://docs.pytorch.org/executorch/1.5/",
+    "name": "v1.7.0 (stable)",
+    "version": "1.7",
+    "url": "https://docs.pytorch.org/executorch/1.7/",
     "preferred": true
+  },
+  {
+    "name": "v1.6.0",
+    "version": "1.6",
+    "url": "https://docs.pytorch.org/executorch/1.6/"
+  },
+  {
+    "name": "v1.5.1",
+    "version": "1.5",
+    "url": "https://docs.pytorch.org/executorch/1.5/"
   },
   {
     "name": "v1.4",
