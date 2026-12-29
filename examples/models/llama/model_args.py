@@ -116,6 +116,9 @@ class ModelArgs:
     qk_norm_affine: bool = (
         True  # whether QK norm has learnable weight (False = scaleless)
     )
+    rope_before_head_transpose: bool = (
+        False  # apply RoPE on (bsz, seq_len, heads, head_dim) before head transpose
+    )
     residual_multiplier: Optional[float] = (
         None  # Scaling factor applied to the residual hidden states
     )

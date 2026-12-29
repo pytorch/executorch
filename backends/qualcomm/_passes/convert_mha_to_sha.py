@@ -272,6 +272,8 @@ class ConvertMhaToSha(ExportedProgramPassBase):
 
         def _visit_default(node, sha):
             out_shape = _shape(node)
+            if len(out_shape) <= sha.axis:
+                return _no_split(node, sha)
 
             if out_shape[sha.axis] != 1:
                 assert (
@@ -554,6 +556,9 @@ class ConvertMhaToSha(ExportedProgramPassBase):
             if node in visited:
                 return visited[node]
 
+            if sha.heads == 1:
+                return _no_split(node, sha)
+
             visitors = {
                 "placeholder": _visit_placeholder,
                 exir_ops.edge.aten.expand_copy.default: _visit_expand,
@@ -607,7 +612,7 @@ class ConvertMhaToSha(ExportedProgramPassBase):
         )
         for softmax in softmaxes:
             attn_output, sha, remove_nodes = self._get_attention_output(softmax)
-            if not attn_output:
+            if not attn_output or sha.heads == 1:
                 continue
 
             self._split(graph_module, attn_output, sha, remove_nodes)
