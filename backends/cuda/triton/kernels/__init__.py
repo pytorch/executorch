@@ -23,6 +23,7 @@ from executorch.backends.cuda.triton.kernels.sdpa import (
     sdpa_decode_splitk,
     sdpa_small_query_splitk,
 )
+from executorch.backends.cuda.triton.kernels.sdpa_key_ranges import sdpa_key_ranges
 from executorch.backends.cuda.triton.kernels.topk import topk
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "moe_align_block_size",
     "sdpa",
     "sdpa_decode_splitk",
+    "sdpa_key_ranges",
     "sdpa_small_query_splitk",
     "topk",
 ]
