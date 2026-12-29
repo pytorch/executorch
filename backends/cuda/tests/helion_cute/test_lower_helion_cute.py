@@ -31,8 +31,8 @@ from helion.exc import CuteBackendUnavailable
 
 
 def _cute_unavailable_reason() -> str | None:
-    if not torch.cuda.is_available():
-        return "CUDA required"
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return "an NVIDIA GPU is required"
     if torch.cuda.get_device_capability() < (10, 0):
         return "Helion's CuTe backend targets Blackwell (SM100) GPUs"
     try:

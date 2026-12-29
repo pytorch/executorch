@@ -711,7 +711,7 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 [manifest, CompileSpec(mode, b"DYNAMIC")]
             )
 
-    def test_the_swap_needs_an_sm120_or_sm89_gpu_and_a_linux_target(self) -> None:
+    def test_the_swap_needs_a_supported_gpu_and_a_linux_target(self) -> None:
         before = _lowered(width=DYNAMIC_WIDTH, dynamic=True, device="cpu")
         for device, platform, reason in (
             (None, None, "the export GPU is not one the plan runs on"),
@@ -743,7 +743,8 @@ class HelionAttentionEmitterTest(_GivenPlan):
         for capability, served in (
             ((12, 0), True),
             ((12, 1), False),
-            ((10, 0), False),
+            ((10, 0), True),
+            ((10, 3), True),
             ((8, 9), True),
             ((8, 0), False),
         ):
@@ -759,6 +760,9 @@ class HelionAttentionEmitterTest(_GivenPlan):
                     capability if served else None,
                     capability,
                 )
+                # ROCm reports gfx10 GPUs as 10.x and gfx12 ones as 12.x.
+                with patch.object(torch.version, "hip", "6.2"):
+                    self.assertIsNone(_plan_capability(), capability)
 
     def test_the_swap_keeps_sdpa_varlen_without_helion_s_plan(self) -> None:
         missing = None  # no module by either name
@@ -837,6 +841,8 @@ class HelionAttentionEmitterTest(_GivenPlan):
             (plain, (12, 0), None),
             (plain, (8, 9), "compute capability 8.9"),
             (both, (8, 9), None),
+            (both, (10, 0), "compute capability 10.0"),
+            (both, (10, 3), "compute capability 10.3"),
         ):
             with patch.object(
                 helion_attention_swap.importlib,
@@ -848,6 +854,24 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 self.assertIsNone(result, capability)
             else:
                 self.assertIn(reason, result)
+        # The whole swap on a Helion without the export GPU's plan (1.6.5 on SM100
+        # and SM103): sdpa_varlen stays, with a warning, or the strict mode fails.
+        kwargs = {"width": DYNAMIC_WIDTH, "dynamic": True, "device": "cpu"}
+        before = _code(_lowered(**kwargs))
+        for capability in ((10, 0), (10, 3)):
+            reason = f"compute capability {capability[0]}.{capability[1]}"
+            with patch.multiple(
+                helion_attention_swap,
+                plan_capability=lambda capability=capability: capability,
+                missing_helion_plan=_missing_helion_plan,
+                _import_first=lambda names: both,
+            ):
+                with self.assertLogs(helion_attention_swap.logger, "WARNING") as logs:
+                    _, program = _emitted(**kwargs)
+                self.assertIn(reason, logs.output[0])
+                self.assertEqual(_code(program), before)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    _emitted(strict=True, **kwargs)
         # SM89's packed storage: test_sm89_serves_the_scratch and
         # test_sm89_keeps_sdpa_varlen_for_the_nvfp4_mode
 
@@ -1209,7 +1233,34 @@ class HelionAttentionEmitterTest(_GivenPlan):
             )
 
     @unittest.skipUnless(importlib.util.find_spec("helion"), "needs Helion")
-    def test_kernel_configs_by_range_of_t(self) -> None:
+    def test_sm100_schedule_is_cached_per_architecture(self) -> None:
+        for capability, packed, keys in (
+            ((10, 0), False, 48),
+            ((10, 0), True, 32),
+            ((10, 3), False, 48),
+            ((10, 3), True, 32),
+        ):
+            with patch.object(
+                helion_attention_swap, "plan_capability", return_value=capability
+            ):
+                kernel, ranges = helion_attention_swap.dynamic_attention_kernel(
+                    0, SCALE, 5, 4096, segmented=True, nvfp4=packed
+                )
+            self.assertEqual(ranges, ((5, None),))
+            config = kernel.configs[0].config
+            self.assertEqual(config["cute_bf16_kv_attn_bn"], keys)
+            self.assertEqual(config["cute_bf16_kv_attn_ctas"], 3)
+            with patch.object(
+                helion_attention_swap, "plan_capability", return_value=(12, 0)
+            ):
+                other, _ = helion_attention_swap.dynamic_attention_kernel(
+                    0, SCALE, 5, 4096, segmented=True, nvfp4=packed
+                )
+            self.assertIsNot(kernel, other)
+
+    @unittest.skipUnless(importlib.util.find_spec("helion"), "needs Helion")
+    @patch.object(helion_attention_swap, "plan_capability", return_value=(12, 0))
+    def test_kernel_configs_by_range_of_t(self, _capability) -> None:
         # One config per range of T_RANGE_CONFIGS that meets the program's
         # bounds, the first range starting at its lowest T.
         kernel, ranges = helion_attention_swap.dynamic_attention_kernel(
@@ -1844,12 +1895,23 @@ class HelionAttentionEmitterGraphTest(_GivenPlan):
             self.assertNotIn("triton.kv_scratch.default", _targets(program))
 
 
-@unittest.skipUnless(
-    torch.cuda.is_available()
-    and torch.cuda.get_device_capability() == (12, 0)
-    and importlib.util.find_spec("helion") is not None,
-    "needs an SM120 GPU and Helion",
-)
+def _native_skip() -> str | None:
+    """Why the native tests skip here, or None. Every supported Helion has
+    SM120's plans, so there the tests run, and fail on one that lost them."""
+    capability = _plan_capability()
+    if (
+        capability not in ((10, 0), (10, 3), (12, 0))
+        or importlib.util.find_spec("helion") is None
+    ):
+        return "needs an SM100, SM103 or SM120 GPU and Helion"
+    if capability == (12, 0):
+        return None
+    return _missing_helion_plan(
+        segmented=True, capability=capability
+    ) or helion_attention_swap.missing_nvfp4_plan(capability)
+
+
+@unittest.skipIf(_native_skip() is not None, f"{_native_skip()}")
 class HelionAttentionSwapTest(unittest.TestCase):
     def test_chained_calls_match_sdpa_varlen(self) -> None:
         # The second call's query is the first swapped call's output: once
@@ -2302,10 +2364,6 @@ class HelionAttentionSwapTest(unittest.TestCase):
     def test_packed_dynamic_steps_match_sdpa_varlen(self) -> None:
         self._check_packed_steps()
 
-    @unittest.skipUnless(
-        helion_attention_swap.missing_nvfp4_plan() is None,
-        "needs Helion's NVFP4-KV attention plan",
-    )
     def test_packed_nvfp4_steps_match_sdpa_varlen(self) -> None:
         # a global layer's NVFP4 storage read by the plan's NVFP4 mode
         self._check_packed_steps(kv_dtype="nvfp4")
@@ -2319,10 +2377,7 @@ class HelionAttentionSwapTest(unittest.TestCase):
         # past them poison. The swapped program reads K and V at the physical
         # pitch: segment by segment as sdpa_varlen at that pitch, and bit for
         # bit as at the declared one, over BF16 and NVFP4 storage.
-        kv_dtypes = [None]
-        if helion_attention_swap.missing_nvfp4_plan() is None:
-            kv_dtypes.append("nvfp4")
-        for kv_dtype in kv_dtypes:
+        for kv_dtype in (None, "nvfp4"):
             declared = self._check_packed_steps(kv_dtype)
             narrow = self._check_packed_steps(kv_dtype, pitch=11)
             for step, (a, b) in enumerate(zip(declared, narrow)):

@@ -133,7 +133,7 @@ _KERNELS_LOCK = threading.Lock()
 
 # The export GPUs the kernels' configs were picked and tested on, by compute
 # capability: SM120 (RTX 5080 / 5090) and SM89 (RTX 4090; small M only, below).
-_ARCHS = {(12, 0): "sm120", (8, 9): "sm89"}
+ARCHS = {(12, 0): "sm120", (8, 9): "sm89"}
 
 
 def _export_arch() -> str | None:
@@ -141,7 +141,7 @@ def _export_arch() -> str | None:
     without importing Helion)."""
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return None
-    return _ARCHS.get(torch.cuda.get_device_capability())
+    return ARCHS.get(torch.cuda.get_device_capability())
 
 
 def _kernel_for(name: str, fakes: tuple[torch.Tensor, ...]) -> Any:

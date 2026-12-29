@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Helion source of the SM120 BF16-KV prefill attention plan the attention swap calls (``helion/helion_attention_swap.py``).
+"""Helion source of the BF16-KV prefill attention plan the attention swap calls (``helion/helion_attention_swap.py``).
 
 GQA-packed prefill attention of one sequence over a BF16 KV pool in the
 batched-sequence layout of the off-graph KV cache: each sequence keeps its keys

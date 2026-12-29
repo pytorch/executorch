@@ -351,7 +351,7 @@ def step_width_spec(method: str) -> bytes:
 
 # Image prompts reach the batching cache through this method.
 EMBEDDINGS_METHOD = "forward_from_embeddings"
-# forward_others with its prefill attention on Helion's SM120 BF16-KV attention
+# forward_others with its prefill attention on Helion's BF16-KV attention
 # plan (--helion-attention); the CUDA worker runs it in place of forward_others
 # unless ET_CUDA_ENABLE_HELION_ATTENTION turns it off (0, false, off or no;
 # backends/cuda/batching/cuda_executor.h).
@@ -560,7 +560,7 @@ def export_cuda_batching(  # noqa: C901
 
     ``helion_attention`` also exports ``HELION_ATTENTION_METHOD``,
     ``forward_others`` with the CUDA backend's attention swap on (ON,
-    strict: an SM120 export GPU and a Helion with the plan), and keeps the swap
+    strict: a supported export GPU and a Helion with the plan), and keeps the swap
     off on every other method; the worker picks one of the two at run time.
     ``helion_q4_gemm`` (with ``helion_attention``) also swaps that method's
     q4_zpf16_a8 prefill GEMMs for Helion's kernels (``q4_zpf16_a8_swap``), and
@@ -713,6 +713,21 @@ def export_cuda_batching(  # noqa: C901
                 f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
                 f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
                 f"the export GPU's plan capability is {export_gpu})"
+            )
+    if helion_q4_gemm and helion_swaps:
+        from executorch.backends.cuda.helion import (
+            helion_attention_swap,
+            q4_zpf16_a8_swap,
+        )
+
+        # The attention plan runs on GPUs the GEMM kernels do not, where the GEMM
+        # swap would leave every call on Triton.
+        export_gpu = helion_attention_swap.plan_capability()
+        if export_gpu not in q4_zpf16_a8_swap.ARCHS:
+            raise ValueError(
+                "helion_q4_gemm has no kernels for the export GPU, only for compute "
+                f"capabilities {sorted(q4_zpf16_a8_swap.ARCHS)} (the export GPU's "
+                f"plan capability is {export_gpu})"
             )
 
     layer_kv_dtypes = None
@@ -1693,7 +1708,7 @@ def main() -> None:  # noqa: C901
         action="store_true",
         help="CUDA with --use-offgraph-kv-cache: also export "
         f"{HELION_ATTENTION_METHOD}, forward_others with its prefill attention on "
-        "Helion's SM120 BF16-KV attention plan (an SM120 export GPU and Helion; "
+        "Helion's BF16-KV attention plan (SM100, SM103, SM120 or SM89 with Helion; "
         "--kv-layout sequence); the CUDA worker runs it unless "
         "ET_CUDA_ENABLE_HELION_ATTENTION is 0, false, off or no",
     )
@@ -1702,7 +1717,7 @@ def main() -> None:  # noqa: C901
         action="store_true",
         help="With a TorchAO 8da4w checkpoint: also run the Helion prefill "
         f"method's ({HELION_ATTENTION_METHOD}'s) int4 x int8 prefill GEMMs on "
-        "Helion's CuTe kernels, for the export GPU (SM120 or SM89); implies "
+        "Helion's CuTe kernels, for the export GPU (SM120 or SM89 only); implies "
         "--helion-attention. forward_others keeps the Triton kernels.",
     )
     parser.add_argument(

@@ -117,7 +117,7 @@ def _exported(
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     helion_capability: tuple[int, int] | None = None,
-    export_gpu: tuple[int, int] = (12, 0),
+    export_gpu: tuple[int, int] | None = (12, 0),
 ):
     """The programs and partitioners ``export_cuda_batching`` hands to
     ``to_edge_transform_and_lower`` for the tiny model at these flags."""
@@ -488,6 +488,39 @@ class HelionQ4GemmMethodTest(unittest.TestCase):
             mode = "ON" if swapped else "OFF"
             self.assertEqual(q4_zpf16_a8_swap.kernel_mode(specs), mode)
             self.assertEqual(helion_attention_swap.kernel_mode(specs), mode)
+
+    def test_helion_q4_gemm_needs_an_export_gpu_with_its_kernels(self) -> None:
+        # SM100 and SM103 run the attention plan but have no Helion GEMM; there
+        # another GPU's helion_capability still gives the default kernels.
+        from executorch.backends.cuda.helion import q4_zpf16_a8_swap
+
+        def exported(gpu, capability, q4):
+            _, partitioner = _exported(
+                131072,
+                512,
+                16,
+                "bf16",
+                helion_attention=True,
+                helion_q4_gemm=q4,
+                helion_capability=capability,
+                export_gpu=gpu,
+            )
+            (method_partitioner,) = partitioner[HELION_ATTENTION_METHOD]
+            specs = method_partitioner.delegation_spec.compile_specs
+            return (
+                helion_attention_swap.kernel_mode(specs),
+                q4_zpf16_a8_swap.kernel_mode(specs),
+            )
+
+        # an export GPU without the plan either
+        with self.assertRaisesRegex(ValueError, "no kernels for the export"):
+            exported(None, None, True)
+        for gpu in ((10, 0), (10, 3)):
+            for capability in (None, gpu):
+                with self.assertRaisesRegex(ValueError, "no kernels for the export"):
+                    exported(gpu, capability, True)
+            self.assertEqual(exported(gpu, (8, 9), True), ("OFF", "OFF"))
+            self.assertEqual(exported(gpu, None, False), ("ON", "OFF"))
 
     def test_helion_q4_gemm_needs_the_helion_method(self) -> None:
         model = MuseGlimmerModel(CONFIG).to(torch.bfloat16).eval()
