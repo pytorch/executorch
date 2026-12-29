@@ -123,7 +123,7 @@ for execution in "${EXECUTIONS[@]}"; do
     else
       preprocessor_args+=(--max_audio_len 300)
     fi
-    "$VOXTRAL_PYTHON" -m executorch.extension.audio.mel_spectrogram \
+    "$VOXTRAL_PYTHON" -m executorch.extension.audio.frontend.whisper_log_mel \
       "${preprocessor_args[@]}"
   fi
 done

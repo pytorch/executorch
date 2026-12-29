@@ -283,6 +283,113 @@ TEST(OpQuantizeOutTest, PerChannelNonFiniteValuesHaveDeterministicOutputs) {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+// Zero points that the int16 arithmetic of the vectorized paths cannot handle.
+// Nine values cover one vector block and a scalar tail.
+TEST(OpQuantizeOutTest, ZeroPointFarFromQuantRange) {
+  TensorFactory<ScalarType::Float> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+  TensorFactory<ScalarType::Byte> tfo_byte;
+
+  // -39990 + 40000 = 10, but 40000 does not fit in int16.
+  Tensor out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -39990), 1.0, 40000, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 10));
+
+  // 40000 - 32768 = 7232 clamps to 127, but 40000 saturates in int16 first.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 40000), 1.0, -32768, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+
+  // A zero point that does not fit in int32.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 1), 1.0, 4294967301, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+
+  // The last zero points for which a saturated value still clamps correctly
+  // ([-128, 127]: -32640 and 32640), and the first ones past them.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -40000), 1.0, 32640, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -128));
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, -40000), 1.0, 32641, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -128));
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 40000), 1.0, -32640, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 40000), 1.0, -32641, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, 127));
+
+  // For [0, 255] the limit is the int16 range itself: 32768 does not fit.
+  Tensor out_byte = tfo_byte.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 0), 1.0, 32768, 0, 255, ScalarType::Byte, out_byte);
+  EXPECT_TENSOR_EQ(out_byte, tfo_byte.full({9}, 255));
+  // For [-128, -2] it is -32768 on the other side.
+  out = tfo.zeros({9});
+  quantize_per_tensor_out(
+      tf.full({9}, 0), 1.0, -32769, -128, -2, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({9}, -128));
+
+  // One channel on each side of the limit.
+  out_byte = tfo_byte.zeros({2, 9});
+  quantize_per_channel_out(
+      tf.full({2, 9}, -39990),
+      tf_double.make({2}, {1.0, 1.0}),
+      tf_long.make({2}, {40000, 32767}),
+      0,
+      0,
+      255,
+      ScalarType::Byte,
+      out_byte);
+  EXPECT_TENSOR_EQ(
+      out_byte,
+      tfo_byte.make(
+          {2, 9},
+          {10, 10, 10, 10, 10, 10, 10, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+  out_byte = tfo_byte.zeros({2, 9});
+  quantize_per_channel_out(
+      tf.full({2, 9}, 0),
+      tf_double.make({2}, {1.0, 1.0}),
+      tf_long.make({2}, {32768, 7}),
+      0,
+      0,
+      255,
+      ScalarType::Byte,
+      out_byte);
+  EXPECT_TENSOR_EQ(
+      out_byte,
+      tfo_byte.make(
+          {2, 9},
+          {255,
+           255,
+           255,
+           255,
+           255,
+           255,
+           255,
+           255,
+           255,
+           7,
+           7,
+           7,
+           7,
+           7,
+           7,
+           7,
+           7,
+           7}));
+}
+
 TEST(OpQuantizeOutTest, QuantizePerChannel) {
   TensorFactory<ScalarType::Float> tf_float;
   TensorFactory<ScalarType::Double> tf_double;

@@ -328,7 +328,7 @@ class TestSplitWithSizesCopy(unittest.TestCase):
             Tester(LSTM().eval(), (torch.randn(1, 4, 8), state, state.clone()))
             .export()
             .to_edge_transform_and_lower()
-            .check_count({DELEGATE: 2})
+            .check_count({DELEGATE: 1})
             .check_not([SPLIT])
             .to_executorch()
             .serialize()

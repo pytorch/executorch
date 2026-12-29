@@ -173,12 +173,9 @@ _LAUNCHER_PARAMETER = "_launcher"
 _TRITON_BACKEND = "triton"
 _CUTE_BACKEND = "cute"
 _HELION_RUNTIME_PREFIX = "helion."
-# The oldest Helion the pass takes, and the one the CUDA CI installs and tests:
-# the first release with what the pass and the CUDA backend's Helion attention
-# swap read (the ahead-of-time C export by ranges of a runtime size with strides
-# in it, and the BF16-KV plan's varlen spelling). A newer Helion is untested (a
-# warning).
-_MIN_HELION_VERSION = "1.6.4"
+# The minimum is also the CUDA CI pin. Earlier releases cannot export
+# runtime-length attention when a KV pool needs 64-bit byte offsets.
+_MIN_HELION_VERSION = "1.6.5"
 _HELION_REQUIREMENT = f"Helion {_MIN_HELION_VERSION} or newer"
 
 
@@ -214,7 +211,7 @@ def _check_helion_version() -> None:
     except InvalidVersion:
         found = None
     # By the whole public version: a development build or release candidate of
-    # the minimum (1.6.4.devN, from Helion main before the release) is older.
+    # the minimum (e.g. 1.6.5.devN) is older.
     if found is None or Version(found.public) < Version(minimum.public):
         raise RuntimeError(
             f"Lowering Helion calls needs {_HELION_REQUIREMENT}; "

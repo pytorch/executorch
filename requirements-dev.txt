@@ -25,6 +25,8 @@ filelock # For file writes during parallelized PyTest runs.
 gguf  # For extension/llm/export/test/test_gguf.py (GGUF Q4_K/Q6_K dequant tests).
 # Needed only by tests and development tools, so the executorch package does not depend on them.
 expecttest
+fastapi>=0.110  # Muse Glimmer's HTTP serving tests import the server during collection.
+httpx  # Used by fastapi.testclient.TestClient in the serving tests.
 hypothesis
 kgb
 parameterized

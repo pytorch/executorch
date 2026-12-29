@@ -10,8 +10,11 @@ from bisect import bisect_left
 
 IDENT = r"[a-zA-Z0-9_-]+"
 RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
+# Match str.isspace() in both re and the incremental regex matcher. The
+# Unicode White_Space property omits Python's four ASCII information separators.
+WHITESPACE = r"[\s\x1c-\x1f]"
 HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?\s?to=({RECIPIENT})"
+    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
     rf"(?: constrain={IDENT})?<\|message\|>"
 )
 ASSISTANT_HEADER = "<|start|>assistant"
@@ -19,8 +22,11 @@ CONTROLS = tuple(
     f"<|{name}|>"
     for name in ("start", "message", "channel", "constrain", "end", "eom", "eot")
 )
+TERMINATORS = CONTROLS[-2:]
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
+_LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
+_BACKTICK_INFO_END = re.compile(r"`|\n|<\|eo[mt]\|>")
 _BODY_CONTROL_RE = re.compile(HEADER_RE.pattern + "|" + CONTROL_RE.pattern)
 
 
@@ -39,24 +45,52 @@ class FenceTracker:
     def new_body(self):
         self.indent = 0
 
+    @property
+    def at_fence_indent(self):
+        """Whether a fence opener or closer is allowed at this column."""
+        return self.indent <= 3
+
     def needs_line(self, text, pos, final):
-        if final or self.indent > 3 or text[pos] not in "`~":
+        if final or text[pos] not in "`~" or not self.at_fence_indent:
             return False
         end = pos
         while end < len(text) and text[end] == text[pos]:
             end += 1
         if end - pos < 3 and end < len(text):
             return False
-        return "\n" not in text[end:] and re.search(r"<\|eo[mt]\|>", text[end:]) is None
+        boundary = (
+            _BACKTICK_INFO_END if not self.in_fence and text[pos] == "`" else _LINE_END
+        )
+        return boundary.search(text, end) is None
+
+    def disputed_preamble(self, text, pos):
+        """Return the inline span through the tick that disqualified its fence.
+
+        Header discovery sees that tick, but prefix cleaning stops at the first
+        header. Only that truncated slice can quote otherwise standalone controls.
+        """
+        if self.in_fence or not self.at_fence_indent or not text.startswith("```", pos):
+            return ""
+        run = pos + 3
+        while run < len(text) and text[run] == "`":
+            run += 1
+        boundary = _BACKTICK_INFO_END.search(text, run)
+        if (
+            boundary
+            and boundary.group() == "`"
+            and HEADER_RE.search(text, run, boundary.start())
+        ):
+            return text[pos : boundary.end()]
+        return ""
 
     def scan(self, text, start, end):
         for pos in range(start, end):
             char = text[pos]
             if char == "\n":
                 self.new_body()
-            elif char in " \t" and self.indent <= 3:
+            elif char in " \t" and self.at_fence_indent:
                 self.indent += 1 if char == " " else 4 - self.indent % 4
-            elif self.indent <= 3 and char in "`~":
+            elif char in "`~" and self.at_fence_indent:
                 self._line(text, pos)
                 self.indent = 4
             else:
@@ -131,7 +165,7 @@ def recipient_headers(text, protected_spans=()):
             end = header.start()
             while end > previous.end() and text[end - 1].isspace():
                 end -= 1
-            if not text.endswith(("<|eom|>", "<|eot|>"), previous.end(), end):
+            if not text.endswith(TERMINATORS, previous.end(), end):
                 fences.scan(visible, header.start(), header.end())
                 continue
         fences.new_body()
