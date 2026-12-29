@@ -49,9 +49,10 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
   if (key == "native.rope.default") {
     return true;
   }
-  constexpr std::array<std::string_view, 10> kOps{
+  constexpr std::array<std::string_view, 11> kOps{
       "aten._to_copy.default",
       "aten.add.Tensor",
+      "aten.cat.default",
       "aten.clone.default",
       "aten.index.Tensor",
       "aten.mul.Tensor",
