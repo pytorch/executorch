@@ -963,3 +963,70 @@ class TestReinplacePass(unittest.TestCase):
         # verify lowering succeeds (the in-place rewrites must
         # serialize cleanly into the ET program).
         edge.to_executorch()
+
+    def test_self_aliased_index_put_is_not_reinplaced(self) -> None:
+        """Op reading its mutated tensor in another arg must not be reinplaced."""
+
+        class SwappedRows(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = torch.relu(x)
+                return y.index_put((torch.tensor([1, 0]),), y)
+
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        model = SwappedRows()
+        edge = to_edge_transform_and_lower(export(model, (x,), strict=True))
+        et = edge.to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True))
+        ep = et.exported_program()
+
+        self.assertEqual(len(_find_nodes(ep, "index_put_")), 0)
+        self.assertEqual(len(_find_nodes(ep, "index_put", excludes="index_put_")), 1)
+
+        loaded = _load_for_executorch_from_buffer(et.buffer)
+        torch.testing.assert_close(loaded.forward((x,))[0], model(x))
+
+    def test_self_aliased_nested_index_and_kwarg_not_reinplaced(self) -> None:
+        """Self-aliasing via nested args or kwargs must also block reinplacing."""
+
+        class SelfIndex(torch.nn.Module):
+            def forward(self, x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+                idx = x + 0
+                return idx.index_put((idx,), values)
+
+        x = torch.tensor([1, 0], dtype=torch.int64)
+        values = torch.tensor([10, 20], dtype=torch.int64)
+        edge = to_edge_transform_and_lower(
+            export(SelfIndex(), (x, values), strict=True)
+        )
+        et = edge.to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True))
+        ep = et.exported_program()
+
+        self.assertEqual(len(_find_nodes(ep, "index_put_")), 0)
+        loaded = _load_for_executorch_from_buffer(et.buffer)
+        torch.testing.assert_close(
+            loaded.forward((x, values))[0], SelfIndex()(x, values)
+        )
+
+        # Also check self-aliasing passed via kwargs.
+        ep_kw = to_edge(
+            export(SelfIndex(), (x, values), strict=True)
+        ).exported_program()
+        (node,) = _find_nodes(ep_kw, "index_put", excludes="index_put_")
+        target = node.args[0]
+        node.args = (target, node.args[1])
+        node.kwargs = {"values": target}
+        reinplace_pass(ep_kw)
+        self.assertEqual(len(_find_nodes(ep_kw, "index_put_")), 0)
+
+    def test_self_aliased_annotation_only_op_not_annotated(self) -> None:
+        """Annotation-only ops must not share storage when reading an arg twice."""
+
+        class SelfGather(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                idx = x + 0
+                return torch.gather(idx, 0, idx)
+
+        x = torch.tensor([1, 0], dtype=torch.int64)
+        ep = to_edge(export(SelfGather(), (x,), strict=True)).exported_program()
+        reinplace_pass(ep, ops_to_inplace={edge_ops.edge.aten.gather.default})
+        (gather_node,) = _find_nodes(ep, "gather")
+        self.assertNotIn("_share_alloc_with_arg_idx", gather_node.meta)

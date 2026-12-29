@@ -276,6 +276,20 @@ def _is_inplace_shape_dtype_compatible(
     return True
 
 
+def _arg_node_occurrences(consuming_node: torch.fx.Node, target: torch.fx.Node) -> int:
+    """Count occurrences of ``target`` in ``consuming_node``'s args and kwargs."""
+    count = 0
+
+    def _count(n: torch.fx.Node) -> torch.fx.Node:
+        nonlocal count
+        if n is target:
+            count += 1
+        return n
+
+    torch.fx.node.map_arg((consuming_node.args, consuming_node.kwargs), _count)
+    return count
+
+
 def _is_safe_to_reinplace(
     node: torch.fx.Node,
     consuming_node: torch.fx.Node,
@@ -286,6 +300,11 @@ def _is_safe_to_reinplace(
     # This node is used later in the graph so we can't reinplace it
     # There is probably a faster way to do this but this works for now.
     if node in later_nodes:
+        return False
+    # If the op reads the mutated tensor through another argument (e.g.
+    # `y.index_put((idx,), y)`), mutating it in place can overwrite elements
+    # before the op finishes reading them.
+    if _arg_node_occurrences(consuming_node, node) > 1:
         return False
     # The mutated argument must already hold the op's output shape/dtype;
     # otherwise the in-place op would have to broadcast-grow or change dtype,
@@ -338,6 +357,9 @@ def reinplace_pass(  # noqa: C901
     Safety rules:
       * The mutated arg must not be used by any later node in the
         graph or be returned as an unmodified output.
+      * The mutated arg must not appear more than once among the op's
+        own inputs (reading and writing the same tensor in place can
+        clobber unread elements, e.g. `y.index_put((idx,), y)`).
       * If the mutated arg is a placeholder (program input), it must
         be a *mutable* input — i.e., declared in
         `graph_signature.user_inputs_to_mutate` or
