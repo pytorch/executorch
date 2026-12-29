@@ -2774,6 +2774,30 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertIn(exir_ops.edge.aten.linear.default, delegated_ops(edge))
 
+    def test_slices_of_dynamic_sizes_keep_them_dynamic(self):
+        class Slices(torch.nn.Module):
+            def forward(self, x):
+                return x[:, 1:] + 1, x.select(0, 0) + 1
+
+        sample_input = (torch.randn(2, 8),)
+        dynamic_shapes = {"x": {1: torch.export.Dim("t", min=4, max=64)}}
+        with stubbed_qnn_backend():
+            edge = to_edge_transform_and_lower_to_qnn(
+                Slices().eval(),
+                sample_input,
+                stubbed_compiler_specs(generate_htp_compiler_spec(use_fp16=True)),
+                dynamic_shapes=dynamic_shapes,
+            )
+        x = next(
+            n for n in edge.exported_program().graph.nodes if n.op == "placeholder"
+        )
+        # QNN's static slice ranges cannot follow t, and checking the ops must
+        # not specialize t to the example size.
+        self.assertFalse(x.meta["val"].shape[1].node.expr.is_number)
+        delegated = delegated_ops(edge)
+        self.assertNotIn(exir_ops.edge.aten.slice_copy.Tensor, delegated)
+        self.assertNotIn(exir_ops.edge.aten.select_copy.int, delegated)
+
     def test_htp_keeps_quantized_ops_whole(self):
         compiler_specs = stubbed_compiler_specs(
             generate_htp_compiler_spec(use_fp16=True)
