@@ -108,12 +108,10 @@ def _extract_muse_glimmer_reasoning(text: str) -> tuple[str | None, str]:
     return "\n".join(reasoning) or None, "\n\n".join(visible)
 
 
-def _muse_glimmer_visible_spans(text: str, *, final=True) -> list[tuple[int, int]]:
-    """Stop-eligible source ranges: visible bodies, never a pending header."""
+def _muse_glimmer_visible_spans(text: str) -> list[tuple[int, int]]:
+    """The raw spans `_extract_muse_glimmer_reasoning` takes the visible
+    content from: text before the first header and every non-`self` body."""
     protected = parameter_value_spans(text)
-    pending = pending_recipient_header(text, protected, final=final)
-    if pending is not None:
-        text = text[: pending.start]
     bodies = list(recipient_bodies(text, protected))
     if not bodies:
         return list(body_spans(text, protected_spans=protected))
@@ -398,6 +396,15 @@ class MuseGlimmerServingChat(ServingChat):
             return prompt.bind_images(images)
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
+
+    def _tool_cutoff_text(self, text: str) -> str:
+        if self._tool_detector_cls is not None and issubclass(
+            self._tool_detector_cls, AtemToolCallDetector
+        ):
+            pending = pending_recipient_header(text, parameter_value_spans(text))
+            if pending is not None:
+                return text[: pending.start]
+        return text
 
     def _parse_tool_turn(self, req, finish_reason, raw_text, context, request_stopped):
         if self._tool_detector_cls is not None and issubclass(

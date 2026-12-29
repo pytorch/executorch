@@ -292,6 +292,70 @@ def test_request_stop_in_recipient_header_does_not_cancel(
     assert ids == ([41, 42] if names else None)
 
 
+def _post_pending_recipient(body, *, worker_finish, live_deltas=False):
+    from unittest.mock import patch
+
+    from executorch.examples.models.muse_glimmer.serving.framing import (
+        ASSISTANT_HEADER,
+        CONTROLS,
+        TERMINATORS,
+    )
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    raw = f" to=user{CONTROLS[1]}Ready.{TERMINATORS[0]}{ASSISTANT_HEADER} to=us"
+    client, serving = client_for(raw)
+    if live_deltas:
+        serving._streaming_parser_factory = MuseGlimmerStreamParser
+    serving._runtime._outputs[0].update(
+        finish_reason=worker_finish, matched_stop="", gen_ids=[41, 42]
+    )
+    with patch.object(serving._runtime, "stop") as cancel:
+        response = client.post(
+            "/v1/chat/completions", json=dict(body, session_id="pending-recipient")
+        )
+    assert response.status_code == 200
+    cancel.assert_not_called()
+    message, finish = response_message(response, body["stream"])
+    assert not message.get("reasoning_content") and not message.get("tool_calls")
+    ids = serving._transcript._turns["pending-recipient"][0]["ids"]
+    return message["content"], finish, ids
+
+
+@pytest.mark.parametrize("path", ["json", "buffered-sse", "live-sse"])
+@pytest.mark.parametrize("choice_none", [False, True], ids=["no-tools", "choice-none"])
+@pytest.mark.parametrize("stop", [None, "assistant"])
+def test_inactive_tools_pending_recipient_header(path, choice_none, stop):
+    body = dict(request({}, path != "json"), stop=stop)
+    if choice_none:
+        body["tool_choice"] = "none"
+    else:
+        del body["tools"]
+    result = _post_pending_recipient(
+        body, worker_finish="length", live_deltas=path == "live-sse"
+    )
+    if path == "live-sse":
+        # The delta parser never emits the unfinished header, so no delta matches.
+        assert result == ("Ready.", "length", [41, 42])
+    elif stop:
+        # Only the final buffered parse exposes the suffix to the request stop.
+        assert result == ("Ready.", "stop", None)
+    else:
+        assert result == ("Ready.assistant to=us", "length", [41, 42])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stop", [None, "assistant"])
+def test_active_tools_pending_recipient_header_at_natural_eos(stream, stop):
+    body = dict(request({}, stream), stop=stop)
+    result = _post_pending_recipient(body, worker_finish="stop")
+    if stop:
+        assert result == ("Ready.", "stop", None)
+    else:
+        assert result == ("Ready.assistant to=us", "stop", [41, 42])
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("split", [1, 10000])
 def test_request_stop_in_literal_recipient_text_still_cancels(stream, split):

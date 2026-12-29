@@ -584,6 +584,10 @@ class ServingChat:
             and bool(self._request_stops(req))
         )
 
+    def _tool_cutoff_text(self, text: str) -> str:
+        """Prefix eligible for request stops when the tool parser handles a cutoff."""
+        return text
+
     def _content_stop_match(
         self,
         text: str,
@@ -591,10 +595,12 @@ class ServingChat:
         preamble: Optional[str],
         start: int = 0,
         end: Optional[int] = None,
+        *,
+        tool_cutoff: bool = False,
     ) -> tuple[Optional[int], Optional[str]]:
         """Earliest raw request stop in [start, end) within visible content.
 
-        Always parse the entire framing context, not a slice of the turn.
+        Parse the framing the response will render, not a slice beginning at start.
         """
         stops = self._request_stops(req)
         end = len(text) if end is None else end
@@ -602,6 +608,9 @@ class ServingChat:
             return None, None
         prefix = self._preamble_for_parser(preamble)
         framed = prefix + text
+        if tool_cutoff:
+            framed = self._tool_cutoff_text(framed)
+            end = min(end, len(framed) - len(prefix))
         spans = self._visible_spans(framed)
         if spans is not None:
             at, stop = _stop_in_spans(
@@ -788,8 +797,19 @@ class ServingChat:
         # Generic detectors see visible text; recipient-aware adapters also need
         # raw framing to distinguish tool messages from quoted examples.
         context = context if context is not None else ToolContext()
+        request_stops = self._request_stops(req)
+        worker_request_stop = any(
+            matched_stop and matched_stop.startswith(stop) for stop in request_stops
+        ) or (matched_stop is None and finish_reason == "stop" and bool(request_stops))
+        tools_active = self._tools_active(req)
         content_match = (
-            self._content_stop_match(text, req, preamble)
+            self._content_stop_match(
+                text,
+                req,
+                preamble,
+                tool_cutoff=tools_active
+                and (finish_reason == "length" or worker_request_stop),
+            )
             if self._content_stops_only(req)
             else None
         )
@@ -801,21 +821,12 @@ class ServingChat:
         request_cut = (
             content_match[0]
             if content_match is not None
-            else _earliest_stop(text, self._request_stops(req))
+            else _earliest_stop(text, request_stops)
         )
         visible_cut = _earliest_stop(text, self._visible_stops(req))
-        request_stops = self._request_stops(req)
-        request_stopped = (
-            any(
-                matched_stop and matched_stop.startswith(stop) for stop in request_stops
-            )
-            or (
-                matched_stop is None and finish_reason == "stop" and bool(request_stops)
-            )
-            or (
-                request_cut is not None
-                and (visible_cut is None or request_cut <= visible_cut)
-            )
+        request_stopped = worker_request_stop or (
+            request_cut is not None
+            and (visible_cut is None or request_cut <= visible_cut)
         )
         raw_text = self._truncate_raw(
             text, req, stopped, matched_stop, preamble, content_match
@@ -824,7 +835,7 @@ class ServingChat:
         if prefix:
             raw_text = prefix + raw_text
         tool_calls = None
-        if self._tools_active(req):
+        if tools_active:
             try:
                 reasoning, parsed = self._parse_tool_turn(
                     req, finish_reason, raw_text, context, request_stopped

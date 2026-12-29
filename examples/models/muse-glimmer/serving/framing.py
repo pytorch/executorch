@@ -14,14 +14,29 @@ import regex
 
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
-RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
-# The third-party `regex` module omits four ASCII separators from \s
-# that Python's `re` includes. Use the same grammar for partial/full headers.
+# Match str.isspace() in both re and the incremental regex matcher. The
+# Unicode White_Space property omits Python's four ASCII information separators.
 WHITESPACE = r"[\s\x1c-\x1f]"
-HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
-    rf"(?: constrain={IDENT})?<\|message\|>"
-)
+
+
+def _recipient_pattern(*, possessive=False):
+    suffix = "+" if possessive else ""
+    segment = IDENT + suffix
+    return rf"{segment}(?:\.{segment})*{suffix}"
+
+
+def _header_pattern(recipient):
+    return (
+        rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({recipient})"
+        rf"(?: constrain={IDENT})?<\|message\|>"
+    )
+
+
+RECIPIENT = _recipient_pattern()
+HEADER_RE = re.compile(_header_pattern(RECIPIENT))
+# Neither '.' nor an identifier character can begin the header suffix. The
+# partial matcher can commit to each segment and never reconsider earlier ones.
+_HEADER_PREFIX_RE = regex.compile(_header_pattern(_recipient_pattern(possessive=True)))
 START_CONTROL = "<|start|>"
 ASSISTANT_HEADER = START_CONTROL + "assistant"
 TERMINATORS = ("<|eom|>", "<|eot|>")
@@ -30,7 +45,6 @@ CONTROLS = (
     *(f"<|{name}|>" for name in ("message", "channel", "constrain", "end")),
     *TERMINATORS,
 )
-TERMINATORS = CONTROLS[-2:]
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
 _LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
@@ -158,23 +172,14 @@ def clean_body(text):
     return "".join(text[start:end] for start, end in body_spans(text))
 
 
-_HEADER_PREFIX_RE = regex.compile(HEADER_RE.pattern)
-
-
 @dataclass(frozen=True)
 class PendingHeader:
     start: int
     withhold_calls: bool
 
 
-def pending_recipient_header(
-    text, protected_spans, *, final=True
-) -> PendingHeader | None:
-    """At a message boundary, a complete START or `to=` introduces a header.
-
-    During generation even shorter prefixes must wait: they may still become
-    framing. At EOF they are not enough evidence to discard literal text.
-    """
+def pending_recipient_header(text, protected_spans) -> PendingHeader | None:
+    """Recognize an unfinished recipient header at cutoff, after START or `to=`."""
     if protected_spans and protected_spans[-1][1] == len(text):
         return None
     start = 0
@@ -184,13 +189,11 @@ def pending_recipient_header(
             start = max(start, offset + len(terminator))
     while start < len(text) and text[start].isspace():
         start += 1
-    if start == len(text):
-        return None  # A bare terminator does not promise another call.
+    if not text.startswith((START_CONTROL, "to="), start):
+        return None  # A bare terminator, "t", or "to" is not a pending header.
     match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
     if match is None or not match.partial:
         return None
-    if final and not text.startswith((START_CONTROL, "to="), start):
-        return None  # Bare "t" and "to" could be ordinary prose.
 
     # The name is undelimited until group(1) closes. In either wire form
     # `user` can still grow into `user_lookup`; only a delimited reserved
