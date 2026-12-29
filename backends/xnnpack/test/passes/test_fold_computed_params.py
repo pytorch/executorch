@@ -278,7 +278,7 @@ class TestFoldComputedParams(unittest.TestCase):
             w1, w2 = self.weight.split([3, 3])
             return F.conv1d(x, w1), F.conv1d(y, w2)
 
-    def _test_fully_delegated(self, module, inputs, folded=()):
+    def _test_fully_delegated(self, module, inputs, folded=(), linear_weights=()):
         tester = (
             Tester(module.eval(), inputs)
             .export()
@@ -286,15 +286,19 @@ class TestFoldComputedParams(unittest.TestCase):
             .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
             .check_not(["executorch_exir_dialects_edge__ops_"])
         )
-        if folded:
+        if folded or linear_weights:
             # XNNPACK can also run the computation and take a dynamic weight.
             lowered = (
                 tester.get_artifact().exported_program().graph_module.lowered_module_0
             )
-            self.assertCountEqual(
-                lowered.named_data_store_output.buffers,
-                [tensor.detach().numpy().tobytes() for tensor in folded],
-            )
+            expected = [tensor.detach().numpy().tobytes() for tensor in folded]
+            for weight in linear_weights:
+                rows, cols = weight.shape
+                expected.append(
+                    weight.detach().numpy().tobytes()
+                    + f"linear:{weight.dtype}:{rows}:{cols}".encode()
+                )
+            self.assertCountEqual(lowered.named_data_store_output.buffers, expected)
         tester.to_executorch().serialize().run_method_and_compare_outputs()
 
     def test_fp32_weight_norm_conv1d(self):
@@ -303,7 +307,10 @@ class TestFoldComputedParams(unittest.TestCase):
     def test_fp32_computed_linear_weight_and_bias(self):
         module = self.ComputedLinear()
         self._test_fully_delegated(
-            module, (torch.randn(2, 8),), folded=(module.weight * 2, module.bias + 1)
+            module,
+            (torch.randn(2, 8),),
+            folded=(module.bias + 1,),
+            linear_weights=(module.weight * 2,),
         )
 
     def test_fp32_packed_gemm_params(self):
@@ -316,14 +323,16 @@ class TestFoldComputedParams(unittest.TestCase):
                 self._test_fully_delegated(
                     module,
                     tuple(torch.randn(2, 8) for _ in unpack(module.bias)),
-                    folded=(*unpack(module.weight), *unpack(module.bias)),
+                    folded=unpack(module.bias),
+                    linear_weights=unpack(module.weight),
                 )
         with self.subTest("packed_bias"):
             module = self.PackedBiasLinears()
             self._test_fully_delegated(
                 module,
                 (torch.randn(2, 8),),
-                folded=(*module.weights, *module.bias.chunk(3)),
+                folded=module.bias.chunk(3),
+                linear_weights=module.weights,
             )
         with self.subTest("packed_addmm_bias"):
             module = self.PackedBiasAddmms()
@@ -337,7 +346,8 @@ class TestFoldComputedParams(unittest.TestCase):
             self._test_fully_delegated(
                 module,
                 (torch.randn(2, 8),),
-                folded=[p for linear in module.linears for p in linear.parameters()],
+                folded=[linear.bias for linear in module.linears],
+                linear_weights=[linear.weight for linear in module.linears],
             )
 
     def test_fp32_multihead_attention_in_projection(self):
@@ -393,7 +403,8 @@ class TestFoldComputedParams(unittest.TestCase):
         self._test_fully_delegated(
             module,
             (torch.randn(2, 8),),
-            folded=(module.weight * 2, module.aten_mul_tensor_folded),
+            folded=(module.aten_mul_tensor_folded,),
+            linear_weights=(module.weight * 2,),
         )
 
     def test_quantized_computed_linear_bias(self):

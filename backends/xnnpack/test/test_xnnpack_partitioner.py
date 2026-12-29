@@ -425,6 +425,44 @@ class TestXnnpackPartitioner(unittest.TestCase):
         )
 
     @unittest.skipIf(
+        is_fbcode() or sys.platform == "win32", "Requires file-backed weights cache"
+    )
+    def test_linear_cache_distinguishes_swapped_dimensions(self):
+        # The first and last layers can share a packed weight, the middle one cannot.
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 8, bias=False),
+            torch.nn.Linear(8, 4, bias=False),
+            torch.nn.Linear(4, 8, bias=False),
+        ).eval()
+        for layer in model:
+            torch.nn.init.constant_(layer.weight, 0.25)
+        inputs = (torch.arange(8, dtype=torch.float32).reshape(2, 4),)
+        buffer = (
+            to_edge_transform_and_lower(
+                export(model, inputs), partitioner=[XnnpackPartitioner()]
+            )
+            .to_executorch()
+            .buffer
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weights.bin")
+            options = {
+                "XnnpackBackend": {
+                    "weight_cache_enabled": True,
+                    "packed_cache_path": path,
+                }
+            }
+            for _ in range(2):
+                method = (
+                    Runtime.get()
+                    .load_program(buffer, backend_options=options)
+                    .load_method("forward")
+                )
+                torch.testing.assert_close(method.execute(inputs)[0], model(*inputs))
+                del method
+                self.assertEqual(len(_saved_cache_entry_names(path)), 2)
+
+    @unittest.skipIf(
         is_fbcode(),
         "skipping for fbcode",
     )
