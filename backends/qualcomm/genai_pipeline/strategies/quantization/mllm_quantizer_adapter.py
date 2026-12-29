@@ -107,30 +107,30 @@ class MLLMQuantizerAdapter:
         )
 
         inference = kwargs["inference"]
-        audio_dataloader = calibration_data.get(ARTIFACT_AUDIO_ENCODER)
-        vision_dataloader = calibration_data.get(ARTIFACT_VISION_ENCODER)
         text_dataloader = calibration_data[ARTIFACT_TEXT_DECODER]
-
-        audio_encoder = modules.get(ARTIFACT_AUDIO_ENCODER)
-        vision_encoder = modules.get(ARTIFACT_VISION_ENCODER)
         tok_embedding = modules.get(ARTIFACT_TOK_EMBEDDING)
         text_decoder = modules.get(ARTIFACT_TEXT_DECODER)
-        encoder = audio_encoder or vision_encoder
+        encoders = {
+            key: modules[key]
+            for key in (ARTIFACT_AUDIO_ENCODER, ARTIFACT_VISION_ENCODER)
+            if modules.get(key) is not None
+        }
+        modality_iters = {
+            key: safe_dataloader_iter(calibration_data.get(key)) for key in encoders
+        }
 
-        for _, (audio_batch, vision_batch, text_batch) in enumerate(
-            zip(
-                safe_dataloader_iter(audio_dataloader),
-                safe_dataloader_iter(vision_dataloader),
-                text_dataloader,
-            )
-        ):
-            encoder_inputs = (audio_batch or vision_batch or {}).get("inputs")
+        for text_batch in text_dataloader:
+            encoder_inputs = {
+                key: batch["inputs"]
+                for key, batches in modality_iters.items()
+                if (batch := next(batches))
+            }
             inference.predict_step(
                 text_decoder,
                 input_ids=text_batch["input_ids"],
                 attn_mask=text_batch["attention_mask"],
                 tok_embedding=tok_embedding,
-                encoder_module=encoder,
+                encoder_modules=encoders,
                 encoder_inputs=encoder_inputs,
             )
 

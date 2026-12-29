@@ -138,6 +138,44 @@ void python_mod(
   out = EValue((rem != 0 && (rem < 0) != (b < 0)) ? rem + b : rem);
 }
 
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+bool checked_mul_int64(int64_t a, int64_t b, int64_t* out) {
+  constexpr auto min = std::numeric_limits<int64_t>::min();
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  // Check before multiplying: some embedded toolchains lower checked
+  // multiplication to a compiler runtime helper that is not available.
+  if (b > 0) {
+    if (a > max / b || a < min / b) {
+      return false;
+    }
+  } else if (b < 0) {
+    if ((a > 0 && b < min / a) || (a < 0 && a < max / b)) {
+      return false;
+    }
+  }
+  *out = a * b;
+  return true;
+}
+
+bool pow_int64(int64_t base, int64_t exp, int64_t* out) {
+  int64_t result = 1;
+  int64_t cur = base;
+  uint64_t e = static_cast<uint64_t>(exp);
+  while (e > 0) {
+    if ((e & 1) && !checked_mul_int64(result, cur, &result)) {
+      return false;
+    }
+    e >>= 1;
+    if (e > 0 && !checked_mul_int64(cur, cur, &cur)) {
+      return false;
+    }
+  }
+  *out = result;
+  return true;
+}
+#endif
+
 static Kernel prim_ops[] = {
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_ATEN_SYM_SIZE_INT)
@@ -310,6 +348,64 @@ static Kernel prim_ops[] = {
         "executorch_prim::mul.Scalar",
         [](KernelRuntimeContext& context, Span<EValue*> stack) {
           ALGEBRA_ET_PRIM_OP(*, stack, context);
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+    // executorch_prim::pow.Scalar(Scalar, Scalar) -> Scalar
+    Kernel(
+        "executorch_prim::pow.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          __ET_PRIM_OP_NUM_ARGS_CHECK_IMPL(stack, context);
+          EValue& a = *stack[0];
+          EValue& b = *stack[1];
+          EValue& out = *stack[2];
+
+          if (a.isInt() && b.isInt()) {
+            int64_t base = a.toInt();
+            int64_t exp = b.toInt();
+            if (exp >= 0) {
+              int64_t result = 0;
+              ET_KERNEL_CHECK_MSG(
+                  context,
+                  pow_int64(base, exp, &result),
+                  InvalidArgument,
+                  /* void */,
+                  "pow.Scalar result exceeds int64_t range");
+              out = EValue(result);
+            } else {
+              ET_KERNEL_CHECK_MSG(
+                  context,
+                  base != 0,
+                  InvalidArgument,
+                  /* void */,
+                  "Zero cannot be raised to a negative power");
+              out = EValue(std::pow(
+                  static_cast<double>(base), static_cast<double>(exp)));
+            }
+          } else if (
+              (a.isInt() || a.isDouble()) && (b.isInt() || b.isDouble())) {
+            double base =
+                a.isInt() ? static_cast<double>(a.toInt()) : a.toDouble();
+            double exp =
+                b.isInt() ? static_cast<double>(b.toInt()) : b.toDouble();
+            ET_KERNEL_CHECK_MSG(
+                context,
+                !(base == 0.0 && exp < 0.0),
+                InvalidArgument,
+                /* void */,
+                "Zero cannot be raised to a negative power");
+            double result = std::pow(base, exp);
+            ET_KERNEL_CHECK_MSG(
+                context,
+                std::isfinite(result),
+                InvalidArgument,
+                /* void */,
+                "pow.Scalar result is not finite");
+            out = EValue(result);
+          }
+          __ET_PRIM_OP_ERROR_IMPL(a, b, context)
         }),
 #endif
 
@@ -708,6 +804,53 @@ static Kernel prim_ops[] = {
           EValue& out = *stack[1];
           if (a.isDouble()) {
             out = EValue(static_cast<int64_t>(ceil(a.toDouble())));
+          } else {
+            ET_KERNEL_CHECK_MSG(
+                context,
+                false,
+                InvalidType,
+                /* void */,
+                "Unsupported DType %zu",
+                (size_t)a.tag);
+          }
+        }),
+#endif
+
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_FLOOR_SCALAR)
+    // floor.Scalar(Scalar a) -> Scalar
+    Kernel(
+        "executorch_prim::floor.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          ET_KERNEL_CHECK_MSG(
+              context,
+              stack.size() == 2,
+              InvalidProgram,
+              /* void */,
+              "Expected %zu args, got %zu",
+              (size_t)2,
+              stack.size());
+          EValue& a = *stack[0];
+          EValue& out = *stack[1];
+          if (a.isDouble()) {
+            const double val = std::floor(a.toDouble());
+            // Both -2^63 (INT64_MIN) and +2^63 are exact in IEEE 754 double;
+            // the range check also rejects NaN and +/-inf.
+            constexpr double kMinInt64 =
+                static_cast<double>(std::numeric_limits<int64_t>::min());
+            constexpr double kMaxInt64Exclusive = -kMinInt64;
+            ET_KERNEL_CHECK_MSG(
+                context,
+                val >= kMinInt64 && val < kMaxInt64Exclusive,
+                InvalidArgument,
+                /* void */,
+                "floor input %g is out of int64_t range",
+                a.toDouble());
+            out = EValue(static_cast<int64_t>(val));
+          } else if (a.isInt()) {
+            out = EValue(a.toInt());
+          } else if (a.isBool()) {
+            out = EValue(static_cast<int64_t>(a.toBool()));
           } else {
             ET_KERNEL_CHECK_MSG(
                 context,

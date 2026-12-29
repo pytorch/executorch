@@ -41,9 +41,9 @@ def _assert_inserted_padding(
                 if isinstance(p, int)
                 else (p.meta["val"] == exp) if isinstance(p, torch.fx.Node) else False
             )
-            for p, exp in zip(conv_node.args[4], zero_spatial_padding, strict=True)
+            for p, exp in zip(conv_node.args[3], zero_spatial_padding, strict=True)
         )
-        or conv_node.args[4] == zero_spatial_padding
+        or conv_node.args[3] == zero_spatial_padding
     )
 
     padding_node = next(
@@ -107,7 +107,7 @@ def test_insert_explicit_padding():
         conv_node = next(
             n for n in nodes if n.target == exir_ops.backend.tosa.CONV2D.default
         )
-        initial_padding = conv_node.args[4]
+        initial_padding = conv_node.args[3]
         assert any(isinstance(p, torch.fx.Node) for p in initial_padding)
         initial_padding_vals = [
             p.meta["val"] if isinstance(p, torch.fx.Node) else p
@@ -123,7 +123,7 @@ def test_insert_explicit_padding():
             for n in graph_module.graph.nodes
             if n.target == exir_ops.backend.tosa.CONV2D.default
         )
-        assert conv_node.args[4] == [0, 0, 0, 0]
+        assert conv_node.args[3] == [0, 0, 0, 0]
         padding_node = next(
             n
             for n in graph_module.graph.nodes
@@ -168,7 +168,7 @@ def test_insert_explicit_padding_conv3d():
         conv_node = next(
             n for n in nodes if n.target == exir_ops.backend.tosa.CONV3D.default
         )
-        initial_padding = conv_node.args[4]
+        initial_padding = conv_node.args[3]
         assert any(isinstance(p, torch.fx.Node) for p in initial_padding)
         initial_padding_vals = [
             p.meta["val"] if isinstance(p, torch.fx.Node) else p
@@ -184,7 +184,7 @@ def test_insert_explicit_padding_conv3d():
             for n in graph_module.graph.nodes
             if n.target == exir_ops.backend.tosa.CONV3D.default
         )
-        assert conv_node.args[4] == [0, 0, 0, 0, 0, 0]
+        assert conv_node.args[3] == [0, 0, 0, 0, 0, 0]
         padding_node = next(
             n
             for n in graph_module.graph.nodes
@@ -297,3 +297,81 @@ def test_static_large_stride_max_pool_crops_negative_padding(
     assert rewritten_pool.args[0] == pad
     assert rewritten_pool.args[3] == [0, 0, 0, 0]
     assert tuple(rewritten_pool.meta["val"].shape) == (1, 4, 4, 8)
+
+
+@pytest.mark.parametrize(
+    "target_op,weight_shape",
+    [
+        (exir_ops.backend.tosa.CONV2D.default, (4, 2, 2, 3)),
+        (exir_ops.backend.tosa.CONV3D.default, (4, 2, 2, 2, 3)),
+        (exir_ops.backend.tosa.DEPTHWISE_CONV2D.default, (2, 2, 3, 1)),
+    ],
+)
+@pytest.mark.parametrize("input_zero_point", [-13, 0, 17])
+def test_insert_explicit_padding_scalar_zero_point(
+    target_op, weight_shape, input_zero_point
+):
+    spatial_rank = len(weight_shape) - 2
+    output_channels = (
+        weight_shape[-2] * weight_shape[-1]
+        if target_op == exir_ops.backend.tosa.DEPTHWISE_CONV2D.default
+        else weight_shape[0]
+    )
+
+    class TosaConvModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.ones(weight_shape, dtype=torch.int8))
+            self.register_buffer(
+                "bias", torch.zeros(output_channels, dtype=torch.int32)
+            )
+
+        def forward(self, input_tensor):
+            padding = [
+                value
+                for axis in range(1, spatial_rank + 1)
+                for value in (0, input_tensor.shape[axis] % 3)
+            ]
+            return target_op(
+                input_tensor,
+                self.weight,
+                self.bias,
+                padding,
+                [1] * spatial_rank,
+                [1] * spatial_rank,
+                input_zero_point,
+                0,
+                acc_type="INT32",
+            )
+
+    inputs = (torch.ones((1, *([8] * spatial_rank), 3), dtype=torch.int8),)
+    dynamic_shapes = {
+        "input_tensor": {
+            axis: Dim(f"spatial_{axis}", min=4, max=10)
+            for axis in range(1, spatial_rank + 1)
+        }
+    }
+    specification = TosaSpecification.create_from_string("TOSA-1.1+INT+shape")
+    with TosaLoweringContext(specification):
+        exported_program = export(
+            TosaConvModule(), inputs, dynamic_shapes=dynamic_shapes
+        )
+    graph_module = exported_program.graph_module
+    for node in graph_module.graph.find_nodes(op="call_function", target=target_op._op):
+        node.target = target_op
+    graph_module.recompile()
+    shape_env = _get_shape_env_from_gm(graph_module)
+    with TosaLoweringContext(specification, shape_env):
+        graph_module = InsertExplicitPaddingPass()(graph_module).graph_module
+    graph_module.graph.lint()
+    conv_node = next(
+        node for node in graph_module.graph.nodes if node.target == target_op
+    )
+    padding_node = conv_node.args[0]
+    assert padding_node.target == exir_ops.backend.tosa.PAD.default
+    pad_value = padding_node.args[2]
+    assert pad_value.target == exir_ops.backend.tosa.CONST.default
+    assert pad_value.args == ([input_zero_point], [1], torch.int8)
+    assert pad_value.meta["val"].dtype == torch.int8
+    assert conv_node.args[3] == [0] * (2 * spatial_rank)
+    assert conv_node.args[6:] == (input_zero_point, 0)

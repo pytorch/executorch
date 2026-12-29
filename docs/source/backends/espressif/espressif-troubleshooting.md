@@ -55,7 +55,7 @@ The runtime logs "The total number of kernels to be registered is larger than th
 
 ## The firmware is too big for the app partition
 
-The build fails with `Part 'factory' 0/0 @ 0x10000 size 0x200000 (overflow ...)`. The example project reserves 2 MB for the app, and the program is embedded in it. Use a larger app partition, as described under *Flash and cache settings* in {doc}`espressif-overview`.
+The model is embedded in the firmware image, which must fit in the selected app partition. For large-model tests on 8 MiB boards, select `partitions_large_models.csv` as described under *Flash and cache settings* in {doc}`espressif-overview`; it provides a 5 MiB app without OTA slots.
 
 ## Inference is slower than expected
 

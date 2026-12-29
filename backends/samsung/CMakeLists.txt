@@ -49,6 +49,7 @@ endif()
 
 # add logging library
 add_library(enn_logging STATIC)
+include(${CMAKE_CURRENT_SOURCE_DIR}/serialization/compile_options.cmake)
 
 if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64")
   add_subdirectory(
@@ -70,32 +71,7 @@ if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64")
                                                     "${GG_API_LIB}"
   )
 
-  set(_enn_compile_options_schema
-      ${CMAKE_CURRENT_SOURCE_DIR}/serialization/compile_options_def.fbs
-  )
-
-  set(_enn_schema_generate_dir
-      "${CMAKE_BINARY_DIR}/schema/include/executorch/backends/samsung"
-  )
-  # Paths to headers generated from the .fbs files.
-  string(REGEX REPLACE "serialization/([^/]+)[.]fbs$" "\\1_generated.h"
-                       generated_header "${fbs_file}"
-  )
-  set(_enn_schema_output "${_enn_schema_generate_dir}/${generated_header}")
-
-  # Generate the headers from the .fbs files.
-  add_custom_command(
-    OUTPUT ${_enn_schema_output}
-    COMMAND ${FLATC_EXECUTABLE} --cpp --cpp-std c++11 --scoped-enums -o
-            "${_enn_schema_generate_dir}" ${_enn_compile_options_schema}
-    DEPENDS ${_enn_compile_options_schema}
-    WORKING_DIRECTORY ${EXECUTORCH_SOURCE_DIR}
-    COMMENT "Generating enn compile options headers"
-    VERBATIM
-  )
-  add_custom_target(
-    enn_compile_options_output ALL DEPENDS ${_enn_schema_output}
-  )
+  enn_target_compile_options(PyEnnWrapperAdaptor ${EXECUTORCH_SOURCE_DIR})
 
   set_target_properties(
     PyEnnWrapperAdaptor PROPERTIES CXX_VISIBILITY_PRESET hidden
@@ -104,12 +80,6 @@ if(${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64")
     PyEnnWrapperAdaptor PRIVATE pybind11::module pybind11::lto graphgen_api
                                 enn_logging
   )
-  target_include_directories(
-    PyEnnWrapperAdaptor BEFORE
-    PRIVATE ${CMAKE_BINARY_DIR}/schema/include
-            ${EXECUTORCH_SOURCE_DIR}/third-party/flatbuffers/include
-  )
-  add_dependencies(PyEnnWrapperAdaptor enn_compile_options_output)
   pybind11_extension(PyEnnWrapperAdaptor)
 
   # PyGraphWrapperAdaptor
@@ -142,6 +112,7 @@ endif()
 if(${ANDROID})
   target_link_libraries(enn_logging PRIVATE ${android_log})
   add_library(enn_backend STATIC)
+  enn_target_compile_options(enn_backend ${EXECUTORCH_SOURCE_DIR})
   target_link_libraries(enn_backend PRIVATE enn_logging extension_runner_util)
   executorch_target_link_options_shared_lib(enn_backend)
   target_compile_options(enn_backend PRIVATE -Wno-deprecated-declarations)

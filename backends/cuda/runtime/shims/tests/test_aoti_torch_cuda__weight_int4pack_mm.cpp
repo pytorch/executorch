@@ -51,7 +51,9 @@ class AOTITorchInt4MMTest : public ::testing::Test {
   }
 
   // Helper to create a BFloat16 tensor
-  Tensor* create_bfloat16_tensor(const std::vector<int64_t>& sizes) {
+  Tensor* create_bfloat16_tensor(
+      const std::vector<int64_t>& sizes,
+      int32_t device = 0) {
     Tensor* tensor;
 
     AOTITorchError error = aoti_torch_empty_strided(
@@ -60,14 +62,16 @@ class AOTITorchInt4MMTest : public ::testing::Test {
         nullptr, // default strides
         static_cast<int32_t>(slim_c10::ScalarType::BFloat16),
         static_cast<int32_t>(slim_c10::DeviceType::CUDA),
-        0, // device index
+        device,
         &tensor);
 
     return (error == Error::Ok) ? tensor : nullptr;
   }
 
   // Helper to create an Int32 tensor
-  Tensor* create_int32_tensor(const std::vector<int64_t>& sizes) {
+  Tensor* create_int32_tensor(
+      const std::vector<int64_t>& sizes,
+      int32_t device = 0) {
     Tensor* tensor;
 
     AOTITorchError error = aoti_torch_empty_strided(
@@ -76,7 +80,7 @@ class AOTITorchInt4MMTest : public ::testing::Test {
         nullptr, // default strides
         static_cast<int32_t>(slim_c10::ScalarType::Int),
         static_cast<int32_t>(slim_c10::DeviceType::CUDA),
-        0, // device index
+        device,
         &tensor);
 
     return (error == Error::Ok) ? tensor : nullptr;
@@ -320,4 +324,69 @@ TEST_F(AOTITorchInt4MMTest, LargerTensors) {
   EXPECT_EQ(output->dim(), 2);
   EXPECT_EQ(output->size(0), m);
   EXPECT_EQ(output->size(1), n);
+}
+
+// A method loaded on device 1 runs int4mm there: the output lands on device 1
+// and matches the same product on device 0.
+TEST_F(AOTITorchInt4MMTest, RunsOnTheDeviceOfItsInput) {
+  int device_count = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+  if (device_count < 2) {
+    GTEST_SKIP() << "needs two CUDA devices";
+  }
+  const int64_t m = 2;
+  const int64_t k = 128;
+  const int64_t n = 64;
+  const int64_t qGroupSize = 128;
+  const std::vector<int64_t> a_sizes = {m, k};
+  const std::vector<int64_t> b_sizes = {n / 8, k / (8 * 16), 32, 4};
+  const std::vector<int64_t> scale_sizes = {k / qGroupSize, n, 2};
+  // Small finite BFloat16 values and arbitrary packed weights.
+  std::vector<uint16_t> a(m * k);
+  std::vector<int32_t> b(b_sizes[0] * b_sizes[1] * 32 * 4);
+  std::vector<uint16_t> scales(scale_sizes[0] * n * 2);
+  for (size_t i = 0; i < a.size(); ++i) {
+    a[i] = static_cast<uint16_t>(0x3C00 + i % 64);
+  }
+  for (size_t i = 0; i < b.size(); ++i) {
+    b[i] = static_cast<int32_t>(i * 2654435761u);
+  }
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scales[i] = static_cast<uint16_t>(0x3C00 + i % 32);
+  }
+  const auto upload = [](Tensor* tensor, const void* data, size_t nbytes) {
+    ASSERT_NE(tensor, nullptr);
+    ASSERT_EQ(
+        cudaMemcpy(tensor->data_ptr(), data, nbytes, cudaMemcpyHostToDevice),
+        cudaSuccess);
+  };
+  std::vector<std::vector<uint16_t>> results;
+  for (const int32_t device : {0, 1}) {
+    ASSERT_EQ(cudaSetDevice(device), cudaSuccess);
+    Tensor* A = create_bfloat16_tensor(a_sizes, device);
+    Tensor* B = create_int32_tensor(b_sizes, device);
+    Tensor* qScaleAndZeros = create_bfloat16_tensor(scale_sizes, device);
+    upload(A, a.data(), a.size() * sizeof(uint16_t));
+    upload(B, b.data(), b.size() * sizeof(int32_t));
+    upload(qScaleAndZeros, scales.data(), scales.size() * sizeof(uint16_t));
+    Tensor* output = nullptr;
+    ASSERT_EQ(
+        aoti_torch_cuda__weight_int4pack_mm(
+            A, B, qGroupSize, qScaleAndZeros, &output),
+        Error::Ok);
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->device_index(), device);
+    std::vector<uint16_t> host(m * n);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            host.data(),
+            output->data_ptr(),
+            host.size() * sizeof(uint16_t),
+            cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    results.push_back(host);
+  }
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  EXPECT_EQ(results[0], results[1]);
 }

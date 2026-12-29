@@ -8,6 +8,7 @@ import argparse
 import getpass
 import logging
 import os
+import shlex
 import subprocess
 from abc import ABC, abstractmethod
 from functools import partial
@@ -15,7 +16,6 @@ from typing import Any, Callable, Dict, final, List, Optional, Union
 
 import numpy as np
 import torch
-
 from executorch.backends.qualcomm.export_utils import Device, generate_inputs, QnnConfig
 from executorch.examples.models.llama.evaluate.eager_eval import EagerEvalWrapper
 from executorch.examples.qualcomm.oss_scripts.llama import LLMModelConfig
@@ -40,10 +40,7 @@ from executorch.examples.qualcomm.oss_scripts.llama.inference import (
     ModelInference,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.tokenizer import TokenizerWrapper
-from executorch.examples.qualcomm.oss_scripts.llama.utils import (
-    retrieve_info_from_pte,
-    safe_dataloader_iter,
-)
+from executorch.examples.qualcomm.oss_scripts.llama.utils import retrieve_info_from_pte
 from executorch.examples.qualcomm.utils import make_output_dir
 from pytorch_tokenizers.hf_tokenizer import HuggingFaceTokenizer
 from pytorch_tokenizers.llama2c import Llama2cTokenizer as SentencePieceTokenizer
@@ -145,21 +142,9 @@ class EvalBase(ABC):
                 ]
             )
             if self.is_multimodal:
-                encoder_path = self.pte_paths[
-                    next(
-                        filter(
-                            lambda m: m in self.pte_paths,
-                            [AUDIO_ENCODER, VISION_ENCODER],
-                        )
-                    )
-                ]
-                base_cmd = " ".join(
-                    [
-                        base_cmd,
-                        f"--decoder_path {self.pte_paths[TEXT_DECODER]}",
-                        f"--encoder_path {encoder_path}",
-                        f"--tok_embedding_path {self.pte_paths[TOK_EMBEDDING]}",
-                    ]
+                base_cmd += (
+                    f" --decoder_path {shlex.quote(self.pte_paths[TEXT_DECODER])}"
+                    f" --tok_embedding_path {shlex.quote(self.pte_paths[TOK_EMBEDDING])}"
                 )
             else:
                 base_cmd = " ".join(
@@ -186,21 +171,9 @@ class EvalBase(ABC):
                 ]
             )
             if self.is_multimodal:
-                encoder_path = self.pte_paths[
-                    next(
-                        filter(
-                            lambda m: m in self.pte_paths,
-                            [AUDIO_ENCODER, VISION_ENCODER],
-                        )
-                    )
-                ]
-                base_cmd = " ".join(
-                    [
-                        base_cmd,
-                        f"--decoder_path {os.path.basename(self.pte_paths[TEXT_DECODER])}",
-                        f"--encoder_path {os.path.basename(encoder_path)}",
-                        f"--tok_embedding_path {os.path.basename(self.pte_paths[TOK_EMBEDDING])}",
-                    ]
+                base_cmd += (
+                    f" --decoder_path {shlex.quote(os.path.basename(self.pte_paths[TEXT_DECODER]))}"
+                    f" --tok_embedding_path {shlex.quote(os.path.basename(self.pte_paths[TOK_EMBEDDING]))}"
                 )
             else:
                 base_cmd = " ".join(
@@ -215,6 +188,19 @@ class EvalBase(ABC):
                     ]
                 )
 
+        if self.is_multimodal:
+            for modality, flag in (
+                (AUDIO_ENCODER, "audio_encoder_path"),
+                (VISION_ENCODER, "vision_encoder_path"),
+            ):
+                if modality not in self.pte_paths:
+                    continue
+                path = self.pte_paths[modality]
+                if not args.enable_x86_64:
+                    path = os.path.basename(path)
+                if DECODER_MODEL_VERSION[args.decoder_model] != "lfm3_omni":
+                    flag = "encoder_path"
+                base_cmd += f" --{flag} {shlex.quote(path)}"
         return base_cmd
 
     def _init_multimodal_base_cmd(self, modality_inputs):
@@ -416,10 +402,9 @@ class SqnrEval(EvalBase):
         runtime_tokenizer_path,
         is_multimodal,
         dataset_builder,
-        encoder: Optional[Union[torch.nn.Module, torch.fx.GraphModule]] = None,
+        encoders: dict[str, torch.nn.Module] | None = None,
         tok_embedding: Optional[Union[torch.nn.Module, torch.fx.GraphModule]] = None,
-        audio_token_id: Optional[int] = None,
-        image_token_id: Optional[int] = None,
+        modality_token_ids: dict[str, int] | None = None,
     ):
         super().__init__(
             args, pte_paths, runtime_tokenizer_path, is_multimodal, dataset_builder
@@ -443,14 +428,13 @@ class SqnrEval(EvalBase):
         self._inference = ModelInference(
             decoder=DecoderInference(
                 get_example_inputs=get_example_inputs,
-                audio_token_id=audio_token_id,
-                image_token_id=image_token_id,
+                modality_token_ids=modality_token_ids,
                 max_context_len=self.max_seq_length,
                 use_i64_token=args.embedding_quantize is not None,
             ),
-            encoder=EncoderInference() if encoder is not None else None,
+            encoder=EncoderInference() if encoders else None,
         )
-        self._encoder_module = encoder
+        self._encoder_modules = encoders or {}
         self._tok_embedding_module = tok_embedding
         self.decoder_model_config = decoder_model_config
 
@@ -474,27 +458,20 @@ class SqnrEval(EvalBase):
 
     def run(self, message: MessageSample, audio_paths=None, image_paths=None):
         dataloaders = self.dataset_builder.build_runtime_dataloader(message)
-        audio_dataloader = dataloaders.get(AUDIO_ENCODER)
-        vision_dataloader = dataloaders.get(VISION_ENCODER)
-        text_dataloader = dataloaders[TEXT_DECODER]
-        audio_batch, vision_batch, text_batch = next(
-            iter(
-                zip(
-                    safe_dataloader_iter(audio_dataloader),
-                    safe_dataloader_iter(vision_dataloader),
-                    text_dataloader,
-                )
-            )
-        )
+        text_batch = next(iter(dataloaders[TEXT_DECODER]))
         token_ids = text_batch["token_ids"]
         input_ids, attn_mask = text_batch["input_ids"], text_batch["attention_mask"]
-        encoder_inputs = (audio_batch or vision_batch or {}).get("inputs")
+        encoder_inputs = {
+            modality: next(iter(loader))["inputs"]
+            for modality, loader in dataloaders.items()
+            if modality in self._encoder_modules and loader is not None
+        }
         logits = self._inference.predict_step(
             self.source_model,
             input_ids=input_ids,
             attn_mask=attn_mask,
             tok_embedding=self._tok_embedding_module,
-            encoder_module=self._encoder_module,
+            encoder_modules=self._encoder_modules,
             encoder_inputs=encoder_inputs,
         )
 

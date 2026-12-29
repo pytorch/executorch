@@ -50,6 +50,8 @@
 
 - op: acosh.out
 
+- op: adaptive_avg_pool1d.out
+
 - op: add.out
 
 - op: add.Scalar_out
@@ -392,6 +394,8 @@
 - op: softplus.out
 
 - op: sort.values
+
+- op: sort.values_stable
 
 - op: split_copy.Tensor_out
 

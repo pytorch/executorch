@@ -72,13 +72,14 @@ ARG TORCHCI_REPORTS
 ARG SKIP_PYTORCH
 ARG PYTORCH_BUILD_MAX_JOBS
 COPY ./common/install_pytorch.sh install_pytorch.sh
+COPY ./common/install_pinned_pytorch.sh install_pinned_pytorch.sh
 COPY ./common/utils.sh utils.sh
 # A host docker build let sccache reach its S3 bucket with the EC2 instance
 # role; a BuildKit pod has no instance metadata, so docker-builds passes the
 # credentials in as this secret. World-readable because the sccache server runs
 # as ci-user; a secret mount never lands in a layer.
 RUN --mount=type=secret,id=aws-credentials,mode=0444 \
-    if [ -z "${SKIP_PYTORCH}" ]; then bash ./install_pytorch.sh; fi && rm install_pytorch.sh utils.sh
+    if [ -z "${SKIP_PYTORCH}" ]; then bash ./install_pytorch.sh; fi && rm install_pytorch.sh install_pinned_pytorch.sh utils.sh
 
 ARG LINTRUNNER
 # Install lintrunner if needed
@@ -121,6 +122,15 @@ RUN rm -r install_arm_downloads.sh arm-setup
 ARG QNN_SDK
 
 ARG MEDIATEK_SDK
+
+# Cache the CIFAR-10 dataset the NXP jobs load through torchvision.
+ARG NXP_SDK
+ENV NXP_DATASET_CACHE=/opt/nxp-dataset-cache
+COPY ./common/install_nxp_datasets.sh install_nxp_datasets.sh
+RUN if [ -n "${NXP_SDK}" ]; then \
+    bash ./install_nxp_datasets.sh || echo "NXP dataset cache not populated"; \
+    fi
+RUN rm install_nxp_datasets.sh
 
 ARG CUDA_WINDOWS_CROSS_COMPILE
 ARG CUDA_VERSION

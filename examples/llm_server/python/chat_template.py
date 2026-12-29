@@ -7,15 +7,19 @@
 """Render OpenAI chat messages into a single prompt string.
 
 The ExecuTorch runner tokenizes a plain prompt; chat formatting is the server's
-job (control plane). We require the model's own Hugging Face ``chat_template``
-(via ``--hf-tokenizer``) for correct, tool-aware, reasoning-aware formatting.
+job (control plane). We use the Hugging Face tokenizer's ``chat_template``
+(via ``--hf-tokenizer``) unless a trusted template is supplied at startup.
 The generic ChatML fallback is opt-in only (``allow_fallback``): it is
 approximate and cannot reproduce model-specific controls (e.g. enable_thinking),
 so it must be a deliberate choice rather than a silent default.
 """
 
+import argparse
 import json
 import logging
+from collections.abc import Callable
+from copy import deepcopy
+from pathlib import Path
 from typing import Any, Optional
 
 from .errors import APIError
@@ -48,6 +52,85 @@ _TOOL_RESPONSE_GENERATION_PROMPT_MARKERS = (
     "<tool_response|>\n",
     "<turn|>\n",
 )
+
+
+def _validated_chat_template(template: Any) -> str:
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("chat_template must be a nonempty string")
+    return template
+
+
+def _validated_system_profile(profile: Any) -> dict[str, str]:
+    if not isinstance(profile, dict):
+        raise ValueError("system profile must be a JSON object")
+    if not profile:
+        raise ValueError("system profile must define at least one field")
+    for key, value in profile.items():
+        if key not in ("model_identity", "tool_use_instruction"):
+            raise ValueError(f"unknown system profile field: {key!r}")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"system profile field {key!r} must be a nonempty string")
+    return dict(profile)
+
+
+def _read_chat_template(path: str) -> str:
+    try:
+        return _validated_chat_template(
+            Path(path).expanduser().read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"{path}: {error}") from error
+
+
+def _read_system_profile(path: str) -> dict[str, str]:
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8")
+        return _validated_system_profile(json.loads(text))
+    except (OSError, ValueError) as error:
+        raise argparse.ArgumentTypeError(f"{path}: {error}") from error
+
+
+def add_template_config_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--chat-template-file",
+        dest="chat_template",
+        type=_read_chat_template,
+        metavar="PATH",
+        help="Use this trusted UTF-8 Jinja file instead of the model's chat template.",
+    )
+    parser.add_argument(
+        "--system-profile",
+        type=_read_system_profile,
+        metavar="PATH",
+        help="UTF-8 JSON object with optional model_identity and tool_use_instruction strings.",
+    )
+
+
+def template_config_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """Forward only explicit startup options, leaving model defaults intact."""
+    config = {
+        "chat_template": args.chat_template,
+        "system_profile": args.system_profile,
+    }
+    return {key: value for key, value in config.items() if value is not None}
+
+
+def validate_request_template_kwargs(kwargs: Optional[dict[str, Any]]) -> None:
+    for key in (
+        "chat_template",
+        "server_system_profile",
+        "conversation",
+        "tools",
+        "add_generation_prompt",
+        "tokenize",
+    ):
+        if kwargs and key in kwargs:
+            raise APIError(
+                400,
+                f"chat_template_kwargs.{key} is reserved for server configuration.",
+                "invalid_request_error",
+                "invalid_value",
+            )
 
 
 def _content_text(content) -> str:
@@ -93,6 +176,40 @@ def _decode_tool_call_arguments(messages: list[dict[str, Any]]) -> None:
                     pass
 
 
+def format_tool_names(
+    messages: list[ChatMessage],
+    tools: Optional[list[dict[str, Any]]],
+    *,
+    format_name: Callable[[str], str],
+) -> tuple[list[ChatMessage], Optional[list[dict[str, Any]]]]:
+    """Apply a model's naming convention to validated function tools and history.
+
+    Work on copies: the API, output parser and transcript still use the client's names.
+    """
+    tools = deepcopy(tools)
+    seen = set()
+    for tool in tools or ():
+        fn = tool["function"]
+        name = format_name(fn["name"])
+        if name in seen:
+            raise APIError(
+                400,
+                "Ambiguous tool names after formatting",
+                "invalid_request_error",
+                "invalid_value",
+            )
+        seen.add(name)
+        fn["name"] = name
+    messages = [m.model_copy(deep=True) for m in messages]
+    for message in messages:
+        if message.role == "tool" and message.name:
+            message.name = format_name(message.name)
+        for call in message.tool_calls or ():
+            if call.function.name:
+                call.function.name = format_name(call.function.name)
+    return messages, tools
+
+
 class ChatTemplate:
     def __init__(
         self,
@@ -105,12 +222,12 @@ class ChatTemplate:
         append_generation_prompt_after_tool_response: bool = False,
         tool_response_generation_prompt_markers: Optional[tuple[str, ...]] = None,
         chat_template: Optional[str] = None,
+        system_profile: Optional[dict[str, str]] = None,
     ):
         if strip_rendered_prefix and strip_rendered_bos:
             raise ValueError("use either strip_rendered_prefix or strip_rendered_bos")
-        # Server-level defaults (e.g. {"enable_thinking": False}); per-request
-        # chat_template_kwargs override these.
-        self._defaults = default_template_kwargs or {}
+        if chat_template is not None:
+            chat_template = _validated_chat_template(chat_template)
         self._assistant_header = assistant_header
         self._warned_assistant_header = False
         self._strip_rendered_prefix = strip_rendered_prefix
@@ -160,6 +277,83 @@ class ChatTemplate:
             logger.warning(
                 "No --hf-tokenizer; using approximate ChatML (no thinking control)."
             )
+        self._configure_render_options(
+            default_template_kwargs, chat_template, system_profile
+        )
+
+    def _configure_render_options(self, defaults, chat_template, system_profile):
+        self._defaults = dict(defaults or {})
+        if chat_template is not None:
+            # HF consults the render kwarg before the tokenizer's template.
+            self._defaults.pop("chat_template", None)
+        if "server_system_profile" in self._defaults:
+            raise ValueError(
+                "pass system_profile directly, not in default_template_kwargs"
+            )
+        self._system_profile = (
+            _validated_system_profile(system_profile)
+            if system_profile is not None
+            else None
+        )
+        if self._hf is None and chat_template is not None:
+            raise ValueError(
+                "chat_template requires an HF tokenizer; ChatML fallback cannot render it"
+            )
+        if self._hf is None and self._system_profile is not None:
+            raise ValueError(
+                "system_profile requires an HF chat template; ChatML fallback cannot render it"
+            )
+
+    def _prepare_inputs(
+        self,
+        messages: list[ChatMessage],
+        tools: Optional[list[dict[str, Any]]],
+    ) -> tuple[list[ChatMessage], Optional[list[dict[str, Any]]]]:
+        return messages, tools
+
+    def _render_hf(
+        self,
+        messages: list[ChatMessage],
+        tools: Optional[list[dict[str, Any]]] = None,
+        template_kwargs: Optional[dict[str, Any]] = None,
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        messages, tools = self._prepare_inputs(messages, tools)
+        kwargs = {**self._defaults, **(template_kwargs or {})}
+        if self._system_profile is not None:
+            kwargs["server_system_profile"] = self._system_profile.copy()
+        dumped = [m.model_dump(exclude_none=True) for m in messages]
+        _decode_tool_call_arguments(dumped)
+        from jinja2 import TemplateError, TemplateSyntaxError
+
+        try:
+            rendered = self._hf.apply_chat_template(
+                dumped,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **kwargs,
+            )
+        except TemplateSyntaxError as error:
+            raise ValueError(f"Invalid chat template: {error}") from error
+        except TemplateError as error:
+            raise APIError(
+                400,
+                f"Invalid chat template input: {error}",
+                "invalid_request_error",
+                "invalid_value",
+            ) from error
+        if self._strip_rendered_prefix and rendered.startswith(
+            self._strip_rendered_prefix
+        ):
+            rendered = rendered[len(self._strip_rendered_prefix) :]
+        elif self._strip_rendered_prefix:
+            raise ValueError(
+                "rendered prompt did not start with configured strip prefix "
+                f"{self._strip_rendered_prefix!r}"
+            )
+        return rendered
 
     def render(
         self,
@@ -167,38 +361,16 @@ class ChatTemplate:
         tools: Optional[list[dict[str, Any]]] = None,
         template_kwargs: Optional[dict[str, Any]] = None,
     ) -> str:
-        kwargs = {**self._defaults, **(template_kwargs or {})}
+        validate_request_template_kwargs(template_kwargs)
         if self._hf is not None:
-            dumped = [m.model_dump(exclude_none=True) for m in messages]
-            _decode_tool_call_arguments(dumped)
-            from jinja2 import TemplateError
-
-            try:
-                rendered = self._hf.apply_chat_template(
-                    dumped,
-                    tools=tools,
-                    add_generation_prompt=True,
-                    tokenize=False,
-                    **kwargs,
-                )
-            except TemplateError as error:
-                raise APIError(
-                    400,
-                    f"Invalid chat template input: {error}",
-                    "invalid_request_error",
-                    "invalid_value",
-                ) from error
-            if self._strip_rendered_prefix and rendered.startswith(
-                self._strip_rendered_prefix
-            ):
-                rendered = rendered[len(self._strip_rendered_prefix) :]
-            elif self._strip_rendered_prefix:
-                raise ValueError(
-                    "rendered prompt did not start with configured strip prefix "
-                    f"{self._strip_rendered_prefix!r}"
-                )
+            rendered = self._render_hf(
+                messages,
+                tools=tools,
+                template_kwargs=template_kwargs,
+                add_generation_prompt=True,
+            )
             return self._maybe_append_tool_response_generation_prompt(
-                rendered, messages, tools, kwargs
+                rendered, messages, tools, template_kwargs
             )
         return self._fallback(messages)
 
@@ -207,7 +379,7 @@ class ChatTemplate:
         rendered: str,
         messages: list[ChatMessage],
         tools: Optional[list[dict[str, Any]]],
-        template_kwargs: dict[str, Any],
+        template_kwargs: Optional[dict[str, Any]],
     ) -> str:
         if (
             not self._append_generation_prompt_after_tool_response
@@ -219,7 +391,15 @@ class ChatTemplate:
             rendered.endswith(marker)
             for marker in self._tool_response_generation_prompt_markers
         )
-        if not has_prompt_marker and not rendered.endswith(self._assistant_header):
+        header_after_marker = (
+            bool(self._assistant_header)
+            and rendered.endswith(self._assistant_header)
+            and any(
+                rendered[: -len(self._assistant_header)].endswith(marker)
+                for marker in self._tool_response_generation_prompt_markers
+            )
+        )
+        if not has_prompt_marker and not header_after_marker:
             return rendered
 
         prompt = self._assistant_header + self.generation_preamble(
@@ -227,7 +407,7 @@ class ChatTemplate:
         )
         if not prompt or rendered.endswith(prompt):
             return rendered
-        if rendered.endswith(self._assistant_header):
+        if header_after_marker:
             return rendered + prompt[len(self._assistant_header) :]
         return rendered + prompt
 
@@ -248,6 +428,7 @@ class ChatTemplate:
         the resident one (for Qwen3 the scaffold is tool-independent -> same key).
         Returns ``""`` for the fallback / no-scaffold templates (fix is a no-op).
         """
+        validate_request_template_kwargs(template_kwargs)
         merged = {**self._defaults, **(template_kwargs or {})}
         if tools:
             try:
@@ -262,11 +443,26 @@ class ChatTemplate:
         cached = self._preamble_cache.get(key)
         if cached is not None:
             return cached
-        rendered = self.render(
-            [ChatMessage(role="user", content="")],
-            tools=tools,
-            template_kwargs=template_kwargs,
-        )
+        try:
+            rendered = self.render(
+                [ChatMessage(role="user", content="")],
+                tools=tools,
+                template_kwargs=template_kwargs,
+            )
+        except APIError as error:
+            # Template syntax errors raise ValueError above; a runtime APIError
+            # here means a valid template rejected the synthetic empty-user
+            # probe (e.g., via raise_exception). Warn instead of failing startup;
+            # generation_preamble_for_prompt still recovers the actual prefix.
+            if not self._warned_assistant_header:
+                logger.warning(
+                    "Chat template rejected the empty-user generation-preamble "
+                    "probe (%s); preamble recovery will inspect each rendered prompt.",
+                    error.message,
+                )
+                self._warned_assistant_header = True
+            self._preamble_cache[key] = ""
+            return ""
         marker = self._assistant_header
         idx = rendered.rfind(marker) if marker else -1
         if idx == -1 and not self._warned_assistant_header:
@@ -279,6 +475,49 @@ class ChatTemplate:
             self._warned_assistant_header = True
         preamble = rendered[idx + len(marker) :] if idx != -1 else ""
         self._preamble_cache[key] = preamble
+        return preamble
+
+    def generation_preamble_for_prompt(
+        self,
+        rendered_prompt: str,
+        messages: list[ChatMessage],
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        template_kwargs: Optional[dict[str, Any]] = None,
+        probe: Optional[str] = None,
+    ) -> Optional[str]:
+        """Recover the actual generation prefix emitted after ``assistant_header``
+        for ``rendered_prompt``.
+
+        Diffs ``rendered_prompt`` against an ``add_generation_prompt=False``
+        render of ``messages`` so multi-header or message-dependent prefixes
+        cannot masquerade as a shorter suffix. Returns ``None`` if the boundary
+        cannot be verified or contains multiple assistant headers, signaling the
+        caller to skip stored-token replay for this turn rather than corrupting
+        history.
+        """
+        if probe is None:
+            probe = self.generation_preamble(template_kwargs, tools=tools)
+        marker = self._assistant_header
+        if self._hf is None or not marker:
+            return probe
+        try:
+            without_gen = self._render_hf(
+                messages,
+                tools=tools,
+                template_kwargs=template_kwargs,
+                add_generation_prompt=False,
+            )
+        except (APIError, ValueError):
+            return None
+        if not rendered_prompt.startswith(without_gen):
+            return None
+        gen_prompt = rendered_prompt[len(without_gen) :]
+        if not gen_prompt.startswith(marker):
+            return None
+        preamble = gen_prompt[len(marker) :]
+        if marker in preamble:
+            return None
         return preamble
 
     def assistant_header(self) -> str:

@@ -90,6 +90,24 @@ function(vulkan_op_test test_name test_src)
   add_test(${test_name} ${test_name})
 endfunction()
 
+if(TARGET vulkan_backend)
+  add_executable(vulkan_sdpa_cache_update_test sdpa_cache_update_test.cpp)
+  target_include_directories(
+    vulkan_sdpa_cache_update_test PRIVATE ${COMMON_INCLUDES}
+  )
+  target_link_libraries(
+    vulkan_sdpa_cache_update_test PRIVATE GTest::gtest_main vulkan_backend
+                                          executorch_core
+  )
+  add_test(vulkan_sdpa_cache_update_test vulkan_sdpa_cache_update_test)
+
+  add_executable(vulkan_sdpa_bench sdpa_bench.cpp)
+  target_include_directories(vulkan_sdpa_bench PRIVATE ${COMMON_INCLUDES})
+  target_link_libraries(
+    vulkan_sdpa_bench PRIVATE vulkan_backend executorch_core
+  )
+endif()
+
 if(TARGET vulkan_backend AND LIB_TORCH)
   vulkan_op_test(
     vulkan_sdpa_av_test ${CMAKE_CURRENT_SOURCE_DIR}/sdpa_av_test.cpp

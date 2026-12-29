@@ -3,11 +3,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from functools import partial
+
 import pytest
 import torch
 from executorch.backends.arm._passes.decompose_index_tensor_to_gather_pass import (
     DecomposeIndexTensorToGatherPass,
 )
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
@@ -53,3 +56,18 @@ def test_constant_out_of_bounds_index_raises(dim: int, index: int):
             match=rf"index {index} is out of bounds for dimension {dim} with size 5",
         ):
             decompose_pass(edge_exported_program.graph_module)
+
+
+def test_decompose_constant_index_pipeline() -> None:
+    index = "executorch_exir_dialects_edge__ops_aten_index_Tensor"
+    PassPipeline(
+        ConstantIndexTensor(0, 1),
+        (torch.randn(2),),
+        ops_before_pass={index: 1},
+        ops_not_after_pass=[index],
+        passes_with_exported_program=[
+            partial(  # type: ignore[list-item]
+                DecomposeIndexTensorToGatherPass, decompose_constant_indices=True
+            )
+        ],
+    ).run()

@@ -11,6 +11,7 @@
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
+#include <cstdlib>
 
 #ifdef EXECUTORCH_ENABLE_EVENT_TRACER
 #include <executorch/devtools/etdump/etdump_flatcc.h>
@@ -60,6 +61,7 @@ using ::executorch::extension::BufferDataLoader;
 using ::executorch::runtime::Error;
 using ::executorch::runtime::EValue;
 using ::executorch::runtime::EventTracer;
+using ::executorch::runtime::Result;
 using ::executorch::runtime::Tag;
 using ::executorch::runtime::TensorInfo;
 
@@ -521,6 +523,124 @@ class ET_EXPERIMENTAL JsETDumpResult final {
 };
 #endif
 
+// EM_ASYNC_JS needs Asyncify, which only the WebGPU build links with.
+#ifdef EXECUTORCH_WASM_WEBGPU
+// Reads [offset, offset + size) of the Blob registered as Module.__etBlobs[id]
+// into dst. Suspends the Wasm stack (Asyncify) until the read finishes. Returns
+// 0, or a negative code on failure.
+EM_ASYNC_JS(
+    int,
+    et_blob_read,
+    (int id, double offset, double size, void* dst),
+    {
+      const blob = Module.__etBlobs && Module.__etBlobs[id];
+      if (!blob)
+        return -1;
+      try {
+        const bytes = new Uint8Array(
+            await blob.slice(offset, offset + size).arrayBuffer());
+        if (bytes.byteLength != size)
+          return -2;
+        HEAPU8.set(bytes, dst);
+        return 0;
+      } catch (e) {
+        return -3;
+      }
+    });
+
+// Synchronous fast path: if the registered object has a trySync(start, end)
+// method that returns the bytes already in memory (e.g. prefetched), copy them
+// without suspending. Returns 0 on success, 1 when the caller must make the
+// asynchronous read, or a negative code on failure.
+EM_JS(int, et_blob_read_sync, (int id, double offset, double size, void* dst), {
+  const blob = Module.__etBlobs && Module.__etBlobs[id];
+  if (!blob || typeof blob.trySync != 'function')
+    return 1;
+  const ab = blob.trySync(offset, offset + size);
+  if (!ab)
+    return 1;
+  if (ab.byteLength != size)
+    return -2;
+  HEAPU8.set(new Uint8Array(ab), dst);
+  return 0;
+});
+
+/**
+ * EXPERIMENTAL: a DataLoader over a JavaScript Blob (e.g. an OPFS File), read
+ * segment by segment, so a program never has to be resident in memory as a
+ * whole. Each load() allocates just that segment; constants freed after upload
+ * leave the heap at about the largest segment.
+ */
+class ET_EXPERIMENTAL BlobDataLoader final
+    : public executorch::runtime::DataLoader {
+ public:
+  BlobDataLoader(int id, size_t size) : id_(id), size_(size) {}
+
+  ET_NODISCARD Result<executorch::runtime::FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const executorch::runtime::DataLoader::SegmentInfo& segment_info)
+      const override {
+    if (offset > size_ || size > size_ - offset) {
+      return Error::InvalidArgument;
+    }
+    if (size == 0) {
+      return executorch::runtime::FreeableBuffer(nullptr, 0, nullptr);
+    }
+    void* data = std::aligned_alloc(
+        kAlignment, (size + kAlignment - 1) / kAlignment * kAlignment);
+    if (data == nullptr) {
+      return Error::MemoryAllocationFailed;
+    }
+    const Error err = load_into(offset, size, segment_info, data);
+    if (err != Error::Ok) {
+      std::free(data);
+      return err;
+    }
+    return executorch::runtime::FreeableBuffer(
+        data, size, [](void*, void* d, size_t) { std::free(d); });
+  }
+
+  ET_NODISCARD Error load_into(
+      size_t offset,
+      size_t size,
+      const executorch::runtime::DataLoader::SegmentInfo& /*segment_info*/,
+      void* buffer) const override {
+    if (offset > size_ || size > size_ - offset) {
+      return Error::InvalidArgument;
+    }
+    if (size == 0) {
+      return Error::Ok;
+    }
+    int rc = et_blob_read_sync(
+        id_, static_cast<double>(offset), static_cast<double>(size), buffer);
+    if (rc == 1) {
+      rc = et_blob_read(
+          id_, static_cast<double>(offset), static_cast<double>(size), buffer);
+    }
+    if (rc != 0) {
+      ET_LOG(
+          Error,
+          "BlobDataLoader: read of %zu bytes at %zu failed (%d)",
+          size,
+          offset,
+          rc);
+      return Error::AccessFailed;
+    }
+    return Error::Ok;
+  }
+
+  ET_NODISCARD Result<size_t> size() const override {
+    return size_;
+  }
+
+ private:
+  static constexpr size_t kAlignment = 64;
+  int id_;
+  size_t size_;
+};
+#endif
+
 /**
  * EXPERIMENTAL: Wrapper around extension/Module for JavaScript.
  */
@@ -555,6 +675,23 @@ class ET_EXPERIMENTAL JsModule final {
         std::make_unique<Module>(
             std::move(loader), nullptr, nullptr, std::move(etdump_gen)));
   }
+
+#ifdef EXECUTORCH_WASM_WEBGPU
+  // `id`: the key of a Blob in Module.__etBlobs (registered by the caller),
+  // `size`: its byte length.
+  static std::unique_ptr<JsModule> load_from_blob(int id, double size) {
+#ifdef EXECUTORCH_ENABLE_EVENT_TRACER
+    std::unique_ptr<EventTracer> etdump_gen = std::make_unique<ETDumpGen>();
+#else
+    std::unique_ptr<EventTracer> etdump_gen = nullptr;
+#endif
+    return std::make_unique<JsModule>(std::make_unique<Module>(
+        std::make_unique<BlobDataLoader>(id, static_cast<size_t>(size)),
+        nullptr,
+        nullptr,
+        std::move(etdump_gen)));
+  }
+#endif
 
   static std::unique_ptr<JsModule> load(val data) {
     if (data.isNull() || data.isUndefined()) {
@@ -722,6 +859,9 @@ EMSCRIPTEN_BINDINGS(WasmBindings) {
 
   class_<JsModule>("Module")
       .class_function("load", &JsModule::load)
+#ifdef EXECUTORCH_WASM_WEBGPU
+      .class_function("loadFromBlob", &JsModule::load_from_blob)
+#endif
       .function("getMethods", &JsModule::get_methods)
       .function("loadMethod", &JsModule::load_method)
       .function("getMethodMeta", &JsModule::get_method_meta)

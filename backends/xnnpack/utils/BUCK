@@ -8,6 +8,7 @@ fbcode_target(_kind = runtime.python_library,
     srcs = glob(["*.py"]),
     deps = [
         "//caffe2:torch",
+        "//executorch/backends/transforms:remove_clone_ops",
         "//executorch/exir:lib",
         "//executorch/exir:pass_manager",
         "//executorch/exir/backend/canonical_partitioners:config_partitioner_lib",

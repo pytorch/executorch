@@ -106,5 +106,21 @@ UNARY_G1 = {
     "neg": (torch.neg, _lin(-6.0, 6.0)),
     "hardswish": (F.hardswish, _lin(-6.0, 6.0)),
 }
+
+
+def rope_angles(shape: tuple[int, ...]) -> torch.Tensor:
+    """Rotary-embedding angles position * inv_freq (head dim 24, base 10000,
+    positions 0..1025, as in ESM-2), tiled to `shape`; up to ~1025 radians."""
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, 24, 2, dtype=torch.float32) / 24))
+    angles = (torch.arange(1026, dtype=torch.float32)[:, None] * inv_freq).reshape(-1)
+    n = 1
+    for d in shape:
+        n *= d
+    return angles.repeat((n + angles.numel() - 1) // angles.numel())[:n].reshape(shape)
+
+
+# op name -> torch fn for the large-argument sin/cos suites.
+TRIG_LARGE = {"sin_large": torch.sin, "cos_large": torch.cos}
+
 # tan + hardsigmoid deferred: absent from the Vulkan partitioner (op_registry.py),
 # so they can't be delegated yet; porting needs a partitioner extension (own diff).

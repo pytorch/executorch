@@ -139,6 +139,9 @@ def EXIRATenDialectVerifier(  # noqa: C901
                     torch.ops.aten.mkldnn_rnn_layer.default,
                     torch.ops.aten._upsample_bicubic2d_aa.default,
                     torch.ops.aten._upsample_bilinear2d_aa.default,
+                    # Preserve tie order for stable sort and argsort. Any partitioner
+                    # can leave this overload for the CPU sort.values_stable kernel.
+                    torch.ops.aten.sort.stable,
                     torch.ops.aten.quantize_per_tensor.default,
                     torch.ops.aten.dequantize.self,
                     torch.ops.aten.max.default,  # TODO(T188268054)

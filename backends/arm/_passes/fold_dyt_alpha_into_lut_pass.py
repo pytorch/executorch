@@ -15,14 +15,17 @@ from typing import cast, Optional, Set, Type
 
 import torch
 from executorch.backends.arm._passes.arm_pass import ArmPass
-from executorch.backends.arm._passes.arm_pass_utils import create_node, get_param_tensor
+from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
+    create_node,
+    get_param_tensor,
+)
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     compute_multiplier_and_shift as _compute_multiplier_and_shift,
     rescale_parameters,
 )
-from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -353,13 +356,14 @@ class FoldDyTAlphaIntoLUTPass(ArmPass):
             )
             insert_pos = next(iter(graph_module.graph.nodes))
             with graph_module.graph.inserting_before(insert_pos):
-                table_constant = create_constant_placeholder(
+                table_constant = create_constant_placeholder_from_node(
                     exp_program=self.exported_program,
                     graph=graph_module.graph,
                     kind=InputKind.BUFFER,
                     name=f"b_{match.tanh.name}_dyt_table_constant",
                     data=table,
                     persistent_buffer=True,
+                    from_node=match.tanh,
                 )
             with graph_module.graph.inserting_before(match.tanh):
                 table_node = create_node(

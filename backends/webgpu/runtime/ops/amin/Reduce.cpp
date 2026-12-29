@@ -138,7 +138,7 @@ void amin_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         AminParams p = {};
         p.num_rows = rows;
         p.reduce_size = rsize;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc =
             utils::compute_2d_workgroup_count(g.device(), rows, 1, "amin");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

@@ -54,9 +54,9 @@ zephyr_workspace/
 ```bash
 mkdir zephyr_workspace && cd zephyr_workspace
 python3 -m venv .venv && source .venv/bin/activate
-pip install west "cmake<4.0.0" pyelftools ninja jsonschema
+pip install west "cmake>=3.28,<4.0.0" pyelftools ninja jsonschema
 
-west init --manifest-rev v4.4.0
+west init --manifest-rev v4.5.0
 ```
 
 ### 2. Add ExecuTorch as a module

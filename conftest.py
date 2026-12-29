@@ -1,13 +1,23 @@
 import hashlib
-import importlib
 import os
 import platform
 import sys
 
-import pytest
 import torch
 
+from tools.pytest_torchci import pytest_configure  # noqa: F401
+
 collect_ignore_glob: list[str] = []
+
+# AOTInductor names a build directory after the generated code and deletes files from it when it is
+# done, so two pytest-xdist workers building the same code break each other. Give each worker its
+# own Inductor cache; the Triton cache, which is safe to share, stays common to them.
+if _worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
+    _cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or default_cache_dir()
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.join(_cache, "triton"))
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(_cache, _worker)
 
 # Skip Apple tests on Windows. Note that some Core ML tests can run on Linux, as the AOT flow
 # is available. Tests will manage this internally. However, the coremltools import is not available
@@ -33,68 +43,6 @@ if not _coremltools_is_declared:
     collect_ignore_glob += [
         "backends/apple/coreml/**",
     ]
-
-
-_TORCHCI_PLUGIN = "torch.testing._internal.torchci.plugin"
-
-
-def _torchci_preflight(env):
-    """Why PyTorch's test-run reporter cannot run in this CI job, or None.
-
-    linux_job_v3 sets RUNNER_TEST_RUN_REPORTS_DIR only for jobs that opt in.
-    """
-    try:
-        importlib.import_module(_TORCHCI_PLUGIN)
-        report = importlib.import_module("torch.testing._internal.torchci.report")
-        if report.SCHEMA_VERSION != "1.0":
-            raise RuntimeError("requires report schema 1.0")
-        if tuple(map(int, pytest.__version__.split(".")[:2])) < (7, 3):
-            raise RuntimeError("requires pytest >= 7.3")
-        job_id = env.get("JOB_ID", "")
-        if not job_id.isdigit() or int(job_id) <= 0:
-            raise RuntimeError("requires a positive JOB_ID")
-        if not env.get("GITHUB_REPOSITORY"):
-            raise RuntimeError("requires GITHUB_REPOSITORY")
-    except Exception as error:
-        return error
-    return None
-
-
-def _torchci_warn(config, error):
-    line = f"::warning::torchci: test-run reports disabled: {error}"
-    try:
-        reporter = config.pluginmanager.get_plugin("terminalreporter")
-        if reporter is not None:
-            reporter.write_line(line)
-            return
-    except Exception:
-        pass  # Fall back to stdout below; a warning must not fail the run.
-    print(line)
-
-
-# trylast: pytest's terminal reporter registers in its own pytest_configure.
-@pytest.hookimpl(trylast=True)
-def pytest_configure(config):
-    # Registered here rather than with pytest_plugins, which pytest rejects in a
-    # conftest.py it loads after startup. Reporting is best-effort, as in
-    # PyTorch: any failure only disables the report and never fails the tests.
-    env = os.environ
-    if not env.get("RUNNER_TEST_RUN_REPORTS_DIR"):
-        return
-    error = _torchci_preflight(env)
-    try:
-        if error is None:
-            if not config.getoption("torchci_report_prefix", None):
-                config.option.torchci_report_prefix = os.path.join(
-                    env["RUNNER_TEST_RUN_REPORTS_DIR"],
-                    env.get("TORCHCI_REPORT_NAME", "pytest"),
-                )
-            config.pluginmanager.import_plugin(_TORCHCI_PLUGIN)
-        elif not env.get("PYTEST_XDIST_WORKER"):
-            _torchci_warn(config, error)
-    except Exception as e:
-        if not env.get("PYTEST_XDIST_WORKER"):
-            _torchci_warn(config, e)
 
 
 def pytest_runtest_setup(item):

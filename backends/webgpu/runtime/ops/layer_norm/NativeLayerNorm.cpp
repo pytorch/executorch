@@ -76,7 +76,7 @@ void resize_native_layer_norm(WebGPUGraph& g, const LayerNormResizeState& s) {
   p.row_width = s.row_width;
   p.epsilon = s.epsilon;
   p.has_affine = s.has_affine;
-  wgpuQueueWriteBuffer(g.queue(), s.params_buf, 0, &p, sizeof(p));
+  g.write_params(s.params_buf, 0, &p, sizeof(p));
   auto& dispatch = g.dispatch_at(s.dispatch_idx);
   dispatch.workgroup_count_x = std::min(p.num_rows, s.stride_x);
   dispatch.workgroup_count_y = utils::div_up(p.num_rows, s.stride_x);

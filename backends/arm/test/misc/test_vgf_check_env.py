@@ -154,7 +154,7 @@ def test_model_converter_check_fails_when_missing(monkeypatch):
     result = check_env._check_model_converter()
 
     assert result.status == check_env.STATUS_FAIL
-    assert "model-converter" in result.detail
+    assert model_converter.MODEL_CONVERTER_BINARY in result.detail
     assert result.action is not None
 
 
@@ -621,7 +621,7 @@ def test_model_converter_preflight_and_vgf_compile_share_executable_resolution(
     minimum_version = model_converter.MIN_MODEL_CONVERTER_VERSION
 
     converter = _make_executable(
-        tmp_path / "model-converter",
+        tmp_path / model_converter.MODEL_CONVERTER_BINARY,
         "#!/usr/bin/env python3\n"
         "from pathlib import Path\n"
         "import sys\n"
@@ -661,7 +661,7 @@ def test_model_converter_resolution_ignores_path_and_environment(
     trusted_scripts.mkdir()
 
     trusted_converter = _make_executable(
-        trusted_scripts / "model-converter",
+        trusted_scripts / model_converter.MODEL_CONVERTER_BINARY,
         "#!/bin/sh\nexit 0\n",
     )
 
@@ -669,7 +669,7 @@ def test_model_converter_resolution_ignores_path_and_environment(
     attacker_dir.mkdir()
 
     attacker_converter = _make_executable(
-        attacker_dir / "model-converter",
+        attacker_dir / model_converter.MODEL_CONVERTER_BINARY,
         "#!/bin/sh\nexit 99\n",
     )
 
@@ -702,7 +702,7 @@ def test_model_converter_resolution_does_not_fall_back_to_path(
     attacker_dir.mkdir()
 
     attacker_converter = _make_executable(
-        attacker_dir / "model-converter",
+        attacker_dir / model_converter.MODEL_CONVERTER_BINARY,
         "#!/bin/sh\nexit 0\n",
     )
 
@@ -735,11 +735,11 @@ def test_model_converter_resolution_rejects_symlink(
     attacker_dir.mkdir()
 
     attacker_converter = _make_executable(
-        attacker_dir / "model-converter",
+        attacker_dir / model_converter.MODEL_CONVERTER_BINARY,
         "#!/bin/sh\nexit 0\n",
     )
 
-    trusted_name = trusted_scripts / "model-converter"
+    trusted_name = trusted_scripts / model_converter.MODEL_CONVERTER_BINARY
 
     try:
         trusted_name.symlink_to(attacker_converter)
@@ -800,7 +800,7 @@ def test_unavailable_bundled_model_converter_preserves_probes_and_fallback(
     assert check_env._check_model_converter().status == check_env.STATUS_FAIL
 
     converter = _make_executable(
-        scripts_dir / "model-converter",
+        scripts_dir / model_converter.MODEL_CONVERTER_BINARY,
         f"#!/bin/sh\necho model-converter {model_converter.MIN_MODEL_CONVERTER_VERSION}\n",
     )
 
@@ -820,7 +820,7 @@ def test_buck_model_converter_ignores_environment(monkeypatch, tmp_path):
         model_converter, "_model_converter_scripts_dir", lambda: scripts_dir
     )
     attacker = _make_executable(
-        tmp_path / "model-converter",
+        tmp_path / model_converter.MODEL_CONVERTER_BINARY,
         "#!/bin/sh\nexit 99\n",
     )
     monkeypatch.setenv("PATH", str(tmp_path))

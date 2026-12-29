@@ -176,6 +176,24 @@ def define_common_targets(is_fbcode = False):
         src_file=":generated_op_correctness_tests_cpp[op_tests.cpp]"
     )
 
+    runtime.cxx_binary(
+        name = "sdpa_bench",
+        srcs = ["sdpa_bench.cpp"],
+        platforms = get_platforms(),
+        define_static_target = False,
+        deps = [
+            "//executorch/backends/vulkan:vulkan_graph_runtime",
+            "//executorch/runtime/core/exec_aten:lib",
+            "//executorch/runtime/platform:platform",
+        ],
+    )
+    define_test_targets(
+        "sdpa_cache_update_test",
+        extra_deps = [
+            "//executorch/runtime/core/exec_aten:lib",
+            "//executorch/runtime/platform:platform",
+        ],
+    )
     define_test_targets(
         "sdpa_av_test",
         extra_deps = [

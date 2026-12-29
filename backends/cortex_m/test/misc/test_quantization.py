@@ -252,9 +252,10 @@ class SharedQspecSurroundedQuantizedOp(torch.nn.Module):
     }
     ops_after_transforms = {
         "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_maximum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_maximum_default": 0,
         "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 0,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 1,
         "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default": 1,
     }
 
@@ -274,6 +275,27 @@ class SharedQspecSurroundedQuantizedOpConstant(torch.nn.Module):
         x2 = torch.add(x1, torch.ones(2, 2))
         x3 = torch.maximum(x1, x2)
         return x3
+
+
+class SharedQspecSurroundedTwoInputQuantizedOp(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_add_Tensor": 1,
+        "executorch_exir_dialects_edge__ops_aten_maximum_default": 1,
+        "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default": 1,
+    }
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_maximum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 2,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 0,
+        "executorch_exir_dialects_edge__ops_dim_order_ops__clone_dim_order_default": 1,
+    }
+
+    def forward(self, x, y):
+        x1 = torch.clone(x)
+        x2 = torch.add(x1, y)
+        return torch.maximum(x1, x2)
 
 
 class SharedQspecSub(torch.nn.Module):
@@ -350,6 +372,10 @@ test_cases = {
     "surrounded_quantized_op_constant": McuTestCase(
         SharedQspecSurroundedQuantizedOpConstant(),
         (ramp_tensor(-2, 2, (2, 2)),),
+    ),
+    "surrounded_two_input_quantized_op": McuTestCase(
+        SharedQspecSurroundedTwoInputQuantizedOp(),
+        (ramp_tensor(-128, 2, (2, 3, 4)), ramp_tensor(-2, 2, (2, 3, 4))),
     ),
     "output_fork_non_shared": McuTestCase(
         SharedQspecOutputForkNonShared(),

@@ -3,20 +3,25 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast
 
 import torch
 
-from executorch.backends.arm.ao_ext.mxfp import mxfp_str_to_dtype
+from executorch.backends.arm.constants import MAX_RANK
 from executorch.backends.arm.tosa.cast_support import supported_tosa_casts
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
+from executorch.backends.arm.tosa.dialect.ops._common import validate_mx_operand
 from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
 
 from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
-from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
+from executorch.backends.arm.tosa.tosa_mx_tensor import (
+    MXFPValueType,
+    TosaMxTensor,
+    TosaMxType,
+)
+from torch._subclasses.fake_tensor import FakeTensor
 
 INT_SPECS = TosaSpecification.all_versions_for_profile("INT")
 FP_SPECS = TosaSpecification.all_versions_for_profile("FP")
@@ -28,87 +33,47 @@ def _supported_casts() -> set[tuple[torch.dtype, torch.dtype]]:
 
 
 @register_tosa_op(
-    "CAST(Tensor input, ScalarType dtype) -> Tensor",
+    "CAST(Tensor input, ScalarType? dtype=None, *, str? mx_format=None) -> Tensor",
     DUAL_PROFILE_SPECS,
 )
-def CAST(input: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+def CAST(
+    input: torch.Tensor,
+    dtype: torch.dtype | None = None,
+    *,
+    mx_format: str | None = None,
+) -> torch.Tensor:
+    """Describe a scalar or composite type conversion.
+
+    Args:
+        input (torch.Tensor): Scalar-typed or composite input tensor.
+        dtype (torch.dtype | None): Destination scalar type.
+        mx_format (str | None): Complete destination composite type identifier.
+
+    Returns:
+        torch.Tensor: Fake result retaining the logical input shape.
+
+    """
+    if (dtype is None) == (mx_format is None):
+        raise TosaValueError(
+            "CAST requires exactly one of dtype or mx_format", op="CAST"
+        )
+    if isinstance(input, TosaMxTensor):
+        value = validate_mx_operand(input, "CAST")
+        if mx_format is not None or dtype not in (torch.float32, torch.bfloat16):
+            raise TosaValueError(
+                "Composite CAST requires an FP32 or BF16 output", op="CAST"
+            )
+        if dtype == torch.bfloat16 and not get_context_spec().support_extension("bf16"):
+            raise TosaValueError("BF16 CAST requires the +bf16 extension", op="CAST")
+        return value.payload.new_empty(value.shape, dtype=dtype)
+    if mx_format is not None:
+        return _cast_mx(input, mx_format)
     if (input.dtype, dtype) not in _supported_casts():
         raise TosaValueError(
             f"Unsupported CAST from {input.dtype} to {dtype} for TOSA spec {get_context_spec()}",
             op="CAST",
         )
     return torch.empty_like(input, dtype=dtype)
-
-
-@register_tosa_op(
-    "CAST_TO_BLOCK_SCALED(Tensor input, SymInt block_size, str output_dtype) -> (Tensor, Tensor)",
-    [TosaSpecification.create_from_string("TOSA-1.1+FP")],
-)
-def CAST_TO_BLOCK_SCALED(
-    input: torch.Tensor,
-    block_size: int,
-    output_dtype: str,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    tosa_spec = get_context_spec()
-
-    if not tosa_spec.support_float() or not tosa_spec.support_extension("mxfp"):
-        raise TosaValueError(
-            f"TOSA spec {tosa_spec} doesn't support MXFP block-scaled casts",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-
-    if input.dtype not in (torch.float32, torch.bfloat16):
-        raise TosaValueError(
-            f"Unsupported input dtype {input.dtype} for CAST_TO_BLOCK_SCALED",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-    if input.dtype == torch.bfloat16 and not (
-        tosa_spec.support_extension("bf16") or tosa_spec.support_extension("mxfp")
-    ):
-        raise TosaValueError(
-            f"TOSA spec {tosa_spec} doesn't support bf16",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-
-    if input.ndim < 1:
-        raise TosaValueError(
-            "CAST_TO_BLOCK_SCALED requires rank >= 1",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-    if block_size != 32:
-        raise TosaValueError(
-            f"Unsupported block_size {block_size} (must be 32)",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-    if input.shape[-1] % block_size != 0:
-        raise TosaValueError(
-            f"Last dim {input.shape[-1]} must be divisible by block_size {block_size}",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-
-    scale_tensor_dtype = torch.float8_e8m0fnu
-    elem_dtype = mxfp_str_to_dtype(output_dtype)
-    if elem_dtype not in (
-        torch.float4_e2m1fn_x2,
-        DTYPE_FP6_E2M3,
-        DTYPE_FP6_E3M2,
-        torch.float8_e4m3fn,
-        torch.float8_e5m2,
-    ):
-        raise TosaValueError(
-            f"Unsupported block-scaled output dtype {output_dtype}",
-            op="CAST_TO_BLOCK_SCALED",
-        )
-    scale_shape = (*input.shape[:-1], input.shape[-1] // block_size)
-    if elem_dtype == torch.float4_e2m1fn_x2:
-        output_shape = (*input.shape[:-1], input.shape[-1] // 2)
-        output_data = input.new_empty(output_shape, dtype=torch.uint8)
-    elif elem_dtype in (DTYPE_FP6_E2M3, DTYPE_FP6_E3M2):
-        output_data = input.new_empty(input.shape, dtype=torch.uint8)
-    else:
-        output_data = torch.empty_like(input, dtype=cast(torch.dtype, elem_dtype))
-    output_scale = input.new_empty(scale_shape, dtype=scale_tensor_dtype)
-    return output_data, output_scale
 
 
 def validate_rescale_zero_points(
@@ -172,6 +137,12 @@ def _validate_rescale_unsigned(
 @register_tosa_op(
     "RESCALE(Tensor input1, int[] multiplier, int[] shift, int input_zp, int output_zp, *, ScalarType dtype, bool scale32=True, str rounding_mode='SINGLE_ROUND', bool per_channel=False, bool input_unsigned=False, bool output_unsigned=False) -> Tensor",
     INT_SPECS,
+    constant_operands={
+        "multiplier": lambda args: torch.int32 if args["scale32"] else torch.int16,
+        "shift": torch.int8,
+        "input_zp": "input1",
+        "output_zp": "dtype",
+    },
 )
 def RESCALE(
     x: torch.Tensor,
@@ -215,3 +186,37 @@ def RESCALE(
     )
     _validate_rescale_unsigned(x.dtype, dtype, input_unsigned, output_unsigned)
     return torch.empty_like(x, dtype=dtype)
+
+
+def _cast_mx(input: torch.Tensor, mx_format: str) -> TosaMxTensor:
+    try:
+        tensor_type = TosaMxType.from_id(mx_format)
+        tensor_type.validate_spec(get_context_spec())
+    except ValueError as error:
+        raise TosaValueError(str(error), op="CAST") from error
+    if input.dtype not in (torch.float32, torch.bfloat16):
+        raise TosaValueError("MXFP CAST requires FP32 or BF16 input", op="CAST")
+    if input.dtype == torch.bfloat16 and not get_context_spec().support_extension(
+        "bf16"
+    ):
+        raise TosaValueError("BF16 CAST requires the +bf16 extension", op="CAST")
+    if not 1 <= input.ndim <= MAX_RANK or input.shape[-1] == 0 or input.shape[-1] % 32:
+        raise TosaValueError(
+            "MXFP CAST requires rank 1 to MAX_RANK and a block-aligned final axis",
+            op="CAST",
+        )
+    if not isinstance(input, FakeTensor):
+        raise NotImplementedError("Composite CAST supports fake execution only")
+    payload_shape = list(input.shape)
+    if tensor_type.value_type is MXFPValueType.FP4E2M1FN:
+        payload_shape[-1] //= 2
+    payload = input.new_empty(payload_shape, dtype=tensor_type.payload_dtype)
+    scales = input.new_empty(
+        (*input.shape[:-1], input.shape[-1] // 32), dtype=torch.float8_e8m0fnu
+    )
+    return TosaMxTensor(payload, scales, tensor_type)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.CAST.default)
+def _mx_cast_dispatch(func, types, args, kwargs):
+    return CAST(*args, **kwargs)

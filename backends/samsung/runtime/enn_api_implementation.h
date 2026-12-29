@@ -60,6 +60,9 @@ class EnnApi {
       NumberOfBuffersInfo* out_buffers_info,
       const int session_id,
       const bool do_commit);
+  EnnReturn (*EnnGenerateBufferSpaceDev)(
+      const EnnModelId model_id,
+      const int session_count) = nullptr;
   EnnReturn (*EnnExecuteModelWithSessionIdWait)(
       const EnnModelId model_id,
       const int session_id);
@@ -119,6 +122,8 @@ typedef EnnReturn (*EnnAllocateAllBuffersWithSessionId_fn)(
     NumberOfBuffersInfo* out_buffers_info,
     const int session_id,
     const bool do_commit);
+using EnnGenerateBufferSpaceDev_fn =
+    EnnReturn (*)(const EnnModelId model_id, const int session_count);
 typedef EnnReturn (*EnnExecuteModelWithSessionIdWait_fn)(
     const EnnModelId model_id,
     const int session_id);

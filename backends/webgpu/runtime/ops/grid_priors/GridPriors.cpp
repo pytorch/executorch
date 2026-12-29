@@ -132,7 +132,7 @@ void grid_priors_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.width = static_cast<uint32_t>(w);
         p.stride = stride_f;
         p.offset = offset_f;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), static_cast<uint32_t>(n), wg_size, "grid_priors");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

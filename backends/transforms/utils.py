@@ -1,10 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 from typing import Optional
 
 import torch
@@ -22,6 +23,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     FakeTensorConverter,
     FakeTensorMode,
+    maybe_get_fake_mode,
 )
 from torch.export.graph_signature import (
     ExportGraphSignature,
@@ -34,13 +36,37 @@ from torch.export.graph_signature import (
 from torch.fx import map_arg
 
 
+def inherit_decomposition_provenance(
+    parent: torch.fx.Node, child: torch.fx.Node
+) -> None:
+    """Attach the model origin to a child copied from a make_fx decomposition."""
+    for key in (
+        "debug_handle",
+        "stack_trace",
+        "nn_module_stack",
+        "torch_fn",
+        "from_node",
+    ):
+        value = parent.meta.get(key)
+        if value is not None:
+            child.meta[key] = copy.copy(value)
+    child.meta["source_fn_stack"] = [
+        *parent.meta.get("source_fn_stack", []),
+        (parent.name, parent.target),
+        (child.name, child.target),
+    ]
+
+
 def _fake_mode_from_node(node: torch.fx.Node) -> FakeTensorMode:
     """Pull the graph's FakeTensorMode off a node's meta['val'], which is a
     FakeTensor for single-output nodes and a tuple/list of them otherwise."""
     val = node.meta["val"]
     if isinstance(val, (tuple, list)):
         val = next(v for v in val if isinstance(v, FakeTensor))
-    return val.fake_mode
+    mode = maybe_get_fake_mode(val)
+    if mode is None:
+        raise RuntimeError("Expected fake tensor metadata to determine the fake mode")
+    return mode
 
 
 def _get_fake_tensor_mode(graph: torch.fx.Graph, data: torch.Tensor) -> torch.Tensor:
@@ -79,6 +105,14 @@ def reserve_node_names(graph_module: torch.fx.GraphModule) -> None:
     namespace = graph_module.graph._graph_namespace
     for node in graph_module.graph.nodes:
         namespace._used_names.add(node.name)
+
+
+def would_alias_graph_io(node: torch.fx.Node, replacement: torch.fx.Node) -> bool:
+    """Whether folding node would make its output reuse a graph input or another output."""
+    output = node.graph.output_node()
+    return output in node.users and (
+        replacement.op == "placeholder" or output in replacement.users
+    )
 
 
 def is_get_attr_node(node: torch.fx.Node) -> bool:
@@ -121,9 +155,16 @@ def get_constant(ep: ExportedProgram, node: torch.fx.Node) -> Optional[torch.Ten
     """Return the tensor backing a lifted constant placeholder, or None.
 
     Unlike get_param_tensor, non-constant nodes yield None instead of raising, and
-    parameters are unwrapped to plain tensors.
+    parameters are unwrapped to plain tensors. A buffer the program mutates is not a
+    constant: its tensor holds only the initial value.
     """
-    if node.op != "placeholder" or not is_param_node(ep, node):
+    signature = ep.graph_signature
+    if (
+        node.op != "placeholder"
+        or not is_param_node(ep, node)
+        or signature.inputs_to_buffers.get(node.name)
+        in signature.buffers_to_mutate.values()
+    ):
         return None
     tensor = get_param_tensor(ep, node)
     return tensor.data if isinstance(tensor, torch.nn.Parameter) else tensor

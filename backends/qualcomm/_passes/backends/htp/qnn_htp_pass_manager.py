@@ -8,8 +8,10 @@ from executorch.backends.qualcomm._passes import (
     DecomposeReciprocal,
     RecomposeHadamard,
     RemoveRedundancy,
+    TagPositionalSinCos,
 )
 from executorch.backends.qualcomm._passes.qnn_pass_manager import QnnPassManager
+from executorch.backends.qualcomm.utils.constants import QCOM_PASS_ACTIVATE_KEY
 
 
 class QnnHtpPassManager(QnnPassManager):
@@ -25,6 +27,7 @@ class QnnHtpPassManager(QnnPassManager):
         # The current change is intended to proactively prepare for the upcoming deprecation of the export pipeline.
         pass_activations = super().get_default_pass_activations()
         pass_activations.extend([(DecomposeReciprocal, True)])
+        pass_activations.append((TagPositionalSinCos, True))
         return pass_activations
 
     @classmethod
@@ -34,6 +37,33 @@ class QnnHtpPassManager(QnnPassManager):
         deps = super().get_passes_dependency_for_capture_program()
         deps.update({DecomposeReciprocal: [RemoveRedundancy]})
         return deps
+
+    @classmethod
+    def _move_terminal_passes_to_end(cls, passes):
+        # Run it last, just before the terminal passes, so it tags the graph
+        # the partitioner sees.
+        passes = cls._move_to_end(passes, [TagPositionalSinCos])
+        return super()._move_terminal_passes_to_end(passes)
+
+    def _check_dep_table(self, dep_table, passes_job):
+        if not any(
+            self._pass_class(p) is TagPositionalSinCos
+            and isinstance(entry, dict)
+            and entry.get(QCOM_PASS_ACTIVATE_KEY)
+            for p, entry in passes_job.items()
+        ):
+            return
+        later = [
+            getattr(that, "__name__", repr(that))
+            for that, these in dep_table.items()
+            if self._pass_class(that) not in self._get_terminal_passes()
+            and TagPositionalSinCos in map(self._pass_class, these)
+        ]
+        if later:
+            raise ValueError(
+                f"dep_table orders {', '.join(later)} after TagPositionalSinCos, "
+                "which always runs last, before the terminal passes."
+            )
 
     @classmethod
     def get_annotation_passes(cls, convert_linear_to_conv2d: bool = False):

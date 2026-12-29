@@ -236,6 +236,12 @@ ATEN_OPS = (
         ],
     ),
     op_target(
+        name = "op_adaptive_avg_pool1d",
+        deps = [
+            "//executorch/kernels/portable/cpu/util:kernel_ops_util",
+        ],
+    ),
+    op_target(
         name = "op_add",
         deps = [
             "//executorch/kernels/portable/cpu/util:broadcast_util",
@@ -985,7 +991,6 @@ ATEN_OPS = (
     op_target(
         name = "op_native_group_norm",
         deps = [
-            ":vec_ops",
             "//executorch/kernels/portable/cpu/util:normalization_ops_util",
         ],
     ),
@@ -1256,6 +1261,10 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
         ],
+    ),
+    op_target(
+        name = "op_sort",
+        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
     ),
     op_target(
         name = "op_split_copy",

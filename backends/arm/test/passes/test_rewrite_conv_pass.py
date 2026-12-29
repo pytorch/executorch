@@ -966,7 +966,7 @@ def test_rewrite_conv_dynamic_keeps_static_padding_when_symbolic_remainder_is_ze
         for n in edge_model.exported_program().graph.nodes
         if n.target == exir_ops.backend.tosa.CONV2D.default
     )
-    padding = conv_node.args[4]
+    padding = conv_node.args[3]
     assert padding == [0, 0, 0, 0]
     assert all(not isinstance(p, torch.SymInt) for p in padding)
 

@@ -172,6 +172,175 @@ async def _barrier(client, proc):
     await operation
 
 
+@pytest.mark.parametrize(
+    "script, status",
+    [
+        ("sys.exit(3)", "exit code 3"),
+        pytest.param(
+            "os.kill(os.getpid(), signal.SIGKILL)",
+            "killed by SIGKILL",
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX exit status"),
+        ),
+    ],
+)
+def test_startup_exit_reports_the_workers_status(script, status):
+    cmd = [sys.executable, "-c", "import os, signal, sys\n" + script]
+    create_subprocess = asyncio.create_subprocess_exec
+    children = []
+
+    async def spawn(*args, **kwargs):
+        proc = await create_subprocess(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    async def run():
+        with patch("asyncio.create_subprocess_exec", spawn):
+            with pytest.raises(
+                WorkerError, match=rf"exited during startup \({status}\)"
+            ):
+                await spawn_multiplexed_worker(cmd)
+        assert len(children) == 1
+        assert children[0].returncode is not None
+
+    _run(run())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor inheritance")
+def test_startup_exit_reports_status_while_a_descendant_holds_stderr(monkeypatch):
+    script = textwrap.dedent(
+        """
+        import os, select, sys
+
+        if os.fork() == 0:
+            os.close(0)
+            os.close(1)
+            # The test releases this gate, with a deadline if the test dies.
+            select.select([int(sys.argv[1])], [], [], 5)
+            os._exit(0)
+        os.close(1)
+        os._exit(3 if os.read(0, 1) == b"x" else 4)
+        """
+    )
+    monkeypatch.setattr(
+        "executorch.examples.llm_server.python.multiplexed_worker_client."
+        "_STARTUP_EXIT_WAIT_SECONDS",
+        1,
+    )
+    create_subprocess = asyncio.create_subprocess_exec
+    wait_for_process = asyncio.subprocess.Process.wait
+
+    async def run():
+        read_fd, release_fd = os.pipe()
+        proc = None
+
+        async def spawn(*args, **kwargs):
+            nonlocal proc
+            proc = await create_subprocess(*args, **kwargs, pass_fds=(read_fd,))
+            return proc
+
+        async def wait(child):
+            if (
+                child is proc
+                and child.returncode is None
+                and not child.stdin.is_closing()
+            ):
+                # Register the real wait before asyncio can observe the exit.
+                child.stdin.write(b"x")
+            return await wait_for_process(child)
+
+        try:
+            cmd = [sys.executable, "-c", script, str(read_fd)]
+            with (
+                patch("asyncio.create_subprocess_exec", spawn),
+                patch.object(asyncio.subprocess.Process, "wait", wait),
+                pytest.raises(WorkerError) as exc,
+            ):
+                await spawn_multiplexed_worker(cmd, stderr=asyncio.subprocess.PIPE)
+            assert proc.returncode == 3
+            assert not proc.stderr.at_eof()
+            assert str(exc.value) == "worker exited during startup (exit code 3)"
+        finally:
+            os.close(release_fd)
+            os.close(read_fd)
+            if proc is not None:
+                if proc.returncode is None:
+                    proc.kill()
+                await asyncio.wait_for(wait_for_process(proc), timeout=5)
+                assert await asyncio.wait_for(proc.stderr.read(), timeout=5) == b""
+
+    _run(run())
+
+
+def test_startup_closed_stdout_cleans_up_without_waiting_for_worker_exit():
+    async def run():
+        proc = _AsyncProc()
+        proc.stdout.feed_eof()
+
+        async def spawn(*args, **kwargs):
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", spawn):
+            with pytest.raises(
+                WorkerError,
+                match=r"^worker closed its output during startup "
+                r"\(no exit status observed within grace period\)$",
+            ):
+                await asyncio.wait_for(spawn_multiplexed_worker(["worker"]), timeout=1)
+        assert proc.signals == ["terminate"]
+        assert proc.reaped
+
+    _run(run())
+
+
+def test_startup_exit_reports_an_unknown_signal_number():
+    async def run():
+        proc = _AsyncProc()
+        proc.stdout.feed_eof()
+        proc.returncode = -999
+        proc.exited.set()
+
+        async def spawn(*args, **kwargs):
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", spawn):
+            with pytest.raises(
+                WorkerError, match=r"exited during startup \(killed by signal 999\)"
+            ):
+                await spawn_multiplexed_worker(["worker"])
+        assert proc.reaped
+
+    _run(run())
+
+
+@pytest.mark.parametrize(
+    "output, eof, message",
+    [
+        (b"garbage\n", False, "invalid worker JSON"),
+        (b"garbage\n", True, "invalid worker JSON"),
+        (b"partial", True, "worker response is oversized or incomplete"),
+        (b"x" * 32 + b"\n", False, "worker response is oversized or incomplete"),
+    ],
+)
+def test_startup_keeps_the_protocol_error_regardless_of_eof(output, eof, message):
+    async def run():
+        proc = _AsyncProc()
+        proc.stdout.feed_data(output)
+        if eof:
+            proc.stdout.feed_eof()
+            proc.returncode = 3
+            proc.exited.set()
+
+        async def spawn(*args, **kwargs):
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", spawn):
+            with pytest.raises(WorkerError, match=message):
+                await spawn_multiplexed_worker(["worker"], max_message_bytes=16)
+        assert proc.reaped
+
+    _run(run())
+
+
 def test_interleaved_generation_lifecycle_and_out_of_order_completion():
     async def scenario():
         async with _real_client(
@@ -1697,18 +1866,55 @@ def test_client_and_generation_reject_cross_loop_use():
 
 @pytest.mark.parametrize("advertised", [None, False, True])
 @pytest.mark.parametrize("stops", [None, [], ["<|native_eos|>", "<|other_eos|>"]])
-def test_ignore_eos_capability_comes_from_native_readiness(advertised, stops):
+def test_capabilities_come_from_native_readiness(advertised, stops):
     async def scenario():
         frame = {"ready": True, "multiplexed": True}
         if advertised is not None:
             frame["supports_ignore_eos"] = advertised
+            frame["supports_video"] = advertised
             frame["default_stop_strings"] = stops
         async with _real_client(
             f"print({json.dumps(frame)!r}, flush=True)", negotiate=True
         ) as client:
             assert client.supports_ignore_eos is (advertised is True)
+            assert client.supports_video is (advertised is True)
             assert client.default_stop_strings == (
                 stops if advertised is not None else None
+            )
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "advertised, expected",
+    [(None, None), (False, False), (True, True), ("false", None)],
+)
+def test_image_capability_is_tristate(advertised, expected):
+    async def scenario():
+        frame = {"ready": True, "multiplexed": True}
+        if advertised is not None:
+            frame["supports_image"] = advertised
+        async with _real_client(
+            f"print({json.dumps(frame)!r}, flush=True)", negotiate=True
+        ) as client:
+            assert client.supports_image is expected
+
+    _run(scenario())
+
+
+def test_image_capability_keeps_the_positional_stop_strings():
+    async def scenario():
+        client = MultiplexedWorkerClient(
+            _AsyncProc(), 0, 64, 64, 1024, 1 << 20, 1 << 20, False, ["<stop>"]
+        )
+        try:
+            assert client.default_stop_strings == ["<stop>"]
+            assert client.supports_image is None
+        finally:
+            await client.close()
+        with pytest.raises(TypeError):
+            MultiplexedWorkerClient(
+                _AsyncProc(), 0, 64, 64, 1024, 1 << 20, 1 << 20, False, None, True
             )
 
     _run(scenario())
@@ -1742,3 +1948,80 @@ def test_invalid_matched_stop_metadata(value):
         MultiplexedWorkerClient._validate_generation_terminal(
             {"matched_stop": value, "finish_reason": "stop"}
         )
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_generate_sends_the_default_budget_mark_only_when_set(marked):
+    async def scenario():
+        async with _real_client(
+            f"""
+            g = recv()
+            assert g.get('max_new_tokens_is_default') is {marked or None}
+            send(g, done=True, generated_token_ids=[], prompt_tokens=2,
+                 completion_tokens=0, finish_reason='length')
+            """
+        ) as client:
+            config = SimpleNamespace(
+                prompt_segments=[{"ids": [1, 2]}],
+                max_new_tokens=8,
+                max_new_tokens_is_default=marked,
+            )
+            stream = client.generate("ignored", config)
+            assert await _collect(stream) == []
+            assert (await stream.wait()).finish_reason == "length"
+
+    _run(scenario())
+
+
+def test_session_controls_pass_a_full_request_table():
+    async def scenario():
+        async with _real_client(
+            """
+            generations = [recv(), recv()]
+            close = recv()
+            assert close['op'] == 'close'
+            send(close, closed=True, existed=True)
+            reset = recv()
+            assert reset['op'] == 'reset'
+            send(reset, reset=True)
+            for g in generations:
+                send(g, done=True, generated_token_ids=[], prompt_tokens=1,
+                     completion_tokens=0, finish_reason='stop')
+            """,
+            max_inflight_requests=2,
+        ) as client:
+            config = SimpleNamespace(prompt_segments=[{"ids": [1]}], max_new_tokens=1)
+            streams = [client.generate("ignored", config) for _ in range(2)]
+            with pytest.raises(WorkerError) as refused:
+                client.generate("ignored", config)
+            assert refused.value.code == "capacity_exhausted"
+
+            assert await client.close_session("idle") is True
+            await client.reset_session("idle")
+
+            for stream in streams:
+                assert await _collect(stream) == []
+                await stream.wait()
+
+    _run(scenario())
+
+
+def test_session_controls_have_their_own_bounded_budget():
+    async def scenario():
+        async with _real_client(
+            """
+            import time
+            close = recv()
+            time.sleep(0.2)
+            send(close, closed=True, existed=False)
+            """,
+            max_inflight_requests=1,
+        ) as client:
+            first = asyncio.ensure_future(client.close_session("a"))
+            await asyncio.sleep(0)
+            with pytest.raises(WorkerError) as refused:
+                await client.close_session("b")
+            assert refused.value.code == "capacity_exhausted"
+            assert await first is False
+
+    _run(scenario())

@@ -65,6 +65,11 @@ if(ESP_PLATFORM)
   option(ET_LOG_DUMP_INPUT "Dump input in log" OFF)
   option(ET_LOG_DUMP_OUTPUT "Dump output in log" ON)
   option(ET_BUNDLE_IO "Set to compile in BundleIO support" OFF)
+  option(
+    ET_BUNDLE_SEQUENCE
+    "Run and verify consecutive bundled inputs instead of benchmarking one case"
+    OFF
+  )
   set(ET_ATOL
       "0.01"
       CACHE STRING "Absolute tolerance for BundleIO testing"
@@ -140,17 +145,17 @@ if(ESP_PLATFORM)
 
   # Link ExecuTorch libraries
   set(esp_runner_libs)
-  list(APPEND esp_runner_libs extension_runner_util executorch
-       executorch_selected_kernels
-  )
+  list(APPEND esp_runner_libs extension_runner_util executorch)
+  if(NOT ET_ESPRESSIF_OPS)
+    list(APPEND esp_runner_libs executorch_selected_kernels)
+    # quantize/dequantize kernels for quantized models with CPU regions
+    if(TARGET quantized_ops_lib)
+      list(APPEND esp_runner_libs quantized_ops_lib)
+    endif()
+  endif()
 
   if(TARGET xnnpack_backend)
     list(APPEND esp_runner_libs xnnpack_backend)
-  endif()
-
-  # quantize/dequantize kernels for quantized models with CPU regions
-  if(TARGET quantized_ops_lib)
-    list(APPEND esp_runner_libs quantized_ops_lib)
   endif()
 
   if(EXECUTORCH_ENABLE_EVENT_TRACER)
@@ -185,6 +190,12 @@ if(ESP_PLATFORM)
 
   if(ET_BUNDLE_IO)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_BUNDLE_IO)
+  endif()
+  if(ET_BUNDLE_SEQUENCE)
+    if(NOT ET_BUNDLE_IO)
+      message(FATAL_ERROR "ET_BUNDLE_SEQUENCE requires ET_BUNDLE_IO")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_BUNDLE_SEQUENCE)
   endif()
 
   target_compile_definitions(

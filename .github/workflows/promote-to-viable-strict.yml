@@ -141,15 +141,29 @@ jobs:
               echo $(( NOW - commit_time ))
             }
 
+            # Retries transient API errors. Output is buffered so a
+            # retried --paginate call never emits partial pages.
+            gh_api() {
+              local out attempt
+              for attempt in 1 2 3; do
+                if out=$(gh api "$@"); then
+                  printf '%s\n' "$out"
+                  return 0
+                fi
+                [ "$attempt" -eq 3 ] || { echo "GitHub API request failed; retrying." >&2; sleep $(( attempt * 10 )); }
+              done
+              return 1
+            }
+
             # Jobs named by an open UNSTABLE issue anywhere in the org
             # are exempt, as in the updater.
-            UNSTABLE_JOBS=$(gh api -X GET search/issues \
+            UNSTABLE_JOBS=$(gh_api -X GET search/issues \
               -f q='org:pytorch label:unstable is:issue is:open' -f per_page=100 \
               --jq '[.items[].title | select(startswith("UNSTABLE")) | ltrimstr("UNSTABLE") | gsub("^\\s+|\\s+$"; "")]') \
               || { echo "::warning::Could not list UNSTABLE issues; treating no job as unstable."; UNSTABLE_JOBS='[]'; }
 
             required_runs() {
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=$1&per_page=100" \
+              gh_api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=$1&per_page=100" \
                 --jq '.workflow_runs[] | select(.name | ascii_downcase | IN("pull", "lint", "trunk", "build documentation", "apple", "viable-strict-gate")) | [.id, .name, .conclusion // "pending"] | @tsv'
             }
 
@@ -164,7 +178,7 @@ jobs:
               while IFS=$'\t' read -r id name conclusion; do
                 [ -n "$id" ] || continue
                 if [ "$conclusion" != "success" ]; then
-                  result=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" \
+                  result=$(gh_api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" \
                     | jq -rn --arg run "$name" --argjson unstable "$UNSTABLE_JOBS" '
                         def unstable: contains("unstable") or IN($unstable[])
                           or (first(capture("^(?<w>.*) \\((?<c>[^,]*),.*\\)") | "\(.w) (\(.c))" | IN($unstable[])) // false);

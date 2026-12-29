@@ -119,15 +119,25 @@ def update_metadata_with_genai_mode(
 
     Args:
         metadata: Metadata dictionary to update
-        chipset: Samsung chipset (e.g., "E9965", "E9955")
+        chipset: Samsung chipset. GenAI mode supports only E9955 and E9965;
+            E9945 is experimental and has no supported GenAI mode mapping.
         genai_mode: Whether genai_mode is enabled
+
+    Raises:
+        ValueError: If GenAI mode is enabled for an unsupported chipset.
     """
     metadata["get_genai_mode"] = 0
     if genai_mode:
         mode_per_chipset = {"E9965": 1211, "E9955": 1215}
         chipset = chipset.upper()
         if chipset not in mode_per_chipset:
-            raise ValueError(f"genai_mode is not supported for chipset {chipset}.")
+            message = (
+                f"--genai_mode is not supported for chipset {chipset}. "
+                "Only E9955 and E9965 have supported GenAI mode mappings."
+            )
+            if chipset == "E9945":
+                message += " Omit --genai_mode for experimental E9945 export."
+            raise ValueError(message)
         metadata["get_genai_mode"] = mode_per_chipset[chipset]
 
 
@@ -551,7 +561,7 @@ def main() -> None:
     parser.add_argument(
         "--genai_mode",
         action="store_true",
-        help="Enable genai mode. If set, get_genai_mode will be set based on chipset. This can improve performance.",
+        help="Enable GenAI mode for E9955 or E9965. Not supported for experimental E9945; omit this flag for E9945 export.",
     )
     parser.add_argument(
         "-p",

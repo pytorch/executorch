@@ -8,10 +8,10 @@
 
 #pragma once
 
-#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/multimodal_runner.h>
+#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/model_version.h>
+#include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
 #include <string>
-#include <vector>
 
 inline const std::string IMG_TOKEN = "<image>";
 
@@ -29,17 +29,17 @@ struct VisionSpecialTokens {
  * Get special tokens based on model version
  */
 inline VisionSpecialTokens get_special_tokens(
-    example::VisionLanguageModel model_version) {
+    example::ModelVersion model_version) {
   VisionSpecialTokens tokens;
   tokens.image_token = IMG_TOKEN;
 
   switch (model_version) {
-    case example::VisionLanguageModel::kSmolvlm:
+    case example::ModelVersion::kSmolvlm:
       tokens.global_img = "<global-img>";
       tokens.fake_wrap_start = "<fake_token_around_image>";
       tokens.fake_wrap_end = "<fake_token_around_image>";
       break;
-    case example::VisionLanguageModel::kInternvl3:
+    case example::ModelVersion::kInternvl3:
       tokens.global_img = "";
       tokens.fake_wrap_start = "<img>";
       tokens.fake_wrap_end = "</img>";
@@ -82,12 +82,12 @@ inline std::string expand_image_tokens(
 inline std::string apply_chat_template(
     const std::string& system_prompt,
     const std::string& prompt,
-    example::VisionLanguageModel model_version) {
+    example::ModelVersion model_version) {
   std::string formatted_prompt;
   VisionSpecialTokens specials = get_special_tokens(model_version);
 
   switch (model_version) {
-    case example::VisionLanguageModel::kSmolvlm: {
+    case example::ModelVersion::kSmolvlm: {
       if (!system_prompt.empty()) {
         formatted_prompt.append(
             "<|start_header_id|>system<|end_header_id|>\n\n");
@@ -99,7 +99,7 @@ inline std::string apply_chat_template(
       formatted_prompt.append("<end_of_utterance>\nAssistant:");
       break;
     }
-    case example::VisionLanguageModel::kInternvl3: {
+    case example::ModelVersion::kInternvl3: {
       if (!system_prompt.empty()) {
         formatted_prompt.append("<|im_start|>system<|im_end|>\n\n");
         formatted_prompt.append(system_prompt);

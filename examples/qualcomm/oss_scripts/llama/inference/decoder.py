@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Mapping, Optional, Sequence, Union
 
 import torch
 from executorch.examples.qualcomm.oss_scripts.llama.masking_utils import AttentionMask
@@ -13,20 +13,28 @@ from executorch.examples.qualcomm.oss_scripts.llama.masking_utils import Attenti
 
 def merge_modality_embeddings(
     input_ids: torch.Tensor,
-    hidden_states: Tuple[torch.Tensor, ...],
+    embeddings_by_token: Mapping[int, Sequence[torch.Tensor]],
     tok_embedding: torch.nn.Module,
-    token_id: int,
 ) -> torch.Tensor:
-    """Merge vision/audio hidden states into token embeddings at the special token positions."""
-    special_image_mask = (input_ids == token_id).unsqueeze(-1)
+    """Replace each modality's placeholders without disturbing prompt order."""
     inputs_embeds = tok_embedding(input_ids)
-    special_image_mask = special_image_mask.expand_as(inputs_embeds).to(
-        inputs_embeds.device
-    )
-    image_hidden_states = torch.cat(hidden_states, dim=1).to(
-        inputs_embeds.device, inputs_embeds.dtype
-    )
-    return inputs_embeds.masked_scatter(special_image_mask, image_hidden_states)
+    for token_id, hidden_states in embeddings_by_token.items():
+        mask = (input_ids == token_id).to(inputs_embeds.device)
+        expected_count = int(mask.sum().item())
+        actual_count = sum(states.shape[1] for states in hidden_states)
+        if actual_count != expected_count:
+            raise ValueError(
+                f"Token {token_id} has {expected_count} placeholders but "
+                f"{actual_count} encoder embedding rows."
+            )
+        if actual_count:
+            embeddings = torch.cat(tuple(hidden_states), dim=1).to(
+                inputs_embeds.device, inputs_embeds.dtype
+            )
+            inputs_embeds = inputs_embeds.masked_scatter(
+                mask.unsqueeze(-1).expand_as(inputs_embeds), embeddings
+            )
+    return inputs_embeds
 
 
 @dataclass
@@ -67,14 +75,14 @@ class DecoderInference:
     def __init__(
         self,
         get_example_inputs: Callable,
-        audio_token_id: Optional[int] = None,
-        image_token_id: Optional[int] = None,
+        modality_token_ids: Mapping[str, int] | None = None,
         max_context_len: int = 1024,
         max_batch_size: int = 1,
         use_i64_token: bool = False,
     ):
-        self.audio_token_id = audio_token_id
-        self.image_token_id = image_token_id
+        self.modality_token_ids = dict(modality_token_ids or {})
+        if len(set(self.modality_token_ids.values())) != len(self.modality_token_ids):
+            raise ValueError("Each modality must have a distinct token id.")
         self.max_context_len = max_context_len
         self.max_batch_size = max_batch_size
         self.pos_ids = (
@@ -101,25 +109,28 @@ class DecoderInference:
         self,
         input_ids: torch.Tensor,
         attn_mask: Optional[AttentionMask] = None,
-        hidden_states: Tuple[torch.Tensor, ...] = (),
-        tok_embedding: Optional[torch.fx.GraphModule] = None,
+        hidden_states: Mapping[str, Sequence[torch.Tensor]] | None = None,
+        tok_embedding: Optional[torch.nn.Module] = None,
     ) -> "DecoderInputs":
         if attn_mask is None:
             attn_mask = self._default_attn_mask
         raw_input_ids: Optional[torch.Tensor] = None
         inputs_embeds: Optional[torch.Tensor] = None
-        if all(
-            (
-                hidden_states,
-                tok_embedding,
-                self.audio_token_id or self.image_token_id,
+        hidden_states = hidden_states or {}
+        if hidden_states.keys() - self.modality_token_ids.keys():
+            raise ValueError(
+                "Modality embeddings were given without a configured token id."
             )
-        ):
+        if tok_embedding is None and hidden_states:
+            raise ValueError("Modality embeddings require token embeddings.")
+        if tok_embedding is not None:
             inputs_embeds = merge_modality_embeddings(
                 input_ids,
-                hidden_states,
+                {
+                    token: hidden_states.get(modality, ())
+                    for modality, token in self.modality_token_ids.items()
+                },
                 tok_embedding,
-                self.audio_token_id or self.image_token_id,
             )
         else:
             raw_input_ids = input_ids
@@ -138,8 +149,8 @@ class DecoderInference:
         module: Union[torch.nn.Module, torch.fx.GraphModule],
         input_ids: torch.Tensor,
         attn_mask: Optional[AttentionMask] = None,
-        hidden_states: Tuple[torch.Tensor, ...] = (),
-        tok_embedding: Optional[torch.fx.GraphModule] = None,
+        hidden_states: Mapping[str, Sequence[torch.Tensor]] | None = None,
+        tok_embedding: Optional[torch.nn.Module] = None,
     ) -> torch.Tensor:
         """Single forward pass through the decoder; returns logits."""
         logits, *_ = module(

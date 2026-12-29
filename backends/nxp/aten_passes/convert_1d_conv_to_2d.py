@@ -15,6 +15,20 @@ from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 # aten.conv1d args: (input_node, weight_node, bias_node, stride, padding, dilation, groups)
 Conv1dArgs = tuple[Node, Node, (Node | None), list[int], list[int], list[int], int]
 # aten.conv_transpose1d args: (input_node, weight_node, bias_node, stride, padding, output_padding, groups, dilation)
@@ -224,7 +238,9 @@ class ConvertConv1dToConv2dPass(PassBase):
         get_attr_node = self.graph_module.graph.create_node("get_attr", t_name, (), {})
         meta_val = node.meta.get("val") if hasattr(node, "meta") else None
         fake_mode = (
-            meta_val.fake_mode if isinstance(meta_val, FakeTensor) else FakeTensorMode()
+            get_fake_mode(meta_val)
+            if isinstance(meta_val, FakeTensor)
+            else FakeTensorMode()
         )
         get_attr_node.meta["val"] = fake_mode.from_tensor(t_node, static_shapes=True)
 

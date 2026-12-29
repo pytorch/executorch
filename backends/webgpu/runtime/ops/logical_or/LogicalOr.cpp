@@ -126,7 +126,7 @@ void logical_or_op(WebGPUGraph& graph, const std::vector<int>& args) {
     g.set_cur_dims(out_id, d);
     LogicalOrParams p = {};
     p.num_words = static_cast<uint32_t>(n / 4u);
-    wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+    g.write_params(params_buf, 0, &p, sizeof(p));
     const utils::WgCount wgc = utils::compute_2d_workgroup_count(
         g.device(), p.num_words, wg_size, "logical_or");
     g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

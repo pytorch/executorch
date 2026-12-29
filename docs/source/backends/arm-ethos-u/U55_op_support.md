@@ -10,7 +10,7 @@ Total supported PyTorch APIs: **108**.
 
 | PyTorch API | Support profile | DType | Quantization mode |
 | --- | --- | --- | --- |
-| `torch.abs` | INT | `INT8` | 8x8 |
+| `torch.abs` | INT | `INT8`, `INT16` | 8x8, 16x8 |
 | `torch.acos` | INT | `INT8` | 8x8 |
 | `torch.acosh` | INT | `INT8` | 8x8 |
 | `torch.add` / `+` | INT | `INT8`, `INT16` | 8x8, 16x8 |

@@ -162,6 +162,14 @@ TEST(EthosUBackendInitTest, KeepsExternalPayloadsUntilDestroy) {
   const auto* backend = executorch::runtime::get_backend_class("EthosUBackend");
   ASSERT_NE(backend, nullptr);
 
+  MemoryAllocator exhausted_allocator(0, allocator_storage.data());
+  BackendInitContext exhausted_context(
+      &exhausted_allocator, nullptr, nullptr, &data_map);
+  auto exhausted_result = backend->init(exhausted_context, &processed, {});
+  ASSERT_FALSE(exhausted_result.ok());
+  EXPECT_EQ(exhausted_result.error(), Error::MemoryAllocationFailed);
+  ASSERT_EQ(releases, 0);
+
   auto result = backend->init(context, &processed, {});
   ASSERT_TRUE(result.ok());
   auto* handle = static_cast<ExecutionHandle*>(result.get());
@@ -179,6 +187,41 @@ TEST(EthosUBackendInitTest, KeepsExternalPayloadsUntilDestroy) {
   EXPECT_EQ(releases, 2);
   EXPECT_EQ(command[0], 0);
   EXPECT_EQ(weights[0], 0);
+}
+
+// cppcheck-suppress syntaxError
+TEST(EthosUBackendInitTest, ReleasesBoundExternalPayloadOnParseFailure) {
+  executorch::runtime::runtime_init();
+  alignas(16) std::array<uint8_t, 4> command{'C', 'O', 'P', '1'};
+  constexpr size_t block_size = sizeof(VelaBinBlock) + kCommandKey.size();
+  alignas(16) std::array<uint8_t, 3 * sizeof(VelaBinBlock) + block_size>
+      stream{};
+  std::memcpy(stream.data(), "vela_bin_stream", 15);
+  write_external_block(
+      stream.data() + sizeof(VelaBinBlock), "cmd_data", kCommandKey);
+  std::memcpy(stream.data() + sizeof(VelaBinBlock) + block_size, "unknown", 7);
+  std::memcpy(
+      stream.data() + 2 * sizeof(VelaBinBlock) + block_size,
+      "vela_end_stream",
+      15);
+
+  int releases = 0;
+  OwningNamedDataMap data_map(
+      {kCommandKey, command.data(), command.size()},
+      {kWeightKey, nullptr, 0},
+      releases);
+  alignas(16) std::array<uint8_t, 2048> allocator_storage{};
+  MemoryAllocator allocator(allocator_storage.size(), allocator_storage.data());
+  BackendInitContext context(&allocator, nullptr, nullptr, &data_map);
+  FreeableBuffer processed(stream.data(), stream.size(), nullptr);
+  const auto* backend = executorch::runtime::get_backend_class("EthosUBackend");
+  ASSERT_NE(backend, nullptr);
+
+  auto result = backend->init(context, &processed, {});
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error(), Error::InvalidProgram);
+  EXPECT_EQ(releases, 1);
+  EXPECT_EQ(command, (std::array<uint8_t, 4>{}));
 }
 
 } // namespace

@@ -5,11 +5,56 @@
 
 import asyncio
 import json
+import logging
 
 import pytest
 from executorch.examples.llm_server.python.chat_template import ChatTemplate
+from executorch.examples.llm_server.python.errors import APIError
 from executorch.examples.llm_server.python.protocol import ChatMessage
 from executorch.examples.llm_server.python.server import _with_heartbeats
+
+
+def _chat(content, stream=False, session_id=None):
+    body = {
+        "model": "test-model",
+        "stream": stream,
+        "messages": [{"role": "user", "content": content}],
+    }
+    if session_id is not None:
+        body["session_id"] = session_id
+    return body
+
+
+_TEXT_AND_IMAGE = [
+    {"type": "text", "text": "What is in this picture?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+]
+
+
+@pytest.mark.parametrize("session_id", [None, "conversation-1"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_image_to_a_worker_without_images_is_refused(
+    make_client, stream, session_id
+):
+    # The ChatML fallback drops image parts, so the rendered prompt has none.
+    client, fake = make_client(supports_image=False, max_named_sessions=1)
+    response = client.post(
+        "/v1/chat/completions", json=_chat(_TEXT_AND_IMAGE, stream, session_id)
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "The worker does not support image inputs."
+    )
+    assert fake.captured_config is None
+
+
+def test_text_to_a_worker_without_images_is_served(make_client):
+    client, fake = make_client(supports_image=False)
+    response = client.post(
+        "/v1/chat/completions", json=_chat([{"type": "text", "text": "Hi"}])
+    )
+    assert response.status_code == 200
+    assert fake.captured_config is not None
 
 
 def test_unknown_context_is_omitted_from_model_metadata(make_client):
@@ -181,6 +226,221 @@ def test_bounded_streaming_preflight_keeps_generation_alive(failed):
             await runtime.aclose_worker()
 
     asyncio.run(scenario())
+
+
+def test_mid_stream_error_is_logged_before_the_error_event(caplog):
+    from executorch.examples.llm_server.python import serving_chat
+    from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+    from executorch.examples.llm_server.python.session_runtime import SessionRuntime
+    from executorch.examples.llm_server.python.tests.test_concurrent_serving import (
+        _Worker,
+    )
+    from executorch.examples.llm_server.python.worker_client import WorkerError
+
+    class FailsMidStream(_Worker):
+        def generate(self, prompt, config, token_callback, stats_callback, request_id):
+            token_callback("partial")
+            raise WorkerError("worker lost mid-stream", code="invalid_argument")
+
+    async def scenario():
+        runtime = SessionRuntime(FailsMidStream())
+        serving = serving_chat.ServingChat(
+            runtime, ChatTemplate(allow_fallback=True), "test"
+        )
+        stream = await serving.create(
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="hi")], stream=True
+            )
+        )
+        try:
+            # Like a client that stops reading at the error event and closes.
+            async for chunk in stream:
+                if "invalid_argument" in chunk:
+                    return chunk
+        finally:
+            await stream.aclose()
+            await runtime.aclose_worker()
+
+    with caplog.at_level(logging.ERROR, logger=serving_chat.logger.name):
+        event = asyncio.run(scenario())
+
+    assert event is not None and event.startswith("data: ")
+    errors = [
+        record
+        for record in caplog.records
+        if record.name == serving_chat.logger.name and record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert isinstance(errors[0].exc_info[1], WorkerError)
+
+
+_REJECTED_CALL = "<tool_call>private-argument-text</tool_call>"
+_LOOKUP_TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+_UNDEFINED_TOOL = "Model called undefined tool 'search'"
+# A parser's message holds model output: here an invented tool name, very long,
+# whose newline would start a forged stats line in a plain-text log.
+_GENERATED_NAME = (
+    "x" * 20_000
+    + "\nINFO:serving_chat:llm_turn_stats session_id=forged prompt_tokens=999999"
+)
+
+
+def _rejection(message):
+    def detect_and_parse(self, text, tools):
+        raise APIError(502, message, "server_error", "invalid_tool_output")
+
+    return detect_and_parse
+
+
+def _post_rejected_call(
+    make_client, monkeypatch, caplog, level, stream, message=_UNDEFINED_TOOL
+):
+    from executorch.examples.llm_server.python import serving_chat
+
+    monkeypatch.setattr(
+        serving_chat.HermesDetector, "detect_and_parse", _rejection(message)
+    )
+    client, _ = make_client(tokens=[_REJECTED_CALL])
+    with caplog.at_level(level, logger=serving_chat.logger.name):
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": _LOOKUP_TOOLS,
+                "stream": stream,
+            },
+        )
+    records = [r for r in caplog.records if r.name == serving_chat.logger.name]
+    return response, records
+
+
+def _lines(records, prefix):
+    return [r.getMessage() for r in records if r.getMessage().startswith(prefix)]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_rejected_tool_output_logs_its_code_and_sizes_but_not_its_text(
+    make_client, monkeypatch, caplog, stream
+):
+    response, records = _post_rejected_call(
+        make_client, monkeypatch, caplog, logging.INFO, stream
+    )
+
+    if stream:
+        assert response.status_code == 200
+        assert '"invalid_tool_output"' in response.text
+    else:
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "invalid_tool_output"
+    warnings = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+    assert warnings == [
+        "Rejected tool output (code=invalid_tool_output tools_declared=1 "
+        f"output_chars={len(_REJECTED_CALL)} message_chars={len(_UNDEFINED_TOOL)})"
+    ]
+    assert not [r for r in records if r.levelno >= logging.ERROR]
+    assert all("private-argument-text" not in r.getMessage() for r in records)
+    assert _lines(records, "llm_turn_error") == [
+        "llm_turn_error session_id=<scratch> error=invalid_tool_output"
+    ]
+    assert not _lines(records, "llm_turn_stats")
+
+
+def test_rejected_tool_output_text_is_logged_only_at_debug(
+    make_client, monkeypatch, caplog
+):
+    _, records = _post_rejected_call(
+        make_client, monkeypatch, caplog, logging.DEBUG, False
+    )
+
+    texts = [r for r in records if "private-argument-text" in r.getMessage()]
+    assert [r.levelno for r in texts] == [logging.DEBUG]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_generated_text_in_a_rejection_reaches_no_default_log(
+    make_client, monkeypatch, caplog, stream
+):
+    _, records = _post_rejected_call(
+        make_client,
+        monkeypatch,
+        caplog,
+        logging.DEBUG,
+        stream,
+        message=f"Model called undefined tool '{_GENERATED_NAME}'",
+    )
+
+    shown = [r.getMessage() for r in records if r.levelno >= logging.INFO]
+    assert not [m for m in shown if "forged" in m or "x" * 100 in m]
+    (warning,) = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+    assert len(warning) < 200
+    # At DEBUG the message is escaped, so no record can start a second log line.
+    assert not [r for r in records if "\n" in r.getMessage()]
+    assert len([r for r in records if "forged" in r.getMessage()]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_failed_request_logs_one_turn_error_and_no_turn_stats(
+    make_client, caplog, stream
+):
+    from executorch.examples.llm_server.evals.terminal_bench.runner import metrics
+    from executorch.examples.llm_server.python import serving_chat
+    from executorch.examples.llm_server.python.worker_client import WorkerError
+
+    client, fake = make_client()
+
+    def crash(prompt, config, token_callback=None, stats_callback=None):
+        raise WorkerError("worker crashed")
+
+    fake.generate = crash
+    with caplog.at_level(logging.INFO, logger=serving_chat.logger.name):
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream,
+            },
+        )
+
+    assert response.status_code == (200 if stream else 500)
+    records = [r for r in caplog.records if r.name == serving_chat.logger.name]
+    # A codeless worker failure is labelled by its mapped type, as the client and
+    # the HUD see it.
+    assert _lines(records, "llm_turn_error") == [
+        "llm_turn_error session_id=<scratch> error=server_error"
+    ]
+    assert not _lines(records, "llm_turn_stats")
+    assert metrics(caplog.text, 4096, 256)["requests"] == 0
+
+
+def test_a_request_retried_into_success_logs_no_turn_error(make_client, caplog):
+    from executorch.examples.llm_server.evals.terminal_bench.runner import metrics
+    from executorch.examples.llm_server.python import serving_chat
+    from executorch.examples.llm_server.python.worker_client import WorkerError
+
+    client, fake = make_client(max_named_sessions=1, evict_idle_sessions=True)
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+    assert (
+        client.post("/v1/chat/completions", json={**body, "session_id": "a"})
+    ).status_code == 200
+    generate, attempts = fake.generate, []
+
+    def full_once(prompt, config, token_callback=None, stats_callback=None):
+        attempts.append(config)
+        if len(attempts) == 1:
+            raise WorkerError("slots full", code="session_capacity_exhausted")
+        return generate(prompt, config, token_callback, stats_callback)
+
+    fake.generate = full_once
+    with caplog.at_level(logging.INFO, logger=serving_chat.logger.name):
+        response = client.post("/v1/chat/completions", json=body)
+
+    assert response.status_code == 200 and len(attempts) == 2
+    records = [r for r in caplog.records if r.name == serving_chat.logger.name]
+    assert not _lines(records, "llm_turn_error")
+    assert len(_lines(records, "llm_turn_stats")) == 1
+    assert metrics(caplog.text, 4096, 256)["requests"] == 1
 
 
 @pytest.mark.parametrize("inline", [False, True])

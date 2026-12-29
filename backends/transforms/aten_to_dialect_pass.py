@@ -12,9 +12,11 @@ from typing import ClassVar, TypeAlias
 
 import torch
 
+from executorch.backends.transforms.utils import compute_meta_val
 from executorch.backends.xnnpack._passes.xnnpack_pass import ExportPass
 
 from executorch.exir import ExportedProgram
+from torch._export.utils import _detect_fake_mode_from_gm
 from torch.fx.node import Target
 from torch.fx.passes.infra.pass_manager import PassResult
 
@@ -72,6 +74,7 @@ class AtenToDialectPass(ExportPass):
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
         modified = False
+        has_fake_mode = _detect_fake_mode_from_gm(graph_module) is not None
 
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
@@ -94,15 +97,18 @@ class AtenToDialectPass(ExportPass):
                     kwargs=dialect_node_spec.kwargs or {},
                 )
 
-                node.replace_all_uses_with(dialect_node)
-
-                # Keep same meta dict for new node and append new trace
-                dialect_node.meta = node.meta
+                dialect_node.meta = node.meta.copy()
+                # Refresh the value for later substitutions when fake evaluation is possible.
+                if has_fake_mode and all(
+                    "val" in arg.meta for arg in dialect_node.all_input_nodes
+                ):
+                    dialect_node.meta["val"] = compute_meta_val(dialect_node)
                 old_stack_trace = dialect_node.meta.get("stack_trace", "")
                 dialect_node.meta["stack_trace"] = (
                     f"{old_stack_trace}\n{traceback.format_stack()[-2]}"
                 )
 
+                node.replace_all_uses_with(dialect_node)
                 graph_module.graph.erase_node(node)
 
         if modified:

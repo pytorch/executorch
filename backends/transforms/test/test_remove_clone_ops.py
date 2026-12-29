@@ -354,6 +354,102 @@ class TestRemoveCloneOpsTransform(TestCase):
             assert torch.allclose(actual, expected)
             assert is_channel_last_dim_order(actual)
 
+    def test_output_clone_folding(self):
+        """Verify output slots share a node by default and stay distinct when requested."""
+
+        class ValueAndClone(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                y = (x * 2).permute(0, 2, 1)
+                return y, y.contiguous()
+
+        class SiblingClones(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                y = x * 2
+                return y.clone(), y.clone()
+
+        x = torch.randn(1, 4, 8)
+
+        def output_nodes(model, skip_dim_order, transform):
+            edge = self._to_edge(model, x, skip_dim_order)
+            expected = edge.exported_program().module()(x)
+            program = edge.transform([transform]).exported_program()
+            torch.testing.assert_close(program.module()(x), expected, rtol=0, atol=0)
+            return program.graph.output_node().args[0]
+
+        for model in (ValueAndClone(), SiblingClones()):
+            for skip_dim_order, _ in self.CLONE_OP_CASES:
+                with self.subTest(
+                    model=type(model).__name__, skip_dim_order=skip_dim_order
+                ):
+                    first, second = output_nodes(
+                        model, skip_dim_order, RemoveCloneOpsTransform()
+                    )
+                    self.assertIs(first, second)
+
+                    first, second = output_nodes(
+                        model,
+                        skip_dim_order,
+                        RemoveCloneOpsTransform(preserve_input_output_copies=True),
+                    )
+                    self.assertIsNot(first, second)
+                    self.assertIn(second.target, RemoveCloneOpsTransform.clone_ops)
+                    self.assertIs(second.args[0], first)
+
+    def test_sibling_quantized_output_clones(self):
+        class SiblingClones(torch.nn.Module):
+            def forward(self, x):
+                qd = torch.ops.quantized_decomposed
+                qparams = (0.125, 0, -128, 127, torch.int8)
+                first = qd.quantize_per_tensor.default(x, *qparams)
+                y = qd.dequantize_per_tensor.default(first, *qparams)
+                return (
+                    qd.quantize_per_tensor.default(y.clone(), *qparams),
+                    qd.quantize_per_tensor.default(y.clone(), *qparams),
+                )
+
+        x = torch.randn(2, 3)
+        model = SiblingClones()
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                edge = self._to_edge(model, x, skip_dim_order=False)
+                program = edge.transform(
+                    [RemoveCloneOpsTransform(preserve_input_output_copies=preserve)]
+                ).exported_program()
+                first, second = program.graph.output_node().args[0]
+                self.assertEqual(first.args[0].op, "placeholder")
+                self.assertEqual(first is not second, preserve)
+                torch.testing.assert_close(
+                    program.module()(x), model(x), rtol=0, atol=0
+                )
+
+    def test_returned_input_clone_and_internal_clone(self):
+        """Verify the pass keeps the input's output clone and folds the internal clone."""
+
+        class MixedClones(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                y = x * 2
+                return x.clone(), y, y.clone() + 1
+
+        x = torch.randn(1, 4, 8)
+        model = MixedClones()
+        clone_ops = RemoveCloneOpsTransform.clone_ops
+        for skip_dim_order, _ in self.CLONE_OP_CASES:
+            with self.subTest(skip_dim_order=skip_dim_order):
+                edge = self._to_edge(model, x, skip_dim_order)
+                self.assertEqual(self._count(edge, clone_ops), 2)
+                updated = edge.transform(
+                    [RemoveCloneOpsTransform(preserve_input_output_copies=True)]
+                )
+                self.assertEqual(self._count(updated, clone_ops), 1)
+                program = updated.exported_program()
+                input_clone, y, add = program.graph.output_node().args[0]
+                self.assertIn(input_clone.target, clone_ops)
+                self.assertEqual(input_clone.args[0].op, "placeholder")
+                self.assertIs(add.args[0], y)
+                torch.testing.assert_close(
+                    program.module()(x), model(x), rtol=0, atol=0
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

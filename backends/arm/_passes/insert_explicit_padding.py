@@ -10,6 +10,8 @@ from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
 
+_MAX_POOL_STRIDE = 3
+
 
 class InsertExplicitPaddingPass(ArmOpTargetedPass):
     """Materialize dynamic convolution and pooling padding as explicit PAD ops.
@@ -43,6 +45,24 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
             isinstance(p, ProxyValue) for p in padding
         )
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        index = 5 if node.target == exir_ops.backend.tosa.AVG_POOL2D.default else 3
+        padding = node.args[index]
+        if not isinstance(padding, (tuple, list)) or any(
+            type(p) is not int for p in padding
+        ):
+            return True
+        if not (
+            self.large_stride_pool_padding
+            and node.target == exir_ops.backend.tosa.MAX_POOL2D.default
+            and any(padding)
+        ):
+            return False
+        stride = node.args[2]
+        return not isinstance(stride, (list, tuple)) or any(
+            type(d) is not int or d > _MAX_POOL_STRIDE for d in stride
+        )
+
     def call_operator(self, op, args, kwargs, meta, updated=False) -> ProxyValue:
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta, updated)
@@ -51,12 +71,12 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
         elif op == exir_ops.backend.tosa.AVG_POOL2D.default:
             padding_index = 5
         else:
-            padding_index = 4
+            padding_index = 3
         padding = args[padding_index]
         static_pool_padding = (
             self.large_stride_pool_padding
             and op == exir_ops.backend.tosa.MAX_POOL2D.default
-            and max(args[2]) > 3
+            and max(args[2]) > _MAX_POOL_STRIDE
             and not self._is_dynamic_padding(padding)
             and any(padding)
         )
@@ -110,12 +130,13 @@ class InsertExplicitPaddingPass(ArmOpTargetedPass):
 
         pad_value = args[6] if len(args) == 8 else None
         if pad_value is None:
-            value = (
+            pad_value = (
                 torch.iinfo(input_tensor.data.dtype).min if static_pool_padding else 0
             )
+        if not isinstance(pad_value, ProxyValue):
             pad_value = super().call_operator(
                 exir_ops.backend.tosa.CONST.default,
-                ([value], [1], input_tensor.data.dtype),
+                ([pad_value], [1], input_tensor.data.dtype),
                 {},
                 meta,
                 True,

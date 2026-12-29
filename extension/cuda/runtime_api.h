@@ -25,6 +25,7 @@ using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 using cudaStream_t = hipStream_t;
 
 inline constexpr cudaError_t cudaSuccess = hipSuccess;
+inline constexpr cudaError_t cudaErrorInvalidDevice = hipErrorInvalidDevice;
 inline constexpr unsigned int cudaEventDisableTiming = hipEventDisableTiming;
 inline constexpr unsigned int cudaStreamNonBlocking = hipStreamNonBlocking;
 inline constexpr cudaMemcpyKind cudaMemcpyDeviceToDevice =
@@ -35,6 +36,10 @@ inline constexpr cudaMemoryType cudaMemoryTypeDevice = hipMemoryTypeDevice;
 inline constexpr cudaMemoryType cudaMemoryTypeManaged = hipMemoryTypeManaged;
 inline constexpr cudaStreamCaptureMode cudaStreamCaptureModeRelaxed =
     hipStreamCaptureModeRelaxed;
+inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusActive =
+    hipStreamCaptureStatusActive;
+inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusInvalidated =
+    hipStreamCaptureStatusInvalidated;
 inline constexpr cudaStreamCaptureStatus cudaStreamCaptureStatusNone =
     hipStreamCaptureStatusNone;
 inline constexpr unsigned long long cudaGraphInstantiateFlagAutoFreeOnLaunch =

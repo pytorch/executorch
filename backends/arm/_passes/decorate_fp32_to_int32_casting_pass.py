@@ -49,6 +49,15 @@ class DecorateFp32toInt32CastingPass(ArmOpTargetedPass):
     ]
     target_ops = targets
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        src = self._tensor_value(node.args[0])
+        dst = self._tensor_value(node)
+        return (
+            src is None
+            or dst is None
+            or (src.dtype == torch.float32 and dst.dtype == torch.int32)
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)

@@ -19,6 +19,10 @@ fbcode_target(_kind = python_unittest,
     srcs = [
         "test_eager_eval.py",
     ],
+    preload_deps = [
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+        "//executorch/kernels/quantized:aot_lib",
+    ],
     deps = [
         "//executorch/examples/models/llama:eval_library",
         "fbsource//third-party/pypi/pytest:pytest",
@@ -59,8 +63,12 @@ fbcode_target(_kind = python_unittest,
     ],
     deps = [
         "//caffe2:torch",
+        "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
         "//executorch/examples/models/lfm2:lfm2",
         "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/exir:lib",
+        "//executorch/extension/pybindings:portable_lib",
+        "fbsource//third-party/pypi/parameterized:parameterized",
     ],
 )
 
@@ -155,13 +163,31 @@ fbcode_target(_kind = python_unittest,
     ],
     preload_deps = [
         "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+        "//executorch/kernels/quantized:aot_lib",
     ],
     deps = [
         "//caffe2:torch",
         "//executorch/backends/arm/quantizer:lib",
+        "//executorch/examples/models/lfm3:lfm3",
         "//executorch/examples/models/llama:export_library",
         "//executorch/examples/models/llama:llama_transformer",
         "//executorch/extension/pybindings:portable_lib",
+    ],
+)
+
+fbcode_target(_kind = python_unittest,
+    name = "test_vgf_qwen_state",
+    srcs = [
+        "test_vgf_qwen_state.py",
+    ],
+    preload_deps = [
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:export_library",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/extension/llm/export:export_lib",
     ],
 )
 

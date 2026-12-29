@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+#
+# Example export helper. This command-line interface is not a public API and may
+# change without deprecation.
 
 set -euo pipefail
 
@@ -21,6 +28,7 @@ use_kv_cache=1
 static_quantize_kv_cache=0
 so_library=""
 ethosu_extra_flags=""
+dry_run=0
 
 usage() {
   cat <<EOF
@@ -43,6 +51,7 @@ Options:
   --memory_mode=NAME             Vela memory mode. Default: ${memory_mode}
   --ethosu_extra_flags=LIST      JSON-style Hydra list of extra Vela flags, e.g.
                                  '["--arena-cache-size=1048576"]'
+  --dry-run                      Print the export command(s) without executing them.
   --full_logits                  Export static non-KV full logits and append
                                  _full_logits to filenames.
   --use_kv_cache|--use-kv-cache  Export KV-cache model inputs. Full logits are disabled.
@@ -71,6 +80,7 @@ for arg in "$@"; do
     --system_config=*) system_config="${arg#*=}" ;;
     --memory_mode=*) memory_mode="${arg#*=}" ;;
     --ethosu_extra_flags=*) ethosu_extra_flags="${arg#*=}" ;;
+    --dry-run) dry_run=1 ;;
     --full_logits) full_logits=1; use_kv_cache=0 ;;
     --use_kv_cache|--use-kv-cache) use_kv_cache=1; full_logits=0 ;;
     --static_quantize_kv_cache|--static-quantize-kv-cache) static_quantize_kv_cache=1 ;;
@@ -98,7 +108,9 @@ if [[ "${static_quantize_kv_cache}" -eq 1 ]]; then
   fi
 fi
 
-mkdir -p "${output_dir}"
+if [[ "${dry_run}" -ne 1 ]]; then
+  mkdir -p "${output_dir}"
+fi
 
 run_export() {
   local pt2e_quantize="$1"
@@ -140,7 +152,13 @@ run_export() {
     cmd+=("backend.ethosu.extra_flags=${ethosu_extra_flags}")
   fi
 
-  "${cmd[@]}"
+  if [[ "${dry_run}" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "${cmd[@]}"
+    printf '\n'
+  else
+    "${cmd[@]}"
+  fi
 }
 
 output_name_for() {

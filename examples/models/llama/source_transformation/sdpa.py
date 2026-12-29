@@ -208,10 +208,10 @@ def _update_attention_module_with_quantized_sdpa(
     module: torch.nn.Module, kv_cache: QuantizedKVCache
 ):
     sdpa = getattr(module, "SDPA", None)
-    assert sdpa is not None
-    # TODO: add support for SDPA with attention mask
-    # pyre-ignore
-    setattr(module, "SDPA", QuantizedSDPA(sdpa.dim, kv_cache))  # noqa: B010
+    assert isinstance(sdpa, SDPACustom)
+    setattr(  # noqa: B010
+        module, "SDPA", QuantizedSDPA(sdpa.dim, kv_cache, sdpa.use_attention_mask)
+    )
 
 
 def _replace_sdpa_with_quantized_sdpa(module: torch.nn.Module):

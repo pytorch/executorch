@@ -16,6 +16,9 @@ import os
 import shutil
 
 import torch
+from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+    cast_keeping_fp32_norms,
+)
 from executorch.examples.models.muse_glimmer.model.model import (
     load_unfused_bf16_state_dict,
 )
@@ -157,11 +160,14 @@ def main() -> None:
     # model is never instantiated; the weights stay mmap-backed so peak memory is
     # the quantized output plus a small working set.
     print("Loading checkpoint (atomic, unfused)...")
-    state_dict, _config = load_unfused_bf16_state_dict(args.checkpoint_dir)
+    state_dict, config = load_unfused_bf16_state_dict(args.checkpoint_dir)
 
     print(f"Quantizing (model-free) with recipe '{args.quant_recipe}'...")
     quantized: dict[str, torch.Tensor] = {}
-    for fqn, value in quantize_stream(state_dict.items(), recipe, dtype=torch.bfloat16):
+    stream = quantize_stream(state_dict.items(), recipe, dtype=None)
+    for fqn, value in cast_keeping_fp32_norms(
+        stream, torch.bfloat16, config.fp32_norm_gains
+    ):
         quantized[fqn] = value
         print(f"  Quantized: {fqn}", end="\r")
     print()

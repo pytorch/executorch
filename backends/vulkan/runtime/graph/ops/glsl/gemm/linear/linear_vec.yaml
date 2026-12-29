@@ -14,6 +14,9 @@ linear_vec:
     TILE_K4: 1
     TILE_N4: 1
     TILE_M: 4
+    WEIGHT_PANEL: false
+    INTERLEAVED_ROWS: false
+    ACCUM_FP32: false
   generate_variant_forall:
     combination:
       parameter_names: [STORAGE, WEIGHT_STORAGE]
@@ -39,3 +42,64 @@ linear_vec:
     - NAME: linear_vec_bias_tile_row_1
       HAS_BIAS: true
       TILE_M: 1
+    - NAME: linear_vec_panel_n8
+      WEIGHT_PANEL: true
+      TILE_M: 2
+      TILE_N4: 2
+      generate_variant_forall:
+        combination:
+          parameter_names: [STORAGE, WEIGHT_STORAGE]
+          combos:
+            - parameter_values: [texture3d, buffer]
+            - parameter_values: [buffer, buffer]
+        DTYPE:
+          - VALUE: float
+          - VALUE: half
+    - NAME: linear_vec_panel_n8_acc32
+      WEIGHT_PANEL: true
+      ACCUM_FP32: true
+      TILE_M: 2
+      TILE_N4: 2
+      generate_variant_forall:
+        combination:
+          parameter_names: [STORAGE, WEIGHT_STORAGE]
+          combos:
+            - parameter_values: [texture3d, buffer]
+        DTYPE:
+          - VALUE: half
+    - NAME: linear_vec_panel_n16
+      WEIGHT_PANEL: true
+      TILE_M: 2
+      TILE_N4: 4
+      generate_variant_forall:
+        combination:
+          parameter_names: [STORAGE, WEIGHT_STORAGE]
+          combos:
+            - parameter_values: [texture3d, buffer]
+        DTYPE:
+          - VALUE: half
+    - NAME: linear_vec_panel_r4n16
+      WEIGHT_PANEL: true
+      INTERLEAVED_ROWS: true
+      TILE_M: 4
+      TILE_N4: 4
+      generate_variant_forall:
+        combination:
+          parameter_names: [STORAGE, WEIGHT_STORAGE]
+          combos:
+            - parameter_values: [texture3d, buffer]
+        DTYPE:
+          - VALUE: half
+    - NAME: linear_vec_panel_r4n16_acc32
+      WEIGHT_PANEL: true
+      ACCUM_FP32: true
+      INTERLEAVED_ROWS: true
+      TILE_M: 4
+      TILE_N4: 4
+      generate_variant_forall:
+        combination:
+          parameter_names: [STORAGE, WEIGHT_STORAGE]
+          combos:
+            - parameter_values: [texture3d, buffer]
+        DTYPE:
+          - VALUE: half

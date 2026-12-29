@@ -27,6 +27,7 @@ fbcode_target(_kind = runtime.cxx_library,
     exported_headers = ["multiplexed_worker.h"],
     header_namespace = "executorch/examples/llm_server/cpp",
     exported_deps = ["//executorch/extension/llm/serving:serving_runtime"],
+    deps = ["//executorch/runtime/platform:platform"],
     external_deps = ["nlohmann_json"],
     visibility = ["PUBLIC"],
 )

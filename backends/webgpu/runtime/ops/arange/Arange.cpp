@@ -14,6 +14,7 @@
 
 #include <webgpu/webgpu.h>
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -43,10 +44,9 @@ static_assert(
     "WebGPU parameter blocks must have a 16-byte-aligned size");
 
 // start/end/step arrive as static Int or Double scalars, or as Null when the
-// caller omitted them, in which case aten's defaults apply. A SymInt would make
-// the output length dynamic, which the fixed dispatch below cannot honor.
-// if_omitted == nullptr marks an argument that has no default and must be
-// present.
+// caller omitted them, in which case aten's defaults apply. Only `end` may be
+// a SymInt (read separately); if_omitted == nullptr marks an argument that has
+// no default and must be present.
 double read_scalar(
     WebGPUGraph& graph,
     int id,
@@ -93,11 +93,15 @@ void arange_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   constexpr double kStepDefault = 1.0;
   const double start = read_scalar(graph, args.at(0), "start", &kStartDefault);
   const double step = read_scalar(graph, args.at(2), "step", &kStepDefault);
-  // end does not feed the dispatch (the length comes from the output tensor),
-  // but it must still be static: a SymInt end changes the live length, and
-  // nothing here recomputes the output dims the way Vulkan's resize does, so a
-  // dynamic end would silently keep emitting the max-sized output.
-  (void)read_scalar(graph, args.at(1), "end", nullptr);
+  // The length comes from the output tensor. A SymInt end (e.g.
+  // arange(x.shape[1])) changes it at runtime: a hook on the SymInt sets the
+  // live output length, which re-runs the output's resize hook below.
+  const int end_id = args.at(1);
+  const bool dynamic_end =
+      graph.get_value_type(end_id) == WebGPUGraph::ValueType::SymInt;
+  if (!dynamic_end) {
+    (void)read_scalar(graph, end_id, "end", nullptr);
+  }
   if (step == 0.0) {
     throw std::runtime_error("arange: step must be non-zero");
   }
@@ -173,7 +177,7 @@ void arange_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         const uint64_t n = utils::numel_of(d);
         ArangeParams p = params;
         p.num_elements = static_cast<uint32_t>(n);
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), static_cast<uint32_t>(n), wg_size, "arange(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
@@ -181,6 +185,27 @@ void arange_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       });
 
   graph.own_uniform_buffer(uniform_buffer);
+
+  if (dynamic_end) {
+    if (out_tensor.dims.size() != 1) {
+      throw std::runtime_error("arange: output must be 1-D");
+    }
+    const int64_t max_len = out_tensor.dims[0];
+    graph.add_resize_hook(
+        end_id, [out_id, end_id, start, step, is_int, max_len](WebGPUGraph& g) {
+          // torch's length is ceil((end - start) / step), computed on the
+          // truncated start / step for an integer output.
+          const double s0 = is_int ? std::trunc(start) : start;
+          const double st = is_int ? std::trunc(step) : step;
+          const double len =
+              std::ceil((static_cast<double>(g.read_symint(end_id)) - s0) / st);
+          if (len < 1.0 || len > static_cast<double>(max_len)) {
+            throw std::runtime_error(
+                "arange(resize): live length outside [1, max]");
+          }
+          g.set_cur_dims(out_id, {static_cast<int64_t>(len)});
+        });
+  }
 }
 
 } // namespace

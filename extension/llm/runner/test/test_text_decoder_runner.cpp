@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -8,13 +9,22 @@
  */
 
 #include <executorch/extension/llm/runner/io_manager/io_manager.h>
+#include <executorch/extension/llm/runner/llm_runner_helper.h>
+#include <executorch/extension/llm/runner/multimodal_decoder_runner.h>
+#include <executorch/extension/llm/runner/multimodal_prefiller.h>
+#include <executorch/extension/llm/runner/multimodal_runner.h>
 #include <executorch/extension/llm/runner/text_decoder_runner.h>
+#include <executorch/extension/llm/runner/text_llm_runner.h>
+#include <executorch/extension/llm/runner/text_prefiller.h>
+#include <executorch/extension/llm/runner/text_token_generator.h>
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdlib>
+#include <limits>
+#include <tuple>
 
 using namespace ::testing;
 using executorch::extension::Module;
@@ -23,10 +33,140 @@ using executorch::extension::llm::TextDecoderRunner;
 using executorch::runtime::Error;
 using executorch::runtime::testing::TensorFactory;
 
+namespace executorch::extension::llm {
+struct RunnerFactoryTestAccess {
+  static std::vector<const TextDecoderRunner*> decoders(
+      const TextLLMRunner& runner) {
+    std::vector<const TextDecoderRunner*> result{
+        runner.text_decoder_runner_.get()};
+    if (runner.decode_text_decoder_runner_) {
+      result.push_back(runner.decode_text_decoder_runner_.get());
+    }
+    return result;
+  }
+
+  static std::vector<const TextDecoderRunner*> decoders(
+      const MultimodalRunner& runner) {
+    return {runner.text_decoder_runner_.get()};
+  }
+};
+} // namespace executorch::extension::llm
+
 namespace {
 class MockModule : public Module {
  public:
   MockModule() : Module("") {}
+};
+
+class TokenInputModule : public Module {
+ public:
+  explicit TokenInputModule(const std::string& path) : Module(path) {}
+  MOCK_METHOD(
+      executorch::runtime::Result<std::vector<executorch::runtime::EValue>>,
+      execute,
+      (const std::string&, const std::vector<executorch::runtime::EValue>&),
+      (override));
+};
+
+class LegacyTokenRunner : public TextDecoderRunner {
+ public:
+  using TextDecoderRunner::TextDecoderRunner;
+  MOCK_METHOD(
+      executorch::runtime::Result<executorch::aten::Tensor>,
+      step,
+      (executorch::extension::TensorPtr&, int64_t),
+      (override));
+};
+
+class ModelTypedTokenRunner : public TextDecoderRunner {
+ public:
+  using TextDecoderRunner::TextDecoderRunner;
+
+  executorch::runtime::Result<executorch::aten::ScalarType>
+  token_input_scalar_type() const override {
+    return executorch::aten::ScalarType::Int;
+  }
+};
+
+class LegacyMetadataRunner : public LegacyTokenRunner {
+ public:
+  using LegacyTokenRunner::LegacyTokenRunner;
+  bool is_method_loaded() override {
+    return true;
+  }
+};
+
+class DelegatingTokenRunner : public TextDecoderRunner {
+ public:
+  using TextDecoderRunner::TextDecoderRunner;
+
+  executorch::runtime::Result<executorch::aten::ScalarType>
+  token_input_scalar_type() const override {
+    return model_token_input_scalar_type();
+  }
+};
+
+class LegacyMultimodalTokenRunner
+    : public executorch::extension::llm::MultimodalDecoderRunner {
+ public:
+  using MultimodalDecoderRunner::MultimodalDecoderRunner;
+  MOCK_METHOD(
+      executorch::runtime::Result<executorch::aten::Tensor>,
+      step,
+      (executorch::extension::TensorPtr&, int64_t),
+      (override));
+};
+
+class RemappedMultimodalTokenRunner
+    : public executorch::extension::llm::MultimodalDecoderRunner {
+ public:
+  using MultimodalDecoderRunner::MultimodalDecoderRunner;
+  executorch::runtime::Result<executorch::aten::ScalarType>
+  model_token_input_scalar_type() const override {
+    return executorch::aten::ScalarType::Long;
+  }
+};
+
+class MockMultimodalStorageRunner
+    : public executorch::extension::llm::MultimodalDecoderRunner {
+ public:
+  using MultimodalDecoderRunner::MultimodalDecoderRunner;
+  MOCK_METHOD(
+      executorch::runtime::Result<executorch::aten::ScalarType>,
+      token_input_scalar_type,
+      (),
+      (const, override));
+};
+
+class FixtureTokenizer : public tokenizers::Tokenizer {
+ public:
+  FixtureTokenizer() {
+    initialized_ = true;
+    vocab_size_ = 3;
+    eos_tok_ = 99;
+  }
+
+  tokenizers::Error load(const std::string&) override {
+    return tokenizers::Error::Ok;
+  }
+
+  tokenizers::Result<std::vector<uint64_t>>
+  encode(const std::string&, int8_t, int8_t) const override {
+    return std::vector<uint64_t>{7, 21};
+  }
+
+  tokenizers::Result<std::string> decode(uint64_t, uint64_t token, bool)
+      const override {
+    return std::to_string(token);
+  }
+
+  tokenizers::Result<std::string> id_to_piece(uint64_t token) const override {
+    return std::to_string(token);
+  }
+
+  tokenizers::Result<uint64_t> piece_to_id(const std::string&) const override {
+    return uint64_t{0};
+  }
 };
 
 class TextDecoderRunnerTest : public Test {
@@ -44,9 +184,851 @@ class TextDecoderRunnerTest : public Test {
   std::unique_ptr<IOManager> io_manager_;
 };
 
+class MultimodalTokenInputTest
+    : public TextDecoderRunnerTest,
+      public WithParamInterface<std::tuple<bool, bool>> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    InputTypes,
+    MultimodalTokenInputTest,
+    Combine(Bool(), Bool()));
+
+class CachePositionInputTest : public TextDecoderRunnerTest,
+                               public WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(InputTypes, CachePositionInputTest, Bool());
+
+struct RunnerFactoryFixture {
+  const char* env;
+  bool multimodal;
+  const char* expected_text;
+};
+
+class RunnerFactoryTest : public TextDecoderRunnerTest,
+                          public WithParamInterface<RunnerFactoryFixture> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    InputTypes,
+    RunnerFactoryTest,
+    Values(
+        RunnerFactoryFixture{"ET_STATIC_INT32_PATH", false, "22"},
+        RunnerFactoryFixture{"ET_STATIC_INT64_PATH", false, "22"},
+        RunnerFactoryFixture{"ET_KV_INT32_PATH", false, "22"},
+        RunnerFactoryFixture{"ET_KV_INT64_PATH", false, "22"},
+        RunnerFactoryFixture{
+            "ET_FACTORY_PREFILL_DECODE_INT32_PATH",
+            false,
+            "01"},
+        RunnerFactoryFixture{"ET_MULTIMODAL_INT32_PATH", true, "01"},
+        RunnerFactoryFixture{"ET_MULTIMODAL_INT64_PATH", true, "01"}));
+
 // Test that method_name defaults to "forward"
 TEST_F(TextDecoderRunnerTest, MethodNameDefaultsToForward) {
   EXPECT_EQ(runner_->method_name(), "forward");
+}
+
+TEST_F(TextDecoderRunnerTest, LegacyCustomRunnerDefaultsToInt64Tokens) {
+  TextDecoderRunner runner(nullptr, nullptr);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(*dtype, executorch::aten::ScalarType::Long);
+}
+
+TEST_F(TextDecoderRunnerTest, ModelDtypeFallbackDoesNotCallStorageOverride) {
+  DelegatingTokenRunner runner(nullptr, nullptr);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(*dtype, executorch::aten::ScalarType::Long);
+  TextDecoderRunner typed(
+      nullptr, nullptr, "forward", nullptr, nullptr, true, true);
+  EXPECT_EQ(typed.model_token_input_scalar_type().error(), Error::InvalidState);
+}
+
+TEST_F(
+    TextDecoderRunnerTest,
+    NonIntegerMetadataUsesLegacyFallbackOrStrictError) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  IOManager io(model);
+  for (bool use_model_dtype : {false, true}) {
+    TextDecoderRunner runner(
+        &model, &io, "text_decoder", nullptr, nullptr, true, use_model_dtype);
+    auto dtype = runner.model_token_input_scalar_type();
+    if (use_model_dtype) {
+      EXPECT_EQ(dtype.error(), Error::InvalidArgument);
+    } else {
+      ASSERT_TRUE(dtype.ok());
+      EXPECT_EQ(*dtype, executorch::aten::ScalarType::Long);
+    }
+  }
+}
+
+TEST_F(TextDecoderRunnerTest, LegacyPrefillWorksWithoutUsableTokenMetadata) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  IOManager io(model);
+  auto logits = executorch::extension::make_tensor_ptr(
+      {1, 3}, std::vector<float>{1, 2, 3});
+  for (const char* method : {"text_decoder", "missing"}) {
+    SCOPED_TRACE(method);
+    TextDecoderRunner strict(&model, &io, method, nullptr, nullptr, true, true);
+    EXPECT_FALSE(strict.model_token_input_scalar_type().ok());
+    for (int chunk_size : {1, 8}) {
+      for (bool parallel : {false, true}) {
+        SCOPED_TRACE(chunk_size);
+        SCOPED_TRACE(parallel);
+        LegacyMetadataRunner runner(&model, &io, method);
+        EXPECT_CALL(runner, step(_, _))
+            .Times(parallel && chunk_size == 8 ? 1 : 2)
+            .WillRepeatedly([&](executorch::extension::TensorPtr& tokens,
+                                int64_t) {
+              EXPECT_EQ(
+                  tokens->scalar_type(), executorch::aten::ScalarType::Long);
+              return executorch::runtime::Result<executorch::aten::Tensor>(
+                  *logits);
+            });
+        executorch::extension::llm::TextPrefiller prefiller(
+            &runner, true, parallel, chunk_size);
+        std::vector<uint64_t> prompt{7, 11};
+        int64_t position = 0;
+        auto result = prefiller.prefill(prompt, position);
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(*result, 2);
+        EXPECT_EQ(position, 2);
+      }
+    }
+  }
+}
+
+TEST_F(TextDecoderRunnerTest, LegacyMultimodalSubclassReceivesInt64Tokens) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  IOManager io(model);
+  LegacyMultimodalTokenRunner runner(&model, &io);
+  EXPECT_CALL(runner, step(_, _))
+      .WillOnce([](executorch::extension::TensorPtr& tokens, int64_t) {
+        EXPECT_EQ(tokens->scalar_type(), executorch::aten::ScalarType::Long);
+        return executorch::runtime::Result<executorch::aten::Tensor>(
+            Error::Internal);
+      });
+  executorch::extension::llm::TextTokenGenerator generator(
+      nullptr,
+      &runner,
+      true,
+      std::make_unique<std::unordered_set<uint64_t>>(),
+      nullptr);
+  EXPECT_EQ(generator.generate({7}, 0, 1).error(), Error::Internal);
+}
+
+TEST_F(TextDecoderRunnerTest, ModelTypedStorageDoesNotRestrictStepInputs) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module module(path);
+  IOManager io(module);
+  LegacyTokenRunner legacy(&module, &io);
+  auto legacy_type = legacy.token_input_scalar_type();
+  ASSERT_TRUE(legacy_type.ok());
+  EXPECT_EQ(*legacy_type, executorch::aten::ScalarType::Long);
+
+  TextDecoderRunner typed(
+      &module,
+      &io,
+      "forward",
+      nullptr,
+      nullptr,
+      true,
+      /*use_model_token_dtype=*/true);
+  auto model_type = typed.token_input_scalar_type();
+  ASSERT_TRUE(model_type.ok());
+  EXPECT_EQ(*model_type, executorch::aten::ScalarType::Int);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{7});
+  TextDecoderRunner default_runner(&module, &io);
+  EXPECT_TRUE(default_runner.step(tokens, 0).ok());
+  EXPECT_TRUE(typed.step(tokens, 0).ok());
+  ModelTypedTokenRunner overridden(&module, &io);
+  EXPECT_TRUE(overridden.step(tokens, 0).ok());
+
+  EXPECT_CALL(legacy, step(_, _))
+      .Times(2)
+      .WillRepeatedly([](executorch::extension::TensorPtr& tokens, int64_t) {
+        EXPECT_EQ(tokens->scalar_type(), executorch::aten::ScalarType::Long);
+        if (tokens->scalar_type() == executorch::aten::ScalarType::Long) {
+          EXPECT_EQ(tokens->const_data_ptr<int64_t>()[0], 7);
+        }
+        return executorch::runtime::Result<executorch::aten::Tensor>(
+            Error::Internal);
+      });
+  executorch::extension::llm::TextPrefiller prefiller(&legacy, true, true);
+  std::vector<uint64_t> prompt{7};
+  int64_t start_pos = 0;
+  EXPECT_EQ(prefiller.prefill(prompt, start_pos).error(), Error::Internal);
+  EXPECT_EQ(start_pos, 0);
+  executorch::extension::llm::TextTokenGenerator generator(
+      nullptr,
+      &legacy,
+      true,
+      std::make_unique<std::unordered_set<uint64_t>>(),
+      nullptr);
+  EXPECT_EQ(generator.generate({7}, 0, 1).error(), Error::Internal);
+}
+
+TEST_F(TextDecoderRunnerTest, DefaultStorageValidatesModelRangeBeforePrefill) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  StrictMock<TokenInputModule> model(path);
+  IOManager io(model);
+  TextDecoderRunner runner(&model, &io);
+  EXPECT_CALL(model, execute(_, _)).Times(0);
+  executorch::extension::llm::TextPrefiller prefiller(&runner, true, false, 1);
+  std::vector<uint64_t> prompt{
+      7, static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1};
+  int64_t position = 0;
+  EXPECT_EQ(
+      prefiller.prefill(prompt, position).error(), Error::InvalidArgument);
+  EXPECT_EQ(position, 0);
+  EXPECT_EQ(
+      prefiller.prefill_chunk(prompt, position).error(),
+      Error::InvalidArgument);
+  EXPECT_EQ(position, 0);
+}
+
+TEST_F(TextDecoderRunnerTest, DefaultStorageChecksModelRangeBeforeGeneration) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  IOManager io(model);
+  LegacyTokenRunner runner(&model, &io);
+  EXPECT_CALL(runner, step(_, _)).Times(0);
+  executorch::extension::llm::TextTokenGenerator generator(
+      nullptr,
+      &runner,
+      true,
+      std::make_unique<std::unordered_set<uint64_t>>(),
+      nullptr);
+  EXPECT_EQ(
+      generator
+          .generate(
+              {static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1},
+              0,
+              1)
+          .error(),
+      Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, GeneratorRejectsEmptyInputWithoutExecution) {
+  LegacyTokenRunner runner(nullptr, nullptr);
+  EXPECT_CALL(runner, step(_, _)).Times(0);
+  executorch::extension::llm::TextTokenGenerator generator(
+      nullptr,
+      &runner,
+      true,
+      std::make_unique<std::unordered_set<uint64_t>>(),
+      nullptr);
+  EXPECT_EQ(generator.generate({}, 0, 1).error(), Error::InvalidArgument);
+}
+
+TEST_F(
+    TextDecoderRunnerTest,
+    MultimodalPrefillRejectsEmptyInputWithoutExecution) {
+  StrictMock<TokenInputModule> model("");
+  RemappedMultimodalTokenRunner runner(&model, nullptr);
+  executorch::extension::llm::MultimodalPrefiller prefiller(
+      &model, &runner, nullptr, nullptr);
+  EXPECT_CALL(model, execute(_, _)).Times(0);
+  int64_t position = 4;
+  EXPECT_EQ(
+      prefiller
+          .prefill(
+              executorch::extension::llm::make_token_input(
+                  std::vector<uint64_t>{}),
+              position)
+          .error(),
+      Error::InvalidArgument);
+  EXPECT_EQ(position, 4);
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalPrefillHonoursStoragePreference) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  for (bool model_typed : {false, true}) {
+    SCOPED_TRACE(model_typed);
+    Module model(path);
+    MockMultimodalStorageRunner runner(
+        &model, nullptr, "forward", nullptr, model_typed);
+    EXPECT_CALL(runner, token_input_scalar_type())
+        .WillOnce([&runner, model_typed]() {
+          auto dtype =
+              runner.MultimodalDecoderRunner::token_input_scalar_type();
+          EXPECT_TRUE(dtype.ok());
+          if (dtype.ok()) {
+            EXPECT_EQ(
+                *dtype,
+                model_typed ? executorch::aten::ScalarType::Int
+                            : executorch::aten::ScalarType::Long);
+          }
+          return dtype;
+        });
+    executorch::extension::llm::MultimodalPrefiller prefiller(
+        &model, &runner, nullptr, nullptr);
+    int64_t position = 4;
+    auto result = prefiller.prefill(
+        executorch::extension::llm::make_token_input(std::vector<uint64_t>{7}),
+        position);
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(*result, 1);
+    EXPECT_EQ(position, 5);
+  }
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalDtypeOverrideStillUsesModelInputType) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  RemappedMultimodalTokenRunner runner(
+      &model, nullptr, "forward", nullptr, /*use_model_token_dtype=*/true);
+  executorch::extension::llm::MultimodalPrefiller prefiller(
+      &model, &runner, nullptr, nullptr);
+  int64_t position = 4;
+  auto first = prefiller.prefill(
+      executorch::extension::llm::make_token_input(std::vector<uint64_t>{7}),
+      position);
+  ASSERT_TRUE(first.ok());
+  EXPECT_EQ(*first, 1);
+  EXPECT_EQ(position, 5);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  const void* storage = tokens->const_data_ptr();
+  auto logits = runner.step(tokens, position);
+  ASSERT_TRUE(logits.ok());
+  EXPECT_EQ(logits->const_data_ptr<float>()[0], 16.0f);
+  EXPECT_EQ(logits->const_data_ptr<float>()[1], 24.0f);
+  EXPECT_EQ(logits->const_data_ptr<float>()[2], 5.0f);
+  EXPECT_EQ(tokens->scalar_type(), executorch::aten::ScalarType::Long);
+  EXPECT_EQ(tokens->const_data_ptr(), storage);
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalDtypeOverrideCannotBypassModelRange) {
+  const char* path = std::getenv("ET_MULTIMODAL_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  StrictMock<TokenInputModule> model(path);
+  RemappedMultimodalTokenRunner runner(
+      &model, nullptr, "forward", nullptr, /*use_model_token_dtype=*/true);
+  executorch::extension::llm::MultimodalPrefiller prefiller(
+      &model, &runner, nullptr, nullptr);
+  EXPECT_CALL(model, execute(_, _)).Times(0);
+  const auto overflow =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  int64_t position = 4;
+  EXPECT_EQ(
+      prefiller
+          .prefill(
+              executorch::extension::llm::make_token_input(
+                  std::vector<uint64_t>{static_cast<uint64_t>(overflow)}),
+              position)
+          .error(),
+      Error::InvalidArgument);
+  EXPECT_EQ(position, 4);
+  EXPECT_EQ(
+      prefiller
+          .prefill(
+              executorch::extension::llm::make_token_input(
+                  std::vector<uint64_t>{std::numeric_limits<uint64_t>::max()}),
+              position)
+          .error(),
+      Error::InvalidArgument);
+  EXPECT_EQ(position, 4);
+  auto tokens = executorch::extension::make_tensor_ptr(
+      {1, 1}, std::vector<int64_t>{overflow});
+  EXPECT_EQ(runner.step(tokens, position).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, MultimodalMetadataUsesTheLegacyFallback) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  executorch::extension::llm::MultimodalDecoderRunner legacy(&model, nullptr);
+  auto dtype = legacy.model_token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(*dtype, executorch::aten::ScalarType::Long);
+  executorch::extension::llm::MultimodalDecoderRunner typed(
+      &model, nullptr, "forward", nullptr, true);
+  EXPECT_FALSE(typed.model_token_input_scalar_type().ok());
+}
+
+TEST_F(TextDecoderRunnerTest, NarrowStorageValidatesRangeBeforePrefill) {
+  const char* path = std::getenv("ET_KV_INT64_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  StrictMock<TokenInputModule> model(path);
+  IOManager io(model);
+  ModelTypedTokenRunner runner(&model, &io);
+  EXPECT_CALL(model, execute(_, _)).Times(0);
+  executorch::extension::llm::TextPrefiller prefiller(&runner, true, false, 1);
+  std::vector<uint64_t> prompt{
+      7, static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1};
+  int64_t position = 0;
+  EXPECT_EQ(
+      prefiller.prefill(prompt, position).error(), Error::InvalidArgument);
+  EXPECT_EQ(position, 0);
+}
+
+TEST_F(TextDecoderRunnerTest, DirectStepRejectsNegativeTokenIds) {
+  const char* path = std::getenv("ET_STATIC_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  StrictMock<TokenInputModule> model(path);
+  IOManager io(model);
+  TextDecoderRunner runner(&model, &io);
+  EXPECT_CALL(model, execute(_, _)).Times(0);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{-1});
+  EXPECT_EQ(runner.step(tokens, 0).error(), Error::InvalidArgument);
+  tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{-1});
+  EXPECT_EQ(runner.step(tokens, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, StaticInt32AcceptsTypedPrefixes) {
+  const char* path = std::getenv("ET_STATIC_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_STATIC_INT32_PATH to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(
+      &module,
+      &io,
+      "forward",
+      nullptr,
+      nullptr,
+      false,
+      /*use_model_token_dtype=*/true);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(dtype.get(), executorch::aten::ScalarType::Int);
+  for (int size : {1, 2, 4}) {
+    std::vector<int32_t> values{7, 11, 17, 23};
+    values.resize(size);
+    auto tokens = executorch::extension::make_tensor_ptr({1, size}, values);
+    auto result = runner.step(tokens, 0);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result->dim(), 2);
+    ASSERT_EQ(result->size(1), 3);
+    const auto* data = result->const_data_ptr<float>();
+    EXPECT_EQ(data[0], values.back());
+    EXPECT_EQ(data[1], values.back() + 1);
+    EXPECT_EQ(data[2], values.back() + 2);
+  }
+  auto legacy_tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  auto legacy_result = runner.step(legacy_tokens, 0);
+  ASSERT_TRUE(legacy_result.ok());
+  EXPECT_EQ(legacy_result->const_data_ptr<float>()[0], 11.0f);
+  EXPECT_EQ(legacy_tokens->scalar_type(), executorch::aten::ScalarType::Long);
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<float>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+  auto too_long = executorch::extension::make_tensor_ptr(
+      {1, 5}, std::vector<int32_t>(5, 11));
+  EXPECT_EQ(runner.step(too_long, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, StaticInt64AcceptsTypedPrefixes) {
+  const char* path = std::getenv("ET_STATIC_INT64_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_STATIC_INT64_PATH to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io, "forward", nullptr, nullptr, false);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(dtype.get(), executorch::aten::ScalarType::Long);
+  for (int size : {1, 2, 4}) {
+    std::vector<int64_t> values{7, 11, 17, 23};
+    values.resize(size);
+    auto tokens = executorch::extension::make_tensor_ptr({1, size}, values);
+    auto result = runner.step(tokens, 0);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(result->dim(), 2);
+    ASSERT_EQ(result->size(1), 3);
+    const auto* data = result->const_data_ptr<float>();
+    EXPECT_EQ(data[0], values.back());
+    EXPECT_EQ(data[1], values.back() + 1);
+    EXPECT_EQ(data[2], values.back() + 2);
+  }
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<float>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, Int32KvAcceptsTypedTokensAndPositions) {
+  const char* path = std::getenv("ET_KV_INT32_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_KV_INT32_PATH to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(
+      &module,
+      &io,
+      "forward",
+      nullptr,
+      nullptr,
+      true,
+      /*use_model_token_dtype=*/true);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int32_t>{11});
+  auto result = runner.step(tokens, 3);
+  ASSERT_TRUE(result.ok());
+  const auto* data = result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 11.0f);
+  EXPECT_EQ(data[1], 3.0f);
+  EXPECT_EQ(data[2], 14.0f);
+  auto legacy_tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{12});
+  auto legacy_result = runner.step(legacy_tokens, 4);
+  ASSERT_TRUE(legacy_result.ok());
+  data = legacy_result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 12.0f);
+  EXPECT_EQ(data[1], 4.0f);
+  EXPECT_EQ(data[2], 16.0f);
+  EXPECT_EQ(
+      runner
+          .step(
+              tokens,
+              static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1)
+          .error(),
+      Error::InvalidArgument);
+  tokens = executorch::extension::make_tensor_ptr(
+      {1, 1},
+      std::vector<int64_t>{
+          static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1});
+  EXPECT_EQ(runner.step(tokens, 0).error(), Error::InvalidArgument);
+}
+
+TEST_F(TextDecoderRunnerTest, Int64KvAcceptsTypedTokensAndPositions) {
+  const char* path = std::getenv("ET_KV_INT64_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Set ET_KV_INT64_PATH to the generated test fixture";
+  }
+  Module module(path);
+  IOManager io(module);
+  TextDecoderRunner runner(&module, &io);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  auto result = runner.step(tokens, 3);
+  ASSERT_TRUE(result.ok());
+  const auto* data = result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 11.0f);
+  EXPECT_EQ(data[1], 3.0f);
+  EXPECT_EQ(data[2], 14.0f);
+  auto wrong_type =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<float>{11});
+  EXPECT_EQ(runner.step(wrong_type, 0).error(), Error::InvalidArgument);
+}
+
+TEST_P(MultimodalTokenInputTest, PrefillAndDecodeUseModelInputTypes) {
+  const bool use_int32 = std::get<0>(GetParam());
+  const bool vector_positions = std::get<1>(GetParam());
+  const char* path = std::getenv(
+      vector_positions ? (use_int32 ? "ET_MULTIMODAL_VECTOR_INT32_PATH"
+                                    : "ET_MULTIMODAL_VECTOR_INT64_PATH")
+                       : (use_int32 ? "ET_MULTIMODAL_INT32_PATH"
+                                    : "ET_MULTIMODAL_INT64_PATH"));
+  if (!path) {
+    GTEST_SKIP() << "Generate the multimodal token fixtures";
+  }
+  NiceMock<TokenInputModule> module(path);
+  ON_CALL(module, execute(_, _))
+      .WillByDefault(
+          [&](const std::string& name,
+              const std::vector<executorch::runtime::EValue>& inputs) {
+            return module.Module::execute(name, inputs);
+          });
+  IOManager io(module);
+  executorch::extension::llm::MultimodalDecoderRunner runner(
+      &module, &io, "forward", nullptr, /*use_model_token_dtype=*/true);
+  executorch::extension::llm::MultimodalPrefiller prefiller(
+      &module, &runner, nullptr, &io);
+  ASSERT_EQ(runner.load(), Error::Ok);
+  auto dtype = runner.token_input_scalar_type();
+  ASSERT_TRUE(dtype.ok());
+  EXPECT_EQ(
+      dtype.get(),
+      use_int32 ? executorch::aten::ScalarType::Int
+                : executorch::aten::ScalarType::Long);
+  EXPECT_CALL(module, execute(_, _)).Times(AnyNumber());
+  EXPECT_CALL(module, execute("text_decoder", _))
+      .WillOnce([&](const std::string& name,
+                    const std::vector<executorch::runtime::EValue>& inputs) {
+        const auto& position = inputs[1].toTensor();
+        EXPECT_EQ(position.numel(), vector_positions ? 2 : 1);
+        EXPECT_EQ(
+            use_int32 ? position.const_data_ptr<int32_t>()[0]
+                      : position.const_data_ptr<int64_t>()[0],
+            5);
+        auto outputs = module.Module::execute(name, inputs);
+        EXPECT_TRUE(outputs.ok());
+        if (outputs.ok()) {
+          const auto& logits = (*outputs)[0].toTensor();
+          EXPECT_EQ(logits.size(1), 2);
+          const auto* values = logits.const_data_ptr<float>();
+          EXPECT_EQ(values[0], 12.0f);
+          EXPECT_EQ(values[1], 28.0f);
+          EXPECT_EQ(values[2], 5.0f);
+          EXPECT_EQ(values[3], vector_positions ? 27.0f : 26.0f);
+          EXPECT_EQ(values[4], vector_positions ? 15.0f : 14.0f);
+          EXPECT_EQ(values[5], vector_positions ? 6.0f : 5.0f);
+        }
+        return outputs;
+      });
+  int64_t start_pos = 5;
+  auto first_token = prefiller.prefill(
+      executorch::extension::llm::make_token_input(
+          std::vector<uint64_t>{7, 21}),
+      start_pos);
+  ASSERT_TRUE(first_token.ok());
+  EXPECT_EQ(*first_token, 0);
+  EXPECT_EQ(start_pos, 7);
+  Mock::VerifyAndClearExpectations(&module);
+  auto tokens =
+      executorch::extension::make_tensor_ptr({1, 1}, std::vector<int64_t>{11});
+  auto result = runner.step(tokens, start_pos);
+  ASSERT_TRUE(result.ok());
+  const auto* data = result->const_data_ptr<float>();
+  EXPECT_EQ(data[0], 18.0f);
+  EXPECT_EQ(data[1], 26.0f);
+  EXPECT_EQ(data[2], 7.0f);
+  auto chunk = executorch::extension::make_tensor_ptr(
+      {1, 2}, std::vector<int64_t>{11, 17});
+  auto chunk_result = runner.step(chunk, start_pos);
+  ASSERT_TRUE(chunk_result.ok());
+  ASSERT_EQ(chunk_result->numel(), 6);
+  const auto* chunk_data = chunk_result->const_data_ptr<float>();
+  EXPECT_EQ(chunk_data[0], 18.0f);
+  EXPECT_EQ(chunk_data[3], vector_positions ? 25.0f : 24.0f);
+  EXPECT_EQ(chunk_data[4], vector_positions ? 21.0f : 20.0f);
+  EXPECT_EQ(chunk_data[5], vector_positions ? 8.0f : 7.0f);
+  executorch::extension::llm::MultimodalDecoderRunner legacy(&module, &io);
+  auto legacy_type = legacy.token_input_scalar_type();
+  ASSERT_TRUE(legacy_type.ok());
+  EXPECT_EQ(*legacy_type, executorch::aten::ScalarType::Long);
+  auto legacy_result = legacy.step(tokens, start_pos);
+  EXPECT_TRUE(legacy_result.ok());
+  EXPECT_EQ(
+      legacy.decode(executorch::runtime::EValue(int64_t{7}), 0).error(),
+      Error::InvalidArgument);
+  auto rank_one =
+      executorch::extension::make_tensor_ptr({3}, std::vector<float>{1, 2, 3});
+  EXPECT_EQ(legacy.decode(rank_one, 0).error(), Error::InvalidArgument);
+  executorch::extension::llm::MultimodalPrefiller legacy_prefiller(
+      &module, &legacy, nullptr, &io);
+  const auto previous_pos = start_pos;
+  auto legacy_prefill = legacy_prefiller.prefill(
+      executorch::extension::llm::make_token_input(
+          std::vector<uint64_t>{7, 21}),
+      start_pos);
+  EXPECT_TRUE(legacy_prefill.ok());
+  EXPECT_EQ(start_pos, previous_pos + 2);
+  executorch::extension::llm::MultimodalDecoderRunner int64_storage(
+      &module, &io, "forward", nullptr, /*use_model_token_dtype=*/false);
+  auto storage_type = int64_storage.token_input_scalar_type();
+  ASSERT_TRUE(storage_type.ok());
+  EXPECT_EQ(*storage_type, executorch::aten::ScalarType::Long);
+  EXPECT_TRUE(int64_storage.step(tokens, previous_pos).ok());
+}
+
+TEST_P(CachePositionInputTest, VectorPositionsPreserveTypeAndCheckOverflow) {
+  const bool use_int32 = GetParam();
+  const char* path = std::getenv(
+      use_int32 ? "ET_CACHE_POSITION_INT32_PATH"
+                : "ET_CACHE_POSITION_INT64_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the vector cache-position fixtures";
+  }
+  Module module(path);
+  std::vector<int64_t> storage;
+  std::vector<int32_t> int32_storage;
+  int64_t start_pos = use_int32 ? std::numeric_limits<int32_t>::max() - 3 : 7;
+  auto result =
+      executorch::extension::llm::populate_start_pos_or_cache_position(
+          &module, start_pos, storage, 4, "forward", &int32_storage);
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ((*result)->numel(), 4);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(
+        use_int32 ? (*result)->const_data_ptr<int32_t>()[i]
+                  : (*result)->const_data_ptr<int64_t>()[i],
+        start_pos + i);
+  }
+  if (use_int32) {
+    EXPECT_EQ((*result)->scalar_type(), executorch::aten::ScalarType::Int);
+    const auto* data = (*result)->const_data_ptr<int32_t>();
+    EXPECT_EQ(data, int32_storage.data());
+    auto replay =
+        executorch::extension::llm::populate_start_pos_or_cache_position(
+            &module, start_pos, storage, 4, "forward", &int32_storage);
+    ASSERT_TRUE(replay.ok());
+    EXPECT_EQ((*replay)->const_data_ptr<int32_t>(), data);
+    ++start_pos;
+    EXPECT_EQ(
+        executorch::extension::llm::populate_start_pos_or_cache_position(
+            &module, start_pos, storage, 4, "forward", &int32_storage)
+            .error(),
+        Error::InvalidArgument);
+  } else {
+    EXPECT_EQ((*result)->scalar_type(), executorch::aten::ScalarType::Long);
+  }
+}
+
+TEST_P(CachePositionInputTest, ScalarPositionStorageIsReused) {
+  const bool use_int32 = GetParam();
+  const char* path =
+      std::getenv(use_int32 ? "ET_KV_INT32_PATH" : "ET_KV_INT64_PATH");
+  if (!path) {
+    GTEST_SKIP() << "Generate the typed token fixtures";
+  }
+  Module model(path);
+  std::vector<int64_t> storage;
+  std::vector<int32_t> int32_storage;
+  int64_t position = 5;
+  auto first = executorch::extension::llm::populate_start_pos_or_cache_position(
+      &model, position, storage, 1, "forward", &int32_storage);
+  ASSERT_TRUE(first.ok());
+  const auto* data = (*first)->const_data_ptr();
+  ++position;
+  auto second =
+      executorch::extension::llm::populate_start_pos_or_cache_position(
+          &model, position, storage, 1, "forward", &int32_storage);
+  ASSERT_TRUE(second.ok());
+  EXPECT_EQ((*second)->const_data_ptr(), data);
+  EXPECT_EQ(
+      use_int32 ? (*second)->const_data_ptr<int32_t>()[0]
+                : (*second)->const_data_ptr<int64_t>()[0],
+      position);
+}
+
+TEST_P(RunnerFactoryTest, StorageDtypeMatchesModelDtype) {
+  const auto fixture = GetParam();
+  const char* path = std::getenv(fixture.env);
+  if (!path) {
+    GTEST_SKIP() << "Generate fixture " << fixture.env;
+  }
+  std::unique_ptr<executorch::extension::llm::TextLLMRunner> text_runner;
+  std::unique_ptr<executorch::extension::llm::MultimodalRunner>
+      multimodal_runner;
+  std::vector<const TextDecoderRunner*> decoders;
+  if (fixture.multimodal) {
+    multimodal_runner = executorch::extension::llm::create_multimodal_runner(
+        path, std::make_unique<FixtureTokenizer>());
+    ASSERT_NE(multimodal_runner, nullptr);
+    decoders = executorch::extension::llm::RunnerFactoryTestAccess::decoders(
+        *multimodal_runner);
+  } else {
+    text_runner = executorch::extension::llm::create_text_llm_runner(
+        path, std::make_unique<FixtureTokenizer>());
+    ASSERT_NE(text_runner, nullptr);
+    decoders = executorch::extension::llm::RunnerFactoryTestAccess::decoders(
+        *text_runner);
+  }
+  for (const auto* decoder : decoders) {
+    SCOPED_TRACE(decoder->method_name());
+    auto storage_type = decoder->token_input_scalar_type();
+    auto model_type = decoder->model_token_input_scalar_type();
+    ASSERT_TRUE(storage_type.ok());
+    ASSERT_TRUE(model_type.ok());
+    EXPECT_EQ(*storage_type, *model_type);
+  }
+}
+
+TEST_P(RunnerFactoryTest, GeneratesExpectedTokens) {
+  const auto fixture = GetParam();
+  const char* path = std::getenv(fixture.env);
+  if (!path) {
+    GTEST_SKIP() << "Generate fixture " << fixture.env;
+  }
+  executorch::extension::llm::GenerationConfig config;
+  config.max_new_tokens = 2;
+  config.temperature = 0.0f;
+  config.echo = false;
+  std::string generated;
+  auto collect = [&](const std::string& token) { generated += token; };
+  if (!fixture.multimodal) {
+    auto runner = executorch::extension::llm::create_text_llm_runner(
+        path, std::make_unique<FixtureTokenizer>());
+    ASSERT_NE(runner, nullptr);
+    EXPECT_EQ(runner->generate("prompt", config, collect), Error::Ok);
+  } else {
+    auto runner = executorch::extension::llm::create_multimodal_runner(
+        path, std::make_unique<FixtureTokenizer>());
+    ASSERT_NE(runner, nullptr);
+    EXPECT_EQ(runner->generate("prompt", config, collect), Error::Ok);
+  }
+  EXPECT_EQ(generated, fixture.expected_text);
+}
+
+TEST_F(TextDecoderRunnerTest, UnpaddedTokenInputsAreNotCopied) {
+  for (const char* fixture : {"ET_STATIC_INT32_PATH", "ET_STATIC_INT64_PATH"}) {
+    const char* path = std::getenv(fixture);
+    if (!path) {
+      GTEST_SKIP() << "Generate the typed token fixtures";
+    }
+    for (bool dynamic : {false, true}) {
+      SCOPED_TRACE(fixture);
+      SCOPED_TRACE(dynamic);
+      TokenInputModule module(path);
+      IOManager io(module);
+      TextDecoderRunner runner(
+          &module, &io, "forward", nullptr, nullptr, dynamic);
+      auto meta = module.method_meta("forward");
+      ASSERT_TRUE(meta.ok());
+      auto input = meta->input_tensor_meta(0);
+      ASSERT_TRUE(input.ok());
+      auto length = input->sizes()[1];
+      auto tokens = input->scalar_type() == executorch::aten::ScalarType::Int
+          ? executorch::extension::make_tensor_ptr(
+                {1, length}, std::vector<int32_t>(length, 11))
+          : executorch::extension::make_tensor_ptr(
+                {1, length}, std::vector<int64_t>(length, 11));
+      EXPECT_CALL(module, execute("forward", _))
+          .WillOnce(
+              [&](const std::string& name,
+                  const std::vector<executorch::runtime::EValue>& inputs) {
+                EXPECT_EQ(
+                    inputs[0].toTensor().const_data_ptr(),
+                    tokens->const_data_ptr());
+                return module.Module::execute(name, inputs);
+              });
+      ASSERT_TRUE(runner.step(tokens, 0).ok());
+    }
+  }
 }
 
 // Test that method_name can be set to a custom value
@@ -313,6 +1295,42 @@ TEST_F(TextDecoderRunnerTest, StepWithAllModels) {
   // This should not happen since we checked environment variables up front
   ASSERT_TRUE(any_model_tested)
       << "No models were tested despite environment variables being set";
+}
+
+TEST_F(TextDecoderRunnerTest, StaticNonKVShortPrompt) {
+  const char* model_path = std::getenv("STATIC_NO_KVCACHE");
+  if (!model_path) {
+    GTEST_SKIP() << "No static non-KV PTE model environment variable set";
+  }
+
+  Module module(model_path);
+  IOManager io_manager(module);
+  TextDecoderRunner runner(
+      &module, &io_manager, "forward", nullptr, nullptr, false);
+  ASSERT_EQ(runner.load(), Error::Ok);
+
+  auto tokens = executorch::extension::make_tensor_ptr(
+      {1, 2}, std::vector<int64_t>{7, 8});
+  auto result = runner.step(tokens, 0);
+  ASSERT_TRUE(result.ok()) << static_cast<int>(result.error());
+  ASSERT_EQ(result->dim(), 2);
+  ASSERT_EQ(result->size(0), 1);
+  ASSERT_EQ(result->size(1), 2);
+  EXPECT_FLOAT_EQ(result->const_data_ptr<float>()[0], 8.0f);
+  EXPECT_FLOAT_EQ(result->const_data_ptr<float>()[1], 1.0f);
+}
+
+TEST_F(TextDecoderRunnerTest, StaticNonKVRequiresFullLogits) {
+  const char* model_path = std::getenv("NO_KVCACHE");
+  if (!model_path) {
+    GTEST_SKIP() << "No non-KV PTE model environment variable set";
+  }
+
+  Module module(model_path);
+  IOManager io_manager(module);
+  TextDecoderRunner runner(
+      &module, &io_manager, "forward", nullptr, nullptr, false);
+  EXPECT_EQ(runner.load(), Error::InvalidProgram);
 }
 
 } // namespace

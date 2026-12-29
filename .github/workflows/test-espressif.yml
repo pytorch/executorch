@@ -9,6 +9,13 @@ on:
     paths:
       - backends/espressif/**
       - examples/espressif/**
+      # Shared export, quantization, and test infrastructure.
+      - backends/test/**
+      - backends/transforms/**
+      - backends/xnnpack/quantizer/**
+      - exir/**
+      - export/**
+      - frontends/fused_quant/**
       # Vendored into the ESP-IDF component, or setting its version.
       - runtime/**
       - kernels/portable/**
@@ -37,6 +44,8 @@ on:
       - devtools/bundled_program/**
       - tools/cmake/preset/esp_baremetal.cmake
       - CMakePresets.json
+      - pytest.ini
+      - .ci/scripts/install_executorch_espressif.sh
       - .ci/scripts/test_espressif.sh
       - .ci/scripts/test_espressif_host.sh
       - .ci/scripts/test_espressif_idf_component.sh
@@ -85,12 +94,13 @@ jobs:
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
         source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        CMAKE_ARGS="${CMAKE_ARGS:-} -DEXECUTORCH_BUILD_ESP_NN_PYBINDS=OFF" \
+          install_executorch --use-pt-pinned-commit --minimal
         ESPRESSIF_TARGET="${{ matrix.target }}" ESPRESSIF_NN_KERNELS="${{ matrix.kernels }}" \
           bash .ci/scripts/test_espressif.sh
 
   test-host:
-    name: ESP-NN delegate on the host
+    name: Espressif host tests
     needs: docker-image
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
@@ -107,8 +117,7 @@ jobs:
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
-        source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
         bash .ci/scripts/test_espressif_host.sh
 
   test-idf-component:
@@ -130,8 +139,7 @@ jobs:
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
-        source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
         bash .ci/scripts/test_espressif_idf_component.sh
 
   test-idf-consumer:
@@ -157,6 +165,5 @@ jobs:
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
-        source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
         ESPRESSIF_IDF_VERSION="${{ matrix.idf-version }}" bash .ci/scripts/test_espressif_idf_consumer.sh

@@ -63,7 +63,7 @@ bool parallel_for(
       end);
   ET_CHECK_OR_RETURN_FALSE(grain_size > 0, "grain_size = %" PRId64, grain_size);
   if (NoThreadPoolGuard::is_enabled()) {
-    // Querying the pool's size would lock the mutex held by the outer call.
+    // Runs f directly, so that get_thread_num() keeps the outer task's value.
     if (begin < end) {
       f(begin, end);
     }

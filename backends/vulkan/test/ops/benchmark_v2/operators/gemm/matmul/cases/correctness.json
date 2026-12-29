@@ -1521,5 +1521,1162 @@
         {"tensor": {"name": "output", "sizes": [1, 256, 64], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
       ]
     ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 37, 102]x70 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 1, 102]x70 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 1, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 1, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 1, 1280]x1000 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 1, 1280], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1000, 1280], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1000], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 1, 1000], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 8]x4 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 8], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [4, 8], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [4], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 4], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 3]x9 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 3], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [9, 3], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [9], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 9], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [3, 64]x1536 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [3, 64], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1536, 64], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1536], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [3, 1536], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1030, 512]x520 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1030, 512], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [520], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1030, 520], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [701, 94]x388 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [701, 94], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [388, 94], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [388], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [701, 388], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1030, 518]x300 aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1030, 518], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [300, 518], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [1030, 300], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 515, 512]x520 aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 515, 512], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 515, 520], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [7, 3072]x768 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [7, 3072], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [768, 3072], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [768], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [7, 768], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [40, 4102]x36 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [40, 4102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [36, 4102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+        {"tensor": {"name": "bias", "sizes": [36], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [40, 36], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 40, 4102]x36 aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 40, 4102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [36, 4102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 40, 36], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1024, 4100]x256 bias aten.linear.default texture3d float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1024, 4100], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [256, 4100], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+        {"tensor": {"name": "bias", "sizes": [256], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1024, 256], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 37, 102]x70 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 1, 102]x70 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 1, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 1, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 1, 1280]x1000 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 1, 1280], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1000, 1280], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1000], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 1, 1000], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 8]x4 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 8], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [4, 8], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [4], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 4], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 3]x9 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 3], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [9, 3], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [9], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 9], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [3, 64]x1536 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [3, 64], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1536, 64], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1536], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [3, 1536], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1030, 512]x520 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1030, 512], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [520], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1030, 520], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 515, 512]x520 aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 515, 512], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 515, 520], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [7, 3072]x768 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [7, 3072], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [768, 3072], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [768], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [7, 768], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [40, 4102]x36 bias aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [40, 4102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [36, 4102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+        {"tensor": {"name": "bias", "sizes": [36], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [40, 36], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 40, 4102]x36 aten.linear.default buffer float16",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 40, 4102], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [36, 4102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 40, 36], "dtype": "float16", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 37, 102]x70 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 1, 102]x70 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 1, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 1, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 1, 1280]x1000 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 1, 1280], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1000, 1280], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1000], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 1, 1000], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 8]x4 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 8], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [4, 8], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [4], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 4], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 3]x9 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 3], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [9, 3], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [9], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 9], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [3, 64]x1536 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [3, 64], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1536, 64], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1536], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [3, 1536], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1030, 512]x520 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1030, 512], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [520], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1030, 520], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 515, 512]x520 aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 515, 512], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 515, 520], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [7, 3072]x768 bias aten.linear.default texture3d float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [7, 3072], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [768, 3072], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [768], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [7, 768], "dtype": "float32", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [37, 102]x70 aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [37, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [37, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 37, 102]x70 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 1, 102]x70 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 1, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [2, 1, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 102]x70 aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [1, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1, 1, 1280]x1000 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 1, 1280], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1000, 1280], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1000], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1, 1, 1000], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 8]x4 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 8], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [4, 8], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [4], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 4], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [5, 3]x9 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [5, 3], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [9, 3], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [9], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [5, 9], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [3, 64]x1536 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [3, 64], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [1536, 64], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [1536], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [3, 1536], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [1030, 512]x520 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1030, 512], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [520], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [1030, 520], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [2, 515, 512]x520 aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [2, 515, 512], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [520, 512], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        null,
+        {"tensor": {"name": "output", "sizes": [2, 515, 520], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear correctness [7, 3072]x768 bias aten.linear.default buffer float32",
+    "operator": "aten.linear.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+    "route": "auto",
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [7, 3072], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [768, 3072], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+        {"tensor": {"name": "bias", "sizes": [768], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "output", "sizes": [7, 768], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "linear dynamic_resize [2, 37, 102]x70 bias aten.linear.default texture3d float16",
+    "check": "operator_dynamic_resize",
+    "parameters": {
+      "operator_case": {
+        "name": "linear dynamic_resize [2, 37, 102]x70 bias aten.linear.default texture3d float16 operator",
+        "operator": "aten.linear.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+            {"tensor": {"name": "bias", "sizes": [70], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {"tensor_sizes": {"input": [2, 37, 102]}, "expected_output_sizes": [2, 37, 70]},
+      {"tensor_sizes": {"input": [1, 1, 102]}, "expected_output_sizes": [1, 1, 70]},
+      {"tensor_sizes": {"input": [1, 37, 102]}, "expected_output_sizes": [1, 37, 70]},
+      {"tensor_sizes": {"input": [2, 1, 102]}, "expected_output_sizes": [2, 1, 70]},
+      {"tensor_sizes": {"input": [2, 37, 102]}, "expected_output_sizes": [2, 37, 70]}
+    ]
+  },
+  {
+    "name": "linear dynamic_resize [2, 37, 102]x70 bias aten.linear.default buffer float32",
+    "check": "operator_dynamic_resize",
+    "parameters": {
+      "operator_case": {
+        "name": "linear dynamic_resize [2, 37, 102]x70 bias aten.linear.default buffer float32 operator",
+        "operator": "aten.linear.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.001, "rtol": 0.001},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [2, 37, 102], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [70, 102], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.05, 0.05]}}},
+            {"tensor": {"name": "bias", "sizes": [70], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "output", "sizes": [2, 37, 70], "dtype": "float32", "storage": "buffer", "layout": "width", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {"tensor_sizes": {"input": [2, 37, 102]}, "expected_output_sizes": [2, 37, 70]},
+      {"tensor_sizes": {"input": [1, 1, 102]}, "expected_output_sizes": [1, 1, 70]},
+      {"tensor_sizes": {"input": [1, 37, 102]}, "expected_output_sizes": [1, 37, 70]},
+      {"tensor_sizes": {"input": [2, 1, 102]}, "expected_output_sizes": [2, 1, 70]},
+      {"tensor_sizes": {"input": [2, 37, 102]}, "expected_output_sizes": [2, 37, 70]}
+    ]
+  },
+  {
+    "name": "linear dynamic_resize [512, 4100]x512 bias aten.linear.default texture3d float16",
+    "check": "operator_dynamic_resize",
+    "parameters": {
+      "operator_case": {
+        "name": "linear dynamic_resize [512, 4100]x512 bias aten.linear.default texture3d float16 operator",
+        "operator": "aten.linear.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 1,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.02},
+        "route": "auto",
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [512, 4100], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [512, 4100], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-0.02, 0.02]}}},
+            {"tensor": {"name": "bias", "sizes": [512], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "output", "sizes": [512, 512], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {"tensor_sizes": {"input": [512, 4100]}, "expected_output_sizes": [512, 512]},
+      {"tensor_sizes": {"input": [64, 4100]}, "expected_output_sizes": [64, 512]},
+      {"tensor_sizes": {"input": [1, 4100]}, "expected_output_sizes": [1, 512]},
+      {"tensor_sizes": {"input": [512, 4100]}, "expected_output_sizes": [512, 512]}
+    ]
   }
 ]

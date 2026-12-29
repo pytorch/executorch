@@ -259,11 +259,12 @@ class TestTorchOps(unittest.TestCase):
             [(op.alpha.val, op.beta.val) for op in program.find_ops(op_type="clip")],
             [(0.5, 2.5)],
         )
-        ct.convert(
-            torch.jit.trace(torch.nn.Hardtanh(0.5, 2.5), example_inputs),
-            inputs=[ct.TensorType(shape=(2, 3))],
-            convert_to="milinternal",
-        )
+        if hasattr(torch.jit, "trace"):
+            ct.convert(
+                torch.jit.trace(torch.nn.Hardtanh(0.5, 2.5), example_inputs),
+                inputs=[ct.TensorType(shape=(2, 3))],
+                convert_to="milinternal",
+            )
         delegated_program = executorch.exir.to_edge_transform_and_lower(
             ep, partitioner=[self._coreml_partitioner()]
         )
@@ -893,15 +894,16 @@ class TestTorchOps(unittest.TestCase):
         self.assertEqual(len(program.find_ops(op_type="select")), 1)
         # TorchScript passes the indices as one list, which keeps the
         # coremltools converter.
-        ct.convert(
-            torch.jit.trace(Functional(), example_inputs[:3]),
-            inputs=[
-                ct.TensorType(shape=(3, 4)),
-                ct.TensorType(shape=(3, 1)),
-                ct.TensorType(shape=(1,), dtype=types.int32),
-            ],
-            convert_to="milinternal",
-        )
+        if hasattr(torch.jit, "trace"):
+            ct.convert(
+                torch.jit.trace(Functional(), example_inputs[:3]),
+                inputs=[
+                    ct.TensorType(shape=(3, 4)),
+                    ct.TensorType(shape=(3, 1)),
+                    ct.TensorType(shape=(1,), dtype=types.int32),
+                ],
+                convert_to="milinternal",
+            )
         width = torch.export.Dim("width", min=2, max=8)
         for dynamic_shapes in (None, ({1: width}, None, None, None, None)):
             with self.subTest(dynamic=dynamic_shapes is not None):

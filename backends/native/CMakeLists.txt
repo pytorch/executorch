@@ -31,8 +31,36 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   add_subdirectory(runtime/vulkan)
 endif()
 
+# A GGML_BACKEND_DL build installs ggml's shared libraries to the library
+# directory, and the binaries and backend modules to the binary directory. The
+# binaries and modules find the libraries from there, the libraries beside
+# themselves; set before ggml's targets and the engine's are created.
+if(EXECUTORCH_BUILD_NATIVE_GGML AND GGML_BACKEND_DL)
+  if(APPLE)
+    set(_native_origin "@loader_path")
+  else()
+    set(_native_origin "$ORIGIN")
+  endif()
+  file(RELATIVE_PATH _native_bin_to_lib ${CMAKE_INSTALL_FULL_BINDIR}
+       ${CMAKE_INSTALL_FULL_LIBDIR}
+  )
+  list(APPEND CMAKE_INSTALL_RPATH "${_native_origin}/${_native_bin_to_lib}"
+       "${_native_origin}"
+  )
+endif()
+
 if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_subdirectory(runtime/engine/ggml)
+endif()
+
+# The batching executor implements extension/llm/batching's executor seam.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_batching_util)
+  add_subdirectory(llm/batching)
+endif()
+
+# The DFlash drafter, shared by the DFlash runner and speculative serving.
+if(EXECUTORCH_BUILD_NATIVE AND TARGET extension_llm_cache)
+  add_subdirectory(llm/dflash)
 endif()
 
 install(

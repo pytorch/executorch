@@ -30,17 +30,20 @@ def _pad_and_stack(
 
 
 class ModalityEncoderCollator:
-    """Collator for encoder batches (audio or vision).
-
-    Each item from ModalityEncoderDataset is a Tuple[Tensor, ...] (one set of
-    encoder inputs per media file).
-
-    Returns:
-        {"inputs": torch.Tensor}
-    """
+    """Collate flat encoder samples for the GenAI pipeline."""
 
     def __call__(self, batch: List[Tuple[torch.Tensor]]) -> Dict[str, torch.Tensor]:
         return {"inputs": torch.stack([item[0] for item in batch])}
+
+
+class GroupedModalityEncoderCollator:
+    """Keep the encoder inputs for each decoder sample together, including empty groups."""
+
+    def __call__(
+        self, batch: List[List[Tuple[torch.Tensor, ...]]]
+    ) -> Dict[str, Tuple[torch.Tensor, ...]]:
+        (media_inputs,) = batch
+        return {"inputs": tuple(item[0] for item in media_inputs)}
 
 
 class LLMCalibCollator:

@@ -23,6 +23,9 @@ import torch.fx as fx
 from executorch.backends.arm._passes.arm_pass_utils import (
     get_compute_dtype,
     get_first_fake_tensor,
+    get_mxfp_weight_type,
+    is_mutable_buffer,
+    is_param_node,
     is_submodule_node,
 )
 from executorch.backends.arm._passes.cast_zero_dim_int64_operands_pass import (
@@ -43,6 +46,9 @@ from executorch.backends.arm._passes.fuse_quantized_activation_pass import (
     FuseQuantizedActivationPass,
 )
 from executorch.backends.arm._passes.insert_table_ops import TableOps
+from executorch.backends.arm._passes.narrow_integer_elementwise_pass import (
+    is_narrow_quantized_comparison,
+)
 from executorch.backends.arm._passes.prepare_gather_indices_pass import (
     is_safe_int32_to_int64_gather_boundary,
 )
@@ -340,6 +346,69 @@ class TOSAExtensionSupportList(OperatorSupportBase):
         return node.op == "call_function" and node.target in self.targets
 
 
+class MXFPSourceSupport(OperatorSupportBase):
+    """Check that MXFP Linear and Conv2d can lower to composite TOSA ops."""
+
+    def __init__(
+        self,
+        tosa_spec: TosaSpecification,
+        program: ExportedProgram,
+        reporter: WhyNoPartitionReporter,
+    ):
+        self.reporter = reporter
+        self.tosa_spec = tosa_spec
+        self.program = program
+
+    def is_node_supported(self, submodules, node) -> bool:
+        if node.target not in TOSA_EXT_MXFP_SupportList:
+            return False
+        convolution = node.target == exir_ops.edge.tosa_mxfp.conv2d.default
+        if not convolution and not self.tosa_spec.support_extension("matmul_t"):
+            return False
+        if any(
+            not is_param_node(self.program, operand)
+            or is_mutable_buffer(self.program, operand)
+            for operand in node.args[1:3]
+        ):
+            return False
+        activation, payload, scales = map(get_first_fake_tensor, node.args[:3])
+        if activation.dtype not in (torch.float32, torch.bfloat16):
+            return False
+        # Linear flattens the leading dimensions into a TOSA reshape argument.
+        if (
+            not convolution
+            and not self.tosa_spec.support_extension("shape")
+            and any(isinstance(dim, torch.SymInt) for dim in activation.shape[:-1])
+        ):
+            return False
+        try:
+            mx_type = get_mxfp_weight_type(node)
+            mx_type.validate_spec(self.tosa_spec)
+        except ValueError:
+            return False
+        channels = activation.shape[1 if convolution else -1]
+        if (
+            not isinstance(channels, int)
+            or channels <= 0
+            or channels % mx_type.block_size.value
+        ):
+            return False
+        # Composite Conv2d computes padding and trailing crops at lowering time.
+        if convolution and any(
+            isinstance(dim, torch.SymInt) for dim in activation.shape[2:]
+        ):
+            self.reporter.report_reject(
+                node,
+                "Use fixed height and width for MXFP Conv2d so lowering can compute "
+                "padding and cropping.",
+            )
+            return False
+        return (
+            payload.dtype == mx_type.payload_dtype
+            and scales.dtype == torch.float8_e8m0fnu
+        )
+
+
 class DynamicW8A8QParamsSupport(OperatorSupportBase):
     """Admit the canonical dynamic INT8 activation helper chain.
 
@@ -588,6 +657,8 @@ def _registered_negative_checks(
 
 def _positive_checks(
     tosa_spec: TosaSpecification,
+    exported_program: ExportedProgram,
+    reporter: WhyNoPartitionReporter,
 ) -> list[OperatorSupportBase]:
     checks: list[OperatorSupportBase] = []
 
@@ -603,13 +674,11 @@ def _positive_checks(
         checks.append(TOSAExtensionSupportList(TOSA_PRO_FP_SupportList))
 
     checks.append(DynamicW8A8QParamsSupport(tosa_spec))
+    checks.append(MXFPSourceSupport(tosa_spec, exported_program, reporter))
 
     if tosa_spec.support_extension("cf"):
         checks.append(TOSAExtensionSupportList(TOSA_EXT_CONTROL_FLOW_SupportList))
         checks.append(ControlFlowSubmoduleSupportList())
-
-    if tosa_spec.support_extension("mxfp"):
-        checks.append(TOSAExtensionSupportList(TOSA_EXT_MXFP_SupportList))
 
     if tosa_spec.support_extension("shape"):
         checks.append(TOSAExtensionSupportList(TOSA_EXT_SHAPE_SupportList))
@@ -621,13 +690,9 @@ def _disallowed_dtypes(tosa_spec: TosaSpecification) -> list[torch.dtype]:
     dtypes = [torch.float64, torch.complex32, torch.complex64, torch.complex128]
     if not tosa_spec.support_extension("bf16"):
         dtypes.append(torch.bfloat16)
-    if not (
-        tosa_spec.support_extension("fp8e4m3") or tosa_spec.support_extension("mxfp")
-    ):
+    if not tosa_spec.support_extension("fp8e4m3"):
         dtypes.append(torch.float8_e4m3fn)
-    if not (
-        tosa_spec.support_extension("fp8e5m2") or tosa_spec.support_extension("mxfp")
-    ):
+    if not tosa_spec.support_extension("fp8e5m2"):
         dtypes.append(torch.float8_e5m2)
     if tosa_spec.is_U55_subset:
         dtypes.append(torch.bool)
@@ -679,7 +744,7 @@ def _negative_checks(
     )
 
     if tosa_spec.is_U55_subset:
-        checks.append(EthosU55NotSupported(reporter, tosa_spec))
+        checks.append(EthosU55NotSupported(reporter, tosa_spec, exported_program))
         checks.append(EthosU55ResizeCheck(reporter))
         checks.append(EthosU55ReverseCheck(reporter))
         checks.append(EthosU55UnfoldCopyCheck(reporter))
@@ -798,7 +863,7 @@ def tosa_support_factory(
         OperatorSupportBase: Composite checker for the given spec.
 
     """
-    positive_checks = _positive_checks(tosa_spec)
+    positive_checks = _positive_checks(tosa_spec, exported_program, reporter)
     if additional_positive_checks:
         positive_checks.extend(additional_positive_checks)
     negative_checks = _negative_checks(
@@ -1192,6 +1257,15 @@ class CheckProperQuantization(OperatorSupportBase):
         and outputs.
 
         """
+        if (
+            node.target == exir_ops.edge.aten.clamp.Tensor
+            and any(n.target in DQ_OPS for n in node.all_input_nodes)
+            and not is_narrow_quantized_comparison(node)
+        ):
+            self.reporter.report_reject(
+                node, "Quantized tensor clamp requires matching narrow input scales."
+            )
+            return False
         output_quantized = False
         input_quantized = False
         if node.target not in self.targeted_ops:
@@ -1607,6 +1681,12 @@ class CheckDtypeInputsAndOutputs(OperatorSupportBase):
 
             tensor = get_first_fake_tensor(input_node)
             if tensor.dtype in self.disallowed_dtypes:
+                if (
+                    node.target in TOSA_EXT_MXFP_SupportList
+                    and input_node is node.args[1]
+                    and tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                ):
+                    continue
                 self.reporter.report_reject(
                     node,
                     f"Had {tensor.dtype} input {input_node.name} that is not supported by {self.tosa_spec}.",
