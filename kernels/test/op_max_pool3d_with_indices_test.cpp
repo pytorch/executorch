@@ -109,19 +109,19 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, ChannelsLast3D) {
   auto idx = ti.channels_last_like(ti.zeros({2, 2, 1, 1, 2}));
   pool(in, {2}, {2, 2, 1}, {0}, {1}, false, out, idx);
   EXPECT_TENSOR_EQ(
-      out, tf.channels_last_like(tf.make(
-               {2, 2, 1, 1, 2}, {13, 14, 40, 41, 67, 68, 94, 95})));
+      out,
+      tf.channels_last_like(
+          tf.make({2, 2, 1, 1, 2}, {13, 14, 40, 41, 67, 68, 94, 95})));
   EXPECT_TENSOR_EQ(
-      idx, ti.channels_last_like(ti.make(
-               {2, 2, 1, 1, 2}, {13, 14, 13, 14, 13, 14, 13, 14})));
+      idx,
+      ti.channels_last_like(
+          ti.make({2, 2, 1, 1, 2}, {13, 14, 13, 14, 13, 14, 13, 14})));
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, LastNaNWins) {
   const float nan = std::numeric_limits<float>::quiet_NaN();
-  auto in = tf.make(
-      {5, 1, 1, 4},
-      {nan, 2, 3, 4, 1, nan, 3, 4, 1, 2, 3, nan, nan, 2, nan, 4,
-       nan, nan, nan, nan});
+  auto in = tf.make({5, 1, 1, 4}, {nan, 2,   3, 4,   1, nan, 3,   4,   1,  2, 3,
+                                   nan, nan, 2, nan, 4, nan, nan, nan, nan});
   auto out = tf.zeros({5, 1, 1, 1});
   auto idx = ti.zeros({5, 1, 1, 1});
   pool(in, {1, 1, 4}, {}, {0}, {1}, false, out, idx);
@@ -162,11 +162,10 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, EmptyBatch) {
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, EagerReference) {
   // torch.manual_seed(11329), torch.randint(-9, 10, (1, 3, 3, 4)).float()
-  auto in = tf.make(
-      {1, 3, 3, 4},
-      {-4, -1, 1, -2, 6, -4, 8, -9, -9, 2, 5, 3,
-       -8, -9, 5, 7, -6, 4, -6, 5, 5, 1, -2, -5,
-       -2, -9, 5, 1, 4, 5, -3, -4, 4, 0, 0, 1});
+  auto in =
+      tf.make({1, 3, 3, 4}, {-4, -1, 1, -2, 6,  -4, 8,  -9, -9, 2, 5,  3,
+                             -8, -9, 5, 7,  -6, 4,  -6, 5,  5,  1, -2, -5,
+                             -2, -9, 5, 1,  4,  5,  -3, -4, 4,  0, 0,  1});
   auto out = tf.zeros({1, 1, 2, 2});
   auto idx = ti.zeros({1, 1, 2, 2});
   pool(in, {2, 2, 3}, {1, 2, 2}, {0, 1, 1}, {2, 1, 1}, false, out, idx);
@@ -326,8 +325,9 @@ TEST_F(OpMaxPool3DWithIndicesOutTest, MixedDimOrder) {
   EXPECT_TENSOR_EQ(
       out, tf.make({2, 2, 1, 1, 2}, {2, 2, 12, 12, 21, 22, 31, 32}));
   EXPECT_TENSOR_EQ(
-      idx, ti.channels_last_like(ti.make(
-               {2, 2, 1, 1, 2}, {1, 1, 10, 10, 4, 5, 12, 14})));
+      idx,
+      ti.channels_last_like(
+          ti.make({2, 2, 1, 1, 2}, {1, 1, 10, 10, 4, 5, 12, 14})));
 }
 
 TEST_F(OpMaxPool3DWithIndicesOutTest, WrongOutputRank) {
