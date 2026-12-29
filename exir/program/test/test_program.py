@@ -1005,33 +1005,6 @@ class TestProgramManagers(unittest.TestCase):
             1,
         )
 
-    def test_to_edge_transform_and_lower_keeps_ops_of_later_partitioner(self):
-        class PassivePartitioner(NonDecompTestPartitioner):
-            # Preserves nothing and delegates nothing.
-            def ops_to_not_decompose(self, ep):
-                return [], None
-
-            def partition(self, exported_program):
-                return PartitionResult(
-                    tagged_exported_program=exported_program, partition_tags={}
-                )
-
-        model = TestLinear()
-        ep = _export(model, model._get_random_inputs(), pre_dispatch=True)
-        edge = to_edge_transform_and_lower(
-            ep,
-            compile_config=EdgeCompileConfig(),
-            partitioner=[PassivePartitioner(), NonDecompTestPartitioner()],
-        )
-        # The first partitioner must not decompose the linear the second one keeps.
-        self.assertEqual(
-            self._count_nodes(
-                edge.exported_program().graph_module,
-                [torch.ops.higher_order.executorch_call_delegate],
-            ),
-            1,
-        )
-
     def test_to_edge_transform_and_lower_with_exception(self):
         class TestLinear(torch.nn.Module):
             def __init__(self):

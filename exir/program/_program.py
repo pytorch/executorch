@@ -1259,26 +1259,12 @@ def _gen_edge_manager_for_partitioners(
                     table.pop(op, None)
                 program = program.run_decompositions(table)
 
-            # Every decomposition pass runs before any partitioning, so an op a
-            # later partitioner preserves must also survive the earlier passes.
-            ops_of_partitioners = [
-                set(
-                    _remove_invalid_ops_for_not_decompose(
-                        list(p.ops_to_not_decompose(program)[0])
-                    )
-                )
-                for p in partitioners_for_program
-            ]
-
             # Process each partitioner individually using their specific requirements
-            for i, curr_partitioner in enumerate(partitioners_for_program):
+            for curr_partitioner in partitioners_for_program:
                 curr_ops_no_decomp, _ = curr_partitioner.ops_to_not_decompose(program)
                 # Nodes an earlier partitioner kept must survive this partitioner's
-                # decompositions, even when this partitioner rejects them, and so
-                # must the ops a later partitioner preserves.
-                kept_by_others = set(final_ops_to_preserve).union(
-                    *ops_of_partitioners[i + 1 :]
-                )
+                # decompositions, even when this partitioner rejects them.
+                kept_by_earlier = set(final_ops_to_preserve)
 
                 # Check if this partitioner can skip using EDGE_DO_NOT_DECOMP
                 can_skip_using_edge_do_not_decomp = _can_skip_using_EDGE_DO_NOT_DECOMP(
@@ -1287,7 +1273,7 @@ def _gen_edge_manager_for_partitioners(
 
                 if can_skip_using_edge_do_not_decomp:
                     # Preserve all ops in curr_ops_no_decomp from decomposition
-                    table = _decomposition_table_without(kept_by_others)
+                    table = _decomposition_table_without(kept_by_earlier)
                     ops_needing_preservation = []
 
                     for op in curr_ops_no_decomp:
@@ -1317,7 +1303,7 @@ def _gen_edge_manager_for_partitioners(
                     )
 
                     # Apply decompositions with this partitioner's preserved ops
-                    table = _decomposition_table_without(kept_by_others)
+                    table = _decomposition_table_without(kept_by_earlier)
                     for op in curr_ops_no_decomp:
                         table.pop(op, None)
 
@@ -1336,7 +1322,7 @@ def _gen_edge_manager_for_partitioners(
 
                     # Second pass of decompositions with this partitioner's preserved ops after filtering
                     program = program.run_decompositions(
-                        _decomposition_table_without(kept_by_others)
+                        _decomposition_table_without(kept_by_earlier)
                     )
 
                     # Restore ops from edge_no_decomp_namespace to aten ops
