@@ -294,6 +294,13 @@ On CUDA both exporters take every target's context from `--max-seq-len`
 context limit rather than `--max-seq-len`, and KV storage grows as needed
 instead of allocating the full context up front.
 
+A CUDA `.pte` may not load on a system with an older glibc than the export
+machine's. Pass `--min-glibc-version 2.34` to either exporter to fail the export
+when a method needs a newer glibc than 2.34; without it the export only logs what
+each method needs. See the
+[CUDA backend docs](../../../docs/source/backends/cuda/cuda-overview.md) for how to
+lower the version.
+
 ### Helion attention kernels on Apple M5 Max
 
 `helion_kernels/m5_max_offgraph_bf16.py` pins Helion kernels for the off-graph

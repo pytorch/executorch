@@ -387,6 +387,7 @@ def export_dflash(
     nvfp4_attn_act: str | None = None,
     vision_pos_emb_ij: bool = False,
     vision_video: bool = False,
+    min_glibc_version: str | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -406,6 +407,7 @@ def export_dflash(
     ``helion_q4_gemm`` that method's q4_zpf16_a8 prefill GEMMs on Helion's kernels.
     ``helion_capability`` names the GPU those kernels are for; exported on
     another, that method compiles the default kernels (``export_cuda_batching``).
+    ``min_glibc_version`` fails a CUDA export whose libraries need a newer glibc.
     """
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         _HELION_CAPABILITY_ERROR,
@@ -414,6 +416,7 @@ def export_dflash(
     )
 
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    common.check_min_glibc_version(backend, min_glibc_version)
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
     if helion_capability is not None and not helion_attention:
@@ -534,6 +537,7 @@ def export_dflash(
             helion_attention=helion_attention,
             helion_q4_gemm=helion_q4_gemm,
             helion_capability=helion_capability,
+            min_glibc_version=min_glibc_version,
         )
         return
 
@@ -550,6 +554,7 @@ def export_dflash(
         activation_dtype,
         max_vision_patches,
         **({"use_offgraph_kv_cache": True} if use_offgraph_kv_cache else {}),
+        **({"min_glibc_version": min_glibc_version} if backend == "cuda" else {}),
     )
 
 
@@ -1121,6 +1126,7 @@ def _export_dflash_cuda(
     max_seq_len: int,
     activation_dtype: torch.dtype,
     max_vision_patches: int,
+    min_glibc_version: str | None = None,
 ) -> None:
     """Export the CUDA DFlash contract.
 
@@ -1341,6 +1347,7 @@ def _export_dflash_cuda(
             [
                 CudaBackend.generate_method_name_compile_spec(method),
                 CompileSpec("low_memory_mode", b"ON"),
+                *common.min_glibc_version_specs(min_glibc_version),
             ]
         )
 
@@ -1556,6 +1563,7 @@ def main() -> None:
         "method compiles the default kernels, so exports on two GPUs merge into one "
         ".pte (backends/cuda/merge_ptes.py).",
     )
+    common.add_min_glibc_version_argument(parser)
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1563,6 +1571,7 @@ def main() -> None:
 
     try:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
+        common.check_min_glibc_version(args.backend, args.min_glibc_version)
     except ValueError as error:
         parser.error(str(error))
     if args.draft_modelopt and not (
@@ -1627,6 +1636,7 @@ def main() -> None:
         helion_q4_gemm=args.helion_q4_gemm,
         helion_capability=args.helion_capability,
         nvfp4_attn_act=args.nvfp4_attn_act,
+        min_glibc_version=args.min_glibc_version,
     )
 
 
