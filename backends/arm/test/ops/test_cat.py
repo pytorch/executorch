@@ -8,6 +8,7 @@
 
 from typing import Tuple
 
+import pytest
 import torch
 from executorch.backends.arm.quantizer.arm_quantizer import (
     get_symmetric_a16w8_quantization_config,
@@ -310,5 +311,75 @@ def test_cat_16a8w_u85_INT(test_data: Tuple):
     )
     pipeline.quantizer.set_global(
         get_symmetric_a16w8_quantization_config(is_per_channel=per_channel_quantization)
+    )
+    pipeline.run()
+
+
+def _scale_cat_qdq(gm: torch.fx.GraphModule, side: str, factor: float) -> None:
+    cat = next(n for n in gm.graph.nodes if n.target == torch.ops.aten.cat.default)
+    if side == "input":
+        cat_inputs = cat.args[0]
+        assert isinstance(cat_inputs, (list, tuple))
+        dq_b = cat_inputs[1]
+        assert isinstance(dq_b, torch.fx.Node)
+        q_b = dq_b.args[0]
+        assert isinstance(q_b, torch.fx.Node)
+        pair = (q_b, dq_b)
+    else:
+        q_out = next(iter(cat.users))
+        pair = (q_out, next(iter(q_out.users)))
+    scale = pair[0].args[1]
+    assert isinstance(scale, (int, float))
+    new_scale = float(scale) * factor
+    for node in pair:
+        node.update_arg(1, new_scale)
+    gm.recompile()
+
+
+@pytest.mark.parametrize(("side", "factor"), [("input", 2.5), ("output", 2.0)])
+def test_cat_16a8w_mismatched_scale_tosa_INT(side: str, factor: float):
+    a = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=torch.float32)
+    b = torch.tensor([[2.5, -5.0, 7.5, -10.0]], dtype=torch.float32)
+    pipeline = TosaPipelineINT[input_t1](
+        Cat(),
+        ((a, b), 1),
+        aten_op,
+        exir_op=[],
+        per_channel_quantization=False,
+        use_to_edge_transform_and_lower=True,
+        tosa_extensions=["int16"],
+    )
+    pipeline.quantizer.set_global(
+        get_symmetric_a16w8_quantization_config(is_per_channel=False)
+    )
+    pipeline.add_stage_after(
+        "quantize",
+        lambda: _scale_cat_qdq(
+            pipeline.tester.stages[pipeline.tester.cur].artifact, side, factor
+        ),
+    )
+    pipeline.run()
+
+
+@common.XfailIfNoCorstone300
+def test_cat_16a8w_mismatched_input_scale_u55_INT():
+    a = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=torch.float32)
+    b = torch.tensor([[2.5, -5.0, 7.5, -10.0]], dtype=torch.float32)
+    pipeline = EthosU55PipelineINT[input_t1](
+        Cat(),
+        ((a, b), 1),
+        aten_op,
+        exir_op,
+        per_channel_quantization=False,
+        use_to_edge_transform_and_lower=True,
+    )
+    pipeline.quantizer.set_global(
+        get_symmetric_a16w8_quantization_config(is_per_channel=False)
+    )
+    pipeline.add_stage_after(
+        "quantize",
+        lambda: _scale_cat_qdq(
+            pipeline.tester.stages[pipeline.tester.cur].artifact, "input", 2.5
+        ),
     )
     pipeline.run()

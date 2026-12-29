@@ -10,6 +10,7 @@ import torch
 from executorch.backends.arm._passes import FoldAndAnnotateQParamsPass
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
+from executorch.backends.arm.constants import DEQUANT_PER_TENSOR_OP, QUANT_PER_TENSOR_OP
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -294,3 +295,165 @@ def _partial_binary_qdq_graph(
     graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
 
     return graph_module, add, x_q, y
+
+
+def _cat_qdq_graph(
+    scale_a: float,
+    scale_b: float | None,
+    out_scales: tuple[float, ...] = (0.1,),
+    *,
+    share_b_user: bool = False,
+) -> torch.fx.GraphModule:
+    qmin, qmax, dtype = -32767, 32767, torch.int16
+    g = torch.fx.Graph()
+    quant_meta = {ArmAnnotationInfo.CUSTOM_META_KEY: ArmAnnotationInfo(quantized=True)}
+
+    def qdq(src: torch.fx.Node, scale: float) -> tuple[torch.fx.Node, torch.fx.Node]:
+        q = g.call_function(QUANT_PER_TENSOR_OP, (src, scale, 0, qmin, qmax, dtype))
+        dq = g.call_function(DEQUANT_PER_TENSOR_OP, (q, scale, 0, qmin, qmax, dtype))
+        return q, dq
+
+    x, y = g.placeholder("x"), g.placeholder("y")
+    _, x_dq = qdq(x, scale_a)
+    if scale_b is None:
+        y_in = y
+    else:
+        _, y_in = qdq(y, scale_b)
+
+    cat = g.call_function(exir_ops.edge.aten.cat.default, ([x_dq, y_in], 1))
+    cat.meta["custom"] = dict(quant_meta)
+    outputs = [qdq(cat, s)[1] for s in out_scales] if out_scales else [cat]
+    if share_b_user:
+        assert scale_b is not None
+        neg = g.call_function(exir_ops.edge.aten.neg.default, (y_in,))
+        neg.meta["custom"] = dict(quant_meta)
+        outputs.append(qdq(neg, scale_b)[1])
+    g.output(outputs[0] if len(outputs) == 1 else tuple(outputs))
+
+    with FakeTensorMode():
+        for node in g.nodes:
+            if node.op == "placeholder":
+                dt = dtype if (node is y and scale_b is None) else torch.float32
+                node.meta["val"] = torch.empty(1, 4, dtype=dt)
+            elif node.op == "call_function":
+                assert callable(node.target)
+                args = [
+                    (
+                        a.meta["val"]
+                        if isinstance(a, torch.fx.Node)
+                        else (
+                            [e.meta["val"] for e in a if isinstance(e, torch.fx.Node)]
+                            if isinstance(a, list)
+                            else a
+                        )
+                    )
+                    for a in node.args
+                ]
+                node.meta["val"] = node.target(*args, **node.kwargs)
+    return torch.fx.GraphModule(torch.nn.Module(), g)
+
+
+def _cat_inputs(cat: torch.fx.Node) -> list[torch.fx.Node]:
+    raw = cat.args[0]
+    assert isinstance(raw, (list, tuple))
+    nodes = [e for e in raw if isinstance(e, torch.fx.Node)]
+    assert len(nodes) == len(raw)
+    return nodes
+
+
+def _arg0_node(node: torch.fx.Node) -> torch.fx.Node:
+    arg = node.args[0]
+    assert isinstance(arg, torch.fx.Node)
+    return arg
+
+
+def _run_fold_cat(
+    gm: torch.fx.GraphModule,
+) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+    result = FoldAndAnnotateQParamsPass()(gm)
+    assert result is not None
+    out_gm = result.graph_module
+    out_gm.graph.lint()
+    cat = out_gm.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.cat.default
+    )[0]
+    return out_gm, cat
+
+
+def test_fold_qdq_cat_matching_scales_adds_no_rescale() -> None:
+    out_gm, cat = _run_fold_cat(_cat_qdq_graph(0.1, 0.1, (0.1,)))
+    assert all(
+        a.target == QUANT_PER_TENSOR_OP and _arg0_node(a).op == "placeholder"
+        for a in _cat_inputs(cat)
+    )
+    assert (
+        len(out_gm.graph.find_nodes(op="call_function", target=DEQUANT_PER_TENSOR_OP))
+        == 1
+    )
+
+
+def test_fold_qdq_cat_mismatched_input_scale_preserves_rescale_edge() -> None:
+    _, cat = _run_fold_cat(_cat_qdq_graph(0.1, 0.25, (0.1,)))
+    arg_a, arg_b = _cat_inputs(cat)
+    assert _arg0_node(arg_a).op == "placeholder"
+    assert arg_b.target == QUANT_PER_TENSOR_OP and arg_b.args[1] == pytest.approx(0.1)
+    assert arg_b.meta["val"].dtype == torch.int16
+    assert "input_qparams" not in arg_b.meta and "output_qparams" not in arg_b.meta
+    arg_b_dq = _arg0_node(arg_b)
+    assert arg_b_dq.target == DEQUANT_PER_TENSOR_OP
+    assert arg_b_dq.args[1] == pytest.approx(0.25)
+
+
+def test_fold_qdq_cat_mismatched_output_scale_inserts_single_post_cat_rescale() -> None:
+    _, cat = _run_fold_cat(_cat_qdq_graph(0.1, 0.1, (0.2,)))
+    assert all(_arg0_node(a).op == "placeholder" for a in _cat_inputs(cat))
+    dq_out = next(iter(cat.users))
+    assert dq_out.target == DEQUANT_PER_TENSOR_OP and dq_out.args[1] == pytest.approx(
+        0.1
+    )
+    assert dq_out.meta["val"].dtype == torch.float32
+    assert "input_qparams" not in dq_out.meta and "output_qparams" not in dq_out.meta
+    post_q = next(iter(dq_out.users))
+    assert post_q.target == QUANT_PER_TENSOR_OP and post_q.args[1] == pytest.approx(0.2)
+
+
+def test_fold_qdq_cat_mismatched_shared_dq_preserves_other_consumer() -> None:
+    out_gm, cat = _run_fold_cat(_cat_qdq_graph(0.1, 0.25, (0.1,), share_b_user=True))
+    neg = out_gm.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.neg.default
+    )[0]
+    cat_b_q = _cat_inputs(cat)[1]
+    assert list(_arg0_node(cat_b_q).users) == [cat_b_q]
+    assert _arg0_node(_arg0_node(neg)).op == "placeholder"
+
+
+def test_fold_qdq_cat_multiple_output_q_users_with_differing_scales() -> None:
+    _, cat = _run_fold_cat(_cat_qdq_graph(0.1, 0.25, (0.1, 0.2)))
+    # Matching output Q (0.1) folds directly; differing output Q (0.2) keeps DQ(0.1) -> Q(0.2)
+    dq_users = [u for u in cat.users if u.target == DEQUANT_PER_TENSOR_OP]
+    assert len(dq_users) == 2
+    assert any(
+        next(iter(u.users)).target == QUANT_PER_TENSOR_OP
+        and next(iter(u.users)).args[1] == pytest.approx(0.2)
+        for u in dq_users
+    )
+
+
+def test_fold_qdq_cat_non_dq_input_skips_mismatched_rescale_path() -> None:
+    gm = _cat_qdq_graph(0.1, None, (0.2,))
+    cat = gm.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.cat.default
+    )[0]
+    assert not FoldAndAnnotateQParamsPass()._fold_cat_with_mismatched_qparams(  # noqa: SLF001
+        gm, cat
+    )
+
+
+def test_fold_qdq_cat_non_q_consumer_skips_mismatched_rescale_path() -> None:
+    gm = _cat_qdq_graph(0.1, 0.25, ())
+    cat = gm.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.cat.default
+    )[0]
+    assert not FoldAndAnnotateQParamsPass()._fold_cat_with_mismatched_qparams(  # noqa: SLF001
+        gm, cat
+    )
