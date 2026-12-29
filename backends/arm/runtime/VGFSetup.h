@@ -20,6 +20,7 @@ using executorch::runtime::CompileSpec;
 
 #include <volk.h>
 
+#include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
 #include <executorch/backends/arm/runtime/VGFBoundaryIO.h>
 #include <executorch/backends/arm/runtime/VGFNeuralStatistics.h>
 #include <executorch/backends/arm/runtime/VGFSharedDevice.h>
@@ -168,6 +169,7 @@ class VgfRepr {
    * input and outputs from the VGF - these are memory mapped and populated
    * with the EValues coming the backend execute call
    */
+  gpu_io::detail::BorrowedIO borrowed;
   vector<IO> IOs;
   vector<VkDeviceMemory> intermediates;
   vector<int> model_input_io_index;
