@@ -1373,6 +1373,52 @@ inline std::string metal_kernel_key(const MetalKernelNode& n) {
   return key;
 }
 
+inline void replace_all_text(
+    std::string& text,
+    const std::string& from,
+    const std::string& to) {
+  for (size_t pos = 0; (pos = text.find(from, pos)) != std::string::npos;
+       pos += to.size()) {
+    text.replace(pos, from.size(), to);
+  }
+}
+
+// Narrows fragq2 fragment operands to half (FP32 dequant/accum/epilogue kept); ET_MLX_FP16_FRAGQ2_MMA=0 keeps the captured FP32 fragments.
+inline std::string half_fragment_mma_header(std::string header) {
+  const char* fp16_fragq2 = std::getenv("ET_MLX_FP16_FRAGQ2_MMA");
+  if ((fp16_fragq2 != nullptr && std::strcmp(fp16_fragq2, "0") == 0) ||
+      header.find("_helion_w4a8_fragq2_body") == std::string::npos ||
+      header.find("simdgroup_float8x8 _frag_") == std::string::npos) {
+    return header;
+  }
+  replace_all_text(
+      header, "simdgroup_float8x8 _frag_a", "simdgroup_half8x8 _frag_a");
+  replace_all_text(
+      header, "simdgroup_float8x8 _frag_b", "simdgroup_half8x8 _frag_b");
+  const std::string float_cast = "static_cast<float>";
+  const std::string half_cast = "static_cast<half>";
+  for (size_t line_start = 0; line_start < header.size();) {
+    size_t line_end = header.find('\n', line_start);
+    if (line_end == std::string::npos) {
+      line_end = header.size();
+    }
+    const size_t line_begin = header.find_first_not_of(" \t", line_start);
+    if (line_begin < line_end &&
+        (header.compare(line_begin, 7, "_frag_a") == 0 ||
+         header.compare(line_begin, 7, "_frag_b") == 0) &&
+        header.find(".thread_elements()[", line_begin) < line_end) {
+      for (size_t pos = line_begin;
+           (pos = header.find(float_cast, pos)) < line_end;) {
+        header.replace(pos, float_cast.size(), half_cast);
+        line_end -= float_cast.size() - half_cast.size();
+        pos += half_cast.size();
+      }
+    }
+    line_start = line_end + 1;
+  }
+  return header;
+}
+
 inline void exec_metal_kernel(
     const MetalKernelNode& n,
     ExecutionState& st,
@@ -1460,7 +1506,8 @@ inline void exec_metal_kernel(
                        n.input_names,
                        n.output_names,
                        n.source ? *n.source : std::string{},
-                       n.header ? *n.header : std::string{},
+                       half_fragment_mma_header(
+                           n.header ? *n.header : std::string{}),
                        n.ensure_row_contiguous,
                        n.atomic_outputs))
                .first;
