@@ -209,24 +209,6 @@ jobs:
         ${CONDA_RUN} python install_executorch.py > /dev/null
         echo "::endgroup::"
 
-        # This runner has no Metal compiler (Xcode), so install_executorch.py
-        # does not build the MLX delegate, and the MLX package lacks the Python
-        # serialization code that build generates. Generate it from schema.fbs
-        # with a flatc built from the pinned flatbuffers, and install it into
-        # the package.
-        echo "::group::Generate the MLX serialization code"
-        ${CONDA_RUN} cmake -S third-party/flatbuffers -B "${RUNNER_TEMP}/flatc" \
-          -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=OFF \
-          -DFLATBUFFERS_BUILD_FLATLIB=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF
-        ${CONDA_RUN} cmake --build "${RUNNER_TEMP}/flatc" --target flatc -j 8
-        ${CONDA_RUN} python backends/mlx/serialization/generate.py --flatc "${RUNNER_TEMP}/flatc/flatc"
-        mlx=$(${CONDA_RUN} python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/executorch/backends/mlx
-        test -d "${mlx}/serialization"
-        cp -R backends/mlx/serialization/_generated backends/mlx/serialization/mlx_graph_schema.py \
-          backends/mlx/serialization/_generated_serializers.py "${mlx}/serialization/"
-        cp backends/mlx/_generated_inspector.py "${mlx}/"
-        echo "::endgroup::"
-
         # The Helion kernel tests skip without Helion, MLX's Python package and
         # an MPS device. Helion is pinned to a revision on its main branch, MLX
         # to the version of the runtime's submodule.

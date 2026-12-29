@@ -2935,6 +2935,7 @@ class CustomBuild(build):
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_COREML"):
                 cmake_build_args += ["--target", "executorchcoreml"]
 
+            cmake_build_args += ["--target", "mlx_generate_code"]
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_MLX"):
                 cmake_build_args += ["--target", "mlxdelegate"]
 

@@ -160,6 +160,13 @@ def run_tests(model_tests: List[ModelTest]) -> None:
 
     # Type checkers need the stub under the extension's own name, and the marker
     # that says the package is typed.
+    from executorch.backends.mlx.serialization import (
+        _generated as _mlx_generated,  # noqa: F401
+        mlx_graph_serialize as _mlx_graph_serialize,  # noqa: F401
+    )
+
+    print("✓ the MLX backend's generated serialization modules import")
+
     from executorch.extension.pybindings import _C
 
     bindings_dir = os.path.dirname(_C.__file__)

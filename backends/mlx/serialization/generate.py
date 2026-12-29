@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -204,7 +205,7 @@ class FBSSchema:
 
 def parse_fbs(fbs_path: Path) -> FBSSchema:
     """Parse a FlatBuffer schema file."""
-    with open(fbs_path) as f:
+    with open(fbs_path, encoding="utf-8") as f:
         content = f.read()
 
     # Remove comments
@@ -1512,7 +1513,8 @@ def main():  # noqa: C901
 
     # Run flatc
     if not args.skip_flatc:
-        run_flatc(args.flatc)
+        if not run_flatc(args.flatc):
+            sys.exit(1)
         _fixup_flatc_imports()
 
     # Generate all code files
@@ -1534,7 +1536,7 @@ def main():  # noqa: C901
             print(f"--- {label} (first 50 lines) ---")
             print("\n".join(content.split("\n")[:50]))
         else:
-            with open(output_path, "w") as f:
+            with open(output_path, "w", encoding="utf-8") as f:
                 f.write(content)
 
     # Create __init__.py for _generated package that re-exports from mlx_delegate

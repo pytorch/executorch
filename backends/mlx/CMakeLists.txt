@@ -96,6 +96,10 @@ add_custom_target(
                             ${_mlx_generated_python_files}
 )
 
+if(NOT EXECUTORCH_BUILD_MLX)
+  return()
+endif()
+
 # Interface library for schema includes
 add_library(mlx_schema INTERFACE)
 add_dependencies(mlx_schema mlx_generate_code)
