@@ -1257,6 +1257,11 @@ class TestVulkanBackend(unittest.TestCase):
                 super().__init__()
                 self.linear = torch.nn.Linear(128, 64)
                 self.bn = torch.nn.BatchNorm1d(num_features=64)
+                self.bn.running_mean.uniform_(-1, 1)
+                self.bn.running_var.uniform_(0.5, 2)
+                with torch.no_grad():
+                    self.bn.weight.uniform_(0.5, 1.5)
+                    self.bn.bias.uniform_(-1, 1)
 
             def forward(self, x):
                 x = self.linear(x)
@@ -1266,6 +1271,28 @@ class TestVulkanBackend(unittest.TestCase):
 
         self.lower_module_and_test_output(
             LinearBatchNormModule(),
+            sample_inputs,
+        )
+
+    def test_vulkan_backend_batch_norm_after_conv1d(self):
+        class Conv1dBatchNormModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(16, 16, 9, padding=4, groups=16)
+                self.bn = torch.nn.BatchNorm1d(num_features=16)
+                self.bn.running_mean.uniform_(-1, 1)
+                self.bn.running_var.uniform_(0.5, 2)
+                with torch.no_grad():
+                    self.bn.weight.uniform_(0.5, 1.5)
+                    self.bn.bias.uniform_(-1, 1)
+
+            def forward(self, x):
+                return self.bn(self.conv(x))
+
+        sample_inputs = (torch.randn(size=(1, 16, 20), dtype=torch.float32),)
+
+        self.lower_module_and_test_output(
+            Conv1dBatchNormModule(),
             sample_inputs,
         )
 
