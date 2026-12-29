@@ -58,6 +58,19 @@ ValueRef prepack_standard(
     const utils::AxisMapLayout axis_map_layout = utils::kDefaultAxisMap);
 
 /*
+ * Same as prepack_standard, but the created `Tensor` has the given `dtype`
+ * instead of the dtype of `tensor_data`, which the prepacking shader converts.
+ * Use it for constants that a shader reads in a fixed dtype, such as the
+ * output dtype, whatever dtype they are serialized in.
+ */
+ValueRef prepack_standard_as(
+    ComputeGraph& graph,
+    const ValueRef tensor_data,
+    const vkapi::ScalarType dtype,
+    const utils::StorageType storage_type,
+    const utils::GPUMemoryLayout layout);
+
+/*
  * Same as prepack_standard, but transpose the height and width dimensions of
  * the tensor while packing.
  */

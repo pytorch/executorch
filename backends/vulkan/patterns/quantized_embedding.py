@@ -151,6 +151,7 @@ def replace_quantized_embedding_patterns(
                 group_size,
                 match.indices_node,
                 True,  # is_linear_weight
+                match.anchor_node.meta["val"].dtype,  # output_dtype
             ),
         )
 
@@ -335,6 +336,7 @@ def replace_torchao_quantized_embedding_patterns(
                 group_size,
                 match.indices_node,
                 True,  # is_linear_weight
+                match.anchor_node.meta["val"].dtype,  # output_dtype
             ),
         )
 

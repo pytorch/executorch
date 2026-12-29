@@ -206,8 +206,14 @@ void q8ta_linear(ComputeGraph& graph, const std::vector<ValueRef>& args) {
 
   ValueRef packed_bias = dummy_bias.vref;
   if (graph.val_is_not_none(bias_data)) {
-    packed_bias =
-        prepack_standard(graph, bias_data, utils::kBuffer, utils::kWidthPacked);
+    // The output is int8, so the kernel's DTYPE, and with it the dtype it
+    // reads the bias in, is the dtype of the weight scales.
+    packed_bias = prepack_standard_as(
+        graph,
+        bias_data,
+        graph.dtype_of(packed_weight_scales),
+        utils::kBuffer,
+        utils::kWidthPacked);
   }
 
   uint32_t activation_type_val = static_cast<uint32_t>(

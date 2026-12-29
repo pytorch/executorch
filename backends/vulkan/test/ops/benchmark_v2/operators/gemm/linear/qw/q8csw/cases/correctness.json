@@ -345,5 +345,87 @@
         {"tensor": {"name": "output", "sizes": [5, 30], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
       ]
     ]
+  },
+  {
+    "name": "q8csw_linear/correctness float16 output, float32 bias",
+    "operator": "et_vk.linear_q8csw.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.01},
+    "sweep_variables": {"v_STORAGE": ["texture3d", "buffer"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [4, 64], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 64], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [-128, 127]}}},
+        {"tensor": {"name": "weight_scales", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-100, 100]}}},
+        {"tensor": {"name": "output", "sizes": [4, 32], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "q8ta_q8csw_linear/correctness float16 output, float32 bias",
+    "operator": "et_vk.linear_q8ta_q8csw.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.05, "rtol": 0.01},
+    "sweep_variables": {"v_STORAGE": ["texture3d", "buffer"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [4, 64], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"float": 0.008},
+        {"int": -2},
+        {"tensor": {"name": "weight", "sizes": [32, 64], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [-128, 127]}}},
+        {"tensor": {"name": "weight_sums", "sizes": [32], "dtype": "int32", "storage": "constant", "layout": "width", "data": {"row_sum": "weight"}}},
+        {"tensor": {"name": "weight_scales", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-100, 100]}}},
+        {"tensor": {"name": "output", "sizes": [4, 32], "dtype": "float16", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "q8csw_linear/correctness float32 output, float16 bias",
+    "operator": "et_vk.linear_q8csw.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.002, "rtol": 0.001},
+    "sweep_variables": {"v_STORAGE": ["texture3d", "buffer"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [4, 64], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"tensor": {"name": "weight", "sizes": [32, 64], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [-128, 127]}}},
+        {"tensor": {"name": "weight_scales", "sizes": [32], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-100, 100]}}},
+        {"tensor": {"name": "output", "sizes": [4, 32], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "q8ta_q8csw_linear/correctness float32 output, float16 bias",
+    "operator": "et_vk.linear_q8ta_q8csw.default",
+    "target_ms": 100,
+    "warmup_runs": 1,
+    "benchmark_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0.002, "rtol": 0.001},
+    "sweep_variables": {"v_STORAGE": ["texture3d", "buffer"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [4, 64], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+        {"float": 0.008},
+        {"int": -2},
+        {"tensor": {"name": "weight", "sizes": [32, 64], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [-128, 127]}}},
+        {"tensor": {"name": "weight_sums", "sizes": [32], "dtype": "int32", "storage": "constant", "layout": "width", "data": {"row_sum": "weight"}}},
+        {"tensor": {"name": "weight_scales", "sizes": [32], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+        {"tensor": {"name": "bias", "sizes": [32], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [-100, 100]}}},
+        {"tensor": {"name": "output", "sizes": [4, 32], "dtype": "float32", "storage": "v_STORAGE", "layout": "width", "data": {"fill": 0}}}
+      ]
+    ]
   }
 ]
