@@ -37,6 +37,7 @@ enum class UnaryOpType : int32_t {
   kBitwiseNot = 19,
   kRelu = 20,
   kElu = 21,
+  kSilu = 22,
 };
 
 } // namespace vkcompute

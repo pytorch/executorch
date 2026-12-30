@@ -8,6 +8,7 @@
 
 #include <executorch/kernels/optimized/blas/CPUBlas.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -95,6 +96,10 @@ void normalize_last_dims(
   } else if (n == 1) {
     *ldb = k;
   }
+
+  // BLAS refuses a leading dimension of 0, which k == 0 can give.
+  *lda = std::max<int64_t>(*lda, 1);
+  *ldb = std::max<int64_t>(*ldb, 1);
 }
 // clang-format on
 
