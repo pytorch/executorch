@@ -13,6 +13,16 @@ def define_common_targets(is_fbcode = False):
         )
 
         python_unittest(
+            name = "test_vulkan_shader_names",
+            srcs = ["test_vulkan_shader_names.py"],
+            env = {
+                "ETVK_SHADER_TEST_ROOT": "$(location //executorch/backends/vulkan:shader_name_test_sources)",
+                "ETVK_NATIVE_SHADER_ROOT": "$(location //executorch/backends/native/runtime/vulkan:vulkan_shaders)",
+            },
+            deps = ["//executorch/backends/vulkan:gen_vulkan_spv_lib"],
+        )
+
+        python_unittest(
             name = "test_vulkan_delegate",
             srcs = [
                 "test_vulkan_delegate.py",
