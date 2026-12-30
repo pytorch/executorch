@@ -17,7 +17,13 @@ from executorch.examples.llm_server.python.chat_template import (
 )
 from executorch.examples.llm_server.python.errors import APIError
 
-from .framing import body_spans, CONTROLS, recipient_bodies, wire_tool_name
+from .framing import (
+    body_spans,
+    CONTROLS,
+    recipient_bodies,
+    RESERVED_RECIPIENTS,
+    wire_tool_name,
+)
 from .tool_parsers.atem import parameter_value_spans
 
 REASONING_EFFORTS = ("low", "medium", "high")
@@ -40,7 +46,7 @@ def resolve_tool_result_names(messages):
 
 
 def _preserved_tool_name(name: str) -> str:
-    if name in ("self", "user", "commentary"):
+    if name in RESERVED_RECIPIENTS:
         raise APIError(
             400,
             f"Tool name {name!r} is a reserved Muse recipient",

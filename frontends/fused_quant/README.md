@@ -537,8 +537,9 @@ The portable recipe takes a scheme in place of a quantizer and resolves it with
 `can_lower(ep, node)`, which says whether it can lower a node: its op, then any limits on
 the node's qparams, attributes or users. The base class walks the graph and claims every
 node the backend can lower with `claim(node, backend)`. Read claims with `get_claim` and
-`is_colored`, and drop one with `release_claim`. The claim has its own key rather than
-`delegation_tag`, which partitioners write per partition and `to_backend` consumes. Colorers compose by priority: the first to claim a node keeps
+`is_colored`, and drop one with `release_claim`. The claim is stored in
+`node.meta["custom"]`, so it survives saving and loading the program, and it is separate
+from `delegation_tag`, which partitioners write per partition and `to_backend` consumes. Colorers compose by priority: the first to claim a node keeps
 it, and a later colorer skips claimed nodes.
 
 The claim is a statement of ownership, and the generic passes honour it: `ToChannelsLast`
