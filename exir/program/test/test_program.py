@@ -46,6 +46,7 @@ from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
 from torch._export.verifier import SpecViolationError, Verifier
+from torch._higher_order_ops import map as torch_map
 from torch.export import Dim, export, ExportedProgram
 from torch.export._trace import _export
 from torch.fx.passes.infra.pass_manager import PassManager
@@ -491,6 +492,61 @@ class TestProgramManagers(unittest.TestCase):
             to_edge(
                 export(Cond(), (torch.tensor(True), torch.ones(1), torch.tensor(1.25)))
             )
+
+    def test_as_strided_of_nonzero(self):
+        x = torch.arange(6.0).view(2, 3)
+
+        def lower(f, to=to_edge):
+            ep = export(WrapperModule(f), (x,), strict=True)
+            return to(ep, compile_config=EdgeCompileConfig(_check_ir_validity=False))
+
+        def read(x):
+            return torch.as_strided_copy(x, (2,), (1,))
+
+        def two(x):
+            return torch.nonzero(x).narrow(0, 0, 2)
+
+        def branch(x):
+            return torch.cond(
+                x.sum() > 0,
+                lambda n, x: (x[:, 1:].t() + 1, n + 1),
+                lambda n, x: (x[:, 1:].t() + 2, x[:, 1:].t().long()),
+                (two(x), x),
+            )
+
+        for f in (
+            lambda x: read(x.expand(torch.nonzero(x).shape[0], 2, 3)),
+            lambda x: read(x[torch.nonzero(x)[:, 0]]),
+            lambda x: read(torch.nonzero(x[0])),
+            lambda x: read(torch.nonzero(x).contiguous()),
+            lambda x: read(torch.gather(x, 1, two(x))),
+            lambda x: read(torch.linalg.svd(two(x).float())[1]),
+            lambda x: branch(x)[0].fill_diagonal_(9),
+            lambda x: torch_map(lambda v, n: read(v) + n.sum(), x, two(x)),
+            lambda x: ((p := two(x).float()) @ p.t()).fill_diagonal_(0),
+            lambda x: torch.cdist(p := x[two(x)[:, 0]], p).fill_diagonal_(9),
+        ):
+            with self.subTest(line=f.__code__.co_firstlineno):
+                module = lower(f).exported_program().module()
+                torch.testing.assert_close(module(x), f(x))
+
+        for f in (
+            lambda x: (torch.nonzero(x) + 1)[:, 0].as_strided((2,), (1,)),
+            lambda x: two(x).split(1, 1)[0].as_strided_scatter(two(x)[0], (2,), (1,)),
+            lambda x: read(torch.select_copy(torch.nonzero(x), 1, 0)),
+            lambda x: x.flatten()[two(x)].fill_diagonal_(3),
+            lambda x: read(branch(x)[1]),
+            lambda x: torch_map(read, two(x)),
+        ):
+            for to in (to_edge, to_edge_transform_and_lower):
+                with self.subTest(line=f.__code__.co_firstlineno, to=to.__name__):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "(?s)Use indexing instead.*test_program.py"
+                    ):
+                        lower(f, to)
+
+        with self.assertRaisesRegex(RuntimeError, "comes from torch.nonzero"):
+            capture(lambda x: read(torch.nonzero(x)), (x,)).to_edge()
 
     def test_data_dependent(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
