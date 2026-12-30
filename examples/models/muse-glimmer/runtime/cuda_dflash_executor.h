@@ -22,8 +22,9 @@ namespace executorch::extension::llm {
 class MuseGlimmerModelEmbeddings;
 
 // The preparation spec for prompts to `target`. When the program has
-// vision_encoder, also installs an image embedder on it; `embeddings` then
-// receives it, for adapters that build their own target steps.
+// vision_encoder and config.enable_vision is set, also installs an image
+// embedder on it; `embeddings` then receives it, for adapters that build their
+// own target steps.
 runtime::Result<std::shared_ptr<const MuseGlimmerPreparationSpec>>
 make_cuda_preparation(
     ::executorch::backends::cuda::batching::CudaExecutor& target,

@@ -406,6 +406,10 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
       InvalidArgument,
       "Muse Glimmer: max_vision_patches must be 0 (the model's limit) or at "
       "least 4");
+  ET_CHECK_OR_RETURN_ERROR(
+      config.enable_vision || config.backend == "cuda",
+      InvalidArgument,
+      "Muse Glimmer: turning images off requires the cuda backend");
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);

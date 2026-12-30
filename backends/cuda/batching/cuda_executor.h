@@ -163,7 +163,8 @@ struct RawTargetStep {
   // allowed. Callback selected_indices maps rows back into this vector.
   std::vector<std::int64_t> logit_indices;
   // Host [1, tokens, hidden] decoder inputs. When set, the step runs through
-  // kEmbeddingsMethod and `tokens` is not read.
+  // kEmbeddingsMethod, which needs an installed embedder, and `tokens` is not
+  // read.
   ::executorch::extension::TensorPtr embeddings;
 };
 
@@ -252,7 +253,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool accepts(const llm_batching::PreparedInput& input) const override;
 
   // Installs the embedder for prepared inputs, before initialize(). The program
-  // must export kEmbeddingsMethod.
+  // must export kEmbeddingsMethod, which loads only with an embedder.
   ::executorch::runtime::Error set_input_embedder(InputEmbedder embedder);
   // The decoder input width kEmbeddingsMethod takes, or 0 without it.
   std::int64_t embeddings_hidden_size() const {
