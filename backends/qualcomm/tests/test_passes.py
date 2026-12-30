@@ -2774,6 +2774,31 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertIn(exir_ops.edge.aten.linear.default, delegated_ops(edge))
 
+    def test_quantized_htp_decomposes_unquantized_float_ops(self):
+        class FloatLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        ep = torch.export.export(FloatLinear().eval(), (torch.randn(4, 16),))
+        linear = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.linear.default
+        )
+        # Quantized HTP has no float kernels, so a float linear must be decomposed
+        # for another partitioner to take. fp16 HTP keeps it whole.
+        for use_fp16 in (True, False):
+            with self.subTest(use_fp16=use_fp16), stubbed_qnn_backend():
+                partitioner = QnnPartitioner(
+                    stubbed_compiler_specs(
+                        generate_htp_compiler_spec(use_fp16=use_fp16)
+                    )
+                )
+                _, keep = partitioner.ops_to_not_decompose(ep)
+                self.assertEqual(keep(linear), use_fp16)
+
     def test_htp_keeps_quantized_ops_whole(self):
         compiler_specs = stubbed_compiler_specs(
             generate_htp_compiler_spec(use_fp16=True)

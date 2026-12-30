@@ -373,6 +373,19 @@ def is_quantized(node: torch.fx.Node) -> bool:
     )
 
 
+def is_unquantized_float(node: torch.fx.Node) -> bool:
+    """
+    Whether the node computes a float tensor without quantization encodings.
+    Quantized HTP graphs have no float kernels, so such a node stays on CPU.
+    """
+    val = node.meta.get("val")
+    return (
+        isinstance(val, torch.Tensor)
+        and val.dtype.is_floating_point
+        and not is_quantized(node)
+    )
+
+
 # Logic to determine whether to skip decompose and has higher priority than get_skip_decomp_table()
 def filter_fn(node: torch.fx.Node) -> bool:
     # The node will stay on CPU, so it must not be kept from decomposition.
