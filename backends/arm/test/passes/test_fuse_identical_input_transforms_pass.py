@@ -279,6 +279,34 @@ def test_fuse_identical_input_transforms_sinks_cat_input_views() -> None:
     _validate_numerics(original, result.graph_module, (x_data, y_data))
 
 
+def test_fuse_identical_input_transforms_cancels_mixed_cat_permutes() -> None:
+    x_data = torch.randn(1, 3, 5, 2)
+    y_data = torch.randn(1, 4, 3, 5)
+    z_data = torch.randn(1, 3, 5, 3)
+
+    builder = GraphBuilder()
+    x = builder.placeholder("x", x_data)
+    y = builder.placeholder("y", y_data)
+    z = builder.placeholder("z", z_data)
+    x_permute = builder.call_operator(op=_PERMUTE, args=(x, [0, 3, 1, 2]))
+    z_permute = builder.call_operator(op=_PERMUTE, args=(z, [0, 3, 1, 2]))
+    cat = builder.call_operator(op=_CAT, args=([x_permute, y, z_permute], 1))
+    output = builder.call_operator(op=_PERMUTE, args=(cat, [0, 2, 3, 1]))
+    builder.output([output])
+
+    original, result = _apply_pass(builder.get_graph_module())
+
+    assert result.modified
+    assert _count_node(original, _PERMUTE) == 3
+    assert _compute_nodes(result.graph_module) == [_PERMUTE, _CAT]
+    permute, cat_node = _call_function_nodes(result.graph_module)
+    assert permute.all_input_nodes[0].name == "y"
+    assert permute.args[1] == [0, 2, 3, 1]
+    assert cat_node.all_input_nodes[1] is permute
+    assert cat_node.args[1] == 3
+    _validate_numerics(original, result.graph_module, (x_data, y_data, z_data))
+
+
 def test_fuse_identical_input_transforms_sunk_cat_view_keeps_delegation_tag() -> None:
     x_data = torch.randn(2, 3, 4)
     y_data = torch.randn(2, 3, 4)

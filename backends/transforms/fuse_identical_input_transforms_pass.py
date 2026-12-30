@@ -123,6 +123,9 @@ class FuseIdenticalInputTransformsPass(ExportPass):
     becomes:
         permute(add(x, y))
 
+    For CONCAT where only some inputs have permute nodes, remove input
+    and output permutations that cancel each other.
+
     """
 
     _passes_required_after: Set[Type[ExportPass]] = set()
@@ -221,6 +224,12 @@ class FuseIdenticalInputTransformsPass(ExportPass):
         if not transforms:
             return False
         transform = transforms[0]
+
+        # Try the mixed-input CONCAT rewrite.
+        if self._fuse_concat_output_permute(node):
+            return True
+
+        # Check whether the original fusion rule can apply.
         if not self._inputs_share_transform_or_are_layout_invariant(
             node, transform, input_nodes
         ):
@@ -252,6 +261,7 @@ class FuseIdenticalInputTransformsPass(ExportPass):
         node.meta["val"] = node_val.new_empty(node_output_shape)
 
         # Insert new transform after binary elementwise op
+        users = list(node.users)
         with node.graph.inserting_after(node):
             new_node = node.graph.call_function(
                 cast(Callable[..., Any], transform.target),
@@ -261,11 +271,115 @@ class FuseIdenticalInputTransformsPass(ExportPass):
         new_node.meta = self._new_transform_meta(node, transform)
         refresh_permute_view_meta(new_node)
 
-        for user in list(node.users):
-            if user is not new_node:
-                user.replace_input_with(node, new_node)
+        for user in users:
+            user.replace_input_with(node, new_node)
 
         return True
+
+    def _fuse_concat_output_permute(self, concat: Node) -> bool:
+        """
+        When CONCAT has mixed inputs and an output PERMUTE, cancel input
+        PERMUTEs that are the inverse of the output PERMUTE. Apply the output
+        permutation to the remaining inputs and remap the CONCAT axis.
+        Only perform this rewrite if it reduces the number of PERMUTEs.
+        """
+
+        if concat.target not in self._CONCAT_OPS or len(concat.users) != 1:
+            return False
+        output_permute = next(iter(concat.users))
+        if not self._is_permute(output_permute):
+            return False
+
+        inputs = list(cast(Sequence[Node], concat.args[0]))
+        output_map = PermuteMap(output_permute)
+        output_order = output_map.permute_dims
+        concat_dim = self._concat_dim(concat)
+        if (
+            concat_dim is None
+            or not inputs
+            or len(set(inputs)) != len(inputs)
+            or any(
+                not isinstance(input_node.meta.get("val"), torch.Tensor)
+                or input_node.meta["val"].dim() != len(output_order)
+                for input_node in [*inputs, output_permute]
+            )
+        ):
+            return False
+
+        cancellable_inputs = self._find_inverse_input_permutes(inputs, output_order)
+        removed_permute_count = len(cancellable_inputs) + 1
+        added_permute_count = len(inputs) - len(cancellable_inputs)
+        if (
+            not cancellable_inputs
+            or len(cancellable_inputs) == len(inputs)
+            or added_permute_count >= removed_permute_count
+            or not self._transforms_only_used_by_node(concat, cancellable_inputs)
+        ):
+            return False
+        if any(
+            transform.meta.get("input_qparams") or transform.meta.get("output_qparams")
+            for transform in [*cancellable_inputs, output_permute]
+        ):
+            return False
+        # Per-channel qparams store an axis that this rewrite does not update.
+        if self._has_per_channel_qparams(concat):
+            return False
+
+        new_concat_dim = output_map.map_dims(concat_dim)[0]
+        new_inputs = []
+        for input_node in inputs:
+            if input_node in cancellable_inputs:
+                # Connect CONCAT directly to the source of the old permute.
+                new_inputs.append(input_node.args[0])
+                continue
+
+            # This branch still needs the permutation previously after CONCAT.
+            with concat.graph.inserting_before(concat):
+                permute = concat.graph.call_function(
+                    output_permute.target, (input_node, output_order)
+                )
+            permute.meta = self._new_transform_meta(concat, output_permute)
+            input_value = input_node.meta["val"]
+            new_shape = tuple(input_value.shape[axis] for axis in output_order)
+            permute.meta["val"] = input_value.new_empty(new_shape)
+            new_inputs.append(permute)
+
+        concat.args = (new_inputs, new_concat_dim, *concat.args[2:])
+        concat.kwargs = {
+            key: value for key, value in concat.kwargs.items() if key != "dim"
+        }
+        concat.meta = copy.copy(concat.meta)
+        concat.meta["val"] = output_permute.meta["val"]
+        output_permute.replace_all_uses_with(concat)
+        concat.graph.erase_node(output_permute)
+        for input_permute in cancellable_inputs:
+            concat.graph.erase_node(input_permute)
+        return True
+
+    def _find_inverse_input_permutes(
+        self, inputs: list[Node], output_order: list[int]
+    ) -> list[Node]:
+        """Find input permutations that the output permutation would undo."""
+        inverse_order = [0] * len(output_order)
+        for output_axis, input_axis in enumerate(output_order):
+            inverse_order[input_axis] = output_axis
+
+        cancellable_inputs = []
+        for input_node in inputs:
+            if not self._is_permute(input_node):
+                continue
+            input_order = PermuteMap(input_node).permute_dims
+            if input_order == inverse_order:
+                cancellable_inputs.append(input_node)
+        return cancellable_inputs
+
+    def _has_per_channel_qparams(self, node: Node) -> bool:
+        for metadata_key in ("input_qparams", "output_qparams"):
+            tensor_qparams = node.meta.get(metadata_key, {})
+            for qparams in tensor_qparams.values():
+                if qparams.per_channel:
+                    return True
+        return False
 
     def _new_transform_meta(self, node: Node, transform: Node) -> dict[str, Any]:
         meta = copy.copy(transform.meta)
