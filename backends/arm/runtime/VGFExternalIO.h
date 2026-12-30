@@ -7,7 +7,9 @@
 
 #pragma once
 
+#include <executorch/backends/arm/runtime/VGFCommandStream.h>
 #include <executorch/backends/arm/runtime/VGFGpuIOContract.h>
+#include <executorch/backends/vulkan/runtime/vk_api/vk_api.h>
 #include <executorch/backends/vulkan_shared/runtime/SharedVulkanDevice.h>
 
 #include <array>
@@ -38,8 +40,17 @@ struct Allocation {
   std::shared_ptr<void> owner;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   VkDeviceSize offset = 0;
+  // Total allocation size, including any padding before offset. The buffer
+  // is bound to this same memory at this same offset. Creation metadata and
+  // the actual buffer binding are attested by the provider (no Vulkan getter).
   VkDeviceSize capacity = 0;
   uint32_t memory_type_index = UINT32_MAX;
+  VkDevice device = VK_NULL_HANDLE;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkBufferUsageFlags usage = 0;
+  VkDeviceSize buffer_bytes = 0;
+  VkDeviceSize buffer_offset = 0;
+  bool dedicated = false;
 };
 
 // Called synchronously in Method order, without registry, backend or queue
@@ -52,6 +63,9 @@ struct ExternalIO {
   std::array<ExternalSlot, 3> slots{};
   std::shared_ptr<void> state;
   AllocationProvider provider = nullptr;
+  // Record complete producer and consumer primary command buffers in an
+  // independent command pool. Use global memory barriers for aliasing.
+  VgfPrepareFrameCommands record = nullptr;
 };
 
 // The registry copies slots and retains device and state until unregister.
@@ -89,6 +103,22 @@ class ApplicationLoad final {
       const std::array<VkMemoryRequirements, 3>& requirements,
       const std::array<bool, 3>& dedicated);
 
+  const Allocation& allocation(size_t i) const {
+    return allocations_[i];
+  }
+  static bool record(
+      void*,
+      const VgfFusedDeviceContext&,
+      VkCommandBuffer*,
+      VkCommandBuffer*) noexcept;
+  Decision
+  fail(size_t index, const char* reason, Error error = Error::InvalidArgument);
+
+  // process_vgf() can fail after the provider has returned successfully.
+  [[nodiscard]] Error process_error() const {
+    return decision_.error == Error::Ok ? Error::NotSupported : decision_.error;
+  }
+
   Binding& binding() const {
     return binding_;
   }
@@ -101,7 +131,7 @@ class ApplicationLoad final {
   RegistryEntry* entry_ = nullptr;
   enum class Phase { Pending, Claimed, Failed, Complete };
   Phase phase_ = Phase::Pending;
-  int failed_argument_ = -1;
+  Decision decision_{Error::Ok};
   std::array<Allocation, 3> allocations_{};
 };
 } // namespace detail

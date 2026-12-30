@@ -56,6 +56,7 @@ from .session_runtime import (
     SessionRuntime,
 )
 from .tool_parsers import HermesDetector, ToolCallItem
+from .tool_parsers.types import ToolTurnCutoff
 from .worker_client import WorkerError
 
 logger = logging.getLogger(__name__)
@@ -584,6 +585,10 @@ class ServingChat:
             and bool(self._request_stops(req))
         )
 
+    def _tool_cutoff_boundary(self, text: str) -> ToolTurnCutoff:
+        """Classify the worker's original framed output, before any local stop cut."""
+        return ToolTurnCutoff()
+
     def _content_stop_match(
         self,
         text: str,
@@ -594,7 +599,7 @@ class ServingChat:
     ) -> tuple[Optional[int], Optional[str]]:
         """Earliest raw request stop in [start, end) within visible content.
 
-        Always parse the entire framing context, not a slice of the turn.
+        Parse the framing the response will render, not a slice beginning at start.
         """
         stops = self._request_stops(req)
         end = len(text) if end is None else end
@@ -761,10 +766,14 @@ class ServingChat:
                 break
         return text, stopped
 
-    def _parse_tools(
-        self, req, text, finish_reason, raw_text, context, request_stopped
+    def _parse_tool_turn(
+        self, req, finish_reason, raw_text, context, request_stopped, boundary
     ):
-        return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
+        """Return (reasoning, ParseResult); raw_text already includes the parser preamble."""
+        reasoning, text = self._split_reasoning(raw_text)
+        return reasoning, self._tool_detector_cls().detect_and_parse(
+            text, self._tool_schemas(req)
+        )
 
     def _preamble_for_parser(self, preamble: Optional[str]) -> str:
         """Return any prompt-prefilled channel framing that response parsers
@@ -786,8 +795,28 @@ class ServingChat:
         # Generic detectors see visible text; recipient-aware adapters also need
         # raw framing to distinguish tool messages from quoted examples.
         context = context if context is not None else ToolContext()
+        request_stops = self._request_stops(req)
+        worker_request_stop = any(
+            matched_stop and matched_stop.startswith(stop) for stop in request_stops
+        ) or (matched_stop is None and finish_reason == "stop" and bool(request_stops))
+        tools_active = self._tools_active(req)
+        prefix = self._preamble_for_parser(preamble)
+        boundary = (
+            self._tool_cutoff_boundary(prefix + text)
+            if tools_active and (finish_reason == "length" or worker_request_stop)
+            else ToolTurnCutoff()
+        )
         content_match = (
-            self._content_stop_match(text, req, preamble)
+            self._content_stop_match(
+                text,
+                req,
+                preamble,
+                end=(
+                    max(0, boundary.start - len(prefix))
+                    if boundary.start is not None
+                    else None
+                ),
+            )
             if self._content_stops_only(req)
             else None
         )
@@ -799,34 +828,25 @@ class ServingChat:
         request_cut = (
             content_match[0]
             if content_match is not None
-            else _earliest_stop(text, self._request_stops(req))
+            else _earliest_stop(text, request_stops)
         )
         visible_cut = _earliest_stop(text, self._visible_stops(req))
-        request_stops = self._request_stops(req)
-        request_stopped = (
-            any(
-                matched_stop and matched_stop.startswith(stop) for stop in request_stops
-            )
-            or (
-                matched_stop is None and finish_reason == "stop" and bool(request_stops)
-            )
-            or (
-                request_cut is not None
-                and (visible_cut is None or request_cut <= visible_cut)
-            )
+        request_stopped = worker_request_stop or (
+            request_cut is not None
+            and (visible_cut is None or request_cut <= visible_cut)
         )
         raw_text = self._truncate_raw(
             text, req, stopped, matched_stop, preamble, content_match
         )
-        prefix = self._preamble_for_parser(preamble)
-        if prefix:
-            raw_text = prefix + raw_text
-        reasoning, text = self._split_reasoning(raw_text)
+        raw_text = prefix + raw_text
+        if boundary.start is not None and len(raw_text) <= boundary.start:
+            # A real, earlier stop won. Its cut must not introduce a new header.
+            boundary = ToolTurnCutoff()
         tool_calls = None
-        if self._tools_active(req):
+        if tools_active:
             try:
-                parsed = self._parse_tools(
-                    req, text, finish_reason, raw_text, context, request_stopped
+                reasoning, parsed = self._parse_tool_turn(
+                    req, finish_reason, raw_text, context, request_stopped, boundary
                 )
             except APIError as error:
                 if error.code == _INVALID_TOOL_OUTPUT:
@@ -836,6 +856,8 @@ class ServingChat:
             if parsed.calls:
                 tool_calls = [self._to_openai_tool_call(c) for c in parsed.calls]
             text = parsed.normal_text
+        else:
+            reasoning, text = self._split_reasoning(raw_text)
         if not self._return_reasoning(req):
             reasoning = None
         return (
