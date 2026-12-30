@@ -2055,9 +2055,9 @@ document.write(`
 <div class="sd-card-title sd-font-weight-bold docutils">
 Tutorials we recommend you complete before this:</div>
 <ul class="simple">
-<li><p class="sd-card-text"><a class="reference internal" href="#intro-how-it-works.md"><span class="xref myst">Introduction to ExecuTorch</span></a></p></li>
-<li><p class="sd-card-text"><a class="reference internal" href="#getting-started.md"><span class="xref myst">Getting Started</span></a></p></li>
-<li><p class="sd-card-text"><a class="reference internal" href="#using-executorch-building-from-source.md"><span class="xref myst">Building ExecuTorch with CMake</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../intro-how-it-works.html"><span class="std std-doc">Introduction to ExecuTorch</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../getting-started.html"><span class="std std-doc">Getting Started</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../using-executorch-building-from-source.html"><span class="std std-doc">Building ExecuTorch with CMake</span></a></p></li>
 </ul>
 </div>
 </div>
@@ -2116,7 +2116,7 @@ To install Ethos-U dependencies, run</p>
 <h2>Build<a class="headerlink" href="#build" title="Link to this heading">#</a></h2>
 <section id="ahead-of-time-aot-components">
 <h3>Ahead-of-Time (AOT) components<a class="headerlink" href="#ahead-of-time-aot-components" title="Link to this heading">#</a></h3>
-<p>The ExecuTorch Ahead-of-Time (AOT) pipeline takes a PyTorch Model (a <code class="docutils literal notranslate"><span class="pre">torch.nn.Module</span></code>) and produces a <code class="docutils literal notranslate"><span class="pre">.pte</span></code> binary file, which is then consumed by the ExecuTorch Runtime. This <a class="reference internal" href="#getting-started-architecture.md"><span class="xref myst">document</span></a> goes in much more depth about the ExecuTorch software stack for both AoT as well as Runtime.</p>
+<p>The ExecuTorch Ahead-of-Time (AOT) pipeline takes a PyTorch Model (a <code class="docutils literal notranslate"><span class="pre">torch.nn.Module</span></code>) and produces a <code class="docutils literal notranslate"><span class="pre">.pte</span></code> binary file, which is then consumed by the ExecuTorch Runtime. This <a class="reference internal" href="../../../getting-started-architecture.html"><span class="std std-doc">document</span></a> goes in much more depth about the ExecuTorch software stack for both AoT as well as Runtime.</p>
 <p>The example below shows how to quantize a model consisting of a single addition, and export it it through the AOT flow using the EthosU backend. For more details, see <code class="docutils literal notranslate"><span class="pre">examples/arm/ethos_u_minimal_example.ipynb</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
@@ -2224,7 +2224,7 @@ To build a runner equivalent to the one above, run
 <code class="docutils literal notranslate"><span class="pre">./backends/arm/scripts/build_executor_runner.sh</span> <span class="pre">--pte=ethos_u_minimal_example.pte</span></code></p>
 </div>
 <p>The block diagram below shows, at the high level, how the various build artifacts are generated and are linked together to generate the final bare-metal executable.</p>
-<p><img alt="" src="backends/arm-ethos-u/tutorials/arm-delegate-runtime-build.svg" /></p>
+<p><img alt="" src="../../../_images/arm-delegate-runtime-build.svg" /></p>
 </section>
 </section>
 <section id="running-on-corstone-fvp-platforms">

@@ -2051,9 +2051,9 @@ document.write(`
 <div class="sd-card-title sd-font-weight-bold docutils">
 Tutorials we recommend you complete before this:</div>
 <ul class="simple">
-<li><p class="sd-card-text"><a class="reference internal" href="#intro-how-it-works.md"><span class="xref myst">Introduction to ExecuTorch</span></a></p></li>
-<li><p class="sd-card-text"><a class="reference internal" href="#getting-started.md"><span class="xref myst">Getting Started</span></a></p></li>
-<li><p class="sd-card-text"><a class="reference internal" href="#using-executorch-building-from-source.md"><span class="xref myst">Building ExecuTorch with CMake</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../intro-how-it-works.html"><span class="std std-doc">Introduction to ExecuTorch</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../getting-started.html"><span class="std std-doc">Getting Started</span></a></p></li>
+<li><p class="sd-card-text"><a class="reference internal" href="../../../using-executorch-building-from-source.html"><span class="std std-doc">Building ExecuTorch with CMake</span></a></p></li>
 </ul>
 </div>
 </div>
@@ -2122,7 +2122,7 @@ You may encounter some rough edges and features which may be documented or plann
 <h2>Build<a class="headerlink" href="#build" title="Link to this heading">#</a></h2>
 <section id="ahead-of-time-aot-components">
 <h3>Ahead-of-Time (AOT) components<a class="headerlink" href="#ahead-of-time-aot-components" title="Link to this heading">#</a></h3>
-<p>The ExecuTorch Ahead-of-Time (AOT) pipeline takes a PyTorch Model (a <code class="docutils literal notranslate"><span class="pre">torch.nn.Module</span></code>) and produces a <code class="docutils literal notranslate"><span class="pre">.pte</span></code> binary file, which is then typically consumed by the ExecuTorch Runtime. This <a class="reference external" href="https://github.com/pytorch/executorch/blob/main/docs/source/getting-started-architecture.md">document</a> goes in much more depth about the ExecuTorch software stack for both AoT as well as Runtime.</p>
+<p>The ExecuTorch Ahead-of-Time (AOT) pipeline takes a PyTorch Model (a <code class="docutils literal notranslate"><span class="pre">torch.nn.Module</span></code>) and produces a <code class="docutils literal notranslate"><span class="pre">.pte</span></code> binary file, which is then typically consumed by the ExecuTorch Runtime. This <a class="reference internal" href="../../../getting-started-architecture.html"><span class="std std-doc">document</span></a> goes in much more depth about the ExecuTorch software stack for both AoT as well as Runtime.</p>
 <p>The example below shows how to quantize a model consisting of a single addition, and export it through the AOT flow using the VGF backend. For more details, see <code class="docutils literal notranslate"><span class="pre">examples/arm/vgf_minimal_example.ipynb</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
@@ -2243,7 +2243,7 @@ cmake<span class="w"> </span>--build<span class="w"> </span>cmake-out<span class
 </pre></div>
 </div>
 <p>The block diagram below demonstrates, at the high level, how the various build artifacts are generated and are linked together to generate the final bare-metal executable.</p>
-<p><img alt="" src="backends/arm-vgf/tutorials/arm-delegate-runtime-build.svg" /></p>
+<p><img alt="" src="../../../_images/arm-delegate-runtime-build.svg" /></p>
 </section>
 <section id="deploying-and-running-on-device">
 <h3>Deploying and running on device<a class="headerlink" href="#deploying-and-running-on-device" title="Link to this heading">#</a></h3>
