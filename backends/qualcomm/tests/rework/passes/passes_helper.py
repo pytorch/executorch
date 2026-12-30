@@ -232,14 +232,18 @@ class PassPipeline:
         skip_node_id_set: set | None = None,
         skip_node_op_set: set | None = None,
         convert_linear_to_conv2d: bool = False,
+        dynamic_shapes=None,
     ):
         """
         If target_pass is None, runs all edge passes.
-        None should only be used by PassPipeline.lower_preprocess_gm, not individual tests.
+        None should only be used by PassPipeline.lower_preprocess_gm and by tests of the
+        partitioner, which runs after all of them.
         """
-        with calibrate(module, [sample_input], quantizer) as quantized:
+        with calibrate(module, [sample_input], quantizer, dynamic_shapes) as quantized:
             module = quantized
-        ep = torch.export.export(module, sample_input, dynamic_shapes=None, strict=True)
+        ep = torch.export.export(
+            module, sample_input, dynamic_shapes=dynamic_shapes, strict=True
+        )
         pm = get_qnn_pass_manager_cls(backend_type)()
         ep = pm.transform_for_export_pipeline(exported_program=ep)
         edge_passes = pm.get_to_edge_transform_passes(
