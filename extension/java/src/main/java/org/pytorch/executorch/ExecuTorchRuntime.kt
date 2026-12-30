@@ -24,6 +24,7 @@ class ExecuTorchRuntime private constructor() {
       // Loads the ExecuTorch native library through the configured
       // NativeLoader delegate (see extension/java/README.md, rule 3).
       NativeLoader.loadLibrary("executorch")
+      SplitBackends.load()
     }
 
     private val sInstance = ExecuTorchRuntime()

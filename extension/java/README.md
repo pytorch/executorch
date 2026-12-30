@@ -32,15 +32,20 @@ referencing this directory as an additional source root:
    `e(tag: String, msg: String): Int`. Files in the root package reference
    `Log` by simple name; files in subpackages (`training/`,
    `extension/llm/`, `extension/asr/`) import it explicitly.
-3. **Native library loading.** Today the shared call sites
-   (`ExecuTorchRuntime`, `Module`, `TrainingModule`, `SGD`) each load the
-   native library through soloader's process-wide `NativeLoader`,
-   initializing it with `SystemDelegate` if no delegate is set yet.
-   `AsrModule` bypasses `NativeLoader` and calls `System.loadLibrary`
-   directly. A platform that needs different loading must therefore
-   initialize `NativeLoader` with its own delegate *before* any ExecuTorch
-   class initializes. The desktop artifact will replace this with an
-   explicit per-platform loading hook (same facade pattern as `Log`).
+3. **Native library loading.** `ExecuTorchRuntime` loads the native library
+   through soloader's process-wide `NativeLoader`, initializing it with
+   `SystemDelegate` if no delegate is set yet; `Module`, `TrainingModule`,
+   `SGD` and `AsrModule` go through `ExecuTorchRuntime`. A platform that
+   needs different loading must therefore initialize `NativeLoader` with its
+   own delegate *before* any ExecuTorch class initializes. The desktop
+   artifact will replace this with an explicit per-platform loading hook
+   (same facade pattern as `Log`).
+4. **Backends built as their own library go through the
+   `org.pytorch.executorch.SplitBackends` facade.** Like `Log`, it is not
+   defined here and each platform artifact compiles exactly one
+   implementation. The required facade API is exactly `load()`, called once
+   after the native library is loaded; a platform without split backends
+   leaves it empty.
 
 ## Adding a source here
 
