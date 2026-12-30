@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 
 #include <c10/util/irange.h>
 #include <executorch/runtime/core/error.h>
@@ -149,6 +151,10 @@ inline void dim_order_to_stride_nocheck(
   }
 }
 
+/**
+ * Returns Error::InvalidArgument without modifying strides if dim_order is
+ * invalid, a size is negative, or a stride exceeds the range of StridesType.
+ */
 template <typename SizesType, typename DimOrderType, typename StridesType>
 ET_NODISCARD inline Error dim_order_to_stride(
     const SizesType* sizes,
@@ -164,6 +170,28 @@ ET_NODISCARD inline Error dim_order_to_stride(
       InvalidArgument,
       "Invalid dim order: values must be a permutation of [0, %zu)",
       dims);
+
+  // Validate before writing: resize may pass the tensor's live strides.
+  using Product = std::common_type_t<SizesType, StridesType>;
+  constexpr Product max_stride = std::numeric_limits<StridesType>::max();
+  Product stride = 1;
+  for (size_t i = dims; i > 0; --i) {
+    const auto size = sizes[dim_order[i - 1]];
+    if constexpr (std::is_signed_v<SizesType>) {
+      ET_CHECK_OR_RETURN_ERROR(
+          size >= 0, InvalidArgument, "Negative size in stride calculation");
+    }
+    // Zero-sized dimensions preserve the running stride. The outermost
+    // size contributes to no stored stride.
+    if (size == 0 || i == 1) {
+      continue;
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        stride <= max_stride / size,
+        InvalidArgument,
+        "Stride exceeds StridesType range");
+    stride *= size;
+  }
 
   dim_order_to_stride_nocheck(sizes, dim_order, dims, strides);
   return Error::Ok;

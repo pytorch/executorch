@@ -123,6 +123,60 @@ TEST_F(TensorImplTest, TestSetSizesContigZeroSizes) {
   EXPECT_EQ(t.numel(), 0);
 }
 
+TEST_F(TensorImplTest, StrideOverflowPreservesDynamicTensor) {
+  SizesType sizes[] = {0, 1, 1, 2, 3};
+  DimOrderType order[] = {0, 1, 2, 3, 4};
+  StridesType strides[] = {6, 6, 6, 3, 1};
+  TensorImpl t(
+      ScalarType::Float,
+      5,
+      sizes,
+      nullptr,
+      order,
+      strides,
+      TensorShapeDynamism::DYNAMIC_BOUND);
+
+  ASSERT_EQ(t.numel(), 0);
+
+  // Both shapes have zero elements, so the capacity check alone passes.
+  const SizesType invalid[] = {0, 1, 1, 46341, 46341};
+  EXPECT_EQ(resize_tensor_impl(&t, {invalid, 5}), Error::InvalidArgument);
+  const SizesType original_sizes[] = {0, 1, 1, 2, 3};
+  const StridesType original_strides[] = {6, 6, 6, 3, 1};
+  EXPECT_EQ(t.sizes(), ArrayRef<SizesType>(original_sizes, 5));
+  EXPECT_EQ(t.strides(), ArrayRef<StridesType>(original_strides, 5));
+  EXPECT_EQ(t.numel(), 0);
+
+  const SizesType valid[] = {0, 1, 1, 46340, 46340};
+  ASSERT_EQ(resize_tensor_impl(&t, {valid, 5}), Error::Ok);
+  EXPECT_EQ(t.sizes(), ArrayRef<SizesType>(valid, 5));
+  EXPECT_EQ(t.strides()[0], 2147395600);
+  EXPECT_EQ(t.numel(), 0);
+}
+
+TEST_F(TensorImplTest, StrideOverflowPreservesNonzeroNumel) {
+  SizesType sizes[] = {1, 1, 1, 2, 3};
+  DimOrderType order[] = {0, 1, 2, 3, 4};
+  StridesType strides[] = {6, 6, 6, 3, 1};
+  TensorImpl t(
+      ScalarType::Float,
+      5,
+      sizes,
+      nullptr,
+      order,
+      strides,
+      TensorShapeDynamism::DYNAMIC_BOUND);
+  ASSERT_EQ(t.numel(), 6);
+
+  const SizesType invalid[] = {0, 1, 1, 46341, 46341};
+  EXPECT_EQ(resize_tensor_impl(&t, {invalid, 5}), Error::InvalidArgument);
+  EXPECT_EQ(t.numel(), 6);
+
+  const SizesType valid[] = {0, 1, 1, 2, 3};
+  ASSERT_EQ(resize_tensor_impl(&t, {valid, 5}), Error::Ok);
+  EXPECT_EQ(t.numel(), 0);
+}
+
 TEST_F(TensorImplTest, TestSetSizesContigStatic) {
   SizesType sizes[2] = {3, 2};
   DimOrderType dim_order[2] = {0, 1};
