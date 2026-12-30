@@ -303,6 +303,14 @@ def _prune_w4a16(configs, named_args, **kwargs):
             (128, 128, 8),
         ]
         for st in (2, 3)
+    ]
+    + [
+        triton.Config({"BM": bm, "BN": bn, "BK": bk}, num_warps=w, num_stages=st)
+        for bm, bn, bk, w, st in [
+            (64, 64, 128, 4, 4),
+            (64, 64, 128, 2, 2),
+            (16, 32, 1024, 4, 2),
+        ]
     ],
     key=["M", "N", "K", "SPLIT_K", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
     prune_configs_by={"early_config_prune": _prune_w4a16},
