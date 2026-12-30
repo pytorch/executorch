@@ -7,7 +7,7 @@
 #include <executorch/backends/native/runtime/vulkan/passes/InsertPrepack.h>
 
 #include <algorithm>
-#include <array>
+#include <iterator>
 #include <string_view>
 #include <vector>
 
@@ -17,27 +17,9 @@
 
 namespace ptn::vulkan {
 
-bool uses_unary_kernel(std::string_view key) {
-  constexpr std::array<std::string_view, 25> kOps{
-      "aten.abs.default",         "aten.bitwise_not.default",
-      "aten.clamp.default",       "aten.cos.default",
-      "aten.elu.default",         "aten.exp.default",
-      "aten.gelu.default",        "aten.hardshrink.default",
-      "aten.hardsigmoid.default", "aten.hardswish.default",
-      "aten.hardtanh.default",    "aten.leaky_relu.default",
-      "aten.log10.default",       "aten.logical_not.default",
-      "aten.neg.default",         "aten.relu.default",
-      "aten.relu6.default",       "aten.round.default",
-      "aten.rsqrt.default",       "aten.sigmoid.default",
-      "aten.silu.default",        "aten.sin.default",
-      "aten.sqrt.default",        "aten.tan.default",
-      "aten.tanh.default"};
-  return std::ranges::find(kOps, key) != kOps.end();
-}
-
 namespace {
 
-bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
+bool needs_prepack(const Node& node, ValueId constant_id) {
   if (!node.is_call()) {
     return false;
   }
@@ -46,27 +28,57 @@ bool needs_prepack(const Graph& graph, const Node& node, ValueId constant_id) {
   if (key.starts_with(kPrefix)) {
     key.remove_prefix(kPrefix.size());
   }
-  if (key == "native.rope.default") {
+  if (key == "et_vk.prepack.default") {
+    return false;
+  }
+
+  // Mirror handles_own_prepacking in the Vulkan delegate registry.
+  constexpr std::string_view kSelfPrepackingOps[] = {
+      "aten._native_batch_norm_legit.no_stats",
+      "aten._native_batch_norm_legit_no_training.default",
+      "aten._weight_int8pack_mm.default",
+      "aten.addmm.default",
+      "aten.bmm.default",
+      "aten.convolution.default",
+      "aten.embedding.default",
+      "aten.linear.default",
+      "aten.mm.default",
+      "aten.native_group_norm.default",
+      "aten.native_layer_norm.default",
+      "et_vk.conv2d.with_epilogue",
+      "et_vk.conv_with_clamp.default",
+      "et_vk.embedding_q4gsw.default",
+      "et_vk.linear_dW.default",
+      "et_vk.linear_dq8ca_q4gsw.default",
+      "et_vk.linear_q4gsw.default",
+      "et_vk.linear_q4gsw_backward.default",
+      "et_vk.linear_q8ta_q8csw.default",
+      "et_vk.linear_qcs4w.default",
+      "et_vk.q8ta_conv2d.default",
+      "et_vk.q8ta_conv2d_dw.default",
+      "et_vk.q8ta_conv2d_pw.default",
+      "et_vk.q8ta_conv2d_transposed.default",
+      "et_vk.q8ta_linear.default",
+      "et_vk.q8ta_linear_gemv.default",
+      "et_vk.rms_norm.default",
+      "llama.sdpa_with_kv_cache.default",
+      "quantized_decomposed.embedding_4bit.dtype",
+  };
+  if (std::ranges::find(kSelfPrepackingOps, key) ==
+      std::end(kSelfPrepackingOps)) {
     return true;
   }
-  constexpr std::array<std::string_view, 11> kOps{
-      "aten._to_copy.default",
-      "aten.add.Tensor",
-      "aten.cat.default",
-      "aten.clone.default",
-      "aten.index.Tensor",
-      "aten.mul.Tensor",
-      "aten.repeat.default",
-      "aten.slice_copy.Tensor",
-      "aten.view_copy.default",
-      "aten.where.self",
-      "et_vk.sdpa.default",
-  };
-  // ET-VK builds tensor views over device tensors.
-  return std::ranges::find(kOps, key) != kOps.end() || uses_unary_kernel(key) ||
-      std::ranges::any_of(node.output_value_ids(), [&](ValueId output) {
-           return graph.value(output).alias_id == constant_id;
-         });
+
+  // Even self-prepacking kernels expect the activation or indices on device.
+  size_t primary = 0;
+  if (key == "aten.embedding.default") {
+    primary = 1;
+  } else if (key == "et_vk.embedding_q4gsw.default") {
+    primary = 3;
+  }
+  return primary < node.inputs.size() &&
+      node.inputs[primary].arg.kind() == ArgKind::Tensor &&
+      node.inputs[primary].arg.as_tensor().id == constant_id;
 }
 
 Node make_prepack_node(ValueId input, ValueId output, const std::string& name) {
@@ -95,7 +107,7 @@ size_t insert_prepack_nodes(Method& method) {
     }
     std::vector<NodeId> consumers;
     for (const NodeId consumer_id : source.consumer_ids) {
-      if (needs_prepack(graph, graph.node(consumer_id), binding.value_id)) {
+      if (needs_prepack(graph.node(consumer_id), binding.value_id)) {
         consumers.push_back(consumer_id);
       }
     }

@@ -63,6 +63,13 @@ non_fbcode_target(
     visibility = ["PUBLIC"],
 )
 
+fbcode_target(
+    _kind = runtime.export_file,
+    name = "insert_prepack_source",
+    src = "passes/InsertPrepack.cpp",
+    visibility = ["//executorch/backends/native/test/runtime/vulkan:test_prepack_registry"],
+)
+
 # Any targets that should be shared between fbcode and xplat must be defined in
 # targets.bzl. This file can contain cell-only targets.
 
