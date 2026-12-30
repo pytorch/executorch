@@ -581,6 +581,189 @@ class TestVulkanDynamic(unittest.TestCase):
                 )
                 self._run(edge, model, inputs, atol=0, rtol=0)
 
+    def test_returned_constant(self):
+        class Model(torch.nn.Linear):
+            def forward(self, x):
+                # Vulkan needs a constant weight, so this copy must stay there
+                y = F.linear(x, self.weight.clone(), self.bias)
+                copy = torch.zeros(4).copy_(self.bias)
+                view = self.weight.view([1] * 7 + [4, 7])
+                flat = self.weight.view(28)
+                return y, copy.clone(), copy.detach(), view.view(4, 7), flat
+
+        torch.manual_seed(0)
+        model = Model(7, 4)
+        inputs = [(torch.randn(3, 7),)]
+        # The CPU makes the other copies, but not the flat view
+        edge = self._lower(model, inputs[0], fully_delegated=False)
+        (graph,) = _vulkan_graphs(edge)
+        expected = {"aten.linear.default", "aten.view_copy.default"}
+        self.assertLessEqual(expected, {op.name for op in graph.chain})
+        self._run(edge, model, inputs)
+
+    def test_constant_for_a_norm_on_the_cpu(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("constant", torch.randn(1, 4, 5, 6))
+                self.norm = torch.nn.InstanceNorm2d(4, affine=True)
+
+            def forward(self, x):
+                constant = self.constant.to(memory_format=torch.channels_last)
+                return x + self.norm(constant), constant
+
+        torch.manual_seed(0)
+        model = Model()
+        inputs = [(torch.randn(1, 4, 5, 6),)]
+        # The norm follows the repeats of its weights to the CPU, and the copy must too
+        blocklist = [exir_ops.edge.aten.repeat.default]
+        edge = to_edge_transform_and_lower(
+            export(model, inputs[0]),
+            partitioner=[VulkanPartitioner(operator_blocklist=blocklist)],
+        )
+        self._run(edge, model, inputs)
+
+    def test_constant_read_by_two_partitions(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.position = torch.nn.Parameter(torch.randn(1, 5, 8))
+
+            def forward(self, x):
+                position = self.position.expand(x.shape[0], -1, -1)
+                # The CPU runs cumsum, so the first partition returns the position
+                return torch.cumsum(x + position, 1) + position
+
+        torch.manual_seed(0)
+        model = Model()
+        inputs = [(torch.randn(1, 5, 8),)]
+        edge = self._lower(model, inputs[0], fully_delegated=False)
+        self._run(edge, model, inputs)
+
+    def test_returned_input_with_8_dims(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.clone()
+
+        model = Model()
+        # The transpose changes only the strides, because a dim has size 1
+        inputs = [(torch.randn(1, 2, 3, 2, 1, 2, 1, 3).transpose(0, 1),)]
+        self._run(self._lower(model, inputs[0]), model, inputs)
+
+    def test_partitions_that_stop_the_export(self):
+        class Asserts(torch.nn.Module):
+            def forward(self, x):
+                return x.double()[x > 0].view(1, -1)
+
+        class Scalar(torch.nn.Module):
+            def forward(self, x):
+                return torch.arange(5) * 2
+
+        inputs = [(torch.randn(3, 7),)]
+        # Vulkan would get a part that returns nothing, or one that reads only the 2
+        for model in (Asserts(), Scalar()):
+            with self.subTest(model=model):
+                edge = self._lower(model, inputs[0], fully_delegated=False)
+                self._run(edge, model, inputs)
+
+    def test_group_norm_runs_on_vulkan_only_with_4_dims(self):
+        torch.manual_seed(0)
+        model = torch.nn.GroupNorm(4, 8)
+        for shape in ((3, 8), (2, 8, 16), (2, 8, 16, 16)):
+            with self.subTest(shape=shape):
+                inputs = [(torch.randn(shape),)]
+                # _lower requires dynamic shapes, which group norm does not support
+                edge = to_edge_transform_and_lower(
+                    export(model, inputs[0]), partitioner=[VulkanPartitioner()]
+                )
+                self.assertEqual(len(_vulkan_graphs(edge)), int(len(shape) == 4))
+                self._run(edge, model, inputs)
+
+    def test_conv2d_with_valid_padding(self):
+        torch.manual_seed(0)
+        inputs = [(torch.randn(1, 4, s, 15),) for s in (15, 9, 21)]
+        for kernel, groups in ((3, 1), (3, 2), (3, 4), (1, 1), (1, 4)):
+            with self.subTest(kernel=kernel, groups=groups):
+                # The exported padding is [0], 1 value for both dims
+                model = torch.nn.Conv2d(4, 4, kernel, padding="valid", groups=groups)
+                edge = self._lower(model, inputs[0], ({2: Dim("s", min=7, max=32)},))
+                self._run(edge, model, inputs)
+
+    def test_conv_with_ignored_groups_falls_back(self):
+        torch.manual_seed(0)
+        for conv, shape in (
+            (torch.nn.Conv2d(4, 8, 1, groups=2), (1, 4, 9, 9)),
+            (torch.nn.ConvTranspose2d(4, 4, 3, groups=2), (1, 4, 9, 9)),
+            # The runtime takes a depthwise 1x1 convolution only in 2D
+            (torch.nn.Conv1d(4, 4, 1, groups=4), (1, 4, 9)),
+        ):
+            with self.subTest(conv=conv):
+                inputs = [(torch.randn(shape),)]
+                # The backend can fuse the ReLU into the convolution
+                model = torch.nn.Sequential(conv, torch.nn.ReLU())
+                edge = self._lower(model, inputs[0], fully_delegated=False)
+                self._run(edge, model, inputs)
+
+    def test_index_tensor_on_integers(self):
+        class Index(torch.nn.Module):
+            def forward(self, x, index):
+                return x[index]
+
+        model = Index()
+        index = torch.tensor([12, 0, -5, 7, -13])
+        # A 1D x uses the texture shader, any other x the buffer shader
+        for dtype in (torch.int32, torch.int64):
+            for shape in ((13,), (13, 5)):
+                with self.subTest(dtype=dtype, shape=shape):
+                    x = torch.arange(math.prod(shape), dtype=dtype).view(shape) - 7
+                    edge = self._lower(model, (x, index))
+                    self._run(edge, model, [(x, index)], atol=0, rtol=0)
+
+    def test_more_than_8_dims(self):
+        from torchao.quantization.granularity import PerGroup
+        from torchao.quantization.quant_api import IntxWeightOnlyConfig, quantize_
+        from torchao.utils import unwrap_tensor_subclass
+
+        class Views(torch.nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+
+            def forward(self, x, other):
+                y = self.op(torch.sin(x).view(other.shape))
+                return y * 2, -y, other
+
+        torch.manual_seed(0)
+        linear = torch.nn.Sequential(torch.nn.Linear(8, 4), torch.nn.Flatten(0))
+        config = IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(8))
+        quantize_(linear, config)
+        unwrap_tensor_subclass(linear)
+        # Vulkan never sees the second input
+        inputs = [(torch.randn(3, 8), torch.randn(1, 1, 1, 1, 1, 1, 1, 3, 8))]
+        for op, fully_delegated in (
+            # The backend drops the expand and fuses the two views around the cast
+            (lambda y: y.half().expand(y.shape).view(24), True),
+            # Vulkan does not take relu on 9 dims, so the casts go to the CPU too
+            (lambda y: y.half().relu().float().view(24), False),
+            # Vulkan takes an addition, but the backend cannot fuse views around it
+            (lambda y: (y + y).view(24), False),
+            # Two views read the first view
+            (lambda y: y.view(24) + y.view(24), False),
+            # The quantized layer takes the view to 2 dims in front of it
+            (linear, False),
+        ):
+            with self.subTest(op=op):
+                model = Views(op)
+                edge = self._lower(model, inputs[0], fully_delegated=fully_delegated)
+                # Ops on at most 8 dims stay on Vulkan
+                expected = {"aten.sin.default", "aten.mul.Tensor", "aten.neg.default"}
+                if op is linear:
+                    expected.add("et_vk.linear_q4gsw.default")
+                ops = {c.name for graph in _vulkan_graphs(edge) for c in graph.chain}
+                self.assertLessEqual(expected, ops)
+                # A GPU can round the cast to half in another way than the CPU
+                self._run(edge, model, inputs, rtol=1e-3)
+
     def test_scalar_types_before_conv_and_view(self):
         class ScalarTypes(torch.nn.Module):
             def __init__(self):
