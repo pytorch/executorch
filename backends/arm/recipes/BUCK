@@ -45,6 +45,7 @@ fbcode_target(
         "//executorch/backends/transforms:expose_conv_bn_fusion",
         "//executorch/backends/transforms:fuse_consecutive_linears",
         "//executorch/backends/transforms:fuse_depthwise_conv_affine",
+        "//executorch/backends/transforms:move_relu_before_permute",
         "//executorch/exir:lib",
         "//executorch/export:lib",
     ],
