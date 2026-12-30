@@ -798,6 +798,7 @@ class SPVGenerator:
         replace_u16vecn: bool = False,
         auto_use_mediump: bool = False,
         shader_regexes: Sequence[re.Pattern[str]] | None = None,
+        header_dir_paths: Sequence[str] = (),
     ) -> None:
         if isinstance(src_dir_paths, str):
             self.src_dir_paths = [src_dir_paths]
@@ -820,6 +821,9 @@ class SPVGenerator:
         self.yaml_relative_dirs: Dict[str, str] = {}
 
         self.addSrcAndYamlFiles(self.src_dir_paths)
+        if isinstance(header_dir_paths, str):
+            header_dir_paths = [header_dir_paths]
+        self.addSrcAndYamlFiles(header_dir_paths, headers_only=True)
         self.shader_template_params: Dict[Any, Any] = {}
         for yaml_file in self.template_yaml_files:
             self.parseTemplateYaml(yaml_file)
@@ -855,12 +859,17 @@ class SPVGenerator:
             or os.path.basename(name) in selected_names
         }
 
-    def addSrcAndYamlFiles(self, src_dir_paths: List[str]) -> None:
+    def addSrcAndYamlFiles(
+        self, src_dir_paths: Sequence[str], *, headers_only: bool = False
+    ) -> None:
         for src_path in src_dir_paths:
             src_path = os.path.abspath(src_path)
             # Collect glsl source files
             src_files_list = glob.glob(
-                os.path.join(src_path, "**", "*.[gh]lsl*"), recursive=True
+                os.path.join(
+                    src_path, "**", "*.glslh" if headers_only else "*.[gh]lsl*"
+                ),
+                recursive=True,
             ) + glob.glob(os.path.join(src_path, "**", "*.h"), recursive=True)
             for file in sorted(src_files_list):
                 if len(file) > 1:
@@ -872,6 +881,8 @@ class SPVGenerator:
                     if src_name in self.src_files:
                         raise KeyError(f"{relative_path} source file is defined twice")
                     self.src_files[src_name] = file
+            if headers_only:
+                continue
             # Collect template yaml files
             yaml_files = glob.glob(
                 os.path.join(src_path, "**", "*.yaml"), recursive=True
@@ -1823,6 +1834,12 @@ def main(argv: List[str]) -> int:
         help='List of paths to look for GLSL source files, separated by spaces. Ex: --glsl-paths "path1 path2 path3"',
         default=["."],
     )
+    parser.add_argument(
+        "--glsl-header-paths",
+        nargs="+",
+        default=[],
+        help="Additional directories of .glslh and .h templates to include",
+    )
     parser.add_argument("-c", "--glslc-path", required=True, help="")
     parser.add_argument(
         "-t", "--tmp-dir-path", required=True, help="/tmp/vulkan_shaders/"
@@ -1882,6 +1899,7 @@ def main(argv: List[str]) -> int:
         replace_u16vecn=options.replace_u16vecn,
         auto_use_mediump=options.auto_use_mediump,
         shader_regexes=options.shader_allowlist,
+        header_dir_paths=options.glsl_header_paths,
     )
     output_spv_files = shader_generator.generateSPV(
         options.output_path,

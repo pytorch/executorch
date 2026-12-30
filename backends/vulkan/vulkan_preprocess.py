@@ -202,6 +202,14 @@ class VulkanBackend(BackendDetails):
                     "without a mask or is_causal=False with a contiguous 2D mask "
                     "matching the query dtype"
                 )
+            # The runtime needs 1 value per spatial dim, and padding="valid" gives [0].
+            # Quantized ones with groups keep [0], because some would give wrong values
+            if utils.node_has_target(node, "aten::convolution") and (
+                node.args[8] == 1 or not utils.is_dequant_node(node.args[1])
+            ):
+                for i, arg in enumerate(node.args):
+                    if isinstance(arg, list) and len(arg) == 1:
+                        node.update_arg(i, arg * (node.meta["val"].ndim - 2))
 
         # First, apply passes that fuse/remove operators to consolidate the graph
         # structure but still preserve an "ATen-compliant" graph structure (i.e. all

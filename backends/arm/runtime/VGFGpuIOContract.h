@@ -220,6 +220,13 @@ class Binding final {
   Binding(const Binding&) = delete;
   Binding& operator=(const Binding&) = delete;
 
+  bool matches_pending(const runtime::BackendInitContext& context) const {
+    const auto specs = context.runtime_specs();
+    const size_t expected = storage_ == Storage::ApplicationMemory ? 4u : 1u;
+    return specs.size() == expected && specs.data() &&
+        specs.data() == pending_.load();
+  }
+
   [[nodiscard]] Decision claim(
       runtime::BackendInitContext& context,
       const void* handle,
@@ -229,10 +236,8 @@ class Binding final {
       Span<const VgfZeroCopyIoMetadata> resources) {
     // LoadBackendOptionsMap borrows the options span. Compare only during
     // init. A copied or unrelated option set must fail closed.
-    const auto specs = context.runtime_specs();
     if (CallbackScope::active() || !handle || !context.method_meta() ||
-        specs.size() != 1 || !specs.data() || specs.data() != pending_.load() ||
-        handle_) {
+        !matches_pending(context) || handle_) {
       return {Error::InvalidState};
     }
     auto* tracer = context.event_tracer();
