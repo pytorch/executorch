@@ -1,0 +1,32 @@
+// Copyright 2026 Arm Limited and/or its affiliates.
+// SPDX-License-Identifier: BSD-3-Clause
+#version 460
+#extension GL_ARM_tensors : require
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Args { uvec4 shape; uint count; uint seed; } p;
+#ifdef PRODUCER
+layout(set=0,binding=0) writeonly uniform tensorARM<float, 4> boundary;
+#else
+layout(set=0,binding=0) readonly uniform tensorARM<float, 4> boundary;
+layout(set=0,binding=1,std430) writeonly buffer Result { float values[]; } result;
+#endif
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= p.count) return;
+    uint x = i;
+    uint at[4];
+    for (int axis = 3; axis >= 0; --axis) {
+        at[axis] = x % p.shape[axis];
+        x /= p.shape[axis];
+    }
+#ifdef PRODUCER
+    float value[1] = float[1](float(int((i + p.seed) % 97u) - 48) * 0.125);
+    tensorWriteARM(boundary, at, value);
+#else
+    float value[1];
+    tensorReadARM(boundary, at, value);
+    result.values[i] = value[0] * 2.0 + 3.0;
+#endif
+}
