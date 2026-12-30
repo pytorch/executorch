@@ -4,13 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Dict
+from typing import Dict, Tuple
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 
 import torch
+from executorch.backends.qualcomm.serialization.qc_schema import (
+    QnnExecuTorchBackendType,
+)
 from executorch.backends.qualcomm.utils.constants import (
+    INT32_BIAS_MAX,
     QCOM_AXIS_ORDER,
+    QCOM_DTYPE,
     QCOM_QUANT_ATTRS,
     QCOM_QUANT_MAX,
     QCOM_QUANT_MIN,
@@ -38,14 +43,51 @@ class BatchNorm(NodeVisitor):
     def __init__(self, *args) -> None:
         super().__init__(*args)
 
-    def update_encoding(self, node: torch.fx.Node, tensor: torch.Tensor, min_scale_eps):
-        if isinstance(tensor, torch._subclasses.FakeTensor):
-            return
-
-        if quant_attrs := node.meta.get(QCOM_QUANT_ATTRS):
+    def make_constant_node(
+        self, node: torch.fx.Node, name: str, tensor: torch.Tensor, quant_attrs
+    ) -> Tuple[torch.fx.Node, torch.Tensor]:
+        """
+        Returns a node for a weight or bias that the builder computes, and the values
+        that QNN uses after rounding. The node has its own name and encoding, because
+        another op can read the original one.
+        """
+        new_node = torch.fx.Node(
+            node.graph,
+            f"{node.name}_{name}",
+            "call_function",
+            exir_ops.edge.aten.scalar_tensor.default,
+            (),  # args
+            {},  # kwargs
+        )
+        if quant_attrs:
+            low, high = 0, 1
+            # In op validation the values can be fake.
+            if not isinstance(tensor, torch._subclasses.FakeTensor):
+                low, high = min(tensor.min().item(), 0), max(tensor.max().item(), 0)
+            quant_min = quant_attrs[QCOM_QUANT_MIN]
+            quant_max = quant_attrs[QCOM_QUANT_MAX]
             # scale value equals to zero will cause failure in HTP
-            diff = max(abs(tensor.max()), abs(tensor.min())) + min_scale_eps
-            quant_attrs[QCOM_SCALE] = (diff / quant_attrs[QCOM_QUANT_MAX]).item()
+            min_scale_eps = 1e-9
+            if quant_attrs[QCOM_DTYPE] == torch.uint8:
+                scale = (high - low + min_scale_eps) / (quant_max - quant_min)
+                zero_point = quant_min + round(-low / scale)
+            else:
+                # Other types need the zero point in the middle.
+                zero_point = (quant_min + quant_max + 1) // 2
+                steps = quant_max - zero_point
+                if steps == 0x7FFF:
+                    # HTP reads a 16-bit weight as 2 signed bytes.
+                    steps = 0x7F7F
+                scale = (max(high, -low) + min_scale_eps) / steps
+            new_node.meta[QCOM_QUANT_ATTRS] = {
+                **quant_attrs,
+                QCOM_SCALE: scale,
+                QCOM_ZERO_POINT: zero_point,
+            }
+            tensor = torch.fake_quantize_per_tensor_affine(
+                tensor, scale, zero_point, quant_min, quant_max
+            )
+        return new_node, tensor
 
     @staticmethod
     def get_bn_eps(node: torch.fx.Node) -> float:
@@ -68,7 +110,7 @@ class BatchNorm(NodeVisitor):
 
         scale = node.meta[QCOM_QUANT_ATTRS][QCOM_SCALE]
         offset = node.meta[QCOM_QUANT_ATTRS][QCOM_ZERO_POINT]
-        return tensor.sub(offset).mul(scale).to(torch.float32).contiguous()
+        return tensor.to(torch.float32).sub(offset).mul(scale).contiguous()
 
     def define_node(
         self,
@@ -83,10 +125,19 @@ class BatchNorm(NodeVisitor):
             )
             return None
 
+        bias_node = self.get_node(node.args[2])
+        is_lpai = self.backend_type == QnnExecuTorchBackendType.kLpaiBackend
+        if is_lpai and bias_node is None:
+            # With an added bias, LPAI can be wrong in 16 bits or with a large mean.
+            logger.warning(
+                f"[QNN Delegate Op Builder]: {node.target} without a bias is not "
+                "supported on LPAI."
+            )
+            return None
+
         input_node = self.get_node(node.args[0])
         input_tensor = self.get_tensor(input_node, node)
 
-        min_scale_eps = 1e-9
         bn_eps = self.get_bn_eps(node)
         mean_tensor = get_parameter(node.args[3], self.edge_program)
         var_tensor = get_parameter(node.args[4], self.edge_program)
@@ -117,30 +168,15 @@ class BatchNorm(NodeVisitor):
             filter_tensor = self.try_dequantize(
                 filter_node, get_parameter(filter_node, self.edge_program)
             )
+            quant_attrs = filter_node.meta.get(QCOM_QUANT_ATTRS)
         else:
-            # 'graph', 'name', 'op', 'target', 'args', and 'kwargs'
-            filter_node = torch.fx.Node(
-                node.graph,
-                node.name + "_filter",
-                "call_function",
-                exir_ops.edge.aten.scalar_tensor.default,
-                (),  # args
-                {},  # kwargs
-            )
             filter_tensor = torch.ones(n_feature)
-            if quant_attrs := node.meta.get(QCOM_QUANT_ATTRS):
-                quant_attrs = quant_attrs.copy()
-                quant_range = quant_attrs[QCOM_QUANT_MAX] - quant_attrs[QCOM_QUANT_MIN]
-                quant_attrs[QCOM_ZERO_POINT] = (
-                    0
-                    if quant_range <= torch.iinfo(torch.uint8).max
-                    else (quant_range + 1) // 2
-                )
-                quant_attrs[QCOM_SCALE] = 1.0 / quant_range
-                filter_node.meta[QCOM_QUANT_ATTRS] = quant_attrs
+            quant_attrs = node.meta.get(QCOM_QUANT_ATTRS)
 
         filter_tensor = filter_tensor / torch.sqrt(var_tensor + bn_eps)
-        self.update_encoding(filter_node, filter_tensor, min_scale_eps)
+        filter_node, filter_tensor = self.make_constant_node(
+            node, "filter", filter_tensor, quant_attrs
+        )
         filter_tensor_wrapper = self.define_tensor(
             filter_node,
             node,
@@ -150,23 +186,36 @@ class BatchNorm(NodeVisitor):
         )
         batch_norm_input_tensors.append(filter_tensor_wrapper)
 
-        bias_node = self.get_node(node.args[2])
         if bias_node is not None:
             # dequantize here for post-process
             bias_tensor = self.try_dequantize(
                 bias_node, get_parameter(bias_node, self.edge_program)
             )
-            amount = filter_tensor * mean_tensor
-            bias_tensor = bias_tensor - amount
-            self.update_encoding(bias_node, bias_tensor, min_scale_eps)
-            bias_tensor_wrapper = self.define_tensor(
-                bias_node,
-                node,
-                bias_tensor,
-                PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_STATIC,
-                nodes_to_wrappers,
-            )
-            batch_norm_input_tensors.append(bias_tensor_wrapper)
+            quant_attrs = bias_node.meta.get(QCOM_QUANT_ATTRS)
+        else:
+            # QNN has no input for the mean, so it needs a bias.
+            bias_tensor = torch.zeros(n_feature)
+            if quant_attrs:
+                quant_attrs = {
+                    **quant_attrs,
+                    QCOM_DTYPE: torch.int32,
+                    QCOM_QUANT_MIN: -INT32_BIAS_MAX,
+                    QCOM_QUANT_MAX: INT32_BIAS_MAX,
+                }
+
+        # QNN multiplies by the rounded weight, so this must use it too.
+        bias_tensor = bias_tensor - filter_tensor * mean_tensor
+        bias_node, bias_tensor = self.make_constant_node(
+            node, "bias", bias_tensor, quant_attrs
+        )
+        bias_tensor_wrapper = self.define_tensor(
+            bias_node,
+            node,
+            bias_tensor,
+            PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_STATIC,
+            nodes_to_wrappers,
+        )
+        batch_norm_input_tensors.append(bias_tensor_wrapper)
 
         batch_norm_op = PyQnnManager.PyQnnOpWrapper(
             node.name,

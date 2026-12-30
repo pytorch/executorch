@@ -1003,9 +1003,9 @@ class TestPasses(unittest.TestCase):
         ):
             visitor.define_node(node, {})
         filter_tensor = bn.weight.detach() / torch.sqrt(bn.running_var + bn.eps)
-        torch.testing.assert_close(tensors[node.args[1].name], filter_tensor)
+        torch.testing.assert_close(tensors[f"{node.name}_filter"], filter_tensor)
         torch.testing.assert_close(
-            tensors[node.args[2].name],
+            tensors[f"{node.name}_bias"],
             bn.bias.detach() - filter_tensor * bn.running_mean,
         )
 
@@ -2127,6 +2127,14 @@ class TestPasses(unittest.TestCase):
                 self.assertEqual(
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
                 )
+
+    def test_lpai_builder_skips_batch_norm_without_bias(self):
+        m, x = torch.nn.BatchNorm1d(4, affine=False).eval(), (torch.randn(2, 4),)
+        ep = to_edge(torch.export.export(m, x, strict=True)).exported_program()
+        node = next(n for n in ep.graph.nodes if "batch_norm" in n.name)
+        lpai = QnnExecuTorchBackendType.kLpaiBackend
+        visitor = get_node_visitors(ep, backend_type=lpai)[node.target.__name__]
+        self.assertIsNone(visitor.define_node(node, defaultdict(dict)))
 
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could

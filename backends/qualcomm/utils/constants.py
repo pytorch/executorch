@@ -63,3 +63,7 @@ DSP_VERSION = "DSP_VERSION"
 DEFAULT_EPS_8BIT = 0.0001 / 255
 DEFAULT_EPS_16BIT = 0.0001 / 65535
 DEFAULT_EPS_FP32 = torch.finfo(torch.float32).eps
+
+# The limit of an int32 bias. It is exact in float32, and one float32 step above it
+# (2**31 - 2**7) is still below 2**31.
+INT32_BIAS_MAX = 2**31 - 2**8

@@ -20,6 +20,7 @@ from executorch.backends.qualcomm.quantizer.observers.per_channel_param_observer
 from executorch.backends.qualcomm.utils.constants import (
     DEFAULT_EPS_16BIT,
     DEFAULT_EPS_8BIT,
+    INT32_BIAS_MAX as _INT32_BIAS_MAX,
 )
 from torch import Tensor
 from torch.fx import Node
@@ -43,10 +44,6 @@ class QuantizationConfig:
     bias: Optional[QuantizationSpec | Callable]
     block_size: Optional[Tuple] = None
     per_channel_embedding: bool = False
-
-
-# Exact in float32, and one float32 step above it (2**31 - 2**7) is still below 2**31.
-_INT32_BIAS_MAX = 2**31 - 2**8
 
 
 def _derived_bias_quant_spec(node: Node) -> DerivedQuantizationSpec:
