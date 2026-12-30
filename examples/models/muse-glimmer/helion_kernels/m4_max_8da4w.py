@@ -11,7 +11,8 @@ the 30B 8da4w (group 256) projections: per weight shape and row count, the
 launches in order. On Apple GPUs without NAX (such as M4 and M2), activations
 are quantized to FP16 code values with an FP32 row scale (``w4a8_quant``),
 decode runs scalar matvecs on the weights' int16 words, and larger row counts
-run FP16 fragment MMAs on codes decoded through FP16 bits. These pipelines run
+run ``w4a8_fragq2``'s FP32 fragment MMAs on the FP16 codes widened to FP32 and
+the weights dequantized in FP32. These pipelines run
 only where the runtime finds no NAX (``REQUIRES_NAX``); every other row count,
 and every GPU with NAX, runs the operator's lowering.
 

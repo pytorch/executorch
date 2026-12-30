@@ -12,5 +12,6 @@ index_tensor_texture:
     DTYPE:
       - VALUE: half
       - VALUE: float
+      - VALUE: int32
   shader_variants:
     - NAME: index_tensor_texture3d

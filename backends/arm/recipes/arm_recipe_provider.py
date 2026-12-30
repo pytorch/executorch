@@ -20,11 +20,15 @@ from executorch.backends.arm.recipes.arm_recipe_types import ARM_BACKEND, ArmRec
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.util._factory import create_partitioner, create_quantizer
 from executorch.backends.arm.vgf import VgfCompileSpec
+from executorch.backends.transforms.expose_conv_bn_fusion import expose_conv_bn_fusion
 from executorch.backends.transforms.fuse_consecutive_linears import (
     fuse_consecutive_linears,
 )
 from executorch.backends.transforms.fuse_depthwise_conv_affine import (
     fuse_depthwise_conv_affine,
+)
+from executorch.backends.transforms.move_relu_before_permute import (
+    move_relu_before_permute,
 )
 from executorch.exir.capture import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.pass_manager import PassType
@@ -45,8 +49,10 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 _PTQ_REWRITES = {
+    "expose_conv_bn_fusion": expose_conv_bn_fusion,
     "fuse_consecutive_linears": fuse_consecutive_linears,
     "fuse_depthwise_conv_affine": fuse_depthwise_conv_affine,
+    "move_relu_before_permute": move_relu_before_permute,
 }
 
 # (target prefix, default MAC count). Which counts are *accepted* is Vela's to
