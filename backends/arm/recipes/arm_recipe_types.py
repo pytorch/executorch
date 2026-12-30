@@ -25,6 +25,8 @@ class ArmRecipeType(RecipeType):
         fuse_consecutive_linears (bool): Fold eligible consecutive FP32 linears.
         fuse_depthwise_conv_affine (bool): Fold eligible channelwise 1x1
             convolutions into adjacent convolutions.
+        move_relu_before_permute (bool): Move functional ReLU before eligible
+            permutes so PT2E can see adjacent convolution or linear patterns.
 
     Calibrate and check accuracy with the chosen options enabled.
 
