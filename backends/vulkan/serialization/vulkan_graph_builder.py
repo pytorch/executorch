@@ -302,6 +302,11 @@ class VkGraphBuilder:
             assert isinstance(spec.etvk_node_repr, TensorRepr)
             storage_type = spec.etvk_node_repr.storage_type
             memory_layout = spec.etvk_node_repr.memory_layout
+        elif constant_id < 0 and len(spec.shape) > 4:
+            # The default crashes. In other dim orders, a buffer can give wrong values
+            order = [dim for dim in spec.dim_order if spec.shape[dim] != 1]
+            if order == sorted(order):
+                storage_type = VkStorageType.BUFFER
 
         effective_dtype = self.get_effective_dtype(spec.dtype)
         # For constant tensors, the datatype of the original tensor will have been

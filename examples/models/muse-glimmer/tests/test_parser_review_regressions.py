@@ -310,6 +310,35 @@ def test_bounded_comparison_matches_jsonschema(keyword):
                     tool.validate("edit", value)
 
 
+@pytest.mark.parametrize(
+    "step,value,valid",
+    [
+        (0.01, "0.29", True),
+        (0.01, "1.1", True),
+        (0.01, "19.99", True),
+        (0.01, "-0.29", True),
+        (0.01, "7", True),
+        (0.01, "0", True),
+        (0.01, "1e300", True),
+        (1e-300, "1e300", True),
+        (0.01, "0.295", False),
+        (0.01, "0.290000001", False),
+        (0.3, "1e20", False),
+        (5, "15", True),
+        (5, "15.0", True),
+        (5, "16", False),
+        (5, "15.5", False),
+    ],
+)
+def test_multiple_of_compares_decimals_as_written(step, value, valid):
+    tool = ToolSchema({"properties": {"n": {"type": "number", "multipleOf": step}}})
+    if valid:
+        assert tool.coerce_arguments("buy", {"n": value}) == {"n": float(value)}
+    else:
+        with pytest.raises(ToolOutputError, match="'multipleOf' at /n"):
+            tool.coerce_arguments("buy", {"n": value})
+
+
 def test_large_unique_object_array_does_not_do_pairwise_comparisons():
     code = """
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import ToolSchema

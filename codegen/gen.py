@@ -176,6 +176,22 @@ TORCH_API inline {_sig_decl_wrapper(sig)} {{
     return {sig.arguments()[0].name}.{sig.name()}({comma.join(e.name for e in sig.arguments()[1:])});
 }}
 """
+            elif str(f.func.name) == "nonzero.out":
+                # ATen stores columns if it resizes out, but programs declare rows.
+                # Older ones declare columns, as strides (1, N).
+                return f"""
+// {f.namespace}::{f.func}
+TORCH_API inline {_sig_decl_wrapper(sig)} {{
+    const int64_t stride = std::max<int64_t>(self.dim(), 1);
+    const bool rows = out.dim() != 2 || out.strides().equals({{stride, 1}});
+    at::nonzero_outf(self, out);
+    if (rows && !out.strides().equals({{stride, 1}})) {{
+        const at::Tensor columns = out.clone();
+        out.as_strided_(columns.sizes(), {{stride, 1}}).copy_(columns);
+    }}
+    return out;
+}}
+"""
             else:
                 return f"""
 // {f.namespace}::{f.func}

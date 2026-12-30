@@ -187,6 +187,7 @@ def define_common_targets():
         srcs = [
             "VGFBackend.cpp",
             "VGFExecutionStats.cpp",
+            "VGFExternalIO.cpp",
             "VGFNeuralStatistics.cpp",
             "VGFSetup.cpp",
             "VGFValidation.cpp",
@@ -198,9 +199,10 @@ def define_common_targets():
             "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:volk_arm_src",
             "VGFSharedDevice.cpp",
         ],
-        headers = ["VGFGpuIOContract.h"],
+        headers = ["VGFExternalIO.h", "VGFGpuIOContract.h"],
         exported_headers = [
             "VGFBoundaryIO.h",
+            "VGFBorrowedViews.h",
             "VGFCommandStream.h",
             "VGFExecutionStats.h",
             "VGFMutableAlias.h",
