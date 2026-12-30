@@ -135,8 +135,30 @@ class DecomposeBatchNormNoStatsPass(ArmOpTargetedPass):
                 rsqrt_op = exir_ops.edge.aten.rsqrt.default
                 mul_op = exir_ops.edge.aten.mul.Tensor
 
+            cast = (
+                torch.ops.aten._to_copy.default
+                if self.is_tfa_pass
+                else exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+            )
+
             # Begin decomposition
             with graph_module.graph.inserting_before(node):
+                if dtype == torch.bfloat16:
+                    dtype = torch.float32
+                    x, weight, bias, running_mean, running_var = [
+                        (
+                            create_node(
+                                graph_module.graph,
+                                cast,
+                                args=(v,),
+                                kwargs={"dtype": dtype},
+                                from_node=node,
+                            )
+                            if v is not None
+                            else None
+                        )
+                        for v in (x, weight, bias, running_mean, running_var)
+                    ]
                 # reshape running stats
                 rm_view = create_node(
                     graph_module.graph,
@@ -246,6 +268,14 @@ class DecomposeBatchNormNoStatsPass(ArmOpTargetedPass):
                     from_node=node,
                 )
 
+                if dtype != ref_tensor.dtype:
+                    final_out = create_node(
+                        graph_module.graph,
+                        cast,
+                        args=(final_out,),
+                        kwargs={"dtype": ref_tensor.dtype},
+                        from_node=node,
+                    )
                 users = [u for u in node.users if u is not node]
                 node.replace_all_uses_with(final_out)
                 for u in users:

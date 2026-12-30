@@ -27,6 +27,7 @@ from executorch.exir.tensor import (
     TensorShapeDynamism,
     TensorSpec,
 )
+from torch._prims_common import is_contiguous_or_false
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 from torch.utils import _pytree as pytree
 
@@ -451,7 +452,7 @@ class ReplaceViewCopyWithViewPass(PassBase):
                 if (
                     _is_view_copy(node)
                     and all(u.op != "output" for u in node.users)
-                    and node.args[0].meta["val"].is_contiguous()
+                    and is_contiguous_or_false(node.args[0].meta["val"])
                     and is_copy_to_view_safe(node)
                 ):
                     base, _ = node.args
@@ -498,7 +499,7 @@ class ReplaceViewCopyWithViewPass(PassBase):
                 assert not (
                     _is_view_copy(node)
                     and all(u.op != "output" for u in node.users)
-                    and node.args[0].meta["val"].is_contiguous()
+                    and is_contiguous_or_false(node.args[0].meta["val"])
                     and is_copy_to_view_safe(node)
                 )
                 if node.op == "call_function" and node.target == _VIEW_OP:
