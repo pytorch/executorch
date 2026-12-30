@@ -7,20 +7,51 @@
 
 import re
 from bisect import bisect_left
+from itertools import chain
 
+import regex
+from executorch.examples.llm_server.python.tool_parsers.types import ToolTurnCutoff
+
+RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
-RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
-HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?\s?to=({RECIPIENT})"
-    rf"(?: constrain={IDENT})?<\|message\|>"
-)
-ASSISTANT_HEADER = "<|start|>assistant"
-CONTROLS = tuple(
-    f"<|{name}|>"
-    for name in ("start", "message", "channel", "constrain", "end", "eom", "eot")
+# Match str.isspace() in both re and the incremental regex matcher. The
+# Unicode White_Space property omits Python's four ASCII information separators.
+WHITESPACE = r"[\s\x1c-\x1f]"
+
+
+def _recipient_pattern(*, possessive=False):
+    suffix = "+" if possessive else ""
+    segment = IDENT + suffix
+    return rf"{segment}(?:\.{segment})*{suffix}"
+
+
+def _header_pattern(recipient):
+    return (
+        rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({recipient})"
+        rf"(?: constrain={IDENT})?<\|message\|>"
+    )
+
+
+RECIPIENT = _recipient_pattern()
+HEADER_RE = re.compile(_header_pattern(RECIPIENT))
+# Neither '.' nor an identifier character can begin the header suffix. The
+# partial matcher can commit to each segment and never reconsider earlier ones.
+_HEADER_PREFIX_RE = regex.compile(_header_pattern(_recipient_pattern(possessive=True)))
+MESSAGE_CONTROL = "<|message|>"
+START_CONTROL = "<|start|>"
+ASSISTANT_HEADER = START_CONTROL + "assistant"
+EOM, EOT = "<|eom|>", "<|eot|>"
+TERMINATORS = (EOM, EOT)
+CONTROLS = (
+    START_CONTROL,
+    MESSAGE_CONTROL,
+    *(f"<|{name}|>" for name in ("channel", "constrain", "end")),
+    *TERMINATORS,
 )
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
+_LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
+_BACKTICK_INFO_END = re.compile(r"`|\n|<\|eo[mt]\|>")
 _BODY_CONTROL_RE = re.compile(HEADER_RE.pattern + "|" + CONTROL_RE.pattern)
 
 
@@ -39,24 +70,52 @@ class FenceTracker:
     def new_body(self):
         self.indent = 0
 
+    @property
+    def at_fence_indent(self):
+        """Whether a fence opener or closer is allowed at this column."""
+        return self.indent <= 3
+
     def needs_line(self, text, pos, final):
-        if final or self.indent > 3 or text[pos] not in "`~":
+        if final or text[pos] not in "`~" or not self.at_fence_indent:
             return False
         end = pos
         while end < len(text) and text[end] == text[pos]:
             end += 1
         if end - pos < 3 and end < len(text):
             return False
-        return "\n" not in text[end:] and re.search(r"<\|eo[mt]\|>", text[end:]) is None
+        boundary = (
+            _BACKTICK_INFO_END if not self.in_fence and text[pos] == "`" else _LINE_END
+        )
+        return boundary.search(text, end) is None
+
+    def disputed_preamble(self, text, pos):
+        """Return the inline span through the tick that disqualified its fence.
+
+        Header discovery sees that tick, but prefix cleaning stops at the first
+        header. Only that truncated slice can quote otherwise standalone controls.
+        """
+        if self.in_fence or not self.at_fence_indent or not text.startswith("```", pos):
+            return ""
+        run = pos + 3
+        while run < len(text) and text[run] == "`":
+            run += 1
+        boundary = _BACKTICK_INFO_END.search(text, run)
+        if (
+            boundary
+            and boundary.group() == "`"
+            and HEADER_RE.search(text, run, boundary.start())
+        ):
+            return text[pos : boundary.end()]
+        return ""
 
     def scan(self, text, start, end):
         for pos in range(start, end):
             char = text[pos]
             if char == "\n":
                 self.new_body()
-            elif char in " \t" and self.indent <= 3:
+            elif char in " \t" and self.at_fence_indent:
                 self.indent += 1 if char == " " else 4 - self.indent % 4
-            elif self.indent <= 3 and char in "`~":
+            elif char in "`~" and self.at_fence_indent:
                 self._line(text, pos)
                 self.indent = 4
             else:
@@ -116,12 +175,42 @@ def clean_body(text):
     return "".join(text[start:end] for start, end in body_spans(text))
 
 
-def recipient_headers(text, protected_spans=()):
+def pending_recipient_header(text, protected_spans) -> ToolTurnCutoff | None:
+    """Check for an unfinished START_CONTROL or `to=` header after the last terminator."""
+    if protected_spans and protected_spans[-1][1] == len(text):
+        return None
+    start = 0
+    for terminator in TERMINATORS:
+        offset = text.rfind(terminator)
+        if offset >= 0:
+            start = max(start, offset + len(terminator))
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if not text.startswith((START_CONTROL, "to="), start):
+        return None  # A bare terminator, "t", or "to" is not a pending header.
+    match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
+    if match is None or not match.partial:
+        return None
+
+    # The name is undelimited until group(1) closes. In either wire form
+    # `user` can still grow into `user_lookup`; only a delimited reserved
+    # name rules out another tool call.
+    withhold_calls = match.group(1) not in RESERVED_RECIPIENTS
+    for header in recipient_headers(text, protected_spans, trailing=match):
+        if header is match:
+            return ToolTurnCutoff(start, withhold_calls)
+    return None
+
+
+def recipient_headers(text, protected_spans=(), *, trailing=None):
     visible = _masked_text(text, protected_spans)
     previous = None
     scanned = 0
     fences = FenceTracker()
-    for header in HEADER_RE.finditer(visible):
+    headers = HEADER_RE.finditer(visible)
+    if trailing is not None:
+        headers = chain(headers, (trailing,))
+    for header in headers:
         fences.scan(visible, scanned, header.start())
         scanned = header.end()
         if fences.in_fence:
@@ -131,7 +220,7 @@ def recipient_headers(text, protected_spans=()):
             end = header.start()
             while end > previous.end() and text[end - 1].isspace():
                 end -= 1
-            if not text.endswith(("<|eom|>", "<|eot|>"), previous.end(), end):
+            if not text.endswith(TERMINATORS, previous.end(), end):
                 fences.scan(visible, header.start(), header.end())
                 continue
         fences.new_body()

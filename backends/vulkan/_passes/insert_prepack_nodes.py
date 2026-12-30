@@ -9,8 +9,9 @@
 from copy import deepcopy
 
 from executorch.backends.vulkan.op_registry import handles_own_prepacking
-from executorch.backends.vulkan.utils import is_param_node
+from executorch.backends.vulkan.utils import is_mutable_buffer_node, is_param_node
 
+from executorch.exir._program_utils import _get_updated_graph_signature
 from executorch.exir.dialects._ops import ops as exir_ops
 
 from torch.export import ExportedProgram
@@ -45,6 +46,14 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
         nodes_to_replace_input = []
         for user in node.users:
             if user.op != "call_function":
+                # The runtime cannot return a constant. States and constants that a
+                # quantized op packs or pads stay as they are
+                if not (
+                    "etvk_packed" in node.meta
+                    or is_mutable_buffer_node(node, program)
+                    or node.name in program.graph_signature.buffers_to_mutate
+                ):
+                    nodes_to_replace_input.append(user)
                 continue
 
             if not handles_own_prepacking(user.target):
@@ -95,11 +104,14 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
             if replace_all_uses:
                 node.replace_all_uses_with(
                     prepack_node,
-                    lambda x, y=prepack_node: (x != y and x.op != "output"),
+                    lambda x, y=prepack_node: x != y,
                 )
             else:
                 for user_node in nodes_to_replace_input:
                     user_node.replace_input_with(node, prepack_node)
 
     program.graph.eliminate_dead_code()
+    program._graph_signature = _get_updated_graph_signature(
+        program.graph_signature, program.graph_module
+    )
     return program

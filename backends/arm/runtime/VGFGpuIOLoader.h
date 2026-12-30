@@ -10,6 +10,7 @@
 // The opt-in loader consumes program_schema. Keep serialization dependencies
 // out of the VGF backend and the ordinary CPU I/O path.
 #include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
+#include <executorch/backends/arm/runtime/VGFExternalIO.h>
 #include <executorch/backends/arm/runtime/VGFGpuIOContract.h>
 #include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/runtime/backend/backend_options_map.h>
@@ -128,7 +129,7 @@ class DirectMethod final {
     binding_.invalidate();
   }
 
-  // Register this entry under the chosen name before calling load().
+  // Borrowed views use the original binding interface.
   Binding& binding() {
     return binding_;
   }
@@ -139,7 +140,11 @@ class DirectMethod final {
       runtime::MemoryManager& manager,
       const char* registration,
       Storage storage,
-      runtime::EventTracer* tracer = nullptr) {
+      runtime::EventTracer* tracer = nullptr,
+      int* failed_argument = nullptr) {
+    if (failed_argument) {
+      *failed_argument = -1;
+    }
     if (CallbackScope::active() || busy_.test_and_set()) {
       return Error::InvalidState;
     }
@@ -166,7 +171,11 @@ class DirectMethod final {
       return program.error();
     }
     program_.emplace(std::move(program.get()));
-    auto error = options_.set_option("external_io", registration);
+    options_ = {};
+    auto error = options_.set_option(kExternalIOOption, registration);
+    if (error == Error::Ok && storage == Storage::ApplicationMemory) {
+      error = application_.emplace(binding_).reserve(registration, options_);
+    }
     if (error != Error::Ok) {
       return error;
     }
@@ -188,7 +197,12 @@ class DirectMethod final {
     binding_.pending_ = options_.view().data();
     auto method = program_->load_method(name, &manager, tracer, nullptr, &map_);
     binding_.pending_ = nullptr;
-    if (!method.ok() || !binding_.handle_) {
+    if (!method.ok() || !binding_.handle_ ||
+        (application_ &&
+         application_->phase_ != detail::ApplicationLoad::Phase::Complete)) {
+      if (failed_argument && application_) {
+        *failed_argument = application_->decision_.argument;
+      }
       binding_.invalidate();
       return method.ok() ? Error::InvalidState : method.error();
     }
@@ -276,13 +290,18 @@ class DirectMethod final {
     ~EndOperation() {
       owner.binding_.pending_ = nullptr;
       owner.binding_.executing_ = nullptr;
+      if (!owner.method_) {
+        owner.application_.reset();
+      }
       owner.busy_.clear();
     }
   };
 
   std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
   Binding binding_;
-  runtime::BackendOptions<1> options_;
+  runtime::BackendOptions<4> options_;
+  // Reverse destruction tears down the Method before releasing the claim.
+  std::optional<detail::ApplicationLoad> application_;
   runtime::LoadBackendOptionsMap map_;
   std::optional<extension::BufferDataLoader> loader_;
   std::optional<runtime::Program> program_;

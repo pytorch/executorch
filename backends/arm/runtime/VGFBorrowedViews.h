@@ -6,9 +6,8 @@
  */
 #pragma once
 
-#include <volk.h>
-
 #include <executorch/backends/arm/runtime/VGFCommandStream.h>
+#include <executorch/backends/vulkan/runtime/vk_api/vk_api.h>
 #include <executorch/backends/vulkan_shared/runtime/SharedVulkanDevice.h>
 
 #include <array>
