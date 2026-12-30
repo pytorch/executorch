@@ -22,7 +22,7 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
-from .utils import get_quant_attrs
+from .utils import get_new_constants, get_quant_attrs, get_targets
 
 
 class AnnotateQuantAttrs(ExportPass):
@@ -37,7 +37,10 @@ class AnnotateQuantAttrs(ExportPass):
         skip_advanced_requant: bool = False,
     ):
         super(AnnotateQuantAttrs, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
+        # to_edge splits a weight that torchao quantized into new constants. QNN has no
+        # encoding for it in an embedding, and can get a linear layer wrong with it.
+        self.old_targets = get_targets(edge_program)
         self.skip_advanced_requant = skip_advanced_requant
         self.skip_requant_allowlist = {
             exir_ops.edge.aten.sigmoid.default,
@@ -83,9 +86,9 @@ class AnnotateQuantAttrs(ExportPass):
                 return
 
             dq_nodes = self._find_last_dq_nodes(n)
-            q_attrs = get_quant_attrs(self.edge_program, n)
+            q_attrs = get_quant_attrs(self.exported_program, n)
             for dq_node in dq_nodes:
-                dq_attrs = get_quant_attrs(self.edge_program, dq_node)
+                dq_attrs = get_quant_attrs(self.exported_program, dq_node)
                 # TODO: Store multiple pairs of requantize attributes when we have an op builder
                 # that has multiple outputs that requires quant attributes.
 
@@ -120,15 +123,20 @@ class AnnotateQuantAttrs(ExportPass):
     def _annotate_quant_attrs(
         self, graph_module: torch.fx.GraphModule
     ) -> torch.fx.GraphModule:
+        new_constants = get_new_constants(self.exported_program, self.old_targets)
         for n in graph_module.graph.nodes:
             self._annotate_requant(n)
             # With fold_quant enabled, check if the input of dq op is quantized param.
             param = None
-            if n.target in dq_ops and is_parameter(n.args[0], self.edge_program):
-                param = get_parameter(n.args[0], self.edge_program)
+            if (
+                n.target in dq_ops
+                and n.args[0].name not in new_constants
+                and is_parameter(n.args[0], self.exported_program)
+            ):
+                param = get_parameter(n.args[0], self.exported_program)
             if n.target not in q_ops and param is None:
                 continue
-            quant_attrs = get_quant_attrs(self.edge_program, n)
+            quant_attrs = get_quant_attrs(self.exported_program, n)
             self._annotate_source_nodes(n, quant_attrs)
 
         return graph_module

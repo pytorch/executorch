@@ -27,7 +27,7 @@ class FixedLinearKeepDim(ExportPass):
         edge_program: torch.export.ExportedProgram,
     ):
         super(FixedLinearKeepDim, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _fixed_keep_dim(self, graph_module: torch.fx.GraphModule):
         for node in graph_module.graph.nodes:
@@ -60,7 +60,7 @@ class FixedLinearKeepDim(ExportPass):
                     # TODO: remove this when constant fold mechanism is introduced
                     if input_node.target in dq_ops:
                         squeeze_node.meta[QCOM_QUANT_ATTRS] = get_quant_attrs(
-                            self.edge_program, input_node
+                            self.exported_program, input_node
                         )
 
                     for user in input_users:

@@ -1298,6 +1298,24 @@ class TestQNNFloatingPointOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_fp16a8w_renamed_constants(self):
+        nn, blocks = torch.nn, []
+        sample_input = (torch.randn(1, 8, 16),)
+        ops = (nn.Conv1d(8, 8, 1), nn.Conv1d(8, 8, 1), nn.Linear(16, 16))
+        for op, scale in zip(ops, (1, 3, 8)):
+            for param in op.parameters():
+                param.data.mul_(scale)
+            block = self.get_qdq_module(
+                nn.Sequential(op),
+                sample_input,
+                is_conv_per_channel=True,
+                is_linear_per_channel=True,
+                quant_dtype=QuantDtype.use_fp16a8w,
+            )
+            blocks.append(block)
+        module = BlocksWithEqualNames(*blocks)  # noqa: F405
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_fp16a8w_simple_model(self):
         module = SimpleModel(kernel_size=1)  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))

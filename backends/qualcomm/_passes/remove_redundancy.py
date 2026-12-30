@@ -17,7 +17,7 @@ class RemoveRedundancy(ExportPass):
 
     def __init__(self, quantization_capture=False, edge_program=None):
         super(RemoveRedundancy, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
         self.redundant_ops_general = {
             torch.clone: self._default_condition,
             torch.ops.aten.clone.default: self._default_condition,
@@ -54,7 +54,8 @@ class RemoveRedundancy(ExportPass):
     def _rms_norm_weight_view_condition(self, node):
         source = node.args[0]
         is_static = source.op == "get_attr" or (
-            self.edge_program is not None and is_parameter(source, self.edge_program)
+            self.exported_program is not None
+            and is_parameter(source, self.exported_program)
         )
         if not is_static or not self._same_shape_condition(node):
             return False

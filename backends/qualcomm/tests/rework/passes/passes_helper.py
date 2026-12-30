@@ -18,6 +18,7 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
 from executorch.backends.qualcomm.tests.rework.conftest import calibrate
 from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import QnnManagerContext
 from executorch.backends.qualcomm.utils.utils import qnn_edge_config
+from executorch.backends.transforms.exported_program_graph_pass import graph_pass_name
 from executorch.exir.backend.backend_details import CompileSpec
 from executorch.exir.pass_base import ExportPass
 from executorch.exir.pass_manager import ExportedProgramPassManager
@@ -158,7 +159,7 @@ class PassPipeline:
         matching `target_pass`. Raises AssertionError if no match is found.
 
         Default match compares class identity (`is`); pass a predicate via
-        `match_fn` for other cases (e.g. `isinstance` on constructed instances).
+        `match_fn` for other cases (e.g. comparing `graph_pass_name` of instances).
         """
         if match_fn is None:
             match_fn = lambda item: item is target_pass  # noqa: E731
@@ -255,7 +256,7 @@ class PassPipeline:
                 edge_passes,
                 target_pass,
                 "edge",
-                match_fn=lambda p: isinstance(p, target_pass),
+                match_fn=lambda p: graph_pass_name(p) == target_pass.__name__,
             )
         qnn_partitioner = QnnPartitioner(
             compile_spec,

@@ -381,6 +381,15 @@ class BatchNorm(torch.nn.Module):
         return self.native_batchnorm(x)
 
 
+class BlocksWithEqualNames(torch.nn.Sequential):
+    # torch.export gives the 3 blocks the same names, with a number at the end. to_edge
+    # gives the second one the old names of the third one, and gives that one new names.
+    def __init__(self, a, b, c):
+        super().__init__(torch.nn.Sequential(torch.nn.Sequential(a)))
+        self[0].add_module("0_0", b)
+        self.add_module("0_0_0", c)
+
+
 class Bmm(torch.nn.Module):
     def __init__(self):
         super().__init__()

@@ -40,7 +40,7 @@ class ConvertLinearToConv2d(ExportPass):
         linear_node_names: Optional[Set[str]] = None,
     ) -> None:
         super().__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
         # None converts every linear; otherwise only the named ones.
         self.linear_node_names = linear_node_names
         self.aten_linear_target = torch.ops.aten.linear.default
@@ -146,7 +146,7 @@ class ConvertLinearToConv2d(ExportPass):
         weight_val = (
             get_attr_from_target(graph_module, weight_placeholder_node.target)
             if weight_placeholder_node.op == "get_attr"
-            else get_parameter(weight_placeholder_node, self.edge_program)
+            else get_parameter(weight_placeholder_node, self.exported_program)
         )
         assert weight_val is not None, "Cannot get the weight in linear node."
 

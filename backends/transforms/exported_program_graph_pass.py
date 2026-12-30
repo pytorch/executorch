@@ -15,6 +15,7 @@ from executorch.exir.pass_base import (
 )
 from torch.fx import GraphModule
 from torch.fx.passes.infra.pass_base import PassResult
+from torch.fx.passes.infra.pass_manager import pass_result_wrapper
 
 
 @runtime_checkable
@@ -51,7 +52,7 @@ class ExportedProgramGraphPassAdapter(ExportedProgramPassBase):
         if program_owner is not None:
             program_owner.exported_program = exported_program
         try:
-            result = self.graph_pass(exported_program.graph_module)
+            result = pass_result_wrapper(self.graph_pass)(exported_program.graph_module)
         finally:
             if program_owner is not None:
                 program_owner.exported_program = cast(ExportedProgram, previous_program)

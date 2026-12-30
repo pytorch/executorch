@@ -194,21 +194,13 @@ class RecomposeRmsNorm(ExportPass):
         self.rms_norm_target = exir_ops.edge.aten.rms_norm.default
         self.quantization_capture = quantization_capture
         self.edge_program = edge_program
+        # For constants. edge_program tells the rest, as to_edge removes checks.
+        self.exported_program = edge_program
         self.lifted_tensor_constants = {}
         self.allow_literal_scalars = False
         self.allow_buffer_scalars = False
         self.written_values = set()
         self.written_buffer_targets = set()
-        if edge_program is not None:
-            # FP export keeps lifted tensor literals in ExportedProgram.constants,
-            # rather than attaching them to the placeholder's FakeTensor metadata.
-            for (
-                node_name,
-                constant_name,
-            ) in edge_program.graph_signature.inputs_to_lifted_tensor_constants.items():
-                constant = edge_program.constants.get(constant_name)
-                if constant is not None:
-                    self.lifted_tensor_constants[node_name] = constant
         if quantization_capture:
             self.rms_norm_target = torch.ops.aten.rms_norm.default
             self.skip_targets = [
@@ -232,8 +224,8 @@ class RecomposeRmsNorm(ExportPass):
             )
         ):
             return None
-        if operand.op == "placeholder" and self.edge_program is not None:
-            signature = self.edge_program.graph_signature
+        if operand.op == "placeholder" and self.exported_program is not None:
+            signature = self.exported_program.graph_signature
             if (
                 operand.name in signature.user_inputs
                 or operand.name in signature.inputs_to_parameters
@@ -248,13 +240,13 @@ class RecomposeRmsNorm(ExportPass):
         return self._get_buffer_scalar(operand, descriptor, exponent)
 
     def _get_buffer_scalar(self, operand, descriptor, exponent):
-        if operand.op == "placeholder" and self.edge_program is not None:
-            target = self.edge_program.graph_signature.inputs_to_buffers.get(
+        if operand.op == "placeholder" and self.exported_program is not None:
+            target = self.exported_program.graph_signature.inputs_to_buffers.get(
                 operand.name,
                 descriptor.target if isinstance(descriptor, BufferAOTInput) else None,
             )
-            value = self.edge_program.state_dict.get(
-                target, self.edge_program.constants.get(target)
+            value = self.exported_program.state_dict.get(
+                target, self.exported_program.constants.get(target)
             )
         elif operand.op == "get_attr":
             try:
@@ -391,8 +383,8 @@ class RecomposeRmsNorm(ExportPass):
             _is_get_attr(source)
             or isinstance(source.meta.get("desc"), (ParamAOTInput, BufferAOTInput))
             or (
-                self.edge_program is not None
-                and is_parameter(source, self.edge_program)
+                self.exported_program is not None
+                and is_parameter(source, self.exported_program)
             )
         )
 
@@ -534,6 +526,18 @@ class RecomposeRmsNorm(ExportPass):
         assert (
             self.quantization_capture or self.edge_program is not None
         ), "RecomposeRmsNorm needs edge_program to tell a weight from an input."
+        if self.exported_program is not None:
+            # FP export keeps lifted tensor literals in ExportedProgram.constants,
+            # rather than attaching them to the placeholder's FakeTensor metadata.
+            signature, constants = (
+                self.exported_program.graph_signature,
+                self.exported_program.constants,
+            )
+            self.lifted_tensor_constants = {
+                node: constants[name]
+                for node, name in signature.inputs_to_lifted_tensor_constants.items()
+                if name in constants
+            }
         graph = graph_module.graph
         graph.eliminate_dead_code()
         self._find_nodes_reading_runtime_inputs(graph)

@@ -232,6 +232,21 @@ def get_quant_attrs(
     return quant_attrs
 
 
+def get_targets(exported_program: torch.export.ExportedProgram) -> Set[str]:
+    return {spec.target for spec in exported_program.graph_signature.input_specs}
+
+
+def get_new_constants(
+    exported_program: torch.export.ExportedProgram, old_targets: Set[str]
+) -> Set[str]:
+    """Names of the constants that a program with old_targets did not have."""
+    return {
+        spec.arg.name
+        for spec in exported_program.graph_signature.input_specs
+        if spec.target not in old_targets
+    }
+
+
 def copy_nn_module_stack(src, target):
     """
     Copy meta["nn_module_stack"] from src node to target node if existing.
