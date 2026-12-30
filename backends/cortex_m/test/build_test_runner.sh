@@ -84,6 +84,7 @@ ops_list=(
     aten::upsample_nearest2d.vec_out
     aten::flip.out
     aten::convolution.out
+    aten::avg_pool2d.out
     aten::max_pool2d_with_indices.out
     dim_order_ops::_clone_dim_order.out
     dim_order_ops::_empty_dim_order.out
