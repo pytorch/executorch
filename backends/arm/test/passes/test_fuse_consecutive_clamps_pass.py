@@ -13,11 +13,13 @@ from executorch.backends.arm._passes.fuse_consecutive_clamps_pass import (
     FuseConsecutiveClampsPass,
 )
 
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import (
     PassPipeline,
     TosaPipelineINT,
 )
+from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]  # Input x
 
@@ -282,3 +284,21 @@ def test_fuse_clamps_tosa_INT_hardtanh_relu(test_data: input_t) -> None:
         qtol=1,
     )
     pipeline.run()
+
+
+def test_fused_clamp_source_handles() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    clamp = exir_ops.edge.aten.clamp.default
+    first = graph.call_function(clamp, (x, -2.0, 2.0))
+    second = graph.call_function(clamp, (first, -1.0, 3.0))
+    first.meta[SOURCE_HANDLES] = (5, 7)
+    second.meta[SOURCE_HANDLES] = (3, 5)
+    graph.output(second)
+
+    result = FuseConsecutiveClampsPass().call(torch.fx.GraphModule({}, graph))
+    assert result.modified
+    graph.lint()
+    assert first not in graph.nodes
+    assert second.args == (x, -1.0, 2.0)
+    assert second.meta[SOURCE_HANDLES] == (3, 5, 7)

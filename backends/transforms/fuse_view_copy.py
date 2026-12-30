@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Set, Type
 
 import torch
+from executorch.exir.debug_handle_utils import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -190,6 +191,8 @@ class FuseViewCopyTransform(ExportPass):
                 final_shape = view_nodes_to_remove[-1].args[1]
                 new_args = (node.args[0], final_shape)
                 node.args = new_args
+
+                merge_source_handles(node, *view_nodes_to_remove)
 
                 # Redirect output edges from removed view nodes to bypass them
                 for view_node in view_nodes_to_remove:

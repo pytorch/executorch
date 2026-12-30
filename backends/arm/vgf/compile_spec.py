@@ -28,7 +28,9 @@ class VgfCompileSpec(ArmCompileSpec):
             Defaults to ``"TOSA-1.0+FP+INT+int4+int16+bf16"``.
         compiler_flags (list[str] | None): Optional converter-backend flags.
         emit_debug_info (bool): Preserve Model Converter debug information in
-            the generated VGF. Defaults to ``False``.
+            the generated VGF and request best-effort provenance for ETRecord.
+            Passing ``--emit-debug-info`` in ``compiler_flags`` also enables both.
+            Defaults to ``False``.
         alias_buffer_mutations (bool): Whether eligible mutable buffers should
             be delegated as persistent VGF state. Defaults to ``False``.
 
@@ -61,6 +63,11 @@ class VgfCompileSpec(ArmCompileSpec):
         # intermediate handling needed until release 2027.02 of tosa-tools
         self._set_tosa_dev_mode(True)
         self._validate()
+
+    @property
+    def debug_info_enabled(self) -> bool:
+        """Whether either debug-info switch is enabled."""
+        return self.emit_debug_info or "--emit-debug-info" in self.compiler_flags
 
     def _to_list(self):
         """Return compile specs including VGF-specific settings."""

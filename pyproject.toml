@@ -81,6 +81,7 @@ vgf = [
   "ai_ml_sdk_model_converter==0.11.0",
   "ml_dtypes==0.5.3",
   "tosa-tools==2026.11.0",
+  "ai_ml_sdk_vgf_library==0.11.0",
 ]
 ethos_u = [
   # AoT ethos_u dependencies

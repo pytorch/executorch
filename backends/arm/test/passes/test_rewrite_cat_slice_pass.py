@@ -5,11 +5,13 @@
 
 from typing import cast
 
+import pytest
 import torch
 from executorch.backends.arm._passes import (
     FuseConsecutiveConcatsPass,
     RewriteCatSlicePass,
 )
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -226,3 +228,53 @@ def test_rewrite_cat_slice_pipeline() -> None:
         ops_not_after_pass=[slice_copy],
         pass_list=[RewriteCatSlicePass],
     ).run()
+
+
+@pytest.mark.parametrize("end", [2, 5])
+def test_rewritten_cat_slice_source_handles(end: int) -> None:
+    module, inputs, original = _concat_slice_graph([3, 4], [(0, end)])
+    source = original.all_input_nodes[0]
+    source.meta[SOURCE_HANDLES] = (1,)
+    original.meta[SOURCE_HANDLES] = (2,)
+    assert RewriteCatSlicePass().call(module).modified
+    replacement = module.graph.output_node().all_input_nodes[0]
+    assert replacement.target == (_SLICE if end == 2 else _CAT)
+    assert replacement.meta[SOURCE_HANDLES] == (1, 2)
+    assert all(SOURCE_HANDLES not in n.meta for n in inputs)
+
+
+def test_bypassed_cat_slice_source_handles() -> None:
+    module, inputs, consumer = _concat_slice_graph(
+        [3, 4], [(0, 3)], inserted_channels=1
+    )
+    source, original, _ = _call_nodes(module)
+    source.meta[SOURCE_HANDLES] = (1,)
+    original.meta[SOURCE_HANDLES] = (2,)
+    consumer.meta[SOURCE_HANDLES] = (3,)
+    assert RewriteCatSlicePass().call(module).modified
+    assert _call_nodes(module) == [consumer]
+    assert consumer.meta[SOURCE_HANDLES] == (1, 2, 3)
+    assert all(SOURCE_HANDLES not in n.meta for n in inputs)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_existing_cat_input_source_handles(shared: bool) -> None:
+    module, inputs, consumer = _concat_slice_graph(
+        [3, 4], [(0, 3)], inserted_channels=1
+    )
+    source, original, _ = _call_nodes(module)
+    graph = module.graph
+    with graph.inserting_before(source):
+        producer = graph.call_function(exir_ops.edge.aten.abs.default, (inputs[0],))
+    producer.meta["val"] = inputs[0].meta["val"]
+    producer.meta[SOURCE_HANDLES] = (4,)
+    source.replace_input_with(inputs[0], producer)
+    if shared:
+        graph.output_node().args = ((producer, consumer),)
+    source.meta[SOURCE_HANDLES] = (1,)
+    original.meta[SOURCE_HANDLES] = (2,)
+    consumer.meta[SOURCE_HANDLES] = (3,)
+    assert RewriteCatSlicePass().call(module).modified
+    assert _call_nodes(module) == [producer, consumer]
+    assert producer.meta[SOURCE_HANDLES] == ((4,) if shared else (1, 2, 4))
+    assert consumer.meta[SOURCE_HANDLES] == ((1, 2, 3) if shared else (3,))

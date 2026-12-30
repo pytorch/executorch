@@ -10,6 +10,7 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     create_shape_node,
 )
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -33,18 +34,22 @@ class FuseConsecutiveSlicesPass(ArmPass):
 
     def call(self, graph_module: GraphModule) -> PassResult:
         graph = graph_module.graph
-        modified = False
+        replacements: list[tuple[Node, Node]] = []
 
         for node in list(graph.nodes):
-            if self._try_fuse_slice(node):
-                modified = True
+            self._try_fuse_slice(node, replacements)
 
-        if modified:
+        if replacements:
             graph.eliminate_dead_code()
+            # A shared slice may disappear only after its last user fuses.
+            # Visit replacements in graph order to propagate through chains.
+            for source, fused in replacements:
+                if not source.users:
+                    merge_source_handles(fused, source)
             graph.lint()
             graph_module.recompile()
 
-        return PassResult(graph_module, modified)
+        return PassResult(graph_module, bool(replacements))
 
     @staticmethod
     def _is_slice(node: Node) -> bool:
@@ -77,21 +82,23 @@ class FuseConsecutiveSlicesPass(ArmPass):
         node.meta["val"] = shape
         return node
 
-    def _try_fuse_slice(self, node: Node) -> bool:
+    def _try_fuse_slice(
+        self, node: Node, replacements: list[tuple[Node, Node]]
+    ) -> None:
         if not self._is_slice(node):
-            return False
+            return
 
         input_node = node.args[_SLICE_INPUT]
         if not isinstance(input_node, Node) or not self._is_slice(input_node):
-            return False
+            return
 
         first_start = self._constant_shape(input_node.args[_SLICE_START])
         second_start = self._constant_shape(node.args[_SLICE_START])
         second_size = self._constant_shape(node.args[_SLICE_SIZE])
         if first_start is None or second_start is None or second_size is None:
-            return False
+            return
         if not (len(first_start) == len(second_start) == len(second_size)):
-            return False
+            return
 
         fused_start = [outer + inner for outer, inner in zip(first_start, second_start)]
         graph = node.graph
@@ -107,5 +114,5 @@ class FuseConsecutiveSlicesPass(ArmPass):
                 inherit_qparams=True,
             )
 
+        replacements.append((input_node, fused_slice))
         node.replace_all_uses_with(fused_slice)
-        return True

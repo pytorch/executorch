@@ -15,6 +15,7 @@ from typing import Any, cast, Optional, Sequence
 import torch
 import torch.fx
 from executorch.backends.arm.common.debug import get_node_debug_info
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
@@ -180,6 +181,13 @@ def create_constant_placeholder_from_node(
     return placeholder
 
 
+def copy_helper_metadata(node: torch.fx.Node) -> dict[str, Any]:
+    """Copy metadata for a helper that does not implement the source op."""
+    meta = dict(node.meta)
+    meta.pop(SOURCE_HANDLES, None)
+    return meta
+
+
 def create_node(
     graph: torch.fx.Graph,
     op_target: OpOverload | EdgeOpOverload,
@@ -189,12 +197,16 @@ def create_node(
     q_params: Optional[tuple] = None,
     from_node: Optional[torch.fx.Node] = None,
     inherit_qparams: bool = False,
+    *,
+    is_helper: bool = False,
 ):
     """Adds a node to 'graph'.
 
     graph.inserting_before/after() should be used before the call to decide
     where to insert the node. If quantize is true and q_params is not None, a q
-    dq pair is inserted after the newly created node.
+    dq pair is inserted after the newly created node. Replacements and
+    decompositions inherit source handles. Use is_helper for bookkeeping around
+    a separately attributed operation.
 
     """
 
@@ -205,11 +217,11 @@ def create_node(
         kwargs=kwargs or {},
     )
 
-    new_meta = {}
+    new_meta: dict[str, Any] = {}
     if from_node:
-        keys = from_node.meta.keys()
-        for key in keys:
-            new_meta[key] = from_node.meta[key]
+        new_meta = (
+            copy_helper_metadata(from_node) if is_helper else dict(from_node.meta)
+        )
         if not inherit_qparams:
             if "input_qparams" in new_meta:
                 new_meta["input_qparams"] = {}

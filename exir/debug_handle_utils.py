@@ -10,6 +10,16 @@ FROM_NODE_KEY = "from_node"
 DEBUG_HANDLE_KEY = "debug_handle"
 
 UNSET_DEBUG_HANDLE = 0
+SOURCE_HANDLES = "executorch_edge_debug_handles"
+
+
+def merge_source_handles(result: Node, *contributors: Node) -> None:
+    """Preserve explicitly seeded Edge origins when a transform replaces nodes."""
+    handles = set(result.meta.get(SOURCE_HANDLES, ()))
+    for node in contributors:
+        handles.update(node.meta.get(SOURCE_HANDLES, ()))
+    if handles:
+        result.meta[SOURCE_HANDLES] = tuple(sorted(handles))
 
 
 def get_greatest_ancestor_node_identifier(node: Node) -> str:

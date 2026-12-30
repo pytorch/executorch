@@ -17,6 +17,7 @@ from executorch.backends.arm._passes.decompose_grouped_conv_pass import (
     DecomposeGroupedConvPass,
 )
 from executorch.backends.arm.common.debug import get_node_debug_info
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.backends.transforms.utils import (
     create_constant_placeholder,
     delete_constant_placeholder,
@@ -320,6 +321,7 @@ class FuseBatchNorm2dPass(ArmPass):
                     *input_node.args[3:],
                 )
 
+            merge_source_handles(input_node, node)
             # Erasing batch-norm nodes is handled by dead-code elimination. After that we may remove their constant placeholder inputs
             for user in node.users:
                 user.replace_all_uses_with(input_node)

@@ -22,7 +22,6 @@ from executorch.backends.arm.tosa.specification import TosaSpecification
 from torch.fx import Node
 from tosa_tools import tosa_serializer as ts
 
-
 SHAPE_VISITOR_TARGETS = {
     "tosa.ADD_SHAPE.default",
     "tosa.ASSERT_EQUAL_SHAPE.default",
@@ -156,7 +155,7 @@ def _add_shape_op(
         inputs = [SimpleNamespace(name=n) for n in input_names]
     _define_node(
         visitors[target],
-        SimpleNamespace(name=name, kwargs=kwargs or {}),
+        SimpleNamespace(name=name, meta={}, kwargs=kwargs or {}),
         tosa_graph,
         inputs,
         SimpleNamespace(name=name, shape=(output_rank,)),
@@ -240,7 +239,7 @@ def test_shape_node_visitors_serialize_operator(
 
     _define_node(
         visitor,
-        SimpleNamespace(name="node", kwargs=kwargs),
+        SimpleNamespace(name="node", meta={}, kwargs=kwargs),
         tosa_graph,
         [SimpleNamespace(name=input_name) for input_name in input_names],
         SimpleNamespace(name="output", shape=(1,)),
@@ -258,7 +257,7 @@ def test_concat_shape_node_visitor_serializes_operator() -> None:
 
     _define_node(
         visitor,
-        SimpleNamespace(name="node", kwargs={}),
+        SimpleNamespace(name="node", meta={}, kwargs={}),
         tosa_graph,
         [SimpleNamespace(special=input_shapes)],
         SimpleNamespace(name="output", shape=(2,)),
@@ -305,7 +304,7 @@ def test_dim_shape_node_visitor_serializes_operator() -> None:
 
     _define_node(
         visitor,
-        SimpleNamespace(name="node", kwargs={"axis": 1}),
+        SimpleNamespace(name="node", meta={}, kwargs={"axis": 1}),
         tosa_graph,
         [SimpleNamespace(name="input")],
         SimpleNamespace(name="output", shape=(1,)),

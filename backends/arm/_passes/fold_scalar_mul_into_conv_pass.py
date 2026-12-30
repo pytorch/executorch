@@ -12,6 +12,7 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     get_constant_placeholder_kind,
     get_param_tensor,
 )
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -282,6 +283,7 @@ class FoldScalarMulIntoConvPass(ArmPass):
             scaled_bias_node,
             *conv_node.args[3:],
         )
+        merge_source_handles(conv_node, mul_node)
         mul_node.replace_all_uses_with(conv_node)
         graph.erase_node(mul_node)
         return folded_placeholders

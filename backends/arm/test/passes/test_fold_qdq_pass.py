@@ -10,6 +10,7 @@ import torch
 from executorch.backends.arm._passes import FoldAndAnnotateQParamsPass
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -294,3 +295,53 @@ def _partial_binary_qdq_graph(
     graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
 
     return graph_module, add, x_q, y
+
+
+@pytest.mark.parametrize("branch", ["single", "both_folded", "one_folded"])
+def test_fold_qdq_source_handles(branch: str) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    q = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
+    dq = exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
+    params = (0.5, 0, -128, 127, torch.int8)
+    shared = graph.call_function(dq, (x, *params))
+    shared.meta[SOURCE_HANDLES] = (7,)
+    outputs = []
+    targets = [exir_ops.edge.aten.abs.default]
+    if branch != "single":
+        targets.append(exir_ops.edge.aten.neg.default)
+    for index, target in enumerate(targets):
+        op = graph.call_function(target, (shared,))
+        op.meta[SOURCE_HANDLES] = (10 + index,)
+        if index == 1 and branch == "one_folded":
+            outputs.append(op)
+            continue
+        op.meta["custom"] = {
+            ArmAnnotationInfo.CUSTOM_META_KEY: ArmAnnotationInfo(quantized=True)
+        }
+        quant = graph.call_function(q, (op, *params))
+        quant.meta[SOURCE_HANDLES] = (20 + index,)
+        outputs.append(quant)
+    graph.output(tuple(outputs))
+    with FakeTensorMode():
+        x.meta["val"] = torch.empty(2, 3, dtype=torch.int8)
+        for node in graph.nodes:
+            if node.op == "call_function":
+                dtype = torch.int8 if node.target == q else torch.float32
+                node.meta["val"] = torch.empty(2, 3, dtype=dtype)
+
+    result = FoldAndAnnotateQParamsPass()(torch.fx.GraphModule({}, graph))
+    assert result is not None and result.modified
+    rewritten = result.graph_module.graph
+    rewritten.lint()
+    nodes = {n.target: n for n in rewritten.nodes if n.op == "call_function"}
+    assert q not in nodes
+    if branch == "one_folded":
+        assert nodes[dq].meta[SOURCE_HANDLES] == (7,)
+        assert nodes[targets[0]].meta[SOURCE_HANDLES] == (10, 20)
+        assert nodes[targets[1]].meta[SOURCE_HANDLES] == (11,)
+        assert nodes[targets[1]].args[0] is nodes[dq]
+    else:
+        assert dq not in nodes
+        for index, target in enumerate(targets):
+            assert nodes[target].meta[SOURCE_HANDLES] == (7, 10 + index, 20 + index)

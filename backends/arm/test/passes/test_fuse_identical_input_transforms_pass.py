@@ -10,6 +10,7 @@ from typing import cast, Sequence
 import pytest
 import torch
 from executorch.backends.arm import process_node
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.tosa.specification import TosaSpecification
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.backends.transforms.fuse_identical_input_transforms_pass import (
@@ -28,7 +29,6 @@ from torch.export.graph_signature import (
     TensorArgument,
 )
 from torch.utils import _pytree as pytree
-
 
 _ADD = exir_ops.edge.aten.add.Tensor
 _CAT = exir_ops.edge.aten.cat.default
@@ -162,6 +162,9 @@ def test_fuse_identical_input_transforms_sunk_view_keeps_delegation_tag() -> Non
         node for node in _call_function_nodes(graph_module) if node.target == _ADD
     )
     add.meta["delegation_tag"] = "tag0"
+    left, right = add.all_input_nodes
+    left.meta[SOURCE_HANDLES] = (2,)
+    right.meta[SOURCE_HANDLES] = (5,)
 
     original, result = _apply_pass(graph_module)
 
@@ -173,6 +176,8 @@ def test_fuse_identical_input_transforms_sunk_view_keeps_delegation_tag() -> Non
     assert _count_node(result.graph_module, _VIEW) == 1
     assert _compute_nodes(result.graph_module) == [_ADD, _VIEW]
     assert add.meta["delegation_tag"] == "tag0"
+    assert view.meta[SOURCE_HANDLES] == (2, 5)
+    assert SOURCE_HANDLES not in add.meta
     assert view.meta["delegation_tag"] == "tag0"
     _validate_numerics(original, result.graph_module, (x_data, y_data))
 

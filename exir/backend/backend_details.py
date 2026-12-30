@@ -55,9 +55,15 @@ class DelegateScratchSpec:
 @dataclass
 class PreprocessResult:
     processed_bytes: bytes = bytes()
-    debug_handle_map: Optional[Union[Dict[int, Tuple[int]], Dict[str, Tuple[int]]]] = (
-        None
-    )
+    # Keep single-handle dictionaries assignable (dict is invariant in its values).
+    debug_handle_map: Optional[
+        Union[
+            Dict[int, Tuple[int]],
+            Dict[str, Tuple[int]],
+            Dict[int, Tuple[int, ...]],
+            Dict[str, Tuple[int, ...]],
+        ]
+    ] = None
     # Data Store output created from NamedDataStore.
 
     # Named Data store contains all the named data that is stored in the PTE file,
@@ -149,9 +155,10 @@ class BackendDetails(ABC):
             PreprocessResult: It wraps the following information:
                 processed_bytes -> bytes: A compiled blob - a binary that can run the desired
                 program in the backend.
-                debug_handle_map (Optional[Dict[int, Tuple[int]]]): For profiling purposes, a
-                map from the node_id  in the final graph (either EXIR or the user's self-defined
-                IR) to debug handle id attached in the original exported program.
+                debug_handle_map: An optional map from integer or string identifiers in
+                the compiled graph to tuples of source debug handles. A fused operation
+                can have multiple source handles. Static string identifiers need
+                not match delegate debug IDs emitted by the runtime.
         """
         # Users should return a compiled blob - a binary that can run the desired
         # program in the backend.

@@ -291,6 +291,7 @@ def define_common_targets():
         ],
         deps = [
             "//caffe2:torch",
+            "//executorch/exir:debug_handle_utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
         ],
@@ -440,6 +441,7 @@ def define_common_targets():
         visibility = ["//executorch/backends/..."],
         deps = [
             "//caffe2:torch",
+            "//executorch/exir:debug_handle_utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
         ],
@@ -488,6 +490,7 @@ def define_common_targets():
             "//caffe2:torch",
             ":dim_maps",
             ":permute_view_meta",
+            "//executorch/exir:debug_handle_utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
         ],

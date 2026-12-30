@@ -7,12 +7,12 @@ from collections import deque
 from typing import Any, Callable, Deque, Dict, Hashable, List, Set, Tuple, Type
 
 import torch
+from executorch.exir.debug_handle_utils import merge_source_handles
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._ops import OpOverload
 from torch.fx import GraphModule, Node
 from torch.fx.node import map_arg
-
 
 DO_NOT_FUSE_DUPLICATE_META_KEY = "do_not_fuse_duplicate"
 
@@ -175,6 +175,7 @@ class FuseDuplicateUsersPass(ExportPass):
                 if user is representative:
                     continue
 
+                merge_source_handles(representative, user)
                 user.replace_all_uses_with(representative)
                 graph.erase_node(user)
                 modified = True
