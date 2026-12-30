@@ -269,9 +269,21 @@ Result<SharedVulkanDevicePtr> resolve_vgf_shared_device(
 
 Result<std::shared_ptr<VgfSharedDeviceState>> resolve_vgf_shared_device_state(
     const runtime::BackendInitContext& context) {
+  return resolve_vgf_shared_device_state(context, nullptr);
+}
+
+Result<std::shared_ptr<VgfSharedDeviceState>> resolve_vgf_shared_device_state(
+    const runtime::BackendInitContext& context,
+    const SharedVulkanDevice* borrowed_device) {
   auto config = parse_vgf_shared_device_config(context);
   if (!config.ok()) {
     return config.error();
+  }
+  if (borrowed_device) {
+    const auto& key = borrowed_device->key();
+    config->device_name = key.device_name;
+    config->group_id = key.group_id;
+    config->device_mode = SharedDeviceMode::kLookupOnly;
   }
   // A mixed method cannot rely on delegate initialization order:
   // Vulkan's automatic creator does not enable VGF features.
@@ -287,6 +299,9 @@ Result<std::shared_ptr<VgfSharedDeviceState>> resolve_vgf_shared_device_state(
   auto shared = resolve_vgf_shared_device(config.get());
   if (!shared.ok()) {
     return shared.error();
+  }
+  if (borrowed_device && shared.get().get() != borrowed_device) {
+    return Error::NotSupported;
   }
   if (!shared.get()) {
     return std::shared_ptr<VgfSharedDeviceState>{};

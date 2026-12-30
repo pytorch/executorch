@@ -23,12 +23,20 @@ from executorch.backends.vulkan.op_registry import (
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
 from executorch.backends.vulkan.patterns.conv2d_with_epilogue import activation_of
 from executorch.backends.vulkan.patterns.swiglu import find_swiglu_pattern
-from executorch.backends.vulkan.serialization.vulkan_graph_schema import VkDataType
+from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
+    VkDataType,
+    VkMemoryLayout,
+    VkStorageType,
+)
 from executorch.backends.vulkan.serialization.vulkan_graph_serialize import (
     extract_vk_flatbuffer,
     flatbuffer_to_vk_graph,
 )
-from executorch.backends.vulkan.utils import get_constant_nodes
+from executorch.backends.vulkan.utils import (
+    get_constant_nodes,
+    set_node_repr,
+    TensorRepr,
+)
 
 from executorch.exir import (
     EdgeCompileConfig,
@@ -41,7 +49,7 @@ from executorch.exir.backend.canonical_partitioners.config_partitioner import (
     format_target_name,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.passes import SpecPropPass
+from executorch.exir.passes import OpReplacePass, SpecPropPass
 
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from torchao.quantization.pt2e.quantizer import Quantizer
@@ -344,6 +352,49 @@ def conv_input_ranks(graph_module: torch.fx.GraphModule) -> List[int]:
         if get_target_canonical_name(node) == "convolution.default":
             ranks.append(len(node.args[0].meta["val"].shape))
     return ranks
+
+
+class TestCatPartitioning(unittest.TestCase):
+    def _cat_node(self, dtype=torch.float32):
+        class Cat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y])
+
+        inputs = (torch.randn(1, 4, 2, 5), torch.ones(1, 4, 2, 5, dtype=dtype))
+        gm = torch.export.export(Cat(), inputs).graph_module
+        # Convert to Edge without RemoveMixedTypeOperators inserting a cast.
+        gm = OpReplacePass()(gm).graph_module
+        gm = SpecPropPass()(gm).graph_module
+        return next(
+            n for n in gm.graph.nodes if n.target == exir_ops.edge.aten.cat.default
+        )
+
+    def test_mixed_dtype_falls_back(self):
+        cat = self._cat_node(torch.int32)
+        support = VulkanPartitioner().make_supported_operators()
+        self.assertFalse(support.is_node_supported({}, cat))
+
+    def test_storage_must_match_but_packing_can_differ(self):
+        texture = TensorRepr(
+            VkStorageType.TEXTURE_3D, VkMemoryLayout.TENSOR_WIDTH_PACKED
+        )
+        channels = TensorRepr(
+            VkStorageType.TEXTURE_3D, VkMemoryLayout.TENSOR_CHANNELS_PACKED
+        )
+        buffer = TensorRepr(VkStorageType.BUFFER, VkMemoryLayout.TENSOR_WIDTH_PACKED)
+        cat = self._cat_node()
+        x, y = cat.args[0]
+        set_node_repr(x, texture)
+        for other, out, expected in (
+            (buffer, texture, False),
+            (channels, buffer, False),
+            (channels, texture, True),
+        ):
+            with self.subTest(other=other, out=out):
+                set_node_repr(y, other)
+                set_node_repr(cat, out)
+                support = VulkanPartitioner().make_supported_operators()
+                self.assertEqual(support.is_node_supported({}, cat), expected)
 
 
 class TestFoldForceFp16Casts(unittest.TestCase):
