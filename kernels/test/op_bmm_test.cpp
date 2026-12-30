@@ -232,6 +232,13 @@ TEST_F(OpBmmOutTest, EmptyInputWithEmptyOutTensorPasses) {
   EXPECT_EQ(out.numel(), 0);
 }
 
+TEST_F(OpBmmOutTest, EmptyInnerDimFillsZeros) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor out = tf.ones({2, 2, 3});
+  op_bmm_out(tf.make({2, 2, 0}, {}), tf.make({2, 0, 3}, {}), out);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 2, 3}));
+}
+
 TEST_F(OpBmmOutTest, MismatchedDimensionsDies) {
   TensorFactory<ScalarType::Int> tf;
 
@@ -244,6 +251,9 @@ TEST_F(OpBmmOutTest, MismatchedDimensionsDies) {
   Tensor out = tf.ones({2, 10, 4});
 
   ET_EXPECT_KERNEL_FAILURE(context_, op_bmm_out(x, wrong_y, out));
+
+  context_ = torch::executor::KernelRuntimeContext();
+  ET_EXPECT_KERNEL_FAILURE(context_, op_bmm_out(x, tf.ones({2, 0, 4}), out));
 
   EXPECT_TENSOR_EQ(op_bmm_out(x, right_y, out), tf.full({2, 10, 4}, 3));
 }
