@@ -16,6 +16,10 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 from executorch.examples.llm_server.python.protocol import DeltaMessage  # noqa: E402
+from executorch.examples.llm_server.python.serving_chat import (  # noqa: E402
+    _watch_visible_ranges,
+    ContentStopDecision,
+)
 
 _REASONING = "Count: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10."
 _TOOLS = (
@@ -24,6 +28,23 @@ _TOOLS = (
         "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
     },
 )
+
+
+def test_shared_stop_watcher_uses_only_confirmed_contiguous_source_ranges():
+    # On the first candidate the parser has not yet classified X. Later it
+    # hides X, so the raw stop spanning it must not cancel the request.
+    snapshots = {
+        "aXb": ([(0, 3)], 1),
+        "aXb.": ([(0, 1), (2, 4)], 4),
+        "aXb.!": ([(0, 1), (2, 5)], 4),
+        "aXb.!?": ([(0, 1), (2, 6)], 6),
+    }
+    watch = _watch_visible_ranges(["aXb", "!"], snapshots.__getitem__)
+    assert watch("aX", 0) == ContentStopDecision()  # No parser update needed.
+    assert watch("aXb", 2) == ContentStopDecision(hold_from=0)
+    assert watch("aXb.", 3) == ContentStopDecision()
+    assert watch("aXb.!", 4) == ContentStopDecision(hold_from=4)
+    assert watch("aXb.!?", 5) == ContentStopDecision(cancel=True)
 
 
 def _think(text):

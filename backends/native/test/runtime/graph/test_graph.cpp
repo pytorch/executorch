@@ -112,6 +112,18 @@ TEST(GraphTest, ReplaceInputChangesOnlyRequestedNode) {
   EXPECT_EQ(graph.output_ids, std::vector<ValueId>({2}));
 }
 
+TEST(GraphTest, ReplaceInputRetargetsOnlyTheConsumersOutputAliases) {
+  Graph graph = make_linear_graph();
+  graph.value(2).alias_id = 1;
+  const ValueId sibling = graph.append_value(tensor("sibling"));
+  graph.insert_node_after(2, call("other_view", 1, sibling));
+  graph.value(sibling).alias_id = 1;
+
+  EXPECT_EQ(graph.replace_input(2, 1, 0), 1);
+  EXPECT_EQ(graph.value(2).alias_id, 0);
+  EXPECT_EQ(graph.value(sibling).alias_id, 1);
+}
+
 TEST(GraphTest, ReplaceInputUpdatesEveryReferenceBearingArgument) {
   Graph graph = make_linear_graph();
   graph.node(2).inputs = {

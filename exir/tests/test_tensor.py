@@ -554,6 +554,14 @@ class TestTensor(unittest.TestCase):
         self.assertIsInstance(sizes[0], torch.SymInt)
         self.assertEqual([12, 4, 1], stride_from_dim_order(sizes, [0, 1, 2]))
 
+    def test_strides_from_dim_order_with_unbacked_size(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        size = ShapeEnv().create_unbacked_symint()
+        self.assertEqual(
+            [torch.sym_max(size, 1), 1], stride_from_dim_order([2, size], [0, 1])
+        )
+
     def test_num_bytes_from_shape_and_dtype(self) -> None:
         shape = (2, 3, 4)
         self.assertEqual(24, num_bytes_from_shape_and_dtype(shape, torch.int8))

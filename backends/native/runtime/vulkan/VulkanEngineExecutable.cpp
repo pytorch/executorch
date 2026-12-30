@@ -305,7 +305,7 @@ size_t dynamic_dims(const TensorMeta& meta) {
 // convert it, ops whose dispatch repacks their own inputs, and fused ops with
 // layouts of their own.
 bool reads_any_input_layout(std::string_view key) {
-  constexpr std::array<std::string_view, 9> kOps{
+  constexpr std::array<std::string_view, 10> kOps{
       "aten.clone.default",
       "aten.view_copy.default",
       "aten.convolution.default",
@@ -313,6 +313,7 @@ bool reads_any_input_layout(std::string_view key) {
       "aten.index.Tensor",
       "aten.constant_pad_nd.default",
       "llama.custom_sdpa.default",
+      "native.rope.default",
       "update_cache.default",
       "et_vk.prepack.default",
   };
@@ -978,13 +979,18 @@ class VulkanEngineExecutable final : public EngineExecutable {
 
     for (const NodeId nid : nodes_) {
       const Node& n = g().node(nid);
-      if (!n.is_call() || registry_key(n.target) != "aten.index.Tensor") {
+      if (!n.is_call()) {
+        continue;
+      }
+      const auto key = registry_key(n.target);
+      if (key != "aten.index.Tensor" && key != "native.rope.default") {
         continue;
       }
       const std::vector<ValueId> inputs = n.input_value_ids();
-      if (inputs.empty() || !valid(inputs.front()) ||
-          !g().value(inputs.front()).is_tensor() ||
-          g().value(inputs.front()).tensor_meta().sizes.size() <= 1) {
+      if (key == "aten.index.Tensor" &&
+          (inputs.empty() || !valid(inputs.front()) ||
+           !g().value(inputs.front()).is_tensor() ||
+           g().value(inputs.front()).tensor_meta().sizes.size() <= 1)) {
         continue;
       }
       mark_node_width(n);
@@ -1134,6 +1140,9 @@ class VulkanEngineExecutable final : public EngineExecutable {
       for_each_output_value(consumer, [&](ValueId id) { out_id = id; });
       if (!valid(out_id)) {
         return std::nullopt;
+      }
+      if (g().value(out_id).alias_id == constant_id) {
+        return Representation{storage_at(out_id), layout_at(out_id)};
       }
       if (binds_output_storage(key)) {
         return Representation{storage_at(out_id), layout_at(constant_id)};

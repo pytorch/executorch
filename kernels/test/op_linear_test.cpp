@@ -183,6 +183,17 @@ TEST_F(OpLinearOutTest, EmptyInputWithEmptyOutTensorPasses) {
   EXPECT_TENSOR_EQ(op_linear_out(x, y, out), expected);
 }
 
+TEST_F(OpLinearOutTest, EmptyInnerDimGivesZerosOrBias) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor x = tf.make({2, 0}, {});
+  Tensor weight = tf.make({3, 0}, {});
+  Tensor out = tf.ones({2, 3});
+  op_linear_out(x, weight, out);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 3}));
+  op_linear_out(x, weight, /*bias=*/tf.make({3}, {1, 2, 3}), out);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 3}, {1, 2, 3, 1, 2, 3}));
+}
+
 TEST_F(OpLinearOutTest, InfinityTensorPasses) {
   TensorFactory<ScalarType::Float> tff;
 
