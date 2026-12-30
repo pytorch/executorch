@@ -160,6 +160,18 @@ def test_native_batch_norm_legit_no_training_tosa_FP(case: BatchNormCase) -> Non
     ).run()
 
 
+def test_batch_norm_tosa_FP_bf16() -> None:
+    model = torch.nn.BatchNorm2d(1, eps=0, dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        model.running_mean.fill_(-1)
+        model.bias.fill_(-256)
+    # Rounding 257 to BF16 before adding the bias would lose the residual.
+    x = torch.full((1, 1, 2, 2), 256, dtype=torch.bfloat16)
+    TosaPipelineFP[Input](
+        model, (x,), aten_op=[], tosa_extensions=["bf16"], atol=0, rtol=0
+    ).run()
+
+
 def test_native_batch_norm_legit_no_training_tosa_INT() -> None:
     test_data, model_params = batch_norm_cases[
         "c3_254x254_custom_affine"
