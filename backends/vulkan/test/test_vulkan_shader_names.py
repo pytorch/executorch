@@ -30,7 +30,14 @@ import unittest
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_VULKAN_ROOT = _REPO_ROOT / "backends" / "vulkan"
+_VULKAN_ROOT = Path(
+    os.environ.get("ETVK_SHADER_TEST_ROOT", _REPO_ROOT / "backends/vulkan")
+)
+_NATIVE_ROOT = Path(
+    os.environ.get(
+        "ETVK_NATIVE_SHADER_ROOT", _REPO_ROOT / "backends/native/runtime/vulkan"
+    )
+)
 _GLSL_DIR = _VULKAN_ROOT / "runtime" / "graph" / "ops" / "glsl"
 _SHADER_NAME_UTILS = (
     _VULKAN_ROOT / "runtime" / "graph" / "ops" / "utils" / "ShaderNameUtils.cpp"
@@ -83,12 +90,14 @@ STORAGE_SUFFIXES = _suffixes("add_storage_type_suffix")
 DTYPE_SUFFIXES = _suffixes("add_dtype_suffix")
 
 
-def _generated_names() -> dict:
+def _generated_names(*directories: Path) -> dict:
     """Variant names the shader codegen produces, keyed by yaml template."""
     env = dict(gen_vulkan_spv.DEFAULT_ENV)
     env.update(gen_vulkan_spv.TYPE_MAPPINGS)
     env.update(gen_vulkan_spv.UTILITY_FNS)
-    generator = gen_vulkan_spv.SPVGenerator([str(_GLSL_DIR)], env, glslc_path=None)
+    generator = gen_vulkan_spv.SPVGenerator(
+        [str(path) for path in directories], env, glslc_path=None
+    )
     return {
         template: [variant["NAME"] for variant in variants]
         for template, variants in generator.shader_template_params.items()
@@ -98,7 +107,14 @@ def _generated_names() -> dict:
 class TestShaderNames(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.names = _generated_names()
+        cls.names = _generated_names(_GLSL_DIR)
+
+    def test_native_and_delegate_shader_names_are_disjoint(self) -> None:
+        # SPVGenerator rejects duplicate kernel basenames across source trees.
+        native = _NATIVE_ROOT / "ops/glsl"
+        combined = _generated_names(_GLSL_DIR, native)
+        self.assertIn("native_rope", combined)
+        self.assertIn(_BINARY_TEMPLATE, combined)
 
     def test_suffixes_are_parsed_from_the_cpp(self) -> None:
         # Guards the two tests below: a parse that silently returned something

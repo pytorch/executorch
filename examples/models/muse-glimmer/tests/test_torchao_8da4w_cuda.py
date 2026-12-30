@@ -195,6 +195,23 @@ def relative_error(actual, expected):
     return float((actual.float() - expected.float()).norm() / expected.float().norm())
 
 
+@contextlib.contextmanager
+def fp64_matmul():
+    """Computes the eager reference tensors' matmul as ``bf16_linear`` does, in
+    FP64 and rounded once. A BF16 GEMM accumulates in FP32 and rounds some
+    near-ties differently."""
+    linear = F.linear
+
+    def fp64_linear(x, weight, bias=None):
+        if isinstance(weight, Int4WeightInt8ActTensor):
+            return linear(x, weight, bias)
+        y = x.double() @ weight.double().T
+        return (y if bias is None else y + bias.double()).to(x.dtype)
+
+    with patch.object(F, "linear", fp64_linear):
+        yield
+
+
 # The CUDA tests import the Triton kernels inside them, so hosts without Triton
 # (macOS) collect this file and run its validation tests.
 HAS_TRITON = importlib.util.find_spec("triton") is not None
@@ -266,21 +283,22 @@ class Cuda8da4wTest(unittest.TestCase):
         CUDA call's hooks included, reproduces the eager reference model: the
         transform keeps the model's structure (norms, gating, embedding). The
         same holds for the eager reference's default gating, which rounds
-        silu(gate) to BF16 and gives different logits. The eager BF16 GEMM
-        (FP32 accumulation) and the FP64 product round about one linear output
-        in 10^4 differently, which the FP32 gating passes on unrounded, hence
-        its looser bound."""
-        for actual, want in zip(self.expected["bf16"], self.expected["reference"]):
-            self.assertLessEqual(relative_error(actual, want), 1e-5)
+        silu(gate) to BF16 and gives different logits. Both sides use the FP64
+        product: this tiny model amplifies one BF16 step in a linear's output
+        to up to 3% of the logits (see check_logits)."""
+        with fp64_matmul():
+            reference = self.logits(self.reference)
+            default = self.logits(self.load(ckpt=self.default_ckpt).cuda())
+        for actual, want in zip(self.expected["bf16"], reference):
+            self.assertLessEqual(relative_error(actual, want), 1e-6)
 
         def eager_order(x, codes, scale, offset):
             return silu_mul(bf16_linear(x, codes, scale, offset))
 
-        default = self.logits(self.load(ckpt=self.default_ckpt).cuda())
         hooks = self.logits(
             self.load(bf16_linear, eager_order, ckpt=self.default_ckpt).cuda()
         )
-        for actual, want, fp32 in zip(hooks, default, self.expected["reference"]):
+        for actual, want, fp32 in zip(hooks, default, reference):
             self.assertLessEqual(relative_error(actual, want), 1e-6)
             self.assertFalse(torch.equal(want, fp32))
 
