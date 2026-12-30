@@ -47,7 +47,7 @@ class XnnpackPartitioner(ConfigerationBasedPartitioner):
             logger.debug("Verbose logging enabled for XNNPACK partitioner.")
 
         delegation_spec = DelegationSpec(XnnpackBackend.__name__, [])
-        configs_to_use = configs or ALL_PARTITIONER_CONFIGS
+        configs_to_use = ALL_PARTITIONER_CONFIGS if configs is None else configs
         # Can do logic and have extra args to filter/delete/select
         # Certain configs based on user specification
         initialized_configs = []
