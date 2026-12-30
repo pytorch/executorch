@@ -16,6 +16,11 @@ import pytest
 CALL = (
     '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
 )
+TWO_CALLS = (
+    CALL
+    + "\n"
+    + '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n</tool_call>'
+)
 WEATHER_TOOL = {
     "type": "function",
     "function": {"name": "get_weather", "parameters": {}},
@@ -46,7 +51,6 @@ def test_unsupported_params_rejected(make_client):
         {"response_format": {"type": "json_object"}},
         {"logprobs": True},
         {"top_logprobs": 5},
-        {"parallel_tool_calls": False},
     ):
         r = client.post("/v1/chat/completions", json=_body(**param))
         assert r.status_code == 400, param
@@ -288,6 +292,41 @@ def test_tool_choice_default_still_parses(make_client):
     )
     calls = r.json()["choices"][0]["message"].get("tool_calls")
     assert calls and calls[0]["function"]["name"] == "get_weather"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "parallel,expected", [(True, ["Paris", "Rome"]), (False, ["Paris"])]
+)
+def test_parallel_tool_calls_honors_false(make_client, stream, parallel, expected):
+    client, _ = make_client(tokens=[TWO_CALLS])
+    body = _body(tools=[WEATHER_TOOL], parallel_tool_calls=parallel, stream=stream)
+    if stream:
+        chunks = []
+        with client.stream("POST", "/v1/chat/completions", json=body) as response:
+            assert response.status_code == 200
+            for line in response.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:") :].strip()
+                if payload == "[DONE]":
+                    break
+                chunks.append(json.loads(payload))
+        calls = [
+            call
+            for chunk in chunks
+            for choice in chunk["choices"]
+            for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    else:
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        calls = response.json()["choices"][0]["message"]["tool_calls"]
+        assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+    assert [
+        json.loads(call["function"]["arguments"])["city"] for call in calls
+    ] == expected
 
 
 @pytest.mark.parametrize("stream", [False, True])
