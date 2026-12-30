@@ -8,7 +8,6 @@
 from typing import cast, List
 
 import torch
-from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
 from torch.fx.experimental.symbolic_shapes import guard_or_true
@@ -28,7 +27,7 @@ class PruneEmptyTensorsPass(ExportPass):
 
     def remove_empty_tensors_from_cat(
         self, graph_module: GraphModule, cat_node: Node
-    ) -> None:
+    ) -> bool:
         """
         Removes empty tensors from the graph that are inputs to aten.cat.default
         """
@@ -39,6 +38,9 @@ class PruneEmptyTensorsPass(ExportPass):
             if guard_or_true(input_arg_tensor.numel() != 0):
                 pruned_concat_list.append(input_arg)
 
+        if len(pruned_concat_list) == len(concat_list):
+            return False
+
         cat_node.args = (pruned_concat_list,) + cat_node.args[1:]
         if len(pruned_concat_list) == 0:
             # if all the inputs to the cat are empty tensors, then we can replace
@@ -47,22 +49,24 @@ class PruneEmptyTensorsPass(ExportPass):
             with graph_module.graph.inserting_after(cat_node):
                 full_like = graph_module.graph.create_node(
                     "call_function",
-                    target=exir_ops.edge.aten.full.default,
+                    target=torch.ops.aten.full.default,
                     args=(tuple(cat_tensor.shape), 0),
-                    kwargs={"dtype": cat_tensor.dtype},
+                    kwargs={"dtype": cat_tensor.dtype, "device": cat_tensor.device},
                 )
                 full_like.meta = cat_node.meta
                 cat_node.replace_all_uses_with(full_like)
+        return True
 
     def call(self, graph_module: GraphModule) -> PassResult:
+        modified = False
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
                 continue
 
             if node.target == torch.ops.aten.cat.default:
-                self.remove_empty_tensors_from_cat(graph_module, node)
+                modified |= self.remove_empty_tensors_from_cat(graph_module, node)
 
-        graph_module.graph.eliminate_dead_code()
+        modified |= graph_module.graph.eliminate_dead_code()
         graph_module.graph.lint()
 
-        return PassResult(graph_module, True)
+        return PassResult(graph_module, modified)
