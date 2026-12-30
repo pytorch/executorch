@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import pytest
 import torch
-import tosa_serializer as ts  # type: ignore
 from executorch.backends.arm.operators.node_visitor import (
     get_node_visitors,
     NodeVisitor,
@@ -21,7 +20,7 @@ from executorch.backends.arm.tosa.constant_pool import TosaSerializerWithConstan
 from executorch.backends.arm.tosa.mapping import TosaArg
 from executorch.backends.arm.tosa.specification import TosaSpecification
 from torch.fx import Node
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 
 SHAPE_VISITOR_TARGETS = {
@@ -86,9 +85,9 @@ def _serializer() -> ts.TosaSerializer:
 
 
 def _serialized_op_codes(tosa_graph: ts.TosaSerializer) -> list[ts.Op]:
-    graph = TosaGraph.GetRootAsTosaGraph(tosa_graph.serialize(), 0)
-    block = graph.Regions(0).Blocks(0)
-    return [block.Operators(index).Op() for index in range(block.OperatorsLength())]
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_graph.serialize()))
+    return [op.op for op in graph.regions[0].basicBlocks[0].operators]
 
 
 def _define_node(
@@ -107,17 +106,10 @@ def _define_node(
 
 
 def _serialized_tensor_shapes(tosa_buffer: bytes) -> dict[str, list[int]]:
-    graph = TosaGraph.TosaGraph.GetRootAsTosaGraph(tosa_buffer, 0)
-    block = graph.Regions(0).Blocks(0)
-    return {
-        block.Tensors(index)
-        .Name()
-        .decode(): [
-            block.Tensors(index).Shape(dim)
-            for dim in range(block.Tensors(index).ShapeLength())
-        ]
-        for index in range(block.TensorsLength())
-    }
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_buffer))
+    tensors = graph.regions[0].basicBlocks[0].tensors
+    return {name: tensors[name].shape for name in tensors}
 
 
 def _add_const_shape(

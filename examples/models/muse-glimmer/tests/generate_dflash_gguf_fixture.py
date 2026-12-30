@@ -64,7 +64,12 @@ def write_original_dflash_gguf(path: Path) -> None:
     writer.close()
 
 
-def write_dflash_gguf(path: Path) -> None:
+def write_dflash_gguf(
+    path: Path,
+    *,
+    context_length: int = 64,
+    target_layers: tuple[int, ...] = (0, 1),
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     writer = GGUFWriter(str(path), "dflash")
     for key, value in {
@@ -76,7 +81,7 @@ def write_dflash_gguf(path: Path) -> None:
         "attention.value_length": 128,
         "feed_forward_length": 512,
         "block_size": 16,
-        "context_length": 64,
+        "context_length": context_length,
         "attention.sliding_window": 16,
         "conv_kernel_size": 2,
         "conv_group_size": 16,
@@ -93,7 +98,7 @@ def write_dflash_gguf(path: Path) -> None:
         writer.add_float32("dflash." + key, value)
     writer.add_bool("dflash.attention.causal", False)
     writer.add_array("dflash.attention.sliding_window_pattern", [True, True])
-    writer.add_array("dflash.target_layers", [0, 1])
+    writer.add_array("dflash.target_layers", list(target_layers))
     writer.add_uint32("tokenizer.ggml.mask_token_id", 201818)
     rng = np.random.default_rng(73)
 

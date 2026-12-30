@@ -9,14 +9,14 @@ from typing import cast, Sequence, Set, Type
 
 import torch
 
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassResult
 
 
-class NormalizeWhileInitialArgsPass(ArmPass):
+class NormalizeWhileInitialArgsPass(ArmOpTargetedPass):
     """
     Normalize ``torch.ops.higher_order.while_loop`` by moving additional_args to carried_args,
     making the number of outputs equal to the number of inputs which is required by the TOSA specification.
@@ -45,6 +45,7 @@ class NormalizeWhileInitialArgsPass(ArmPass):
         else:
             self.clone_op = torch.ops.aten.clone.default
 
+    target_ops = (torch.ops.higher_order.while_loop,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def _connect_to_output(
@@ -105,7 +106,7 @@ class NormalizeWhileInitialArgsPass(ArmPass):
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
                 continue
-            if node.target != torch.ops.higher_order.while_loop:
+            if node.target not in self.target_ops:
                 continue
             modified |= self._normalize_node(graph_module, node)
 

@@ -16,7 +16,7 @@ aten,cat,
 aten,clamp,
 aten,clone,
 aten,constant_pad_nd,
-aten,convolution,batch=1 for 2D conv; no transposed 1D conv; no 3D conv
+aten,convolution,batch=1 for 2D and transposed 1D conv; no 3D conv; no groups for float transposed or 1x1 conv (depthwise 1x1 2D conv with as many outputs as inputs works)
 aten,cos,
 aten,div,
 aten,div.Tensor_mode,
@@ -42,7 +42,7 @@ aten,max_pool2d_with_indices,
 aten,mean,keepdim=True required; max 2D reductions
 aten,minimum,
 aten,mm,
-aten,native_group_norm,
+aten,native_group_norm,4D input only; no resize support
 aten,native_layer_norm,resize supported
 aten,neg,
 aten,ones,

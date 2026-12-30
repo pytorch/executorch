@@ -7,7 +7,7 @@
 """
 Graph Transformation Pass for Triton Kernel Replacement.
 
-This pass replaces ATen operators with optimized Triton kernels in the graph.
+This pass replaces supported graph operators with Triton kernels.
 """
 
 import logging
@@ -16,10 +16,15 @@ from typing import Callable
 from executorch.backends.cuda.triton import measured_routing, routing
 from executorch.backends.cuda.triton.kernels.conv import routing as conv_routing
 from executorch.backends.cuda.triton.kernels.gemm import routing as gemm_routing
+from executorch.backends.cuda.triton.kernels.gguf_affine32_linear import (
+    plan as plan_gguf,
+)
 from executorch.backends.cuda.triton.kernels.sdpa import plan as plan_sdpa
 from executorch.backends.cuda.triton.kernels.topk import plan as plan_topk
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
+from torch._ops import OpOverload
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
@@ -100,10 +105,19 @@ class ReplaceEdgeOpWithTritonOpPass(PassBase):
         Returns:
             True if the node should be replaced
         """
-        if node.op != "call_function" or node.target not in PLANNERS:
+        if node.op != "call_function":
+            return False
+        planner = PLANNERS.get(node.target)
+        # Match lazily: importing the CUDA backend must not register the
+        # portable GGUF op or require its optional export dependencies.
+        if planner is None and isinstance(node.target, (EdgeOpOverload, OpOverload)):
+            schema = node.target._schema
+            if schema.name == "torchao::dequantize_gguf" and schema.overload_name == "":
+                planner = plan_gguf
+        if planner is None:
             return False
 
-        plan = PLANNERS[node.target](node)
+        plan = planner(node)
         legal = plan.legal()
         if not legal:
             raise routing.ReplacementError(

@@ -67,6 +67,10 @@ struct ET_EXPERIMENTAL GenerationUpdate {
   std::vector<Token> tokens;
   std::optional<FinishReason> finish_reason;
   std::string error_message;
+  // With FinishReason::Failed: the executor refused the step for lack of
+  // device memory before running it, so the session kept its state and the
+  // request may be retried.
+  bool resource_exhausted = false;
 };
 
 // Reports tokens as they are produced, in order, and several at once when a
@@ -235,6 +239,14 @@ class ET_EXPERIMENTAL Session {
   // or moved-from Session also completes synchronously as Failed; a retained
   // shutdown-closed Session completes synchronously as Cancelled.
   //
+  // The Runner releases its references to delta before the final outcome is
+  // published, possibly on the engine thread right after Executor::execute
+  // returns for the batch that used it, before any of that step's callbacks.
+  // A backing destructor that reenters the Runner can therefore change how any
+  // generation in that batch ends. It must not block, wait for Runner work, or
+  // destroy the Runner. A copy of delta that a callback captures lives as long
+  // as that callback.
+  //
   // Optional on_settled runs exactly once after the handle's final outcome,
   // diagnostic, metrics, and done state are published, even if on_update
   // throws. It runs on the engine thread or inline for synchronous rejection,
@@ -312,9 +324,10 @@ class ET_EXPERIMENTAL Runner {
   // its error message. Concurrent external callers wait for the same
   // completion.
   //
-  // From a GenerationCallback, requests shutdown and returns without waiting;
-  // a later external call or destructor must join. Do not destroy the Runner
-  // from its callback.
+  // On the engine thread, such as from a GenerationCallback or from the
+  // destructor of an input the Runner releases there, requests shutdown and
+  // returns without waiting; a later external call or the Runner's destructor
+  // must join. Do not destroy the Runner from its callback.
   void shutdown();
 
   // What the engine measured. Read it after shutdown(): the counters are the

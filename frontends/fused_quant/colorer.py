@@ -10,10 +10,17 @@ from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPa
 from torch.export import ExportedProgram
 from torch.fx import Node
 
-# Meta key a colorer writes to claim a node; the value names the backend. This is
-# not ``delegation_tag``: partitioners write that one, one tag per partition, and
-# ``to_backend`` consumes it.
-CLAIM_KEY = "fused_quant_claim"
+# Key in ``node.meta["custom"]`` that a colorer writes to claim a node; the value
+# names the backend. ``custom`` is the meta the program serializer keeps, so
+# claims survive saving and loading a colored program. This is not
+# ``delegation_tag``: partitioners write that one, one tag per partition, and
+# ``to_backend`` consumes it. Use the accessors below rather than the key.
+_CLAIM_KEY = "fused_quant_claim"
+
+
+def get_claim(node: Node) -> str | None:
+    """The backend that claimed ``node``, or None if no backend has."""
+    return node.meta.get("custom", {}).get(_CLAIM_KEY)
 
 
 def is_colored(node: Node) -> bool:
@@ -22,11 +29,37 @@ def is_colored(node: Node) -> bool:
     The generic fused_quant passes use this to leave claimed nodes alone; see
     :class:`ColorerBase` for the contract.
     """
-    return CLAIM_KEY in node.meta
+    return get_claim(node) is not None
+
+
+def claim(node: Node, backend: str) -> None:
+    """Claim ``node`` for ``backend``.
+
+    Rewrites often share meta between nodes (``new.meta = old.meta``, or a
+    shallow ``old.meta.copy()`` that shares ``custom``), so the claim goes into
+    fresh ``meta`` and ``custom`` dicts: writing in place would claim every node
+    sharing them too.
+    """
+    custom = {**node.meta.get("custom", {}), _CLAIM_KEY: backend}
+    node.meta = {**node.meta, "custom": custom}
+
+
+def release_claim(node: Node) -> None:
+    """Drop the claim on ``node``, if any.
+
+    Like :func:`claim`, this writes fresh dicts so that nodes sharing ``meta``
+    or ``custom`` with ``node`` keep their claims.
+    """
+    if not is_colored(node):
+        return
+    custom = {
+        key: value for key, value in node.meta["custom"].items() if key != _CLAIM_KEY
+    }
+    node.meta = {**node.meta, "custom": custom}
 
 
 class ColorerBase(ExportedProgramPassBase):
-    """Claims the nodes a backend will take, by writing :data:`CLAIM_KEY` meta.
+    """Claims the nodes a backend will take, by writing their claim meta.
 
     Coloring is the step between optimization and lowering: it decides which
     fused_quant ops the backend claims, so its lowering knows what to rewrite. A
@@ -83,7 +116,7 @@ class ColorerBase(ExportedProgramPassBase):
                 and not is_colored(node)
                 and self.can_lower(exported_program, node)
             ):
-                node.meta[CLAIM_KEY] = self.backend
+                claim(node, self.backend)
                 modified = True
         return ExportedProgramPassResult(exported_program, modified)
 
@@ -95,7 +128,7 @@ class ReleaseClaims(ExportedProgramPassBase):
     backend lowers every node it claims (see :class:`ColorerBase`). This pass
     only eases the transition of backends whose partitioner can still reject a
     claimed node, which ``to_backend`` leaves fused and still claimed, because it
-    clears ``delegation_tag`` but not :data:`CLAIM_KEY`. Run it once every
+    clears ``delegation_tag`` but not the claim. Run it once every
     backend has run ``to_backend``, then ``ToChannelsFirst`` and
     ``DecomposeFusedQuant`` again, to fall those nodes back to the portable
     kernels, as rerunning ``DecomposeFusedQuant`` did when the claim was
@@ -106,6 +139,6 @@ class ReleaseClaims(ExportedProgramPassBase):
         modified = False
         for node in exported_program.graph_module.graph.nodes:
             if is_colored(node):
-                del node.meta[CLAIM_KEY]
+                release_claim(node)
                 modified = True
         return ExportedProgramPassResult(exported_program, modified)

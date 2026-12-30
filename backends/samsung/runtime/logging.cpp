@@ -17,9 +17,11 @@ void EnnLogImpl(ENN_LOG_LEVEL log_level, const char* format, ...) {
   va_list args;
   va_start(args, format);
 #ifdef __ANDROID__
+  va_list android_args;
+  va_copy(android_args, args);
   int android_severity = ANDROID_LOG_DEBUG;
   switch (log_level) {
-    case ENN_LOG_LEVEL::DEBUG:
+    case ENN_LOG_LEVEL::kDebug:
       android_severity = ANDROID_LOG_DEBUG;
       break;
     case ENN_LOG_LEVEL::INFO:
@@ -28,18 +30,20 @@ void EnnLogImpl(ENN_LOG_LEVEL log_level, const char* format, ...) {
     case ENN_LOG_LEVEL::WARNING:
       android_severity = ANDROID_LOG_WARN;
       break;
-    case ENN_LOG_LEVEL::ERROR:
+    case ENN_LOG_LEVEL::kError:
       android_severity = ANDROID_LOG_ERROR;
       break;
     default:
       android_severity = ANDROID_LOG_UNKNOWN;
       break;
   }
-  __android_log_print(android_severity, "[Exynos ExecuTorch]", format, args);
+  __android_log_vprint(
+      android_severity, "[Exynos ExecuTorch]", format, android_args);
+  va_end(android_args);
 #endif
   const char* serverity_name;
   switch (log_level) {
-    case ENN_LOG_LEVEL::DEBUG:
+    case ENN_LOG_LEVEL::kDebug:
       serverity_name = "DEBUG";
       break;
     case ENN_LOG_LEVEL::INFO:
@@ -48,7 +52,7 @@ void EnnLogImpl(ENN_LOG_LEVEL log_level, const char* format, ...) {
     case ENN_LOG_LEVEL::WARNING:
       serverity_name = "WARN";
       break;
-    case ENN_LOG_LEVEL::ERROR:
+    case ENN_LOG_LEVEL::kError:
       serverity_name = "ERROR";
       break;
     default:
@@ -66,7 +70,7 @@ ENN_LOG_LEVEL EnnLogManager::output_log_level_ = ENN_LOG_LEVEL::INFO;
 #elif EXECUTORCH_LOG_LEVEL == WARNING
 ENN_LOG_LEVEL EnnLogManager::output_log_level_ = ENN_LOG_LEVEL::WARNING;
 #else
-ENN_LOG_LEVEL EnnLogManager::output_log_level_ = ENN_LOG_LEVEL::DEBUG;
+ENN_LOG_LEVEL EnnLogManager::output_log_level_ = ENN_LOG_LEVEL::kDebug;
 #endif
 std::mutex EnnLogManager::log_mutex_;
 

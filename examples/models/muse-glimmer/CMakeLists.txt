@@ -81,6 +81,10 @@ elseif(NOT _native_ggml OR NOT (MUSE_GLIMMER_BUILD_BATCHING
 endif()
 if(_native_ggml)
   add_compile_definitions(EXECUTORCH_BUILD_NATIVE)
+  # Set by the installed ggml package when it loads its backends at runtime.
+  if(GGML_BACKEND_DL)
+    add_compile_definitions(GGML_BACKEND_DL)
+  endif()
 endif()
 
 # Use a supplied or local stb checkout before fetching it. The resize header is
@@ -150,12 +154,6 @@ if(EXECUTORCH_BUILD_CUDA OR TARGET mlxdelegate)
   )
   target_link_libraries(dflash_runner PUBLIC ${link_libraries})
 
-  add_executable(sampling_test tests/sampling_test.cpp)
-  target_include_directories(
-    sampling_test PUBLIC ${_common_include_directories}
-  )
-  target_link_libraries(sampling_test PUBLIC extension_tensor executorch)
-
   add_executable(dflash_timing_test tests/dflash_timing_test.cpp)
   target_include_directories(
     dflash_timing_test PUBLIC ${_common_include_directories}
@@ -206,6 +204,40 @@ if(EXECUTORCH_BUILD_CUDA OR TARGET mlxdelegate)
   endif()
 endif()
 
+option(MUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE "Build CUDA KV correctness probe"
+       OFF
+)
+if(MUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE)
+  if(WIN32)
+    message(FATAL_ERROR "Runtime KV probe requires POSIX file descriptors")
+  endif()
+  if(NOT EXECUTORCH_BUILD_CUDA)
+    message(FATAL_ERROR "Runtime KV probe requires the CUDA batching executor")
+  endif()
+  if(NOT TARGET cuda_batching)
+    message(FATAL_ERROR "Runtime KV probe requires the cuda_batching target")
+  endif()
+  add_executable(
+    muse_glimmer_runtime_kv_probe tests/runtime_kv_columns_probe.cpp
+  )
+  target_include_directories(
+    muse_glimmer_runtime_kv_probe PRIVATE ${_common_include_directories}
+                                          ${_json_include}
+  )
+  target_link_libraries(
+    muse_glimmer_runtime_kv_probe PRIVATE cuda_batching CUDA::cudart
+                                          ${link_libraries}
+  )
+  if(NOT APPLE AND NOT MSVC)
+    target_link_options(
+      muse_glimmer_runtime_kv_probe PRIVATE "LINKER:--export-dynamic"
+    )
+  endif()
+endif()
+
+option(MUSE_GLIMMER_USE_FFMPEG "Decode MP4 with FFmpeg in the batching runner"
+       OFF
+)
 option(MUSE_GLIMMER_BUILD_BATCHING
        "Build the batching runner and worker (MLX, CUDA or native)" OFF
 )
@@ -253,6 +285,42 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     muse_glimmer_batching_preparation PUBLIC extension_module extension_tensor
                                              tokenizers::tokenizers
   )
+  if(MUSE_GLIMMER_USE_FFMPEG)
+    find_path(FFMPEG_INCLUDE_DIR libavformat/avformat.h REQUIRED)
+    target_sources(
+      muse_glimmer_batching_preparation
+      PRIVATE runtime/engine/muse_glimmer_video_ffmpeg.cpp
+    )
+    target_include_directories(
+      muse_glimmer_batching_preparation PRIVATE ${FFMPEG_INCLUDE_DIR}
+    )
+    foreach(lib IN ITEMS avformat avcodec swscale avutil)
+      find_library(FFMPEG_${lib}_LIBRARY NAMES ${lib} REQUIRED)
+      target_link_libraries(
+        muse_glimmer_batching_preparation PRIVATE ${FFMPEG_${lib}_LIBRARY}
+      )
+    endforeach()
+  elseif(APPLE AND _batching_backend STREQUAL "mlx")
+    enable_language(OBJCXX)
+    target_sources(
+      muse_glimmer_batching_preparation
+      PRIVATE runtime/engine/muse_glimmer_video.mm
+    )
+    set_source_files_properties(
+      runtime/engine/muse_glimmer_video.mm PROPERTIES COMPILE_FLAGS
+                                                      "-fobjc-arc"
+    )
+    target_link_libraries(
+      muse_glimmer_batching_preparation
+      PUBLIC "-framework AVFoundation" "-framework CoreMedia"
+             "-framework CoreVideo" "-framework Foundation"
+    )
+  endif()
+  if(MUSE_GLIMMER_USE_FFMPEG OR (APPLE AND _batching_backend STREQUAL "mlx"))
+    target_compile_definitions(
+      muse_glimmer_batching_preparation PUBLIC MUSE_GLIMMER_VIDEO
+    )
+  endif()
   if(_batching_backend STREQUAL "cuda")
     # The vision runtime copies device-resident outputs back to the host.
     target_link_libraries(muse_glimmer_batching_preparation PUBLIC CUDA::cudart)
@@ -268,7 +336,13 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     endif()
     # The factory offers the native engine wherever it is installed.
     if(_native_ggml)
-      list(APPEND _batching_backend_library native_batching native_ggml_engine)
+      list(APPEND _batching_executor runtime/engine/native_vision_inputs.cpp
+           runtime/engine/native_vision_encoder.cpp
+           runtime/engine/native_vision_bridge.cpp
+      )
+      list(APPEND _batching_backend_library native_batching
+           native_dflash_executor native_ggml_engine
+      )
     endif()
     set(_batching_dependencies
         extension_llm_batching
@@ -294,6 +368,9 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       runtime/backend_factory.cpp ${_batching_executor}
       runtime/model_embeddings.cpp runtime/runners/batching_bootstrap.cpp
     )
+    if(_native_ggml)
+      target_compile_features(muse_glimmer_batching_runtime PRIVATE cxx_std_20)
+    endif()
     target_link_libraries(
       muse_glimmer_batching_runtime
       PUBLIC muse_glimmer_batching_preparation ${_batching_dependencies}
@@ -346,6 +423,22 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     elseif(_batching_backend STREQUAL "mlx")
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_runner)
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_worker)
+    elseif(_batching_backend STREQUAL "native")
+      # Installed beside ExecuTorch's runners and ggml's backend modules, which
+      # the worker loads from its own directory.
+      include(GNUInstallDirs)
+      if(APPLE)
+        set(_origin "@loader_path")
+      else()
+        set(_origin "$ORIGIN")
+      endif()
+      set_target_properties(
+        muse_glimmer_batching_worker
+        PROPERTIES INSTALL_RPATH "${_origin}/../${CMAKE_INSTALL_LIBDIR}"
+      )
+      install(TARGETS muse_glimmer_batching_worker
+              RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+      )
     endif()
     if(MUSE_GLIMMER_BUILD_CI_SMOKE)
       add_executable(
@@ -372,15 +465,92 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       message(FATAL_ERROR "MG batching tests require extension_llm_serving")
     endif()
     enable_testing()
-    if(TARGET sampling_test)
-      add_test(NAME muse_glimmer_sampling COMMAND sampling_test)
-    endif()
+    # Tokenizer include paths contain regex.h; keep GoogleTest and its users on
+    # the same simple-regex ABI instead of the shadowed POSIX header.
+    add_subdirectory(
+      ${EXECUTORCH_ROOT}/third-party/googletest
+      ${CMAKE_CURRENT_BINARY_DIR}/googletest EXCLUDE_FROM_ALL
+    )
+    target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
+    foreach(_test sampling categorical_sample row_sampling)
+      add_executable(${_test}_test tests/${_test}_test.cpp)
+      target_include_directories(
+        ${_test}_test PRIVATE ${_common_include_directories}
+      )
+      target_link_libraries(
+        ${_test}_test PRIVATE extension_tensor executorch GTest::gtest_main
+      )
+      add_test(NAME muse_glimmer_${_test} COMMAND ${_test}_test)
+    endforeach()
     add_executable(muse_glimmer_batching_test tests/batching_runtime_test.cpp)
+    if(MUSE_GLIMMER_USE_FFMPEG)
+      target_compile_definitions(
+        muse_glimmer_batching_test PRIVATE MUSE_GLIMMER_FFMPEG
+      )
+    elseif(APPLE AND _batching_backend STREQUAL "mlx")
+      target_compile_definitions(
+        muse_glimmer_batching_test PRIVATE MUSE_GLIMMER_AVFOUNDATION
+      )
+    endif()
     target_link_libraries(
       muse_glimmer_batching_test PRIVATE muse_glimmer_batching_preparation
                                          extension_llm_serving Threads::Threads
     )
     add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test)
+    add_executable(
+      muse_glimmer_vision_pos_emb_test tests/vision_pos_emb_parity_test.cpp
+    )
+    target_link_libraries(
+      muse_glimmer_vision_pos_emb_test PRIVATE muse_glimmer_batching_preparation
+                                               GTest::gtest_main
+    )
+    add_test(NAME muse_glimmer_vision_pos_emb
+             COMMAND muse_glimmer_vision_pos_emb_test
+    )
+    if(_native_ggml)
+      add_executable(
+        muse_glimmer_native_vision_inputs_test
+        tests/test_native_vision_inputs.cpp
+        runtime/engine/native_vision_inputs.cpp
+      )
+      target_link_libraries(
+        muse_glimmer_native_vision_inputs_test
+        PRIVATE muse_glimmer_batching_preparation GTest::gtest_main
+      )
+      add_test(NAME muse_glimmer_native_vision_inputs
+               COMMAND muse_glimmer_native_vision_inputs_test
+      )
+      # The encoder and bridge tests write their vision packages with
+      # TestProgram.h, which includes the native graph schema header an
+      # ExecuTorch build generates under backends/native/runtime/include.
+      set(MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR
+          ""
+          CACHE
+            PATH
+            "The ExecuTorch build's backends/native/runtime/include directory"
+      )
+      if(MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR
+         AND TARGET muse_glimmer_batching_runtime
+      )
+        foreach(_vision_test native_vision_encoder native_vision_bridge)
+          add_executable(
+            muse_glimmer_${_vision_test}_test tests/${_vision_test}_test.cpp
+          )
+          target_include_directories(
+            muse_glimmer_${_vision_test}_test
+            PRIVATE ${MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR}
+                    ${EXECUTORCH_ROOT}/third-party/flatbuffers/include
+          )
+          target_link_libraries(
+            muse_glimmer_${_vision_test}_test
+            PRIVATE muse_glimmer_batching_runtime GTest::gtest_main
+          )
+          add_test(NAME muse_glimmer_${_vision_test}
+                   COMMAND muse_glimmer_${_vision_test}_test
+          )
+        endforeach()
+      endif()
+    endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "mlx")
       add_executable(
         muse_glimmer_mlx_dflash_test tests/mlx_dflash_native_test.cpp
@@ -401,13 +571,6 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       endif()
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")
-      # Tokenizer include paths contain regex.h; keep GoogleTest and its users
-      # on the same simple-regex ABI instead of the shadowed POSIX header.
-      add_subdirectory(
-        ${EXECUTORCH_ROOT}/third-party/googletest
-        ${CMAKE_CURRENT_BINARY_DIR}/dflash_googletest EXCLUDE_FROM_ALL
-      )
-      target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
       add_executable(
         muse_glimmer_cuda_dflash_test tests/cuda_dflash_executor_test.cpp
                                       tests/cuda_dflash_native_test.cpp

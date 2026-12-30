@@ -154,7 +154,9 @@ if(EXECUTORCH_BUILD_KERNELS_LLM_QUANTIZED_MOE_OPTIMIZED)
   target_link_libraries(custom_ops PUBLIC ${quantized_moe_torchao_target})
 endif()
 
-target_compile_options(custom_ops PUBLIC ${_common_compile_options})
+# PRIVATE: the -march flag above must not reach targets that link custom_ops
+# (e.g. executorch_jni).
+target_compile_options(custom_ops PRIVATE ${_common_compile_options})
 
 install(
   TARGETS custom_ops
@@ -176,6 +178,7 @@ if(EXECUTORCH_BUILD_KERNELS_LLM_AOT)
   )
   # This lib compiles real PyTorch headers, which require C++20.
   set_target_properties(custom_ops_aot_lib PROPERTIES CXX_STANDARD 20)
+  executorch_target_use_torch_headers(custom_ops_aot_lib)
   target_include_directories(
     custom_ops_aot_lib PRIVATE "${_common_include_directories}"
   )

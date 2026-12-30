@@ -65,9 +65,11 @@ class TestInstallDependencies(unittest.TestCase):
             self.installer.install_optional_example_requirements(nightly)
         return [call.args[0] for call in run.call_args_list]
 
-    def assert_pins(self, core, domains, nightly=True):
+    def assert_pins(self, core, domains, nightly=True, torch_version=None):
         if nightly:
-            self.assertIn(f"torch=={self.installer.TORCH_VERSION}", core)
+            self.assertIn(
+                f"torch=={torch_version or self.installer.TORCH_VERSION}", core
+            )
             self.assertIn(f"torchvision=={self.installer.TORCHVISION_VERSION}", domains)
             self.assertIn(f"torchaudio=={self.installer.TORCHAUDIO_VERSION}", domains)
         else:
@@ -76,31 +78,50 @@ class TestInstallDependencies(unittest.TestCase):
             self.assertIn("torchaudio", domains)
             self.assertFalse(any(arg.startswith("torch==") for arg in core))
 
-    def test_cuda_trains_share_one_set_of_pins(self):
+    def test_cuda_trains_use_matching_dependency_pins(self):
         for cuda in self.utils.SUPPORTED_CUDA_VERSIONS:
             for machine in ("x86_64", "aarch64"):
                 with self.subTest(cuda=cuda, machine=machine):
                     commands = self.install_commands(cuda, machine)
                     self.assertEqual(len(commands), 4)
                     core, local, domains, examples = commands
-                    self.assert_pins(core, domains)
+                    train = f"cu{cuda[0]}{cuda[1]}"
+                    override = self.utils.CUDA_DEPENDENCY_OVERRIDES.get(train, {})
+                    torch_version = override.get("min_torch_version")
+                    self.assert_pins(
+                        core,
+                        domains,
+                        torch_version=(
+                            f"{torch_version}+{train}" if torch_version else None
+                        ),
+                    )
                     self.assertIn(
                         f"torchao=={self.installer.TORCHAO_NIGHTLY_VERSION}", core
                     )
-                    train = f"cu{cuda[0]}{cuda[1]}"
                     self.assertIn(
                         f"https://download.pytorch.org/whl/test/{train}", core
                     )
                     self.assertIn(
                         f"https://download.pytorch.org/whl/test/{train}", domains
                     )
-                    torchao_index = "cpu" if machine == "aarch64" else train
+                    torchao_index = (
+                        "cpu" if machine == "aarch64" or cuda == (13, 5) else train
+                    )
                     self.assertIn(
                         f"https://download.pytorch.org/whl/nightly/{torchao_index}",
                         core,
                     )
                     self.assertFalse(any("==" in arg for arg in local))
                     self.assertFalse(any("==" in arg for arg in examples))
+
+    def test_cuda_135_pin_advances_with_torch_pin(self):
+        for version in ("2.16.0", "2.17.0"):
+            with self.subTest(torch=version), patch.object(
+                self.installer, "TORCH_VERSION", version
+            ):
+                core, _, domains, _ = self.install_commands((13, 5))
+                for command in (core, domains):
+                    self.assertIn(f"torch=={version}+cu135", command)
 
     def test_cuda_13_0_falls_back_to_cpu_with_a_warning(self):
         self.assertNotIn((13, 0), self.utils.SUPPORTED_CUDA_VERSIONS)
@@ -128,6 +149,28 @@ class TestInstallDependencies(unittest.TestCase):
             with self.subTest(cuda=cuda):
                 core, _, domains, _ = self.install_commands(cuda, nightly=False)
                 self.assert_pins(core, domains, nightly=False)
+
+    def test_sentencepiece_pin_only_applies_to_linux_arm64(self):
+        text = (ROOT / "requirements-dev.txt").read_text()
+        requirement = Requirement(
+            next(line for line in text.splitlines() if line.startswith("sentencepiece"))
+        )
+        self.assertIn("0.2.2", requirement.specifier)
+        self.assertNotIn("0.2.3", requirement.specifier)
+        for system, machine, applies in (
+            ("Linux", "aarch64", True),
+            ("Linux", "arm64", True),
+            ("Linux", "x86_64", False),
+            ("Darwin", "arm64", False),
+            ("Windows", "ARM64", False),
+        ):
+            with self.subTest(system=system, machine=machine):
+                self.assertEqual(
+                    requirement.marker.evaluate(
+                        {"platform_system": system, "platform_machine": machine}
+                    ),
+                    applies,
+                )
 
     def test_no_cuda_keeps_default_pins(self):
         core, _, domains, _ = self.install_commands(None)
@@ -407,6 +450,18 @@ class TestInstallDependencies(unittest.TestCase):
                 self.assertIn(
                     f"{source_version}+git{source_commit[:7]}", metadata.specifier
                 )
+
+    def test_timm_pins_match_the_jit_compatible_release(self):
+        pins = []
+        for relative in ("requirements-examples.txt", ".ci/docker/requirements-ci.txt"):
+            text = (ROOT / relative).read_text()
+            requirement = Requirement(
+                next(line for line in text.splitlines() if line.startswith("timm"))
+            )
+            self.assertIn("1.0.31", requirement.specifier)
+            self.assertNotIn("1.0.7", requirement.specifier)
+            pins.append(str(requirement.specifier))
+        self.assertEqual(pins[0], pins[1])
 
     def test_wheel_torchao_bound_is_the_same_for_every_train(self):
         version = self.installer.TORCHAO_NIGHTLY_VERSION

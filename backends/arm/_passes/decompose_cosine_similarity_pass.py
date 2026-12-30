@@ -7,10 +7,6 @@ from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
-from executorch.backends.arm._passes.convert_full_like_to_full_pass import (
-    ConvertFullLikeToFullPass,
-)
-
 from executorch.backends.arm._passes.decompose_div_pass import DecomposeDivPass
 from executorch.backends.arm._passes.decompose_sum_pass import DecomposeSumPass
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
@@ -28,9 +24,8 @@ class DecomposeCosineSimilarityPass(ArmOpTargetedPass):
             sum(mul(x, x), dims, keepdim=False),
             0.5,
         )
-        eps = full((), eps_scalar)
-        n1c = max(norm1, eps)
-        n2c = max(norm2, eps)
+        n1c = clamp(norm1, min=eps)
+        n2c = clamp(norm2, min=eps)
         denom = mul(n1c, n2c)
         out = div(dot, denom)
 
@@ -39,7 +34,6 @@ class DecomposeCosineSimilarityPass(ArmOpTargetedPass):
     _passes_required_after: Set[Type[ExportPass]] = {
         DecomposeDivPass,
         DecomposeSumPass,
-        ConvertFullLikeToFullPass,
         InsertTableOpsPass,
     }
     target_ops = torch_cosine_similarity
@@ -51,7 +45,7 @@ class DecomposeCosineSimilarityPass(ArmOpTargetedPass):
 
         x1, x2 = args[0], args[1]
         dim = kwargs.get("dim", 1)
-        eps = kwargs.get("eps", 1e-8)
+        eps = args[3] if len(args) > 3 else kwargs.get("eps", 1e-8)
         dims = [dim] if isinstance(dim, int) else list(dim)
 
         # 1) dot
@@ -78,20 +72,15 @@ class DecomposeCosineSimilarityPass(ArmOpTargetedPass):
             torch.ops.aten.pow.Tensor_Scalar, (s2, 0.5), {}, meta
         )
 
-        # 3) eps scalar - we need to broadcast ourselves as TOSA dont do this for scalar
-        eps_t = super().call_operator(
-            torch.ops.aten.full_like.default, (norm1, eps), {}, meta
-        )
-
-        # 4) clamp to avoid zero division
+        # 3) Clamp both norms to epsilon before dividing.
         n1c = super().call_operator(
-            torch.ops.aten.maximum.default, (norm1, eps_t), {}, meta
+            torch.ops.aten.clamp.default, (norm1, eps), {}, meta
         )
         n2c = super().call_operator(
-            torch.ops.aten.maximum.default, (norm2, eps_t), {}, meta
+            torch.ops.aten.clamp.default, (norm2, eps), {}, meta
         )
 
-        # 5) denom and divide
+        # 4) denom and divide
         denom = super().call_operator(torch.ops.aten.mul.Tensor, (n1c, n2c), {}, meta)
         out = super().call_operator(torch.ops.aten.div.Tensor, (dot, denom), {}, meta)
 

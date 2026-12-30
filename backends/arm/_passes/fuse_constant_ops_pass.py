@@ -11,6 +11,7 @@ import torch._export.utils
 import torch.fx
 from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_first_fake_tensor,
     get_param_tensor,
@@ -23,10 +24,7 @@ from executorch.backends.arm._passes.fuse_equal_placeholders_pass import (
 from executorch.backends.arm._passes.match_arg_dtype_pass import MatchArgDtypePass
 from executorch.backends.arm.tosa.dialect.shape import meta_has_shape_mark
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -147,7 +145,7 @@ class FuseConstantArgsPass(ArmPass):
             if data.abs().max() <= special_dtype.max():
                 to_node.meta[TosaSpecialDtype.meta_key()] = special_dtype
 
-    def _fuse_nodes(self, node) -> bool:
+    def _fuse_nodes(self, node, widening_casts) -> bool:
         """Takes a node with only parameter inputs and replaces it with one
         constant tensor node with the operations already carried out on the
         data.
@@ -165,7 +163,11 @@ class FuseConstantArgsPass(ArmPass):
                 qparams.get(arg_index) if qparams and arg_index is not None else None
             )
             if isinstance(arg, torch.fx.Node) and arg in input_nodes:
-                t = get_param_tensor(self.exported_program, arg)
+                t = get_param_tensor(
+                    self.exported_program, widening_casts.get(arg, arg)
+                )
+                if arg in widening_casts:
+                    t = arg.target(t, *arg.args[1:], **arg.kwargs)
                 if qparam is not None:
                     t = qparam.dequantize_value(t)
                 return t
@@ -190,7 +192,7 @@ class FuseConstantArgsPass(ArmPass):
             q_params = node.meta["output_qparams"][0]
             data = q_params.quantize_value(data)
 
-        insert_pos = list(node.all_input_nodes)[0]
+        insert_pos = widening_casts.get(input_nodes[0], input_nodes[0])
 
         # Make new node the same kind as the first constant input
         input_kind = get_constant_placeholder_kind(self.exported_program, insert_pos)
@@ -198,13 +200,14 @@ class FuseConstantArgsPass(ArmPass):
 
         # Create new node
         with node.graph.inserting_before(insert_pos):
-            const_node = create_constant_placeholder(
+            const_node = create_constant_placeholder_from_node(
                 exp_program=self.exported_program,
                 graph=node.graph,
                 kind=input_kind,
                 name=node.name + "_fused_const",
                 data=data,
                 persistent_buffer=persistent_buffer,
+                from_node=node,
             )
 
         self._propagate_special_dtype(input_nodes, const_node, data)
@@ -226,27 +229,45 @@ class FuseConstantArgsPass(ArmPass):
         if fused:
             logger.debug("FuseConstantArgsPass: fused %d constant operator(s).", fused)
 
+    @staticmethod
+    def _is_widening_float_cast(node: torch.fx.Node) -> bool:
+        if (
+            node.target != exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+            or node.meta.get("input_qparams")
+            or node.meta.get("output_qparams")
+        ):
+            return False
+        src = get_first_fake_tensor(node.all_input_nodes[0]).dtype
+        dst = get_first_fake_tensor(node).dtype
+        return (
+            src.is_floating_point
+            and dst.is_floating_point
+            and src.itemsize < dst.itemsize
+        )
+
+    def _can_fuse(self, node: torch.fx.Node) -> bool:
+        if node.op != "call_function":
+            return False
+        if node.target == exir_ops.backend.tosa.RESCALE.default:
+            # Leave fusing of RESCALES to the compiler.
+            return False
+        if self._is_tosa_dialect_op(
+            node.target
+        ) and not self._has_real_tosa_dialect_impl(node.target):
+            return False
+        return not self._arg_contains_symbolic_shape((node.args, node.kwargs))
+
     def call(self, graph_module):
         modified = False
         fused = 0
+        widening_casts: dict[torch.fx.Node, torch.fx.Node] = {}
         input_nodes_to_maybe_delete = set()
         for node in graph_module.graph.nodes:
-            if node.op != "call_function":
-                continue
-            if node.target == exir_ops.backend.tosa.RESCALE.default:
-                # Leave fusing of RESCALES to the compiler.
-                continue
-            if self._is_tosa_dialect_op(
-                node.target
-            ) and not self._has_real_tosa_dialect_impl(node.target):
-                continue
-            # Don't fuse ops whose explicit args/kwargs include symbolic shape values.
-            if self._arg_contains_symbolic_shape(
-                node.args
-            ) or self._arg_contains_symbolic_shape(node.kwargs):
+            if not self._can_fuse(node):
                 continue
 
-            input_nodes = node.all_input_nodes
+            operands = node.all_input_nodes
+            input_nodes = [widening_casts.get(arg, arg) for arg in operands]
             if len(input_nodes) == 0:
                 continue
             # A mutable buffer is streaming state, not a constant: folding it
@@ -265,8 +286,19 @@ class FuseConstantArgsPass(ArmPass):
             )
             if not all(input_nodes_constant):
                 continue
+            # Keep constants compact, but evaluate the cast if its consumer
+            # can be folded entirely at compile time.
+            if operands[0] not in widening_casts and self._is_widening_float_cast(node):
+                widening_casts[node] = operands[0]
+                continue
+            if (
+                node.target == exir_ops.edge.aten.slice_copy.Tensor
+                and operands[0] in widening_casts
+            ):
+                # Keep slices of widened weights in their original precision.
+                continue
             try:
-                did_fuse = self._fuse_nodes(node)
+                did_fuse = self._fuse_nodes(node, widening_casts)
                 if did_fuse:
                     modified |= did_fuse
                     fused += 1
@@ -343,13 +375,14 @@ class ComputeConstantOpsAOTPass(ArmPass):
         persistent_buffer = True
 
         with node.graph.inserting_before(insert_pos):
-            const_node = create_constant_placeholder(
+            const_node = create_constant_placeholder_from_node(
                 exp_program=self.exported_program,
                 graph=node.graph,
                 kind=input_kind,
                 name=node.name + "_pre_computed",
                 data=data,
                 persistent_buffer=persistent_buffer,
+                from_node=node,
             )
         node.replace_all_uses_with(const_node)
 

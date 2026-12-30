@@ -463,7 +463,7 @@ def test_deepseek_r1_distill_qwen_tosa_mxfp8_fp32(
             cosine_threshold=0.995,
             mxfp_config=mxfp_config,
             tosa_version="1.1",
-            tosa_extensions=["mxfp"],
+            tosa_extensions=["mx_common", "mx_fp8e4m3fn", "matmul_t"],
         )
         pipeline.run()
 
@@ -491,7 +491,7 @@ def test_deepseek_r1_distill_qwen_tosa_mxfp8_bf16(
             cosine_threshold=0.995,
             mxfp_config=mxfp_config,
             tosa_version="1.1",
-            tosa_extensions=["bf16", "mxfp"],
+            tosa_extensions=["bf16", "mx_common", "mx_fp8e4m3fn", "matmul_t"],
         )
         pipeline.run()
 

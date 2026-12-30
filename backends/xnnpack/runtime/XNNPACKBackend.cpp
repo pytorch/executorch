@@ -92,7 +92,6 @@ class XnnpackBackend final
 
     const xnnpack::delegate::XNNCompilerOptions compiler_options{
         .use_weight_cache = options_.resolve_weight_cache(context),
-        .disable_packed_lhs = options_.resolve_disable_packed_lhs(context),
     };
     // Per-path weights cache: same-path PTEs share an instance and
     // serialize on its mutex; different paths run in parallel.

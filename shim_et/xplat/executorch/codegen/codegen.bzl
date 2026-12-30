@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "get_default_executorch_platforms", "is_xplat", "runtime", "struct_to_json")
 load("@fbsource//xplat/executorch/build:selects.bzl", "selects")
 load(
@@ -553,14 +558,13 @@ def get_optimized_lib_deps():
         "//executorch/kernels/optimized/cpu:add_sub_impl",
         "//executorch/kernels/optimized/cpu:binary_ops",
         "//executorch/kernels/optimized/cpu:fft_utils",
-        "//executorch/kernels/optimized/cpu:grid_sampler_2d_fp16_hw_impl",
         "//executorch/kernels/optimized/cpu:moments_utils",
         "//executorch/kernels/optimized:libblas",
         "//executorch/kernels/optimized:libutils",
         "//executorch/kernels/optimized:libvec",
         "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         "//executorch/runtime/kernel:kernel_includes",
-        "fbsource//third-party/cpuinfo:cpuinfo",
+        "//executorch/extension/threadpool:threadpool",
     ] + get_vec_deps()
 
 def build_portable_header_lib(name, oplist_header_name, feature = None, **kwargs):
@@ -587,7 +591,8 @@ def build_portable_lib(
         feature = None,
         expose_operator_symbols = False,
         visibility = ["PUBLIC"],
-        platforms = get_default_executorch_platforms()):
+        platforms = get_default_executorch_platforms(),
+        compiler_flags = []):
     """
     WARNING: Before using this, please consider using executorch_generated_lib instead. This
     function is only for special cases where you need to build a portable kernel library with
@@ -613,6 +618,7 @@ def build_portable_lib(
         feature: feature to use for the new portable kernel library.
         expose_operator_symbols: expose operator symbols to library users. This only works in xplat.
         visibility: visibility of the new portable kernel library.
+        compiler_flags: additional compiler flags passed to the portable kernel library.
     """
 
     if not portable_header_lib:
@@ -644,14 +650,15 @@ def build_portable_lib(
     # library, and it blocks users like unit tests to use kernel
     # implementation directly. So we enable this for xplat only.
     # GCC's C++ frontend rejects this C-only flag under -Werror.
-    compiler_flags = select({
+    lib_compiler_flags = select({
         "DEFAULT": ["-Wno-missing-prototypes"],
         "ovr_config//compiler:gcc": [],
     }) if not runtime.is_oss else ["-Wno-missing-prototypes"]
     if not expose_operator_symbols and is_xplat():
         # Removing '-fvisibility=hidden' exposes operator symbols.
         # This allows operators to be called outside of the kernel registry.
-        compiler_flags += ["-fvisibility=hidden"]
+        lib_compiler_flags += ["-fvisibility=hidden"]
+    lib_compiler_flags += compiler_flags
 
     # Build portable lib.
     runtime.cxx_library(
@@ -659,7 +666,7 @@ def build_portable_lib(
         srcs = portable_source_files,
         exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"],
         deps = get_portable_lib_deps() + [":" + portable_header_lib],
-        compiler_flags = compiler_flags,
+        compiler_flags = lib_compiler_flags,
         # WARNING: using a deprecated API to avoid being built into a shared
         # library. In the case of dynamically loading so library we don't want
         # it to depend on other so libraries because that way we have to
@@ -673,7 +680,7 @@ def build_portable_lib(
         platforms = platforms,
     )
 
-def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature = None, expose_operator_symbols = False, platforms = get_default_executorch_platforms()):
+def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature = None, expose_operator_symbols = False, platforms = get_default_executorch_platforms(), compiler_flags = []):
     """Build optimized lib from source. We build from source so that the generated header file,
     selected_op_variants.h, can be used to selectively build the lib for different dtypes.
     """
@@ -695,21 +702,22 @@ def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature =
     # implementation directly. So we enable this for xplat only.
     # Drop the Clang-only flags for GCC: its C++ frontend rejects
     # -Wno-missing-prototypes under -Werror.
-    compiler_flags = select({
+    lib_compiler_flags = select({
         "DEFAULT": ["-Wno-missing-prototypes", "-Wno-pass-failed", "-Wno-global-constructors", "-Wno-shadow"],
         "ovr_config//compiler:gcc": ["-Wno-pass-failed", "-Wno-shadow"],
     }) if not runtime.is_oss else ["-Wno-missing-prototypes", "-Wno-pass-failed", "-Wno-global-constructors", "-Wno-shadow"]
     if not expose_operator_symbols and is_xplat():
         # Removing '-fvisibility=hidden' exposes operator symbols.
         # This allows operators to be called outside of the kernel registry.
-        compiler_flags += ["-fvisibility=hidden"]
+        lib_compiler_flags += ["-fvisibility=hidden"]
+    lib_compiler_flags += compiler_flags
 
     # Build optimized lib.
     runtime.cxx_library(
         name = name,
         srcs = optimized_source_files,
         exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"],
-        compiler_flags = compiler_flags,
+        compiler_flags = lib_compiler_flags,
         platforms = platforms,
         preprocessor_flags = get_vec_preprocessor_flags(),
         # sleef needs to be added as a direct dependency of the operator target when building for Android,
@@ -839,6 +847,7 @@ def executorch_generated_lib(
         fbcode_deps = [],
         platforms = get_default_executorch_platforms(),
         compiler_flags = [],
+        kernel_compiler_flags = [],
         kernel_deps = [],
         dtype_selective_build = False,
         feature = None,
@@ -893,6 +902,11 @@ def executorch_generated_lib(
         xplat_deps: Additional xplat deps, can be used to provide custom operator library.
         fbcode_deps: Additional fbcode deps, can be used to provide custom operator library.
         compiler_flags: compiler_flags args to runtime.cxx_library
+        kernel_compiler_flags: Additional compiler flags forwarded to both the
+            portable and optimized kernel libraries rebuilt from source when
+            `dtype_selective_build = True` (e.g. `-Oz` or `-include` flags; not
+            applied to prebuilt `get_portable_lib_deps()` utility libraries).
+            Fails if set when `dtype_selective_build` is False.
         dtype_selective_build: In additional to operator selection, dtype selective build
             further selects the dtypes for each operator. Can be used with model or dict
             selective build APIs, where dtypes can be specified.
@@ -934,6 +948,9 @@ def executorch_generated_lib(
             fail("""
             expose_operator_symbols is only available in dtype selective build mode.
             See: https://www.internalfb.com/wiki/PyTorch/Teams/Edge/PyTorch_Edge_Core_Team/Dtype_Selective_Build/""")
+
+    if kernel_compiler_flags != [] and not dtype_selective_build:
+        fail("kernel_compiler_flags is only available when dtype_selective_build is True.")
 
     if dtype_selective_build:
         if not expose_operator_symbols and not (is_xplat() or runtime.is_oss):
@@ -1048,7 +1065,7 @@ def executorch_generated_lib(
 
             # Build portable lib.
             portable_lib_name = name + "_portable_lib"
-            build_portable_lib(name = portable_lib_name, portable_header_lib = portable_header_lib, feature = feature, expose_operator_symbols = expose_operator_symbols, platforms = platforms)
+            build_portable_lib(name = portable_lib_name, portable_header_lib = portable_header_lib, feature = feature, expose_operator_symbols = expose_operator_symbols, platforms = platforms, compiler_flags = kernel_compiler_flags)
             kernel_deps.append(":{}".format(portable_lib_name))
 
         if "//executorch/kernels/optimized:optimized_operators" in kernel_deps:
@@ -1057,7 +1074,7 @@ def executorch_generated_lib(
 
             # Build optimized lib.
             optimized_lib_name = name + "_optimized_lib"
-            build_optimized_lib(optimized_lib_name, oplist_header_name, portable_header_lib, feature, expose_operator_symbols, platforms = platforms)
+            build_optimized_lib(optimized_lib_name, oplist_header_name, portable_header_lib, feature, expose_operator_symbols, platforms = platforms, compiler_flags = kernel_compiler_flags)
             kernel_deps.append(":{}".format(optimized_lib_name))
 
     # Exports headers that declare the function signatures of the C++ functions

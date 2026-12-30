@@ -19,6 +19,8 @@ from executorch.backends.arm._passes.arm_pass_utils import (
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
+    CheckResolvedTensorShapes,
+    is_quantized,
     register_tosa_support_check,
     SupportedTOSAOperatorCheck,
 )
@@ -332,4 +334,49 @@ class ConvolutionSupported(SupportedTOSAOperatorCheck):
                 )
                 return False
 
+        return True
+
+
+def matches_vgf_depthwise_conv1d_pattern(value, weight, args):
+    """Match floating-point depthwise Conv1d for VGF decomposition.
+
+    Args:
+        value (torch.Tensor): Convolution input metadata.
+        weight (torch.Tensor): Convolution weight metadata.
+        args (tuple): Arguments to aten.convolution.
+
+    Returns:
+        bool: Whether the convolution matches the decomposition pattern.
+
+    """
+    _, _, _, stride, padding, dilation, transposed, _, groups = args
+    shape, weight_shape = value.shape, weight.shape
+    return (
+        len(shape) == 3
+        and len(weight_shape) == 3
+        and value.dtype in (torch.float16, torch.float32)
+        and weight.dtype == value.dtype
+        and not transposed
+        and list(stride) == [1]
+        and list(padding) == [0]
+        and list(dilation) == [1]
+        and groups == shape[1]
+        and weight_shape[0] == groups
+        and weight_shape[1] == 1
+        and isinstance(weight_shape[2], int)
+        and weight_shape[2] > 1
+    )
+
+
+class VgfDepthwiseConv1dSupported(CheckResolvedTensorShapes):
+    """Reject symbolic shapes when VGF needs to decompose depthwise Conv1d."""
+
+    def is_node_supported(self, submodules, node):
+        """Check whether VGF can delegate this node."""
+        if node.target != exir_ops.edge.aten.convolution.default or is_quantized(node):
+            return True
+        value = get_first_fake_tensor(node.args[0])
+        weight = get_first_fake_tensor(node.args[1])
+        if matches_vgf_depthwise_conv1d_pattern(value, weight, node.args):
+            return super().is_node_supported(submodules, node)
         return True

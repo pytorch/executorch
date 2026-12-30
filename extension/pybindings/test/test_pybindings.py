@@ -3768,6 +3768,55 @@ print("ran after its program was dropped")
         )
         self.assertIn("ran after its program was dropped", completed.stdout)
 
+    def test_writing_etdump_twice_writes_the_same_trace(self):
+        # A broken second write corrupts memory, so it runs in a subprocess.
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        script = """
+import os
+import sys
+
+import torch
+from executorch.extension.pybindings import portable_lib as runtime
+
+with open(sys.argv[1], "rb") as source:
+    program = runtime._load_program_from_buffer(source.read(), enable_etdump=True)
+program.load_method("forward")([torch.ones(2, 2), torch.ones(2, 2)])
+program.write_etdump_result_to_file(sys.argv[2])
+if not os.path.exists(sys.argv[2]):
+    print("no trace")
+    sys.exit()
+program.write_etdump_result_to_file(sys.argv[3])
+with open(sys.argv[2], "rb") as first, open(sys.argv[3], "rb") as second:
+    print("same trace" if first.read() == second.read() else "different traces")
+"""
+        exported_program, _ = create_program(ModuleAdd())
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "add.pte")
+            with open(path, "wb") as file:
+                file.write(exported_program.buffer)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script,
+                    path,
+                    os.path.join(directory, "first.etdp"),
+                    os.path.join(directory, "second.etdp"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        if "no trace" in completed.stdout:
+            self.skipTest("this build does not record ETDump events")
+        self.assertIn("same trace", completed.stdout)
+
     def test_program_data_separation(self) -> None:
         eager_module = ModuleLinear()
         inputs = eager_module.get_inputs()

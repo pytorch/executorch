@@ -963,6 +963,55 @@ TEST_F(ProfilerETDumpTest, WriteAfterGetETDumpData) {
   }
 }
 
+TEST_F(ProfilerETDumpTest, GetDataTwiceReturnsTheSameData) {
+  for (size_t i = 0; i < 2; i++) {
+    etdump_gen[i]->create_event_block("test_block");
+    EventTracerEntry entry = etdump_gen[i]->start_profiling("test_event", 0, 1);
+    etdump_gen[i]->end_profiling(entry);
+
+    ETDumpResult first = etdump_gen[i]->get_etdump_data();
+    ASSERT_TRUE(first.buf != nullptr);
+    ASSERT_TRUE(first.size != 0);
+    const std::vector<uint8_t> first_data(
+        static_cast<uint8_t*>(first.buf),
+        static_cast<uint8_t*>(first.buf) + first.size);
+    if (!etdump_gen[i]->is_static_etdump()) {
+      free(first.buf);
+    }
+    // A Method::step() after one that returned EndOfMethod starts an event
+    // and never ends it.
+    etdump_gen[i]->start_profiling("Method::step");
+    ETDumpResult second = etdump_gen[i]->get_etdump_data();
+    ASSERT_TRUE(second.buf != nullptr);
+    EXPECT_EQ(
+        std::vector<uint8_t>(
+            static_cast<uint8_t*>(second.buf),
+            static_cast<uint8_t*>(second.buf) + second.size),
+        first_data);
+    if (!etdump_gen[i]->is_static_etdump()) {
+      free(second.buf);
+    }
+
+    etdump_gen[i]->create_event_block("next_block");
+    ETDumpResult third = etdump_gen[i]->get_etdump_data();
+    ASSERT_TRUE(third.buf != nullptr);
+    size_t size = 0;
+    etdump_ETDump_table_t etdump = etdump_ETDump_as_root_with_identifier(
+        flatbuffers_read_size_prefix(third.buf, &size),
+        etdump_ETDump_file_identifier);
+    ASSERT_NE(etdump, nullptr);
+    etdump_RunData_vec_t run_data_vec = etdump_ETDump_run_data(etdump);
+    ASSERT_EQ(etdump_RunData_vec_len(run_data_vec), 1);
+    EXPECT_EQ(
+        std::string(
+            etdump_RunData_name(etdump_RunData_vec_at(run_data_vec, 0))),
+        "next_block");
+    if (!etdump_gen[i]->is_static_etdump()) {
+      free(third.buf);
+    }
+  }
+}
+
 TEST_F(ProfilerETDumpTest, LogWithRegexAndUnsetDelegateDebugIdOnTensor) {
   check_log_with_filter(
       "filtered_event",

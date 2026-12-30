@@ -51,10 +51,12 @@ Error fake_get_constant_original_fqn(
   return Error::Ok;
 }
 
-Error fake_extract_constants_map(
+Error fake_extract_constants_map_entries(
     aoti::AOTInductorModelContainerHandle,
-    aoti::AOTInductorConstantMapHandle,
+    const aoti::AOTInductorConstantMapEntry**,
+    size_t* num_entries,
     bool) {
+  *num_entries = 0;
   return Error::Ok;
 }
 
@@ -71,6 +73,7 @@ struct FakeContainer {
   std::vector<std::string> internal_names;
   std::vector<std::string> fqns;
   std::unordered_map<std::string, aoti::AtenTensorHandle> extracted;
+  std::vector<aoti::AOTInductorConstantMapEntry> entries;
   size_t update_calls = 0;
   size_t last_num_pairs = 0;
   std::string last_name;
@@ -108,14 +111,18 @@ Error fake_container_get_constant_original_fqn(
   return Error::Ok;
 }
 
-Error fake_container_extract_constants_map(
+Error fake_container_extract_constants_map_entries(
     aoti::AOTInductorModelContainerHandle container,
-    aoti::AOTInductorConstantMapHandle map_handle,
+    const aoti::AOTInductorConstantMapEntry** entries,
+    size_t* num_entries,
     bool) {
   auto* c = reinterpret_cast<FakeContainer*>(container);
-  auto* out = reinterpret_cast<
-      std::unordered_map<std::string, aoti::AtenTensorHandle>*>(map_handle);
-  *out = c->extracted;
+  c->entries.clear();
+  for (const auto& [fqn, tensor] : c->extracted) {
+    c->entries.push_back({fqn.c_str(), tensor});
+  }
+  *entries = c->entries.data();
+  *num_entries = c->entries.size();
   return Error::Ok;
 }
 
@@ -148,7 +155,7 @@ cu::CudaDelegateHandle fake_symbol_handle() {
   handle.get_num_constants = fake_get_num_constants;
   handle.get_constant_name = fake_get_constant_name;
   handle.get_constant_original_fqn = fake_get_constant_original_fqn;
-  handle.extract_constants_map = fake_extract_constants_map;
+  handle.extract_constants_map_entries = fake_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
       fake_update_user_managed_pairs;
   return handle;
@@ -161,7 +168,8 @@ cu::CudaDelegateHandle fake_container_handle(FakeContainer* container) {
   handle.get_num_constants = fake_container_get_num_constants;
   handle.get_constant_name = fake_container_get_constant_name;
   handle.get_constant_original_fqn = fake_container_get_constant_original_fqn;
-  handle.extract_constants_map = fake_container_extract_constants_map;
+  handle.extract_constants_map_entries =
+      fake_container_extract_constants_map_entries;
   handle.update_user_managed_constant_buffer_pairs =
       fake_container_update_user_managed_pairs;
   return handle;
@@ -249,6 +257,15 @@ TEST(CudaMutableStateTest, ForgetHandleDropsAssociation) {
     cu::mutable_state_forget_handle(&handle);
     EXPECT_EQ(cu::mutable_state_rebind_for_execute(&handle), Error::Internal);
   });
+}
+
+TEST(CudaMutableStateTest, LibraryThatCannotListItsConstantsIsUnavailable) {
+  cu::MutableStateContextOwner c;
+  cu::CudaDelegateHandle handle = fake_symbol_handle();
+  handle.extract_constants_map_entries = nullptr;
+
+  c.with_load_scope([&] { cu::mutable_state_note_handle(&handle); });
+  EXPECT_FALSE(c.available());
 }
 
 TEST(CudaMutableStateTest, CreateSessionRejectsEmptyFqns) {
@@ -350,6 +367,53 @@ TEST(CudaMutableStateTest, RebindRejectsCudaGraphHandle) {
           token.get(),
           [&] { return cu::mutable_state_rebind_for_execute(&handle); }),
       Error::NotSupported);
+
+  c.destroy_session(token.get());
+  EXPECT_EQ(cudaFree(source_ptr), cudaSuccess);
+}
+
+// A capture would record this session's buffers into every replay, and
+// creating them allocates and copies synchronously.
+TEST(CudaMutableStateTest, RebindRejectsCapture) {
+  if (!cuda_device_available()) {
+    GTEST_SKIP() << "CUDA device unavailable";
+  }
+
+  void* source_ptr = nullptr;
+  auto source_tensor = make_device_tensor({1.0f}, &source_ptr);
+  ASSERT_NE(source_tensor, nullptr);
+  ASSERT_NE(source_ptr, nullptr);
+
+  FakeContainer container;
+  container.internal_names = {"internal_state"};
+  container.fqns = {"model.state"};
+  container.extracted["model.state"] =
+      reinterpret_cast<aoti::AtenTensorHandle>(source_tensor.get());
+  cu::MutableStateContextOwner c;
+  cu::CudaDelegateHandle handle = fake_container_handle(&container);
+
+  c.register_fqns({"model.state"});
+  c.with_load_scope([&] { cu::mutable_state_note_handle(&handle); });
+  ASSERT_TRUE(c.available());
+  ASSERT_EQ(c.validate_coverage(), Error::Ok);
+
+  auto token = c.create_session();
+  ASSERT_TRUE(token.ok());
+
+  // With no stream selected, the backend runs on the per-thread stream.
+  ASSERT_EQ(
+      cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed),
+      cudaSuccess);
+  const Error status = c.with_active_session(token.get(), [&] {
+    return cu::mutable_state_rebind_for_execute(&handle);
+  });
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamEndCapture(cudaStreamPerThread, &graph), cudaSuccess);
+  if (graph != nullptr) {
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(status, Error::NotSupported);
+  EXPECT_EQ(container.update_calls, 0u);
 
   c.destroy_session(token.get());
   EXPECT_EQ(cudaFree(source_ptr), cudaSuccess);

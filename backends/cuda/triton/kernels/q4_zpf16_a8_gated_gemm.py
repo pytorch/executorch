@@ -2,7 +2,7 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""q4_zpf16_a8 gate/up linears with the BF16 SiLU/mul epilogue.
+"""q4_zpf16_a8 gate/up linears with a fused SiLU/mul epilogue.
 
 The weight is a fused gate/up projection, rows ``[gate; up]`` (N = 2 * F) in
 the linear kernel layout, and the output is ``silu(gate) * up``, [M, F] BF16.
@@ -12,6 +12,10 @@ rounded to BF16 before the epilogue, exactly as the unfused linear's output
 would be, and split-K partials are reduced in a fixed order before it, so every
 variant matches its unfused linear followed by ``F.silu(gate) * up`` bit for
 bit when both run the same split (and, for the GEMV, the same tile).
+``swiglu_fp32`` instead keeps SiLU and the product in FP32 and rounds once, to
+the BF16 output: ``gate * (1 / (1 + exp(-gate))) * up`` in FP32 of the BF16
+gate and up, with a correctly rounded reciprocal of the FP32 denominator
+(eager ``gate * torch.sigmoid(gate) * up`` on CUDA, bit for bit).
 
 ``triton::q4_zpf16_a8_gate_up_gemv`` is the dp4a decode GEMV,
 ``Q4_ZPF16_A8_GATE_UP`` the small-M INT8 tensor-core buckets
@@ -84,12 +88,17 @@ _DYNAMIC_M_TILES = (
 
 
 @triton.jit
-def _silu_mul(gate, up, DTYPE: tl.constexpr):
-    """silu(gate) * up in the eager op order: gate and up rounded to DTYPE,
-    silu(gate) rounded to DTYPE, the product in FP32."""
+def _silu_mul(gate, up, DTYPE: tl.constexpr, SWIGLU_FP32: tl.constexpr):
+    """silu(gate) * up of gate and up rounded to DTYPE. In the eager op order
+    silu(gate) is rounded to DTYPE before the FP32 product; with SWIGLU_FP32
+    SiLU is gate times the correctly rounded reciprocal of the FP32
+    denominator 1 + exp(-gate), and SiLU and the product stay FP32."""
     gate = gate.to(DTYPE).to(tl.float32)
     up = up.to(DTYPE).to(tl.float32)
-    activated = (gate / (1.0 + libdevice.exp(-gate))).to(DTYPE).to(tl.float32)
+    if SWIGLU_FP32:
+        activated = gate * tl.div_rn(1.0, 1.0 + libdevice.exp(-gate))
+    else:
+        activated = (gate / (1.0 + libdevice.exp(-gate))).to(DTYPE).to(tl.float32)
     return activated * up
 
 
@@ -112,6 +121,7 @@ def _reduce_gate_up(
     N: tl.constexpr,
     SPLIT: tl.constexpr,
     SCALE: tl.constexpr,
+    SWIGLU_FP32: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Sums the FP32 [SPLIT, >=M, N] gate/up partials in split order, times
@@ -129,19 +139,28 @@ def _reduce_gate_up(
         a_scale = tl.load(AS + row, mask, 0).to(tl.float32)
         gate = gate * a_scale
         up = up * a_scale
-    tl.store(Y + index, _silu_mul(gate, up, Y.dtype.element_ty), mask)
+    tl.store(Y + index, _silu_mul(gate, up, Y.dtype.element_ty, SWIGLU_FP32), mask)
 
 
-def _reduce(partial, a_scale, out, *, scale):
+def _reduce(partial, a_scale, out, *, scale, swiglu_fp32):
     m, n = out.shape[0], partial.shape[2]
     wrap_triton(_reduce_gate_up)[(triton.cdiv(m * (n // 2), 1024),)](
-        partial, a_scale, out, m, partial.stride(0), n, partial.shape[0], scale, 1024
+        partial,
+        a_scale,
+        out,
+        m,
+        partial.stride(0),
+        n,
+        partial.shape[0],
+        scale,
+        swiglu_fp32,
+        1024,
     )
 
 
 @triton.autotune(
     configs=GEMV_CONFIGS,
-    key=["M", "N", "K", "SPLIT", "ROWS", "GROUP_SIZE"],
+    key=["M", "N", "K", "SPLIT", "ROWS", "GROUP_SIZE", "SWIGLU_FP32"],
     prune_configs_by={"early_config_prune": prune_stages},
     do_bench=graph_tile_bench,
 )
@@ -160,6 +179,7 @@ def _q4_zpf16_a8_gate_up_gemv(
     SPLIT: tl.constexpr,
     ROWS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    SWIGLU_FP32: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
@@ -176,9 +196,11 @@ def _q4_zpf16_a8_gate_up_gemv(
         if SPLIT == 1:
             val = val * tl.load(AS + row, row < M, 0).to(tl.float32)
             gate, up = tl.split(tl.reshape(val, (2, BN // 2)).trans(1, 0))
+            if SWIGLU_FP32:
+                gate = tl.where(row < M, gate, 1.0)
             tl.store(
                 Y + row * (N // 2) + output,
-                _silu_mul(gate, up, Y.dtype.element_ty),
+                _silu_mul(gate, up, Y.dtype.element_ty, SWIGLU_FP32),
                 (output < N // 2) & (row < M),
             )
         else:
@@ -195,7 +217,16 @@ def _check_gate_up(qdata):
 
 
 def launch_q4_zpf16_a8_gate_up_gemv(
-    codes, a_scale, group_sum, qdata, scale, offset, max_rows, *, split_k
+    codes,
+    a_scale,
+    group_sum,
+    qdata,
+    scale,
+    offset,
+    max_rows,
+    swiglu_fp32=False,
+    *,
+    split_k,
 ):
     m, k = codes.shape
     n = qdata.shape[0]
@@ -218,9 +249,10 @@ def launch_q4_zpf16_a8_gate_up_gemv(
         7,
         ROWS=rows,
         GROUP_SIZE=k // scale.shape[1],
+        SWIGLU_FP32=swiglu_fp32,
     )
     if split_k > 1 and not _QUEUING_ONLY.get():
-        _reduce(partial, a_scale, out, scale=True)
+        _reduce(partial, a_scale, out, scale=True, swiglu_fp32=swiglu_fp32)
     return out
 
 
@@ -241,23 +273,24 @@ def q4_zpf16_a8_gate_up_gemv(
     scale: torch.Tensor,
     offset: torch.Tensor,
     split_k: int = -1,
+    swiglu_fp32: bool = False,
 ) -> torch.Tensor:
     """BF16 [M, N/2] = silu(gate) * up of ``triton::q4_zpf16_a8_gemv``'s product
     (same operands and constraints), for a weight with rows [gate; up]
-    (N even). ``split_k`` < 0 times the split-K candidates during AOTI
-    compile."""
+    (N even); ``swiglu_fp32`` selects the single-rounding epilogue.
+    ``split_k`` < 0 times the split-K candidates during AOTI compile."""
     if torch.version.hip is not None:
         raise RuntimeError("q4_zpf16_a8 gate/up GEMV (dp4a PTX) requires an NVIDIA GPU")
     max_rows = _check_operands(codes, a_scale, group_sum, qdata, scale, offset)
     _check_gate_up(qdata)
-    args = (codes, a_scale, group_sum, qdata, scale, offset, max_rows)
+    args = (codes, a_scale, group_sum, qdata, scale, offset, max_rows, swiglu_fp32)
     if split_k < 0:
         return _launch_gate_up_gemv(*args)
     return launch_q4_zpf16_a8_gate_up_gemv(*args, split_k=split_k)
 
 
 @q4_zpf16_a8_gate_up_gemv.register_fake
-def _(codes, a_scale, group_sum, qdata, scale, offset, split_k=-1):
+def _(codes, a_scale, group_sum, qdata, scale, offset, split_k=-1, swiglu_fp32=False):
     _check_operands(codes, a_scale, group_sum, qdata, scale, offset)
     _check_gate_up(qdata)
     return codes.new_empty((codes.shape[0], qdata.shape[0] // 2), dtype=torch.bfloat16)
@@ -285,6 +318,7 @@ def _q4_zpf16_a8_gate_up_kernel(
     BLOCK_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
     PIPELINE_STAGES: tl.constexpr,
+    SWIGLU_FP32: tl.constexpr,
 ):
     """``q4_zpf16_a8_small_m_gemm._q4_zpf16_a8_kernel`` over gate/up tiles:
     the epilogue into the [M, N/2] output without split-K, else
@@ -330,10 +364,14 @@ def _q4_zpf16_a8_gate_up_kernel(
         )
     else:
         gate, up = tl.split(tl.reshape(acc, (BLOCK_M, 2, BLOCK_N // 2)).trans(0, 2, 1))
+        if SWIGLU_FP32:
+            # Rows past M are never stored; a constant gate lets their FP32
+            # epilogue fold away.
+            gate = tl.where((m < M)[:, None], gate, 1.0)
         output = pid_n * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
         tl.store(
             out + m[:, None] * stride_om + output[None, :] * stride_on,
-            _silu_mul(gate, up, out.dtype.element_ty),
+            _silu_mul(gate, up, out.dtype.element_ty, SWIGLU_FP32),
             (m[:, None] < M) & (output[None, :] < N // 2),
         )
 
@@ -348,7 +386,7 @@ _BUCKET_KERNELS = {
             )
             for block_m, block_n, warps, stages in _TILE_SPACE[bucket]
         ],
-        key=["M", "N", "K", "SPLIT_K", "GROUP_SIZE"],
+        key=["M", "N", "K", "SPLIT_K", "GROUP_SIZE", "SWIGLU_FP32"],
         prune_configs_by={"early_config_prune": _prune},
         do_bench=graph_tile_bench,
     )(_q4_zpf16_a8_gate_up_kernel)
@@ -356,7 +394,7 @@ _BUCKET_KERNELS = {
 }
 
 
-def _launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset):
+def _launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32):
     """``launch_split_k_gemm`` arguments shared by the static and dynamic
     launches: the N/2-wide output, and the gate/up reduce of the partials."""
     return {
@@ -368,8 +406,11 @@ def _launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset):
         "inputs": (codes, a_scale, group_sum, qdata, scale, offset),
         "shape_args": (codes.shape[0], qdata.shape[0], codes.shape[1]),
         "out_n": qdata.shape[0] // 2,
-        "reduce": lambda partial, out: _reduce(partial, a_scale, out, scale=False),
+        "reduce": lambda partial, out: _reduce(
+            partial, a_scale, out, scale=False, swiglu_fp32=swiglu_fp32
+        ),
         "GROUP_SIZE": codes.shape[1] // scale.shape[1],
+        "SWIGLU_FP32": swiglu_fp32,
     }
 
 
@@ -379,30 +420,56 @@ def _launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset):
     candidate_prepass=_compile_every_candidate_at_once,
     do_bench=graph_launch_bench,
 )
-def _launch_static(bucket, codes, a_scale, group_sum, qdata, scale, offset, *, split_k):
+def _launch_static(
+    bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32, *, split_k
+):
     check_split_k(split_k, codes.shape[1], Q4_ZPF16_K_BLOCK)
     return launch_split_k_gemm(
         _BUCKET_KERNELS[bucket],
         split_k=split_k,
-        **_launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset),
+        **_launch_args(
+            bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32
+        ),
         MIN_M=0,
         MAX_M=bucket,
     )
 
 
-def _launch_dynamic(bucket, codes, a_scale, group_sum, qdata, scale, offset):
+def _launch_dynamic(
+    bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32
+):
     return launch_dynamic_m_tiles(
         _q4_zpf16_a8_gate_up_kernel,
         _DYNAMIC_M_TILES,
         k_split_units=codes.shape[1] // Q4_ZPF16_K_BLOCK,
-        **_launch_args(bucket, codes, a_scale, group_sum, qdata, scale, offset),
+        **_launch_args(
+            bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32
+        ),
     )
 
 
-def _launch(bucket, codes, a_scale, group_sum, qdata, scale, offset, **launch_params):
+def _launch(
+    bucket,
+    codes,
+    a_scale,
+    group_sum,
+    qdata,
+    scale,
+    offset,
+    swiglu_fp32=False,
+    **launch_params,
+):
     launch = _launch_static if isinstance(codes.shape[0], int) else _launch_dynamic
     return launch(
-        bucket, codes, a_scale, group_sum, qdata, scale, offset, **launch_params
+        bucket,
+        codes,
+        a_scale,
+        group_sum,
+        qdata,
+        scale,
+        offset,
+        swiglu_fp32,
+        **launch_params,
     )
 
 
@@ -413,6 +480,7 @@ def _prototype(
     qdata: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
+    swiglu_fp32: bool = False,
 ) -> torch.Tensor:
     raise NotImplementedError
 
@@ -421,7 +489,9 @@ def _fake(bucket, codes, a_scale, group_sum, qdata, *args):
     return codes.new_empty((codes.shape[0], qdata.shape[0] // 2), dtype=torch.bfloat16)
 
 
-def _unsupported_reason(bucket, codes, a_scale, group_sum, qdata, scale, offset):
+def _unsupported_reason(
+    bucket, codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32=False
+):
     reason = _small_m_unsupported_reason(
         bucket, codes, a_scale, group_sum, qdata, scale, offset
     )
@@ -457,6 +527,7 @@ def _q4_zpf16_a8_gate_up_prefill_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     PIPELINE_STAGES: tl.constexpr,
+    SWIGLU_FP32: tl.constexpr,
 ):
     m, tile = _prefill_tile_ids(M, tl.cdiv(N // 2, BLOCK_N // 2), BLOCK_M)
     column, n = _gate_up_rows(tile, BLOCK_N, N)
@@ -482,14 +553,14 @@ def _q4_zpf16_a8_gate_up_prefill_kernel(
     output = tile * (BLOCK_N // 2) + tl.arange(0, BLOCK_N // 2)
     tl.store(
         Y + m[:, None] * (N // 2) + output[None, :],
-        _silu_mul(gate, up, Y.dtype.element_ty),
+        _silu_mul(gate, up, Y.dtype.element_ty, SWIGLU_FP32),
         (m < M)[:, None] & (output < N // 2)[None, :],
     )
 
 
 _q4_zpf16_a8_gate_up_prefill = triton.autotune(
     configs=q4_zpf16_a8_prefill_configs(),
-    key=["M", "N", "K", "GROUP_SIZE"],
+    key=["M", "N", "K", "GROUP_SIZE", "SWIGLU_FP32"],
     prune_configs_by={"early_config_prune": _prune_prefill},
     do_bench=graph_tile_bench,
 )(_q4_zpf16_a8_gate_up_prefill_kernel)
@@ -503,10 +574,11 @@ def q4_zpf16_a8_gate_up_prefill(
     qdata: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
+    swiglu_fp32: bool = False,
 ) -> torch.Tensor:
     """BF16 [M, N/2] = silu(gate) * up of ``triton::q4_zpf16_a8_gemm_prefill``'s
     product (same operands, constraints and tuning), for a weight with rows
-    [gate; up] (N even)."""
+    [gate; up] (N even); ``swiglu_fp32`` selects the single-rounding epilogue."""
     if torch.version.hip is not None:
         raise RuntimeError(
             "q4_zpf16_a8 prefill (3xTF32 tensor-core dot) requires an NVIDIA GPU"
@@ -530,12 +602,13 @@ def q4_zpf16_a8_gate_up_prefill(
         (codes, a_scale, group_sum, qdata, scale, offset, out, m, n, k),
         7,
         GROUP_SIZE=group_size,
+        SWIGLU_FP32=swiglu_fp32,
     )
     return out
 
 
 @q4_zpf16_a8_gate_up_prefill.register_fake
-def _(codes, a_scale, group_sum, qdata, scale, offset):
+def _(codes, a_scale, group_sum, qdata, scale, offset, swiglu_fp32=False):
     _check_prefill_operands(codes, a_scale, group_sum, qdata, scale, offset)
     _check_gate_up(qdata)
     return codes.new_empty((codes.shape[0], qdata.shape[0] // 2), dtype=torch.bfloat16)

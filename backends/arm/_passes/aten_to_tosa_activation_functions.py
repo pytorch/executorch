@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
+from executorch.backends.arm._passes.arm_pass_utils import get_clamp_bounds
 from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.backends.transforms.aten_to_dialect_pass import (
     AtenToDialectPass,
@@ -100,16 +101,9 @@ def _get_min_max_arguments(
     node: Node, dtype: torch.dtype
 ) -> tuple[int | float, int | float] | None:
     dtype_min, dtype_max = _dtype_bounds(dtype)
-    min_val = _normalize_clamp_bound(
-        node.args[1] if len(node.args) > 1 else node.kwargs.get("min"),
-        dtype=dtype,
-        default=dtype_min,
-    )
-    max_val = _normalize_clamp_bound(
-        node.args[2] if len(node.args) > 2 else node.kwargs.get("max"),
-        dtype=dtype,
-        default=dtype_max,
-    )
+    lower, upper = get_clamp_bounds(node)
+    min_val = _normalize_clamp_bound(lower, dtype=dtype, default=dtype_min)
+    max_val = _normalize_clamp_bound(upper, dtype=dtype, default=dtype_max)
     if min_val is None or max_val is None:
         return None
     return min_val, max_val

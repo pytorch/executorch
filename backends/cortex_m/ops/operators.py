@@ -19,6 +19,7 @@ from executorch.backends.cortex_m.utils import (
     dequantize_per_tensor_cmsis,
     is_channel_broadcast,
     is_channels_last,
+    minimum_maximum_meta_kernel,
     quantize_per_tensor_cmsis,
     requantize_cmsis,
     SHIFT_INT8,
@@ -430,16 +431,12 @@ lib.define("minimum.out(Tensor self, Tensor other, *, Tensor(a!) out) -> Tensor(
 
 @register_fake("cortex_m::minimum")  # type: ignore[misc]
 def minimum_meta(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    # other is a scalar, so use initial shape.
-    if other.numel() == 1:
-        return torch.empty_like(self)
-    else:
-        # otherwise broadcast the shape.
-        return torch.empty(
-            torch.broadcast_shapes(self.shape, other.shape),
-            dtype=self.dtype,
-            device=self.device,
-        )
+    assert (
+        self.dtype == other.dtype == torch.int8
+    ), f"minimum expects int8 inputs, got {self.dtype}, {other.dtype}"
+    out = minimum_maximum_meta_kernel(self, other)
+    assert out is not None, "minimum requires rank <=4 and aligned dim_orders."
+    return out
 
 
 @impl(lib, "minimum", "CompositeExplicitAutograd")  # type: ignore[misc]
@@ -453,20 +450,12 @@ lib.define("maximum.out(Tensor self, Tensor other, *, Tensor(a!) out) -> Tensor(
 
 @register_fake("cortex_m::maximum")  # type: ignore[misc]
 def maximum_meta(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    assert self.dtype == other.dtype, (
-        "Cortex-M maximum: dtype mismatch — "
-        f"got self.dtype={self.dtype}, other.dtype={other.dtype}"
-    )
-    # other is a scalar, so use initial shape.
-    if other.numel() == 1:
-        return torch.empty_like(self)
-    else:
-        # otherwise broadcast the shape.
-        return torch.empty(
-            torch.broadcast_shapes(self.shape, other.shape),
-            dtype=self.dtype,
-            device=self.device,
-        )
+    assert (
+        self.dtype == other.dtype == torch.int8
+    ), f"maximum expects int8 inputs, got {self.dtype}, {other.dtype}"
+    out = minimum_maximum_meta_kernel(self, other)
+    assert out is not None, "maximum requires rank <=4 and aligned dim_orders."
+    return out
 
 
 @impl(lib, "maximum", "CompositeExplicitAutograd")  # type: ignore[misc]

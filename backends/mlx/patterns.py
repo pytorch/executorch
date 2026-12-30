@@ -266,11 +266,10 @@ class ETKVCacheUpdateHandler(PatternHandler):
         new_values_node = kwargs.get("new_values")
         start_pos_node = kwargs.get("start_pos")
         all_bases = kwargs.get("_all_bases", [])
+        cache_node = all_bases[0] if all_bases else kwargs.get("cache")
 
-        if not new_values_node or not all_bases:
+        if new_values_node is None or cache_node is None:
             return None
-
-        cache_node = all_bases[0]
 
         body = [auto_func_node]
 

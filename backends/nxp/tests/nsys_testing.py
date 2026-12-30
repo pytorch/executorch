@@ -4,7 +4,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
-import functools
 import hashlib
 import logging
 import os.path
@@ -20,8 +19,11 @@ from typing import Callable, Iterable
 
 import torch
 import yaml
+from executorch.backends.nxp.backend.compile_spec_defaults import (
+    DEFAULT_COMPILE_SPEC,
+    DEFAULT_TARGET,
+)
 from executorch.backends.nxp.backend.ops_aliases import ExecutorchDelegateCall
-from executorch.backends.nxp.neutron_partitioner import NeutronPartitioner
 from executorch.backends.nxp.tests.comparators.all_close_comparator import (
     AllCloseOutputComparator,
 )
@@ -48,7 +50,7 @@ from executorch.backends.nxp.tests.executorch_pipeline import (
 from executorch.backends.nxp.tests.executors import graph_contains_any_of_ops
 from executorch.backends.nxp.tests.graph_verifier import GraphVerifier
 from executorch.backends.nxp.tests.outputs_dir_importer import outputs_dir
-from executorch.backends.nxp.tests.target_selection import DEFAULT_NEUTRON_TARGET
+from executorch.backends.nxp.tests.target_selection import TARGET_TO_MARKER
 from executorch.backends.nxp.tests.utils import (
     process_input_sample,
     process_output_sample,
@@ -58,12 +60,8 @@ from executorch.backends.nxp.tests.utils import (
     store_results,
     store_txt_input_tensor,
 )
-from executorch.devtools.visualization.visualization_utils import (
-    visualize_with_clusters,
-)
 from filelock import FileLock
 from pytest import FixtureRequest
-from pytest_mock import MockerFixture
 from torch.export import ExportedProgram
 from torch.fx import GraphModule
 
@@ -77,6 +75,8 @@ NSYS_CONFIG_PATH = test_config.NSYS_CONFIG_PATH
 NSYS_FIRMWARE_PATH = test_config.NSYS_FIRMWARE_PATH
 NEUTRON_TEST_PATH = test_config.NEUTRON_TEST_PATH
 PROJECT_DIR = test_config.PROJECT_DIR
+# The NSYS config is passed only if the target has one.
+NSYS_CONFIG_ARG = f"--nsys_config {NSYS_CONFIG_PATH}" if NSYS_CONFIG_PATH else ""
 
 
 class ReferenceRunner(Enum):
@@ -115,35 +115,18 @@ def _run_delegated_executorch_program(
     input_spec,
     dlg_model_verifier,
     npu_results_dir,
-    mocker,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
-    use_neutron_for_format_conversion=True,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
+    use_neutron_for_format_conversion=DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = False,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ) -> tuple[ExportedProgram, str, list[InputQuantizationSpec] | None]:
     input_quant_spec = None
     try:
-        if mocker:
-            method = getattr(NeutronPartitioner, "partition")  # noqa B009
-
-            def wrapper(*args, **kwargs):
-                result = method(*args, **kwargs)
-                visualize_with_clusters(
-                    result.tagged_exported_program,
-                    os.path.join(test_dir, "model_partitioned.json"),
-                    False,
-                )
-                return result
-
-            wrapped = functools.update_wrapper(wrapper, method)
-            mocker.patch.object(
-                NeutronPartitioner, "partition", side_effect=wrapped, autospec=True
-            )
         delegated_program = to_quantized_executorch_program(
             model,
             input_spec,
@@ -204,7 +187,7 @@ def _run_delegated_executorch_program(
     )
 
     delegated_cmd = f"{NEUTRON_TEST_PATH} --model {delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(delegated_cmd)
 
     return exported_program, testing_dataset_dir, input_quant_spec
@@ -249,7 +232,7 @@ def _run_non_delegated_executorch_program(
     )
 
     non_delegated_cmd = f"{NEUTRON_TEST_PATH} --model {non_delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(non_delegated_cmd)
 
     return non_delegated_program.exported_program()
@@ -392,16 +375,14 @@ def assert_cortex_m():
 
 def assert_NSYS():
     assert os.path.exists(NSYS_PATH)
-    assert os.path.exists(NSYS_CONFIG_PATH)
+    assert not NSYS_CONFIG_PATH or os.path.exists(NSYS_CONFIG_PATH)
     assert os.path.exists(NSYS_FIRMWARE_PATH)
 
 
 def _assert_nsys_supports_target(target: str):
-    # The NSYS config and firmware are only set up for the default target. Without this check, a test for another
-    #  target would lower for that target, but simulate it with the default target's firmware.
-    if target != DEFAULT_NEUTRON_TARGET:
+    if target not in TARGET_TO_MARKER:
         raise NotImplementedError(
-            f"NSYS simulation is currently supported only for `{DEFAULT_NEUTRON_TARGET}`, not for `{target}`."
+            f"NSYS simulation is currently supported only for `{list(TARGET_TO_MARKER.keys())}`, not for `{target}`."
         )
 
 
@@ -412,18 +393,17 @@ def lower_run_compare(
     request: FixtureRequest,
     dataset_creator=None,
     output_comparator=None,
-    mocker: MockerFixture = None,
     reference_runner: ReferenceRunner = ReferenceRunner.QUANTIZED_EXECUTORCH_CPP,
     reference_input_spec: Iterable[ModelInputSpec] | None = None,
     use_qat: bool = False,
     train_fn: Callable[[torch.fx.GraphModule], None] | None = None,
-    use_profiling: bool = False,
-    use_sequencer: bool = False,
-    use_neutron_for_format_conversion=True,
+    use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
+    use_sequencer: bool = DEFAULT_COMPILE_SPEC.use_sequencer,
+    use_neutron_for_format_conversion=DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
     operators_not_to_delegate: list[str] = None,
     remove_quant_io_ops: bool = False,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ):
     """
     Run provided program twice with neutron-test and check if results correspond. At first,
@@ -437,7 +417,6 @@ def lower_run_compare(
     :param request: PyTest request needed for correct test name extraction.
     :param dataset_creator: Creator that should fill provided `dataset_dir` with model input samples.
     :param output_comparator: Comparator of results produced by NPU and CPU runs of the program.
-    :param mocker: Mocker instance used by visualizer.
     :param reference_runner: Runner which will be used to obtain reference output data.
     :param reference_input_spec: Reference model input specification, in the same format as `input_spec`.
     :param use_qat: If True, applies quantization-aware training before conversion (without the QAT training).
@@ -517,7 +496,6 @@ def lower_run_compare(
             model_input_spec,
             dlg_model_verifier,
             npu_results_dir,
-            mocker,
             use_qat=use_qat,
             train_fn=train_fn,
             use_profiling=use_profiling,
@@ -735,10 +713,9 @@ def lower_run_compare_ptq_qat(
     train_fn: Callable[[torch.fx.GraphModule], None],
     dataset_creator=None,
     output_comparator=None,
-    mocker: MockerFixture = None,
     operators_not_to_delegate: list[str] = None,
     use_recipe_export: bool = _USE_RECIPE_EXPORT,
-    target: str = "imxrt700",
+    target: str = DEFAULT_TARGET,
 ):
     """
     Run provided program twice and compare its results.
@@ -752,7 +729,6 @@ def lower_run_compare_ptq_qat(
     :param train_fn: Train/finetune function for QAT training.
     :param dataset_creator: Creator that should fill provided `dataset_dir` with model input samples.
     :param output_comparator: Comparator of results produced by NPU and CPU runs of the program.
-    :param mocker: Mocker instance used by visualizer.
     :param operators_not_to_delegate: list of operators not to delegate.
     :param use_recipe_export: If True, the models will be exported and lowered using the Neutron recipes.
     :param target: Neutron target platform used for the delegated programs (e.g. "imxrt700", "imx95", "imx943").
@@ -790,7 +766,6 @@ def lower_run_compare_ptq_qat(
         input_spec,
         dlg_model_verifier,
         ptq_results_dir,
-        mocker,
         use_qat=False,
         operators_not_to_delegate=operators_not_to_delegate,
         use_recipe_export=use_recipe_export,
@@ -805,7 +780,6 @@ def lower_run_compare_ptq_qat(
         input_spec,
         dlg_model_verifier,
         qat_results_dir,
-        mocker,
         use_qat=True,
         train_fn=train_fn,
         operators_not_to_delegate=operators_not_to_delegate,

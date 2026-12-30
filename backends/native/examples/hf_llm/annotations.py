@@ -242,7 +242,30 @@ def llm_annotations(
             **{f"blk.{n}.inp": inputs.get(n) for n in range(len(layers))},
             "result_output": _logits(method),
         }
-        dropped = [name for name, ref in names.items() if ref is None]
+        absent: tuple[str, ...] = ()
+        if method.name == "token_embedding":
+            names = {name: names[name] for name in _EMBEDDING_NAMES}
+        elif method.name == "text_decoder":
+            absent = _DECODER_ABSENT
+        # An activation name is a value the method computes, never its input.
+        computed = {
+            value
+            for node in graph.nodes
+            if node.op_kind == OpKind.CALL_FUNCTION
+            for value in _outputs(node)
+        }
+        names = {
+            name: (
+                None
+                if name in absent
+                or (ref is not None and name not in _WEIGHTS and ref not in computed)
+                else ref
+            )
+            for name, ref in names.items()
+        }
+        dropped = [
+            name for name, ref in names.items() if ref is None and name not in absent
+        ]
         if dropped:
             logger.warning("llm: %s has no unique %s", method.name, ", ".join(dropped))
         methods[method.name] = {
@@ -252,6 +275,18 @@ def llm_annotations(
     if tied:
         llm["ties"] = {"output.weight": "token_embd.weight"}
     return {"llm": llm}
+
+
+# Methods a wrapper runs through its forward; others are its own methods.
+_FORWARD_METHODS = ("forward", "prefill")
+# The llm names the token_embedding method can have.
+_EMBEDDING_NAMES = ("token_embd.weight",)
+# The llm names text_decoder never has: it reads rows, not token ids.
+_DECODER_ABSENT = ("token_embd.weight", "decoder.in", "blk.0.inp")
+
+
+def _method(wrapper: nn.Module, method: str) -> Callable[..., torch.Tensor]:
+    return wrapper if method in _FORWARD_METHODS else getattr(wrapper, method)
 
 
 def eager_values(
@@ -285,7 +320,7 @@ def eager_values(
             wrapper.reset_cache()
             for call in calls:
                 values.clear()
-                values["result_output"] = wrapper(*call.inputs)
+                values["result_output"] = _method(wrapper, call.method)(*call.inputs)
             wrapper.reset_cache()
     finally:
         for handle in handles:

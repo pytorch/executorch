@@ -103,8 +103,7 @@ def test_dialect_pad(pad_case):
     case, tester = pad_case
     program = tester.get_artifact().exported_program()
     (pad,) = program.graph.find_nodes(op="call_function", target=_PAD)
-    dtype = torch.int8 if case.model.supported else torch.float32
-    assert pad.meta["val"].dtype == pad.args[0].meta["val"].dtype == dtype
+    assert pad.meta["val"].dtype == pad.args[0].meta["val"].dtype == torch.int8
     if isinstance(case.model, EspPadBetweenConvolutions):
         assert get_arg(pad, "pad") == [0, 0, 0, 1, 0, 1]
     tester.to_executorch().serialize()
@@ -180,9 +179,12 @@ def test_pad_preserves_all_int8_codes(input_grid, output_grid, identity):
     assert pad.meta["val"].dtype == torch.int8
     assert get_arg(pad, "value") == output_grid[1]
     for target in (_QUANTIZE, _DEQUANTIZE):
-        assert len(lowered.graph.find_nodes(op="call_function", target=target)) == int(
-            not identity
+        assert not lowered.graph.find_nodes(op="call_function", target=target)
+    assert len(
+        lowered.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.esp_nn.quantized_lut_int8.default
         )
+    ) == int(not identity)
 
 
 def test_pad_preserves_intermediate_rounding():

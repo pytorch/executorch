@@ -26,8 +26,12 @@ These only convert a weight's *representation*; assigning it into a model
 
 :func:`fuse_along_output` is the multi-weight companion: it concatenates several
 weights (e.g. ``gate_proj|up_proj`` or ``q|k|v``) along the output-channel dim,
-subclass-aware, so fusion happens once on the portable form before backend
-packing. It handles the same tensor types as :func:`maybe_cast`.
+subclass-aware, on the portable form before backend packing. It handles the
+same tensor types as :func:`maybe_cast`. The exception is NVFP4: weights
+quantized with per-tensor scales usually have different global scales, which
+one ``ExportableNVFP4Tensor`` cannot hold, so they are rejected here and a CUDA
+loader fuses them after packing with ``CudaNVFP4Tensor.fuse_along_output``
+(one global scale per output row).
 """
 
 from collections.abc import Sequence
@@ -92,8 +96,9 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     """Concatenate weights along the output-channel (``N``) dim, subclass-aware.
 
     Fuses e.g. ``gate_proj|up_proj`` or ``q|k|v`` into one weight *before*
-    backend packing, so both the MLX and CUDA packers consume a single fused
-    weight (no backend-specific concat needed). ``N`` is dim 0 of the logical
+    backend packing, so the MLX and CUDA packers consume a single fused weight.
+    NVFP4 weights with different global scales raise ``ValueError`` (see the
+    module docstring for the CUDA alternative). ``N`` is dim 0 of the logical
     ``(N, K)`` weight. Handles the same types as :func:`maybe_cast`:
 
     * a plain (unquantized) tensor -> ``torch.cat(dim=0)``.
@@ -101,6 +106,10 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
       dim 1 (they are stored transposed as ``(K // group_size, N)``).
     * ``IntxUnpackedToInt8Tensor`` / ``ExportableGGUFTensor`` -> every packed
       field on dim 0 (all are ``N``-major).
+    * ``ExportableNVFP4Tensor`` / ``ExportableMXTensor`` -> ``qdata``/``scale`` on
+      dim 0; NVFP4's scalar ``per_tensor_scale`` and its optional
+      ``global_scale`` and ``act_per_tensor_scale`` must match and are kept
+      (see the module docstring for CUDA's per-row alternative).
 
     Exact: ``scale``/``zero_point`` are per-(group, output-channel) and each
     packed row is an independent group / GGUF super-block, so concatenating
@@ -134,6 +143,15 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
             f"{[type(t).__name__ for t in tensors]}"
         )
 
+    axis_by_field = _output_axes(first)
+    if axis_by_field is None:
+        raise TypeError(
+            f"fuse_along_output cannot fuse tensors of type {type(first).__name__}"
+        )
+    return _fuse_subclass(tensors, axis_by_field)
+
+
+def _output_axes(weight):
     from executorch.extension.llm.export import (
         ExportableGGUFTensor,
         ExportableInt4Tensor,
@@ -145,19 +163,33 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     # Per-data-field concat axis (the output-channel dim) by subclass layout. An
     # axis of ``None`` means the field is not per-output-channel (e.g. NVFP4's
     # scalar ``per_tensor_scale``): it must match across inputs and is kept as-is.
-    axis_by_field = {
+    return {
         ExportableInt4Tensor: {"qdata": 0, "scale": 1, "zero_point": 1},
         IntxUnpackedToInt8Tensor: {"qdata": 0, "scale": 0, "zero_point": 0},
         ExportableGGUFTensor: {"raw": 0},
         # NVFP4/MX store qdata (N, ...) and scale (N, K//group) N-major.
         ExportableNVFP4Tensor: {"qdata": 0, "scale": 0, "per_tensor_scale": None},
         ExportableMXTensor: {"qdata": 0, "scale": 0},
-    }.get(type(first))
-    if axis_by_field is None:
-        raise TypeError(
-            f"fuse_along_output cannot fuse tensors of type {type(first).__name__}"
+    }.get(type(weight))
+
+
+def reorder_output_rows(weight: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Permute logical output channels, keeping quantized data and scales together."""
+    if not _is_quantized(weight):
+        return weight.index_select(0, rows.to(weight.device))
+    axes = _output_axes(weight)
+    if axes is None:
+        raise TypeError(f"Unsupported row permutation for {type(weight).__name__}")
+    fields = {}
+    for name, axis in axes.items():
+        value = getattr(weight, name)
+        fields[name] = (
+            value
+            if value is None or axis is None
+            else value.index_select(axis, rows.to(value.device))
         )
-    return _fuse_subclass(tensors, axis_by_field)
+    attrs = {name: getattr(weight, name) for name in weight.tensor_attribute_names}
+    return type(weight)(**fields, **attrs)
 
 
 def _fuse_subclass(
@@ -166,16 +198,25 @@ def _fuse_subclass(
     """Rebuild a TorchAO subclass from its data fields concatenated per axis.
 
     Relies on the ``(*tensor_data_names, *tensor_attribute_names)`` constructor
-    convention shared by these subclasses; attributes must match across inputs.
+    convention shared by these subclasses, with any
+    ``optional_tensor_attribute_names`` passed by keyword; attributes, optional
+    ones included, must match across inputs.
     """
     first = tensors[0]
     attrs = [getattr(first, name) for name in first.tensor_attribute_names]
+    optional = {
+        name: getattr(first, name, None)
+        for name in getattr(first, "optional_tensor_attribute_names", ())
+    }
     for t in tensors[1:]:
-        for name, ref in zip(first.tensor_attribute_names, attrs):
-            if getattr(t, name) != ref:
+        for name, ref in (
+            *zip(first.tensor_attribute_names, attrs),
+            *optional.items(),
+        ):
+            if getattr(t, name, None) != ref:
                 raise ValueError(
                     "fuse_along_output: cannot fuse tensors with different "
-                    f"'{name}' ({getattr(t, name)!r} != {ref!r})"
+                    f"'{name}' ({getattr(t, name, None)!r} != {ref!r})"
                 )
     fused_data = []
     for name in first.tensor_data_names:
@@ -193,7 +234,7 @@ def _fuse_subclass(
             fused_data.append(ref)
         else:
             fused_data.append(torch.cat([getattr(t, name) for t in tensors], dim=axis))
-    return type(first)(*fused_data, *attrs)
+    return type(first)(*fused_data, *attrs, **optional)
 
 
 def _to_exportable_int4(w: torch.Tensor, *, repack_intx: bool) -> torch.Tensor:

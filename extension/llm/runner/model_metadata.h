@@ -35,9 +35,8 @@ enum class LogitsToKeepMode : std::int64_t {
 
 // Readers for the metadata a program publishes as constant methods. Each
 // required field's reader returns Error::InvalidProgram (and logs which method)
-// if it is absent or malformed (non-positive size, unknown enum). A genuinely
-// optional field added later should read through detail::read_int_method
-// (nullopt when absent) so old programs stay readable; there are none today.
+// if it is absent or malformed (non-positive size, unknown enum). An optional
+// field reads as its default when absent, so old programs stay readable.
 // vocab_size is returned as published (int64); check_vocab_size() narrows it to
 // int32 after cross-checking the forward output.
 
@@ -182,6 +181,37 @@ inline runtime::Result<aten::ScalarType> read_activation_dtype(Module& module) {
           *value);
       return runtime::Error::InvalidProgram;
   }
+}
+
+// Each off-graph KV layer's storage (cache::KVStorage values), published
+// unless every layer stores floating K/V. Empty when absent. It names what the
+// compiled program stores, which a backend whose kernels fix the storage
+// holds to.
+inline runtime::Result<std::vector<cache::KVStorage>> read_offgraph_kv_formats(
+    Module& module) {
+  ET_ASSIGN_OR_RETURN(names, module.method_names());
+  if (names.count(kOffGraphKVFormats) == 0) {
+    return std::vector<cache::KVStorage>{};
+  }
+  ET_ASSIGN_OR_RETURN(
+      ids, detail::read_int_tensor_method(module, kOffGraphKVFormats));
+  ET_CHECK_OR_RETURN_ERROR(
+      !ids.empty(),
+      InvalidProgram,
+      "metadata %s must name at least one layer",
+      kOffGraphKVFormats);
+  std::vector<cache::KVStorage> storage;
+  for (const int id : ids) {
+    const auto layer = static_cast<cache::KVStorage>(id);
+    ET_CHECK_OR_RETURN_ERROR(
+        cache::kv_storage_traits(layer).has_value(),
+        InvalidProgram,
+        "metadata %s names unknown KV storage %d",
+        kOffGraphKVFormats,
+        id);
+    storage.push_back(layer);
+  }
+  return storage;
 }
 
 inline runtime::Result<LogitsToKeepMode> read_logits_to_keep_mode(

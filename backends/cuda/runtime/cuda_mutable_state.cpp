@@ -13,6 +13,7 @@
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/backends/aoti/slim/factory/from_blob.h>
 #include <executorch/backends/cuda/runtime/cuda_delegate_handle.h>
+#include <executorch/extension/cuda/current_stream.h>
 #include <executorch/extension/cuda/device_guard.h>
 #include <executorch/extension/cuda/runtime_api.h>
 #include <executorch/runtime/platform/log.h>
@@ -33,6 +34,7 @@ namespace slimc10 = ::executorch::backends::aoti::slim::c10;
 using ::executorch::backends::aoti::slim::from_blob;
 using ::executorch::backends::aoti::slim::SlimTensor;
 using ::executorch::extension::cuda::CUDAGuard;
+using ::executorch::extension::cuda::internal::getCurrentCUDAStream;
 using ::executorch::runtime::Error;
 using ::executorch::runtime::Result;
 
@@ -102,7 +104,7 @@ thread_local int tl_active_token = kNoMutableSession;
 
 bool handle_has_symbols(CudaDelegateHandle* h) {
   return h->get_num_constants && h->get_constant_name &&
-      h->get_constant_original_fqn && h->extract_constants_map &&
+      h->get_constant_original_fqn && h->extract_constants_map_entries &&
       h->update_user_managed_constant_buffer_pairs;
 }
 
@@ -279,11 +281,8 @@ Error build_descriptors(Context& c, CudaDelegateHandle* h) {
 
   std::unordered_map<std::string, aoti::AtenTensorHandle> extracted;
   ET_CHECK_OK_OR_RETURN_ERROR(
-      h->extract_constants_map(
-          container,
-          reinterpret_cast<aoti::AOTInductorConstantMapHandle>(&extracted),
-          /*use_inactive=*/false),
-      "mutable_state: extract_constants_map failed");
+      list_constants(*h, extracted),
+      "mutable_state: listing the constants failed");
 
   auto& table = c.desc[h];
   for (const auto& fqn : c.fqns) {
@@ -670,6 +669,23 @@ Error mutable_state_rebind_for_execute(CudaDelegateHandle* handle) {
     ET_LOG(
         Error,
         "mutable_state: per-session rebinding is not supported with CUDA graph");
+    return Error::NotSupported;
+  }
+  // A capture would record this session's buffers into every replay, and
+  // creating them allocates and copies synchronously, which ends the capture.
+  const Result<cudaStream_t> stream = getCurrentCUDAStream(handle->run_device);
+  ET_CHECK_OK_OR_RETURN_ERROR(stream.error());
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream.get(), &capture) != cudaSuccess) {
+    (void)cudaGetLastError();
+    ET_LOG(Error, "mutable_state: cudaStreamIsCapturing failed");
+    return Error::Internal;
+  }
+  if (capture != cudaStreamCaptureStatusNone) {
+    ET_LOG(
+        Error,
+        "mutable_state: per-session rebinding is not supported inside a CUDA "
+        "graph capture");
     return Error::NotSupported;
   }
   if (c.desc.find(handle) == c.desc.end()) {

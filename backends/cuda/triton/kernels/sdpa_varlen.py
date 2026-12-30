@@ -15,7 +15,7 @@ sequence's query rows attend only that sequence's column, bounded by its own
 length, so a step costs the sum of the contexts rather than a sweep of every
 sequence's cells.
 
-The runtime describes the step in ``seq_info`` (``Int32[S, 4]``), one row per
+The runtime describes the step in ``seq_info`` (``Int32[S, 5]``), one row per
 segment of consecutive query rows of one sequence:
 
 * ``q_start``, ``q_len``: the segment's rows on the packed query axis
@@ -24,26 +24,72 @@ segment of consecutive query rows of one sequence:
 * ``kv_end``: one past the logical position of the segment's last row, i.e. the
   sequence's length once this step's writes land.
 
+The last field is the physical column count, read from row 0. It sets the K/V
+row pitch even when the compiled tensor declares a larger maximum width: a
+program is compiled for the declared columns, so the strides it passes are the
+declared ones. Physical width can grow up to the declared width, but never
+exceeds it. Every kernel below walks the storage at the physical column count
+times the column stride, never at ``key.stride(0)``.
+
 Rows are the segment's newest positions: row ``r`` sits at
 ``kv_end - q_len + r``. Active segments must be disjoint and in bounds;
 ``seq_info`` is read on the device, so a captured CUDA graph replays it with new
 contents. Head dimension ``D`` must be a power of two in ``[16, 256]``.
+
+The storage may also hold q4_gs32_zpf16 rows (``kv_format``, see ``quant_kv.py``):
+``uint8 [rows, columns, H_kv, D/2 + D/8]`` packed rows, or NVFP4 rows
+(``nvfp4_kv.py``): ``uint8 [rows, columns, H_kv, D/2 + D/16]``, ``D`` at least
+32 for both. Their tiles decode to the BF16 values the rows hold and take the
+BF16 path's math, so the output is bit-identical to BF16 storage of those
+values at the same tiles. Decoding a key tile once per query tile leaves a
+prompt bound by the decode, so a step over a full-history quantized layer
+first decodes its longest multi-row segment's keys once into a BF16 scratch,
+if they fit in its ``_SCRATCH_BYTES``, and runs that segment as BF16; the
+other segments, and a longest one past the scratch, decode in their tiles.
 """
 
 import torch
 import triton
 import triton.language as tl
+from executorch.backends.cuda.autotune.launch_params import (
+    _random_like,
+    _size_hint,
+    autotune_launch_param,
+)
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    _BF16,
+    _load_kv_tile,
+    KV_FORMAT_BF16,
+    KV_FORMAT_Q4_GS32_ZPF16,
+    kv_format_spec,
+)
 from executorch.backends.cuda.triton.kernels.sdpa import (
     _device_sm_count,
     _SPLITK_MAX_SPLITS,
 )
+from executorch.backends.cuda.triton.kernels.seq_info import (
+    SEQ_INFO_COL,
+    SEQ_INFO_COLUMNS,
+    SEQ_INFO_KV_END,
+    SEQ_INFO_Q_LEN,
+    SEQ_INFO_Q_START,
+    SEQ_INFO_WIDTH,
+)
 from torch.library import triton_op, wrap_triton
+
+# seq_info's row width and field positions (seq_info.py), as the kernels read
+# them.
+_INFO_WIDTH = tl.constexpr(SEQ_INFO_WIDTH)
+_INFO_Q_START = tl.constexpr(SEQ_INFO_Q_START)
+_INFO_Q_LEN = tl.constexpr(SEQ_INFO_Q_LEN)
+_INFO_COL = tl.constexpr(SEQ_INFO_COL)
+_INFO_KV_END = tl.constexpr(SEQ_INFO_KV_END)
+_INFO_COLUMNS = tl.constexpr(SEQ_INFO_COLUMNS)
 
 # Static steps up to this many tokens (batched decode) run each token as a
 # decode row, split along the keys to fill two waves of programs.
-_DECODE_MAX_QUERY = 64
+DECODE_MAX_QUERY = 64
 _DECODE_WAVES = 2
-_DECODE_BLOCK_N = 64
 # Keys a decode row's base split takes at most; a longer row is planned on the
 # device.
 _DECODE_BASE_KEYS = 512
@@ -56,6 +102,50 @@ _GENERIC_MAX_SPLITS = 8
 _GENERIC_SPLIT_OVERHEAD = 128
 # Partials held, in waves of programs.
 _GENERIC_SPLIT_WAVES = 3
+# Keys of the prompt segment AOTI compile times the generic kernel's tiles on.
+_TIMING_KEYS = 32768
+# Bytes of the BF16 scratch's K and V, so the longest context it serves:
+# 128k rows at 2 KV heads of 128. Its offsets fit int32.
+_SCRATCH_BYTES = 1 << 27
+_SCRATCH_BLOCK_N = 64
+
+
+def max_scratch_rows(num_kv_heads: int, head_dim: int) -> int:
+    """Rows of the BF16 scratch's K and V at ``num_kv_heads`` heads of
+    ``head_dim``: the longest history it holds."""
+    return _SCRATCH_BYTES // (4 * num_kv_heads * head_dim)
+
+
+def _kv_scratch_rows(
+    rows: int, rows_available: int, num_kv_heads: int, head_dim: int, max_rows: int
+) -> int:
+    """Rows of ``kv_scratch``'s BF16 K and V for storage of ``rows`` rows:
+    the backed rows, at most ``max_rows`` (negative: ``sdpa_varlen``'s scratch,
+    ``_SCRATCH_BYTES``). Their offsets must fit int32."""
+    available = rows if rows_available < 0 else min(rows_available, rows)
+    cap = max_scratch_rows(num_kv_heads, head_dim) if max_rows < 0 else max_rows
+    available = min(available, cap)
+    if available * num_kv_heads * head_dim > 2**31 - 1:
+        raise ValueError(
+            f"kv_scratch of {available} rows at {num_kv_heads} kv heads of "
+            f"{head_dim} would index past int32"
+        )
+    return available
+
+
+@triton.jit
+def _storage_pitch(Info_ptr, stride_kc, stride_vc):
+    """The K and V row pitches of the batched-sequence storage: its physical
+    columns, which every segment of ``seq_info`` carries, times the column
+    stride, in 64 bits.
+
+    The compiled program passes the strides of the declared maximum width, so
+    ``key.stride(0)`` is not the pitch of the storage the runtime holds. A row
+    is whole columns of whole heads (``sdpa_varlen`` checks the column and head
+    lanes), so the pitch keeps the alignment a static stride would show:
+    whole power-of-two head dims for BF16 rows, 4-byte words for packed ones."""
+    columns = tl.load(Info_ptr + _INFO_COLUMNS).to(tl.int64)
+    return columns * stride_kc, columns * stride_vc
 
 
 @triton.jit
@@ -101,6 +191,17 @@ def _generic_plan(
 
 
 @triton.jit
+def _scratch_segment(seg_q_len, seg_keys, offs_s, SCRATCH_ROWS):
+    """The segment the step's BF16 scratch holds, or -1: the first with the
+    most rows if it has several (the generic kernel's) and its keys (the
+    `seg_keys` it sees) fit. Takes them loaded (see _generic_plan)."""
+    longest = tl.max(seg_q_len, 0)
+    first = tl.min(tl.where(seg_q_len == longest, offs_s, offs_s.shape[0]), 0)
+    keys = tl.sum(tl.where(offs_s == first, seg_keys, 0), 0)
+    return tl.where((longest > 1) & (keys <= SCRATCH_ROWS), first, -1)
+
+
+@triton.jit
 def _generic_tile(  # noqa: C901
     Q_ptr,
     K_ptr,
@@ -138,12 +239,19 @@ def _generic_tile(  # noqa: C901
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    SCRATCH: tl.constexpr,
 ):
     """Query tile `tile` of the step, for this program's KV head. MODE 0
     attends all of its keys, MODE 1 its split-th chunk into a partial, and
     MODE 2 merges its partials."""
-    stride_kr = stride_kr.to(tl.int64)
-    stride_vr = stride_vr.to(tl.int64)
+    # A SCRATCH 1 pass reads the BF16 scratch, whose offsets fit int32 (see
+    # _SCRATCH_BYTES), which keeps its key loop's index 32-bit. Every other
+    # pass walks the storage at the 64-bit runtime pitch its caller computed.
+    if SCRATCH != 1:
+        stride_kr = stride_kr.to(tl.int64)
+        stride_vr = stride_vr.to(tl.int64)
     h_kv = tl.program_id(1)
     # A segment's last tiles see the most keys, so start first.
     offs_s = tl.arange(0, BLOCK_S)
@@ -151,10 +259,10 @@ def _generic_tile(  # noqa: C901
     local = tile - tl.sum(tl.where(offs_s < seg, tiles, 0), 0)
     qb = tl.sum(tl.where(offs_s == seg, tiles, 0), 0) - 1 - local
 
-    q_start = tl.load(Info_ptr + seg * 4 + 0)
-    q_len = tl.load(Info_ptr + seg * 4 + 1)
-    col = tl.load(Info_ptr + seg * 4 + 2)
-    kv_end = tl.load(Info_ptr + seg * 4 + 3)
+    q_start = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_Q_START)
+    q_len = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_Q_LEN)
+    col = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_COL)
+    kv_end = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_KV_END)
 
     offs_p = qb * BLOCK_M + tl.arange(0, BLOCK_M)
     r = offs_p // NUM_GROUPS
@@ -206,6 +314,7 @@ def _generic_tile(  # noqa: C901
         if RING > 0:
             start = tl.maximum(start, kv_end - RING)
         else:
+            # Keys at or past rows_available are never read, whatever kv_end.
             stop = tl.minimum(stop, rows_available)
         if MODE == 1:
             chunk = tl.cdiv(tl.cdiv(tl.maximum(stop - start, 0), splits), BLOCK_N)
@@ -226,8 +335,13 @@ def _generic_tile(  # noqa: C901
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+        if KV_FORMAT == _BF16:
+            k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+            v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+        else:
+            # A constant head stride keeps the packed rows' alignment known.
+            k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+            v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
 
         for n0 in tl.range(start, stop, BLOCK_N):
             offs_n = n0 + tl.arange(0, BLOCK_N)
@@ -237,10 +351,8 @@ def _generic_tile(  # noqa: C901
                 n_valid &= rows < rows_available
             else:
                 rows = offs_n
-            k = tl.load(
-                k_base + rows[:, None] * stride_kr + offs_d[None, :],
-                mask=n_valid[:, None],
-                other=0.0,
+            k = _load_kv_tile(
+                k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
             )
             qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
             # Rows past the segment stay unmasked: their output is never stored.
@@ -258,10 +370,8 @@ def _generic_tile(  # noqa: C901
             safe_m = tl.where(m_ij > -float("inf"), m_ij, 0.0)
             p = tl.exp(qk - safe_m[:, None])
             alpha = tl.exp(m_i - safe_m)
-            v = tl.load(
-                v_base + rows[:, None] * stride_vr + offs_d[None, :],
-                mask=n_valid[:, None],
-                other=0.0,
+            v = _load_kv_tile(
+                v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, KV_FORMAT
             )
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
             l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -323,17 +433,33 @@ def _sdpa_varlen_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    SCRATCH: tl.constexpr,
+    SCRATCH_ROWS: tl.constexpr,
 ):
     # The grid spans the step's tiles rather than every segment times the
     # widest. A split step runs twice: the SPLIT launch's programs loop over
-    # its (tile, split) partials, then the other merges each tile's.
+    # its (tile, split) partials, then the other merges each tile's. SCRATCH
+    # 1 takes only the segment whose keys the BF16 scratch (K_ptr / V_ptr)
+    # holds, 2 every other one, 0 all of them.
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
     offs_s = tl.arange(0, BLOCK_S)
     s_valid = offs_s < NUM_SEGMENTS
+    if SCRATCH != 1:
+        # The step's own passes read the storage; a SCRATCH 1 pass reads the
+        # BF16 scratch the launch allocated, whose stride it passes.
+        stride_kr, stride_vr = _storage_pitch(Info_ptr, stride_kc, stride_vc)
+    seg_q_len = tl.load(
+        Info_ptr + offs_s * _INFO_WIDTH + _INFO_Q_LEN, mask=s_valid, other=0
+    )
+    seg_kv_end = tl.load(
+        Info_ptr + offs_s * _INFO_WIDTH + _INFO_KV_END, mask=s_valid, other=0
+    )
     tiles, total, splits = _generic_plan(
-        tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
-        tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0),
+        seg_q_len,
+        seg_kv_end,
         BLOCK_M,
         BLOCK_N,
         NUM_GROUPS,
@@ -343,6 +469,30 @@ def _sdpa_varlen_kernel(
         SPLIT_TILES,
         SPLIT_OVERHEAD,
     )
+    if SCRATCH > 0:
+        # The split count stays the whole step's, as one pass would plan it.
+        scratch = offs_s == _scratch_segment(
+            seg_q_len,
+            tl.minimum(seg_kv_end, rows_available),
+            offs_s,
+            SCRATCH_ROWS,
+        )
+        if SCRATCH == 1:
+            seg_q_len = tl.where(scratch, seg_q_len, 0)
+        else:
+            seg_q_len = tl.where(scratch, 0, seg_q_len)
+        tiles, total, _ = _generic_plan(
+            seg_q_len,
+            seg_kv_end,
+            BLOCK_M,
+            BLOCK_N,
+            NUM_GROUPS,
+            WINDOW,
+            WAVE_CTAS,
+            NUM_SPLITS,
+            SPLIT_TILES,
+            SPLIT_OVERHEAD,
+        )
     if SPLIT:
         n_parts = tl.where(splits > 1, splits * total, 0)
         for item in tl.range(pid0, n_parts, tl.num_programs(0)):
@@ -383,6 +533,9 @@ def _sdpa_varlen_kernel(
                 BLOCK_N,
                 HEAD_DIM,
                 NUM_GROUPS,
+                KV_FORMAT,
+                ROW_WIDTH,
+                SCRATCH,
             )
     elif pid0 < total:
         if splits > 1:
@@ -423,6 +576,9 @@ def _sdpa_varlen_kernel(
                 BLOCK_N,
                 HEAD_DIM,
                 NUM_GROUPS,
+                KV_FORMAT,
+                ROW_WIDTH,
+                SCRATCH,
             )
         else:
             _generic_tile(
@@ -462,7 +618,149 @@ def _sdpa_varlen_kernel(
                 BLOCK_N,
                 HEAD_DIM,
                 NUM_GROUPS,
+                KV_FORMAT,
+                ROW_WIDTH,
+                SCRATCH,
             )
+
+
+@triton.jit
+def _decode_history(
+    K_ptr,
+    V_ptr,
+    KS_ptr,
+    VS_ptr,
+    col,
+    end,
+    stride_kr,
+    stride_kc,
+    stride_vr,
+    stride_vc,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    # Program (p, h_kv) decodes every p-th block of BLOCK_N of the keys
+    # [0, end) of storage column col, head h_kv, into the [rows, H_kv, D]
+    # scratch.
+    stride_kr = stride_kr.to(tl.int64)
+    stride_vr = stride_vr.to(tl.int64)
+    h_kv = tl.program_id(1)
+    k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+    v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
+    offs_d = tl.arange(0, HEAD_DIM)
+    for n0 in tl.range(tl.program_id(0) * BLOCK_N, end, tl.num_programs(0) * BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        n_valid = offs_n < end
+        out = (offs_n[:, None] * tl.num_programs(1) + h_kv) * HEAD_DIM
+        out += offs_d[None, :]
+        k = _load_kv_tile(
+            k_base, offs_n, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
+        )
+        tl.store(KS_ptr + out, k, mask=n_valid[:, None])
+        v = _load_kv_tile(
+            v_base, offs_n, n_valid, stride_vr, BLOCK_N, HEAD_DIM, KV_FORMAT
+        )
+        tl.store(VS_ptr + out, v, mask=n_valid[:, None])
+
+
+@triton.jit
+def _sdpa_varlen_scratch_kernel(
+    K_ptr,
+    V_ptr,
+    KS_ptr,
+    VS_ptr,
+    Info_ptr,
+    stride_kc,
+    stride_vc,
+    rows_available,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    SCRATCH_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    # Program (p, h_kv) decodes every p-th block of BLOCK_N keys of the
+    # scratch segment, head h_kv, into the [SCRATCH_ROWS, H_kv, D] scratch.
+    offs_s = tl.arange(0, BLOCK_S)
+    s_valid = offs_s < NUM_SEGMENTS
+    # Keys at or past rows_available are never read, whatever kv_end.
+    seg_keys = tl.minimum(
+        tl.load(Info_ptr + offs_s * _INFO_WIDTH + _INFO_KV_END, mask=s_valid, other=0),
+        rows_available,
+    )
+    seg = _scratch_segment(
+        tl.load(Info_ptr + offs_s * _INFO_WIDTH + _INFO_Q_LEN, mask=s_valid, other=0),
+        seg_keys,
+        offs_s,
+        SCRATCH_ROWS,
+    )
+    stride_kr, stride_vr = _storage_pitch(Info_ptr, stride_kc, stride_vc)
+    if seg >= 0:
+        col = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_COL)
+        end = tl.sum(tl.where(offs_s == seg, seg_keys, 0), 0)
+        _decode_history(
+            K_ptr,
+            V_ptr,
+            KS_ptr,
+            VS_ptr,
+            col,
+            end,
+            stride_kr,
+            stride_kc,
+            stride_vr,
+            stride_vc,
+            BLOCK_N,
+            HEAD_DIM,
+            KV_FORMAT,
+            ROW_WIDTH,
+        )
+
+
+@triton.jit
+def _kv_scratch_kernel(
+    K_ptr,
+    V_ptr,
+    KS_ptr,
+    VS_ptr,
+    Info_ptr,
+    stride_kr,
+    stride_kc,
+    stride_vr,
+    stride_vc,
+    rows_available,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    # The first segment's history into the [rows_available, 1, H_kv, D]
+    # scratch (kv_scratch), whose rows bound the decode. The storage's rows are
+    # its physical pitch apart (_storage_pitch), not the declared stride_kr /
+    # stride_vr. The column is int64, as the row pitch: its offset may pass
+    # int32.
+    stride_kr, stride_vr = _storage_pitch(Info_ptr, stride_kc, stride_vc)
+    col = tl.load(Info_ptr + _INFO_COL).to(tl.int64)
+    end = tl.minimum(tl.load(Info_ptr + _INFO_KV_END), rows_available)
+    _decode_history(
+        K_ptr,
+        V_ptr,
+        KS_ptr,
+        VS_ptr,
+        col,
+        end,
+        stride_kr,
+        stride_kc,
+        stride_vr,
+        stride_vc,
+        BLOCK_N,
+        HEAD_DIM,
+        KV_FORMAT,
+        ROW_WIDTH,
+    )
 
 
 @triton.jit
@@ -519,6 +817,8 @@ def _decode_row(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
 ):
     """Row `row` of the segment `(q_start, q_len, col, kv_end)` for KV head
     h_kv: the split-th of `splits` chunks of its first max_keys visible keys,
@@ -546,6 +846,7 @@ def _decode_row(  # noqa: C901
     if RING > 0:
         lo = tl.maximum(lo, kv_end - RING)
     else:
+        # Keys at or past rows_available are never read, whatever kv_end.
         hi = tl.minimum(hi, rows_available)
     hi = tl.minimum(tl.where(owned, hi, lo), lo + max_keys)
     span = tl.maximum(hi - lo, 0)
@@ -556,8 +857,13 @@ def _decode_row(  # noqa: C901
     m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
     acc = tl.zeros([BLOCK_G, HEAD_DIM], dtype=tl.float32)
-    k_base = K_ptr + col * stride_kc + h_kv * stride_kh
-    v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    if KV_FORMAT == _BF16:
+        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    else:
+        # A constant head stride keeps the packed rows' alignment known.
+        k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+        v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
     for n0 in tl.range(start, stop, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         n_valid = offs_n < stop
@@ -566,10 +872,8 @@ def _decode_row(  # noqa: C901
             n_valid &= rows < rows_available
         else:
             rows = offs_n
-        k = tl.load(
-            k_base + rows[:, None] * stride_kr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
+        k = _load_kv_tile(
+            k_base, rows, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
         )
         qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
         visible = n_valid[None, :] & g_valid[:, None]
@@ -578,10 +882,8 @@ def _decode_row(  # noqa: C901
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
         alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
-        v = tl.load(
-            v_base + rows[:, None] * stride_vr + offs_d[None, :],
-            mask=n_valid[:, None],
-            other=0.0,
+        v = _load_kv_tile(
+            v_base, rows, n_valid, stride_vr, BLOCK_N, HEAD_DIM, KV_FORMAT
         )
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         l_i = l_i * alpha + tl.sum(p, axis=1)
@@ -619,10 +921,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     Rows_ptr,
     stride_qh,
     stride_qt,
-    stride_kr,
     stride_kc,
     stride_kh,
-    stride_vr,
     stride_vc,
     stride_vh,
     stride_oh,
@@ -646,6 +946,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     HEAD_DIM: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
 ):
     # Program (r, h_kv, split) takes that base split of row r: a token in the
     # per-token mode (zero if no segment covers it), a segment in the
@@ -657,8 +959,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     # partials, empty for a long row, sit at fixed slots), else after the
     # count of such rows.
     sm_scale = sm_scale.to(tl.float32)
-    stride_kr = stride_kr.to(tl.int64)
-    stride_vr = stride_vr.to(tl.int64)
+    stride_kr, stride_vr = _storage_pitch(Info_ptr, stride_kc, stride_vc)
     r = tl.program_id(0)
     h_kv = tl.program_id(1)
     split = tl.program_id(2)
@@ -666,8 +967,12 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     offs_s = tl.arange(0, BLOCK_S)
     s_valid = offs_s < NUM_SEGMENTS
     base_slots = NUM_ROWS * BASE_SPLITS if BASE_SPLITS > 1 else 0
-    seg_q_len = tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0)
-    seg_kv_end = tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0)
+    seg_q_len = tl.load(
+        Info_ptr + offs_s * _INFO_WIDTH + _INFO_Q_LEN, mask=s_valid, other=0
+    )
+    seg_kv_end = tl.load(
+        Info_ptr + offs_s * _INFO_WIDTH + _INFO_KV_END, mask=s_valid, other=0
+    )
     if BY_SEGMENT:
         rows = (seg_q_len == 1).to(tl.int32)
         # More decode rows than programs fill the GPU by themselves, so each
@@ -678,17 +983,19 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
         base_keys = BASE_KEYS
     if BY_SEGMENT:
         seg = r
-        owned = tl.load(Info_ptr + seg * 4 + 1) == 1
+        owned = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_Q_LEN) == 1
     else:
-        seg_q_start = tl.load(Info_ptr + offs_s * 4, mask=s_valid, other=0)
+        seg_q_start = tl.load(
+            Info_ptr + offs_s * _INFO_WIDTH + _INFO_Q_START, mask=s_valid, other=0
+        )
         take = (r >= seg_q_start) & (r < seg_q_start + seg_q_len)
         seg = tl.max(tl.where(take, offs_s, -1), 0)
         owned = seg >= 0
         seg = tl.maximum(seg, 0)
-    q_start = tl.load(Info_ptr + seg * 4)
-    q_len = tl.load(Info_ptr + seg * 4 + 1)
-    col = tl.load(Info_ptr + seg * 4 + 2)
-    kv_end = tl.load(Info_ptr + seg * 4 + 3)
+    q_start = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_Q_START)
+    q_len = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_Q_LEN)
+    col = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_COL)
+    kv_end = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_KV_END)
     if BY_SEGMENT:
         row = 0
     else:
@@ -747,6 +1054,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
             HEAD_DIM,
             NUM_GROUPS,
             BLOCK_G,
+            KV_FORMAT,
+            ROW_WIDTH,
         )
     # The long rows' items.
     blocks = _span_blocks(seg_q_len, seg_kv_end, WINDOW, RING, BLOCK_N)
@@ -756,7 +1065,9 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     if (p == 0) & (h_kv == 0) & (work == 0):
         tl.store(Rows_ptr, 0)
     if work > 0:
-        seg_q_start = tl.load(Info_ptr + offs_s * 4, mask=s_valid, other=0)
+        seg_q_start = tl.load(
+            Info_ptr + offs_s * _INFO_WIDTH + _INFO_Q_START, mask=s_valid, other=0
+        )
         # The chunk that gives each of PROGRAMS programs one item, about.
         chunk = tl.maximum(tl.cdiv(work, PROGRAMS), 1)
         splits = tl.minimum(tl.maximum(tl.cdiv(blocks, chunk), 1), MAX_SPLITS)
@@ -807,7 +1118,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
             rows_info, lens = tl.split(info)
             first_row, q_start = tl.split(rows_info)
             q_len, kv_end = tl.split(lens)
-            col = tl.load(Info_ptr + seg * 4 + 2)
+            col = tl.load(Info_ptr + seg * _INFO_WIDTH + _INFO_COL)
             local = item - first_item
             row = local // n_splits
             split = local % n_splits
@@ -863,6 +1174,8 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
                 HEAD_DIM,
                 NUM_GROUPS,
                 BLOCK_G,
+                KV_FORMAT,
+                ROW_WIDTH,
             )
 
 
@@ -974,178 +1287,219 @@ def _sm_count(device) -> int:
     )
 
 
-@triton_op("triton::sdpa_varlen", mutates_args={})
-def sdpa_varlen(  # noqa: C901
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    seq_info: torch.Tensor,
-    scale: float,
-    is_causal: bool = True,
-    window: int = 0,
-    ring: int = 0,
-    rows_available: int = -1,
-    context_window: bool = False,
-    symmetric_window: bool = False,
-) -> torch.Tensor:
-    """Attend each segment of ``query`` to its own sequence's K/V.
+def _generic_tiles(kv_format, head_dim, scratch=False):
+    """The generic kernel's candidate tiles, (BLOCK_M, BLOCK_N, num_warps,
+    programs resident per SM): one, or two that AOTI compile times on the
+    device (the first runs everywhere else), from sweeps at H_q 32, H_kv 2,
+    D 128. Above D = 128 every format takes 32 keys: BF16's 64-key tile needs
+    more than 99 KB of shared memory there, all some GPUs have per block, and
+    q4_gs32_zpf16's output is BF16's at the same tiles. q4_gs32_zpf16 decodes
+    its tiles in software, as NVFP4 does, which takes the same tiles: 256-row
+    query tiles spread each key tile's decode over more queries, 64 x 64 tiles
+    keep more programs resident, and which is faster depends on the GPU; so
+    does whether 64- or 32-key tiles are faster for a q4_gs32_zpf16 step's
+    BF16 ``scratch`` (prompt chunks of thousands of tokens)."""
+    if head_dim > 128:
+        return ((64, 32, 4, 2),)
+    if kv_format != KV_FORMAT_BF16:
+        # The 256 x 32 tile can produce incorrect output on gfx950. Use
+        # the existing 64 x 64 tile for packed generic attention on ROCm.
+        if torch.version.hip is not None:
+            return ((64, 64, 4, 2),)
+        return ((256, 32, 8, 1), (64, 64, 4, 2))
+    if scratch:
+        return ((64, 64, 4, 2), (64, 32, 4, 2))
+    return ((64, 64, 4, 2),)
 
-    Args:
-        query: ``[1, H_q, T, D]`` bfloat16, the step's queries in packed order.
-        key, value: ``[rows, columns, H_kv, D]`` bfloat16 storage; one column per
-            sequence. Only the head dimension must be contiguous.
-        seq_info: ``Int32[S, 4]`` on the query's device, ``(q_start, q_len,
-            col, kv_end)`` per segment; see the module docstring.
-        scale: softmax scale.
-        is_causal: row ``r`` sees positions up to its own; otherwise every
-            row sees all of ``[0, kv_end)``.
-        window: a sliding window: a row sees only its last ``window``
-            positions. Zero for full attention.
-        ring: the storage holds a ring of this many rows, indexed by
-            ``position % ring``. Zero when the row is the position.
-        rows_available: rows actually backed by storage, when fewer than its
-            declared extent; negative means all of them.
-        context_window: non-causal draft queries share the last ``window``
-            context positions before ``kv_end - q_len`` and see the entire
-            query block. Ordinary attention keeps its per-query window.
-        symmetric_window: non-causal per-query visibility with
-            ``abs(query_position - key_position) < window``, as in DFlash.
-            Mutually exclusive with ``context_window``; zero window is full
-            attention in either mode.
-    Returns:
-        ``[1, H_q, T, D]``; rows no segment covers are zero.
-    """
-    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
-        raise ValueError("query, key, and value must be rank 4")
-    if query.shape[0] != 1:
-        raise ValueError("query must have shape [1, H_q, T, D]")
-    if key.shape != value.shape:
-        raise ValueError("key and value must have the same shape")
+
+def _decode_tiles(kv_format, head_dim):
+    """The decode kernel's candidate (BLOCK_N, num_warps, num_stages) tiles:
+    one, or two that AOTI compile times on the device for a step of decode
+    rows only (the first runs everywhere else). q4_gs32_zpf16's (and NVFP4's)
+    software decode keeps many registers live, so a third stage keeps its loads
+    in flight;
+    whether 32- or 64-key tiles are faster depends on the GPU, but above
+    D = 128 the BF16 path at 64 keys and three stages, whose output q4_gs32_zpf16's
+    equals, needs more than 99 KB of shared memory."""
+    if kv_format != KV_FORMAT_BF16:
+        return ((32, 4, 3),) if head_dim > 128 else ((32, 4, 3), (64, 4, 3))
+    return ((64, 4, 2),)
+
+
+def _timing_step(args):
+    """The step AOTI compile times the generic or decode kernel's tiles on:
+    one segment of the step's rows over the storage's first column, ending at
+    ``_TIMING_KEYS`` keys (fewer if the storage holds fewer, at least the
+    rows), over storage of only those rows (a declared capacity can be
+    millions). A step of more tokens than the storage has rows ends past
+    them; the kernels read only the rows ``available`` names. A pass over the
+    segments other than the scratch's is timed on a segment it covers itself."""
+    query, key = args["query"], args["key"]
+    t = _size_hint(query.shape[2])
+    rows = _size_hint(key.shape[0])
+    kv_end = max(t, min(rows, _TIMING_KEYS))
+    held = min(rows, kv_end)
+    seq_info = torch.zeros(
+        args["seq_info"].shape, dtype=torch.int32, device=query.device
+    )
+    seq_info[0, SEQ_INFO_Q_LEN] = t
+    seq_info[0, SEQ_INFO_KV_END] = kv_end
+    shape = (held, *(_size_hint(s) for s in key.shape[1:]))
+    # The timing storage is as wide as the step's, so it has the same pitch.
+    seq_info[0, SEQ_INFO_COLUMNS] = shape[1]
+    step = {
+        "key": _random_like(key, shape),
+        "value": _random_like(args["value"], shape),
+        "seq_info": seq_info,
+        "available": held,
+    }
+    if args.get("scratch") == 2:
+        step["scratch_rows"] = 0
+    return step
+
+
+@autotune_launch_param("choice", (0, 1), timing_inputs=_timing_step)
+def _launch_generic(
+    query,
+    key,
+    value,
+    out,
+    seq_info,
+    scale,
+    available,
+    is_causal,
+    context_window,
+    symmetric_window,
+    window,
+    ring,
+    kv_format,
+    scratch,
+    scratch_rows,
+    tiles,
+    *,
+    choice,
+):
+    """Writes the rows of the step's segments of two or more rows into ``out``
+    (those of ``scratch`` mode, see ``_sdpa_varlen_kernel``) with the generic
+    kernel at ``tiles[choice]`` (see ``_generic_tiles``): of two candidates,
+    the faster on the device at AOTI compile, else the first. With one
+    candidate the caller passes ``choice=0``."""
     _, Hq, T, D = query.shape
-    rows, _, Hkv, Dkv = key.shape
-    if D != Dkv:
-        raise ValueError("query, key, and value must have the same head dimension")
-    if (
-        query.dtype != torch.bfloat16
-        or key.dtype != torch.bfloat16
-        or value.dtype != torch.bfloat16
-    ):
-        raise ValueError("query, key, and value must be bfloat16")
-    if (
-        query.device.type != "cuda"
-        or key.device != query.device
-        or value.device != query.device
-    ):
-        raise ValueError("query, key, and value must be on the same CUDA device")
-    if Hkv == 0 or Hq % Hkv != 0:
-        raise ValueError(f"H_q={Hq} is not a multiple of H_kv={Hkv}")
-    if D < 16 or D > 256 or D & (D - 1):
-        raise ValueError("head dimension must be a power of two in [16, 256]")
-    if query.stride(-1) != 1 or key.stride(-1) != 1 or value.stride(-1) != 1:
-        raise ValueError("sdpa_varlen needs a contiguous head dimension")
-    if seq_info.dtype != torch.int32 or seq_info.dim() != 2 or seq_info.shape[1] != 4:
-        raise ValueError("seq_info must be Int32[S, 4]")
-    if seq_info.device != query.device or not seq_info.is_contiguous():
-        raise ValueError("seq_info must be contiguous on the query device")
-    if context_window and is_causal:
-        raise ValueError("context_window requires non-causal attention")
-    if symmetric_window and (is_causal or context_window):
-        raise ValueError("symmetric_window requires non-causal per-query attention")
+    Hkv = key.shape[2]
     num_segments = seq_info.shape[0]
-    if num_segments == 0 or (isinstance(T, int) and T == 0):
-        return torch.zeros_like(query)
+    block_m, block_n, num_warps, per_sm = tiles[choice]
+    wave_ctas = per_sm * _sm_count(query.device)
+    split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
+    slots = (split_tiles * Hkv, block_m)
+    o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
+    m_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+    l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+    # Each active segment of two or more rows adds at most one partial tile to
+    # the unsplit launch; the SPLIT launch is one wave. It writes only
+    # partials: given out, Inductor would zero-fill a copy of it for that
+    # launch alone.
+    for split, n, o in (
+        (True, triton.cdiv(wave_ctas, Hkv), query.new_empty(0)),
+        (
+            False,
+            triton.cdiv(T * (Hq // Hkv), block_m) + torch.sym_min(num_segments, T // 2),
+            out,
+        ),
+    ):
+        wrap_triton(_sdpa_varlen_kernel)[(n, Hkv)](
+            query,
+            key,
+            value,
+            o,
+            o_part,
+            m_part,
+            l_part,
+            seq_info,
+            query.stride(1),
+            query.stride(2),
+            # The storage's own pitch comes from seq_info; these are the BF16
+            # scratch's, which a SCRATCH 1 pass reads instead (see
+            # _sdpa_varlen_kernel).
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            out.stride(1),
+            out.stride(2),
+            scale,
+            available,
+            NUM_SEGMENTS=num_segments,
+            BLOCK_S=triton.next_power_of_2(num_segments),
+            SPLIT=split,
+            WAVE_CTAS=wave_ctas,
+            NUM_SPLITS=_GENERIC_MAX_SPLITS,
+            SPLIT_TILES=split_tiles,
+            SPLIT_OVERHEAD=_GENERIC_SPLIT_OVERHEAD,
+            IS_CAUSAL=is_causal,
+            CONTEXT_WINDOW=context_window,
+            SYMMETRIC_WINDOW=symmetric_window,
+            WINDOW=window,
+            RING=ring,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            HEAD_DIM=D,
+            NUM_GROUPS=Hq // Hkv,
+            KV_FORMAT=kv_format,
+            ROW_WIDTH=key.shape[3],
+            SCRATCH=scratch,
+            SCRATCH_ROWS=scratch_rows,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+
+
+@autotune_launch_param("choice", (0, 1), timing_inputs=_timing_step)
+def _launch_decode(
+    query,
+    key,
+    value,
+    out,
+    seq_info,
+    scale,
+    available,
+    is_causal,
+    context_window,
+    symmetric_window,
+    window,
+    ring,
+    kv_format,
+    by_segment,
+    tiles,
+    *,
+    choice,
+):
+    """Writes the step's decode rows (``by_segment``: its single-row segments)
+    into ``out`` with the decode kernel at ``tiles[choice]`` (see
+    ``_decode_tiles``), and merges their splits: of two candidates, the faster
+    on the device at AOTI compile, else the first. With one candidate, or
+    rows by segment, the caller passes ``choice=0``."""
+    _, Hq, T, D = query.shape
+    rows, _, Hkv, row_width = key.shape
+    num_segments = seq_info.shape[0]
     groups = Hq // Hkv
-    available = rows if rows_available < 0 else min(rows_available, rows)
     block_s = triton.next_power_of_2(num_segments)
-    # Branching on a symbolic T would guard (and AOTI then pin) the exported
-    # range, so a dynamic step takes the generic path, valid for any T.
-    by_segment = not (isinstance(T, int) and T <= _DECODE_MAX_QUERY)
-    if by_segment:
-        # Up to three launches read the query. Inductor copies an input it
-        # has not materialized once per launch, so pin it to one buffer.
-        query = query.as_strided(query.shape, query.stride(), query.storage_offset())
-        # Uncovered rows stay zero.
-        out = torch.zeros_like(query)
-        # 64-row tiles, 4 warps and 2 programs resident per SM, from sweeps at
-        # H_q 32, H_kv 2, D 128.
-        block_m, num_warps, per_sm = 64, 4, 2
-        wave_ctas = per_sm * _sm_count(query.device)
-        split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
-        slots = (split_tiles * Hkv, block_m)
-        o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
-        m_part = torch.empty(slots, device=query.device, dtype=torch.float32)
-        l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
-        # Each active segment of two or more rows adds at most one partial
-        # tile to the unsplit launch; the SPLIT launch is one wave. It writes
-        # only partials: given out, Inductor would zero-fill a copy of it for
-        # that launch alone.
-        for split, n, o in (
-            (True, triton.cdiv(wave_ctas, Hkv), query.new_empty(0)),
-            (
-                False,
-                triton.cdiv(T * groups, block_m) + torch.sym_min(num_segments, T // 2),
-                out,
-            ),
-        ):
-            wrap_triton(_sdpa_varlen_kernel)[(n, Hkv)](
-                query,
-                key,
-                value,
-                o,
-                o_part,
-                m_part,
-                l_part,
-                seq_info,
-                query.stride(1),
-                query.stride(2),
-                key.stride(0),
-                key.stride(1),
-                key.stride(2),
-                value.stride(0),
-                value.stride(1),
-                value.stride(2),
-                out.stride(1),
-                out.stride(2),
-                scale,
-                available,
-                NUM_SEGMENTS=num_segments,
-                BLOCK_S=block_s,
-                SPLIT=split,
-                WAVE_CTAS=wave_ctas,
-                NUM_SPLITS=_GENERIC_MAX_SPLITS,
-                SPLIT_TILES=split_tiles,
-                SPLIT_OVERHEAD=_GENERIC_SPLIT_OVERHEAD,
-                IS_CAUSAL=is_causal,
-                CONTEXT_WINDOW=context_window,
-                SYMMETRIC_WINDOW=symmetric_window,
-                WINDOW=window,
-                RING=ring,
-                BLOCK_M=block_m,
-                BLOCK_N=64,
-                HEAD_DIM=D,
-                NUM_GROUPS=groups,
-                num_warps=num_warps,
-                num_stages=2,
-            )
-        # The decode kernel then takes the single-row segments (decodes
-        # batched with a prompt).
-    else:
-        # Every token is a decode row; the decode kernel zeroes uncovered ones.
-        out = torch.empty_like(query)
     # Each decode row takes the base share of the splits that fill two waves
     # of `programs` per KV head, each over at most _DECODE_BASE_KEYS keys: all
     # a uniform step needs. A longer row is split on the device by its length
     # (a long context beside short ones), into at most about `programs` items
     # whose partials fill at most two waves.
+    decode_n, decode_warps, decode_stages = tiles[choice]
     programs = triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv)
     num_rows = num_segments if by_segment else T
     # A windowed row sees its window plus, at most, a draft block.
-    keys = min(rows, window + _DECODE_MAX_QUERY) if window else rows
+    keys = min(rows, window + DECODE_MAX_QUERY) if window else rows
     base = max(
         1,
         min(
             triton.cdiv(programs, num_rows),
-            triton.cdiv(keys, _DECODE_BLOCK_N),
+            triton.cdiv(keys, decode_n),
             _SPLITK_MAX_SPLITS,
         ),
     )
@@ -1169,10 +1523,8 @@ def sdpa_varlen(  # noqa: C901
         split_rows,
         query.stride(1),
         query.stride(2),
-        key.stride(0),
         key.stride(1),
         key.stride(2),
-        value.stride(0),
         value.stride(1),
         value.stride(2),
         out.stride(1),
@@ -1192,12 +1544,14 @@ def sdpa_varlen(  # noqa: C901
         SYMMETRIC_WINDOW=symmetric_window,
         WINDOW=window,
         RING=ring,
-        BLOCK_N=_DECODE_BLOCK_N,
+        BLOCK_N=decode_n,
         HEAD_DIM=D,
         NUM_GROUPS=groups,
         BLOCK_G=triton.next_power_of_2(groups),
-        num_warps=4,
-        num_stages=2,
+        KV_FORMAT=kv_format,
+        ROW_WIDTH=row_width,
+        num_warps=decode_warps,
+        num_stages=decode_stages,
     )
     wrap_triton(_sdpa_varlen_reduce_kernel)[(listed, Hq)](
         o_part,
@@ -1212,6 +1566,209 @@ def sdpa_varlen(  # noqa: C901
         BLOCK_B=triton.next_power_of_2(base),
         BLOCK_P=_REDUCE_BLOCK,
     )
+
+
+def _check_declared_kv_rows(key, value):
+    # Validate the declared layout, not the device-side physical pitch.
+    if any(
+        s.ndim == 4 and s.stride(0) != s.shape[1] * s.stride(1) for s in (key, value)
+    ):
+        raise ValueError("runtime-pitch KV needs packed rows without padding")
+
+
+def _check_runtime_pitch_kv(key, value):
+    # The kernels read a row at the physical columns seq_info holds times the
+    # column stride, which is the row's extent only if it is whole columns of
+    # whole heads, and the declared rows are packed.
+    _, _, Hkv, Dkv = key.shape
+    if any(s.stride(2) != Dkv or s.stride(1) != Hkv * Dkv for s in (key, value)):
+        raise ValueError("runtime-pitch KV needs contiguous column and head lanes")
+    _check_declared_kv_rows(key, value)
+
+
+@triton_op("triton::sdpa_varlen", mutates_args={})
+def sdpa_varlen(  # noqa: C901
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    seq_info: torch.Tensor,
+    scale: float,
+    is_causal: bool = True,
+    window: int = 0,
+    ring: int = 0,
+    rows_available: int = -1,
+    context_window: bool = False,
+    symmetric_window: bool = False,
+    kv_format: int = KV_FORMAT_BF16,
+) -> torch.Tensor:
+    """Attend each segment of ``query`` to its own sequence's K/V.
+
+    Args:
+        query: ``[1, H_q, T, D]`` bfloat16, the step's queries in packed order.
+        key, value: ``[rows, columns, H_kv, D]`` bfloat16 storage; one column per
+            sequence. Or, for q4_gs32_zpf16 ``kv_format``, its packed rows
+            ``[rows, columns, H_kv, D/2 + D/8]``, contiguous past the column
+            dim. The declared layout must have packed rows with contiguous
+            column and head lanes. The physical row pitch is ``seq_info``'s
+            field 4 times the column stride, not ``key.stride(0)``.
+        seq_info: ``Int32[S, 5]`` on the query's device, ``(q_start, q_len,
+            col, kv_end, physical_columns)`` per segment; see the module
+            docstring.
+        scale: softmax scale.
+        is_causal: row ``r`` sees positions up to its own; otherwise every
+            row sees all of ``[0, kv_end)``.
+        window: a sliding window: a row sees only its last ``window``
+            positions. Zero for full attention.
+        ring: the storage holds a ring of this many rows, indexed by
+            ``position % ring``. Zero when the row is the position.
+        rows_available: rows actually backed by storage, when fewer than its
+            declared extent; negative means all of them.
+        context_window: non-causal draft queries share the last ``window``
+            context positions before ``kv_end - q_len`` and see the entire
+            query block. Ordinary attention keeps its per-query window.
+        symmetric_window: non-causal per-query visibility with
+            ``abs(query_position - key_position) < window``, as in DFlash.
+            Mutually exclusive with ``context_window``; zero window is full
+            attention in either mode.
+        kv_format: the storage's format id (``quant_kv.KV_FORMATS``).
+    Returns:
+        ``[1, H_q, T, D]``; rows no segment covers are zero.
+    """
+    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
+        raise ValueError("query, key, and value must be rank 4")
+    if query.shape[0] != 1:
+        raise ValueError("query must have shape [1, H_q, T, D]")
+    if key.shape != value.shape:
+        raise ValueError("key and value must have the same shape")
+    fmt = kv_format_spec(kv_format)
+    _, Hq, T, D = query.shape
+    rows, _, Hkv, Dkv = key.shape
+    row_width = fmt.row_width(D)
+    if Dkv != row_width:
+        raise ValueError(
+            f"key and value must hold {row_width} elements per head for "
+            f"kv_format {kv_format} ({fmt.name}) and the query's head dimension {D}"
+        )
+    if (
+        query.dtype != torch.bfloat16
+        or key.dtype != fmt.storage_dtype
+        or value.dtype != key.dtype
+    ):
+        raise ValueError(
+            f"query must be bfloat16, and key and value {fmt.storage_dtype} for "
+            f"{fmt.name} storage"
+        )
+    if (
+        query.device.type != "cuda"
+        or key.device != query.device
+        or value.device != query.device
+    ):
+        raise ValueError("query, key, and value must be on the same CUDA device")
+    if Hkv == 0 or Hq % Hkv != 0:
+        raise ValueError(f"H_q={Hq} is not a multiple of H_kv={Hkv}")
+    min_d = fmt.min_head_dim
+    if D < min_d or D > 256 or D & (D - 1):
+        raise ValueError(f"head dimension must be a power of two in [{min_d}, 256]")
+    if query.stride(-1) != 1 or key.stride(-1) != 1 or value.stride(-1) != 1:
+        raise ValueError("sdpa_varlen needs a contiguous head dimension")
+    # Packed rows are read with a constant head stride, and their scale and
+    # offset pairs as 4-byte words.
+    if kv_format != KV_FORMAT_BF16 and any(
+        s.stride(2) != Dkv
+        or s.stride(0) % 4
+        or s.stride(1) % 4
+        or s.storage_offset() % 4
+        for s in (key, value)
+    ):
+        raise ValueError(
+            f"{fmt.name} storage must be contiguous past the column dim and "
+            "4-byte aligned"
+        )
+    _check_runtime_pitch_kv(key, value)
+    if seq_info.dtype != torch.int32 or seq_info.dim() != 2 or seq_info.shape[1] != 5:
+        raise ValueError("seq_info must be Int32[S, 5]")
+    if seq_info.device != query.device or not seq_info.is_contiguous():
+        raise ValueError("seq_info must be contiguous on the query device")
+    if context_window and is_causal:
+        raise ValueError("context_window requires non-causal attention")
+    if symmetric_window and (is_causal or context_window):
+        raise ValueError("symmetric_window requires non-causal per-query attention")
+    num_segments = seq_info.shape[0]
+    if num_segments == 0 or (isinstance(T, int) and T == 0):
+        return torch.zeros_like(query)
+    available = rows if rows_available < 0 else min(rows_available, rows)
+    mask = (is_causal, context_window, symmetric_window, window, ring)
+    # Branching on a symbolic T would guard (and AOTI then pin) the exported
+    # range, so a dynamic step takes the generic path, valid for any T.
+    by_segment = not (isinstance(T, int) and T <= DECODE_MAX_QUERY)
+    if by_segment:
+        # Several launches read the query. Inductor copies an input it has
+        # not materialized once per launch, so pin it to one buffer.
+        query = query.as_strided(query.shape, query.stride(), query.storage_offset())
+        # Uncovered rows stay zero.
+        out = torch.zeros_like(query)
+        # A full-history quantized layer runs its scratch segment (see the
+        # module docstring) as BF16 over the scratch, then the other segments.
+        passes = [(0, key, value, kv_format)]
+        scratch_rows = 0
+        if kv_format != KV_FORMAT_BF16 and not window and not ring:
+            scratch_rows = min(available, max_scratch_rows(Hkv, D))
+        if scratch_rows > 0:
+            k_scratch, v_scratch = (
+                torch.empty(
+                    scratch_rows, Hkv, D, device=query.device, dtype=torch.bfloat16
+                )
+                for _ in range(2)
+            )
+            # Two waves of programs, as the decode kernel's.
+            wrap_triton(_sdpa_varlen_scratch_kernel)[
+                (triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv), Hkv)
+            ](
+                key,
+                value,
+                k_scratch,
+                v_scratch,
+                seq_info,
+                key.stride(1),
+                value.stride(1),
+                available,
+                NUM_SEGMENTS=num_segments,
+                BLOCK_S=triton.next_power_of_2(num_segments),
+                SCRATCH_ROWS=scratch_rows,
+                BLOCK_N=_SCRATCH_BLOCK_N,
+                HEAD_DIM=D,
+                KV_FORMAT=kv_format,
+                ROW_WIDTH=row_width,
+                num_warps=4,
+            )
+            # Every column reads the one scratch.
+            k_scratch, v_scratch = (
+                x[:, None].expand(scratch_rows, key.shape[1], Hkv, D)
+                for x in (k_scratch, v_scratch)
+            )
+            passes = [
+                (1, k_scratch, v_scratch, KV_FORMAT_BF16),
+                (2, key, value, kv_format),
+            ]
+        for mode, k, v, tile_format in passes:
+            tiles = _generic_tiles(tile_format, D, mode == 1)
+            args = (query, k, v, out, seq_info, scale, available, *mask)
+            args += (tile_format, mode, scratch_rows, tiles)
+            if len(tiles) > 1:
+                _launch_generic(*args)
+            else:
+                _launch_generic(*args, choice=0)
+        # The decode kernel then takes the single-row segments (decodes
+        # batched with a prompt).
+    else:
+        # Every token is a decode row; the decode kernel zeroes uncovered ones.
+        out = torch.empty_like(query)
+    tiles = _decode_tiles(kv_format, D)
+    step = (query, key, value, out, seq_info, scale, available)
+    if len(tiles) > 1 and not by_segment:
+        _launch_decode(*step, *mask, kv_format, by_segment, tiles)
+    else:
+        _launch_decode(*step, *mask, kv_format, by_segment, tiles, choice=0)
     return out
 
 
@@ -1228,5 +1785,147 @@ def _sdpa_varlen_fake(
     rows_available=-1,
     context_window=False,
     symmetric_window=False,
+    kv_format=KV_FORMAT_BF16,
 ):
+    _check_declared_kv_rows(key, value)
     return torch.empty_like(query)
+
+
+@triton_op("triton::kv_scratch", mutates_args={})
+def kv_scratch(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    seq_info: torch.Tensor,
+    head_dim: int,
+    rows_available: int = -1,
+    kv_format: int = KV_FORMAT_Q4_GS32_ZPF16,
+    max_rows: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Decode the first segment's history into a BF16 scratch, the decode
+    ``sdpa_varlen`` runs for a full-history q4_gs32_zpf16 layer, as an op of
+    its own: a BF16 attention can then run over the scratch.
+
+    Args:
+        key, value: the packed ``[rows, columns, H_kv, D/2 + D/8]`` storage
+            (``sdpa_varlen``'s layout and alignment).
+        seq_info: ``Int32[S, SEQ_INFO_WIDTH]``, S >= 1 (the layout of
+            ``seq_info.py``); the first row's ``col`` and ``kv_end`` name the
+            column and the history's end.
+        head_dim: ``D``.
+        rows_available: rows backed by storage, when fewer than its extent;
+            negative means all of them.
+        kv_format: the storage's format id.
+        max_rows: the scratch's rows at most; negative means the rows of
+            ``sdpa_varlen``'s BF16 scratch (``_SCRATCH_BYTES``). A caller
+            sizes it to a whole pool when it can afford the memory.
+    Returns:
+        ``(k, v, seq_info)``: the history's positions ``[0, min(kv_end, R))``
+        of the column, decoded into BF16 ``[R, 1, H_kv, D]`` with ``R`` the
+        backed rows, at most ``max_rows`` (``_kv_scratch_rows``) (the rows past
+        the history are not written), and a copy of ``seq_info`` whose column
+        is 0 and whose physical columns are 1, which names the scratch's one
+        column (the storage is read at its own physical columns, the first
+        row's). A history past ``R`` rows
+        is for ``sdpa_varlen``: its copy
+        keeps the ``kv_end`` past ``R``, so an attention over the scratch
+        would see only its first ``R`` keys, and a caller checks ``kv_end``
+        first (the attention swap's ``torch.cond`` on the history).
+    """
+    fmt = kv_format_spec(kv_format)
+    rows, columns, Hkv, row_width = key.shape
+    if kv_format == KV_FORMAT_BF16 or row_width != fmt.row_width(head_dim):
+        raise ValueError(
+            f"kv_scratch decodes packed storage of {head_dim}-element heads"
+        )
+    if head_dim < fmt.min_head_dim or head_dim > 256 or head_dim & (head_dim - 1):
+        raise ValueError(
+            f"head dimension must be a power of two in [{fmt.min_head_dim}, 256]"
+        )
+    if Hkv == 0:
+        raise ValueError("key and value must hold at least one kv head")
+    if (
+        key.shape != value.shape
+        or key.dtype != fmt.storage_dtype
+        or value.dtype != key.dtype
+    ):
+        raise ValueError(f"key and value must be {fmt.name} storage of one shape")
+    if not key.is_cuda or value.device != key.device:
+        raise ValueError("key and value must be on one CUDA device")
+    if any(
+        s.stride(2) != row_width
+        or s.stride(3) != 1
+        or s.stride(0) % 4
+        or s.stride(1) % 4
+        or s.storage_offset() % 4
+        for s in (key, value)
+    ):
+        raise ValueError(
+            f"{fmt.name} storage must be contiguous past the column dim and "
+            "4-byte aligned"
+        )
+    # a row is read at the storage's physical columns times its column stride
+    _check_runtime_pitch_kv(key, value)
+    if (
+        seq_info.dtype != torch.int32
+        or seq_info.dim() != 2
+        or seq_info.shape[0] == 0
+        or seq_info.shape[1] != SEQ_INFO_WIDTH
+        or not seq_info.is_contiguous()
+        or seq_info.device != key.device
+    ):
+        raise ValueError(
+            f"seq_info must be a contiguous Int32[S, {SEQ_INFO_WIDTH}], S >= 1, on the storage's "
+            "device"
+        )
+    available = _kv_scratch_rows(rows, rows_available, Hkv, head_dim, max_rows)
+    k_scratch, v_scratch = (
+        torch.empty(
+            available, 1, Hkv, head_dim, device=key.device, dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    )
+    # Two waves of programs, as sdpa_varlen's scratch decode.
+    wrap_triton(_kv_scratch_kernel)[
+        (triton.cdiv(_DECODE_WAVES * _sm_count(key.device), Hkv), Hkv)
+    ](
+        key,
+        value,
+        k_scratch,
+        v_scratch,
+        seq_info,
+        key.stride(0),
+        key.stride(1),
+        value.stride(0),
+        value.stride(1),
+        available,
+        BLOCK_N=_SCRATCH_BLOCK_N,
+        HEAD_DIM=head_dim,
+        KV_FORMAT=kv_format,
+        ROW_WIDTH=row_width,
+        num_warps=4,
+    )
+    # the scratch's one column, at a pitch of one column
+    scratch_info = seq_info.clone()
+    scratch_info[:, SEQ_INFO_COL] = 0
+    scratch_info[:, SEQ_INFO_COLUMNS] = 1
+    return k_scratch, v_scratch, scratch_info
+
+
+@kv_scratch.register_fake
+def _kv_scratch_fake(
+    key,
+    value,
+    seq_info,
+    head_dim,
+    rows_available=-1,
+    kv_format=KV_FORMAT_Q4_GS32_ZPF16,
+    max_rows=-1,
+):
+    _check_runtime_pitch_kv(key, value)
+    rows, _, Hkv, _ = key.shape
+    available = _kv_scratch_rows(rows, rows_available, Hkv, head_dim, max_rows)
+    k_scratch, v_scratch = (
+        key.new_empty((available, 1, Hkv, head_dim), dtype=torch.bfloat16)
+        for _ in range(2)
+    )
+    return k_scratch, v_scratch, torch.empty_like(seq_info)

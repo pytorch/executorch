@@ -56,6 +56,7 @@ bool check_bmm_out_args(const Tensor& self, const Tensor& mat2, Tensor& out) {
       "self.size(0) %zd != out.size(0) %zd",
       self.size(0),
       out.size(0));
+  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_size_at_dims(self, 2, mat2, 1));
   // Ensure the out size is compatible with input tensors
   ET_CHECK_OR_RETURN_FALSE(
       mat2.size(2) == out.size(2),
@@ -78,7 +79,7 @@ template <typename CTYPE>
 void bmm_kernel(const Tensor& self, const Tensor& mat2, Tensor& out) {
   using executorch::cpublas::TransposeType;
 
-  if (self.numel() == 0 || mat2.numel() == 0 || out.numel() == 0) {
+  if (out.numel() == 0) {
     return;
   }
 

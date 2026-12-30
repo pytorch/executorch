@@ -19,6 +19,10 @@ fbcode_target(_kind = python_unittest,
     srcs = [
         "test_eager_eval.py",
     ],
+    preload_deps = [
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+        "//executorch/kernels/quantized:aot_lib",
+    ],
     deps = [
         "//executorch/examples/models/llama:eval_library",
         "fbsource//third-party/pypi/pytest:pytest",
@@ -59,8 +63,12 @@ fbcode_target(_kind = python_unittest,
     ],
     deps = [
         "//caffe2:torch",
+        "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
         "//executorch/examples/models/lfm2:lfm2",
         "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/exir:lib",
+        "//executorch/extension/pybindings:portable_lib",
+        "fbsource//third-party/pypi/parameterized:parameterized",
     ],
 )
 

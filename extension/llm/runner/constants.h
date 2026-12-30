@@ -23,6 +23,7 @@ inline constexpr auto kNumCaches = "get_n_caches";
 inline constexpr auto kKVHeads = "get_kv_heads";
 inline constexpr auto kHeadDims = "get_head_dims";
 inline constexpr auto kWindows = "get_windows";
+inline constexpr auto kOffGraphKVFormats = "get_offgraph_kv_formats";
 inline constexpr auto kUseKVCache = "use_kv_cache";
 inline constexpr auto kUseSDPAWithKVCache = "use_sdpa_with_kv_cache";
 

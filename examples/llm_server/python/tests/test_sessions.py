@@ -204,6 +204,55 @@ def test_stop_trimmed_turn_not_spliced(make_client):
     assert fake.captured_config.prompt_segments is None
 
 
+def _split_reasoning(text):
+    reasoning, _, content = text.partition("|")
+    return reasoning, content
+
+
+def _length_turn_then_echo(make_client, tokens, echoed_content, stream):
+    client, fake = make_client(
+        tokens=tokens,
+        max_named_sessions=2,
+        gen_ids=[7, 8, 9],
+        finish_reason="length",
+        reasoning_extractor=_split_reasoning,
+    )
+    first = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": "s",
+            "stream": stream,
+            "max_tokens": 3,
+        },
+    )
+    assert first.status_code == 200
+    turn2 = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": echoed_content},
+        {"role": "user", "content": "more"},
+    ]
+    assert _chat_msgs(client, turn2, "s").status_code == 200
+    return fake.captured_config.prompt_segments
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_unanswered_length_turn_not_spliced(make_client, stream):
+    # A turn that ran out of tokens while still reasoning holds only reasoning
+    # ids; splicing them would carry that reasoning into every later prompt.
+    assert _length_turn_then_echo(make_client, ["thinking"], "", stream) is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_answered_length_turn_still_spliced(make_client, stream):
+    segments = _length_turn_then_echo(
+        make_client, ["thinking|answer"], "answer", stream
+    )
+    assert segments is not None
+    assert any(s.get("ids") == [7, 8, 9] for s in segments)
+
+
 def test_no_segments_for_anonymous_requests(make_client):
     client, fake = make_client(max_named_sessions=2, gen_ids=[1, 2])
     client.post(

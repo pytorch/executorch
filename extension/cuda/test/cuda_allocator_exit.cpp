@@ -19,6 +19,7 @@ void* rounded = nullptr;
 executorch::runtime::DeviceAllocator* allocator = nullptr;
 int frees = 0;
 int trims = 0;
+int granted_peers = 0;
 const auto fake_pool = reinterpret_cast<cudaMemPool_t>(storage + 256);
 
 void fail(const char* message) {
@@ -49,6 +50,16 @@ cudaError_t cudaGetDevice(int* device) {
   return cudaSuccess;
 }
 
+cudaError_t cudaGetDeviceCount(int* count) {
+  *count = 2;
+  return cudaSuccess;
+}
+
+cudaError_t cudaDeviceCanAccessPeer(int* can_access, int, int) {
+  *can_access = 1;
+  return cudaSuccess;
+}
+
 cudaError_t cudaMalloc(void** ptr, size_t) {
   *ptr = storage + 256;
   return cudaSuccess;
@@ -68,6 +79,20 @@ cudaError_t cudaMemPoolCreate(cudaMemPool_t* pool, const cudaMemPoolProps*) {
 }
 
 cudaError_t cudaMemPoolSetAttribute(cudaMemPool_t, cudaMemPoolAttr, void*) {
+  return cudaSuccess;
+}
+
+cudaError_t cudaMemPoolSetAccess(
+    cudaMemPool_t pool,
+    const cudaMemAccessDesc* access,
+    size_t count) {
+  if (pool != fake_pool || count != 1 ||
+      access->location.type != cudaMemLocationTypeDevice ||
+      access->location.id != 1 ||
+      access->flags != cudaMemAccessFlagsProtReadWrite) {
+    fail("the pool granted the wrong access");
+  }
+  ++granted_peers;
   return cudaSuccess;
 }
 
@@ -116,6 +141,10 @@ int main() {
   auto pooled = CudaAllocator::allocate_async(1024, -1, nullptr);
   if (!pooled.ok()) {
     fail("allocate_async did not create the pool");
+  }
+  // Pool memory is reachable from a peer device only after this grant.
+  if (granted_peers != 1) {
+    fail("the new pool did not grant the peer device access");
   }
   CudaAllocator::deallocate_async(pooled.get(), -1, nullptr);
   return 0;

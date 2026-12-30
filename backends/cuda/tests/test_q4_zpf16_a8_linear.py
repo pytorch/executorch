@@ -71,17 +71,32 @@ def check_linear(y, x, canonical):
     assert bool((error <= bound).all()), float((error - bound).max())
 
 
-def check_gated(y, x, canonical):
+def check_gated(y, x, canonical, swiglu_fp32=False):
     """Gate and up rounded to BF16 like a linear's output, then the gating:
     a gate or up value one BF16 ulp off moves the result by a few ulps."""
     expected, residual = exact(x, canonical)
-    rounded = expected.bfloat16().float()
+    rounded = expected.bfloat16()
     half = rounded.shape[1] // 2
-    gated = F.silu(rounded[:, :half]) * rounded[:, half:]
+    gate, up = rounded[:, :half], rounded[:, half:]
+    if swiglu_fp32:
+        g = gate.float()
+        silu = g * torch.sigmoid(g)
+        gated = (silu * up.float()).bfloat16().float()
+    else:
+        gated = F.silu(gate.float()) * up.float()
     assert y.dtype == torch.bfloat16 and y.shape == (*x.shape[:-1], half)
     error = (y.reshape(gated.shape).float() - gated).abs()
     bound = gated.abs() * 2**-6 + gated.abs().amax() * 2**-12 + residual.amax()
     assert bool((error <= bound).all()), float((error - bound).max())
+
+
+def swiglu_flag(node):
+    """The ``swiglu_fp32`` argument of an exported gate/up op node."""
+    names = [argument.name for argument in node.target._schema.arguments]
+    index = names.index("swiglu_fp32")
+    if "swiglu_fp32" in node.kwargs:
+        return node.kwargs["swiglu_fp32"]
+    return node.args[index] if index < len(node.args) else False
 
 
 @pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
@@ -100,6 +115,29 @@ def test_gated_linear_matches_exact_w4a8(m, group_size):
     canonical, packed = weights(384, seed=1, group_size=group_size)
     x = activations(m, K)
     check_gated(q4_zpf16_a8_gated_linear(x, *packed), x, canonical)
+
+
+@pytest.mark.parametrize("group_size", [256, 32])
+@pytest.mark.parametrize("m", [1, 4, 9, 17, 33, 300])
+def test_gated_linear_fp32_swiglu(m, group_size):
+    """Every route takes the flag: the output is within ``check_gated``'s
+    bound of the exact math with the single-rounding SwiGLU (the gate/up
+    tests check it bitwise), and the exported gate/up op carries it."""
+    canonical, packed = weights(384, seed=1, group_size=group_size)
+    x = activations(m, K)
+    y = q4_zpf16_a8_gated_linear(x, *packed, swiglu_fp32=True)
+    check_gated(y, x, canonical, swiglu_fp32=True)
+
+    class Gated(torch.nn.Module):
+        def forward(self, x):
+            return q4_zpf16_a8_gated_linear(x, *packed, swiglu_fp32=True)
+
+    flags = [
+        swiglu_flag(node)
+        for node in torch.export.export(Gated(), (x,)).graph.nodes
+        if "gate_up" in str(node.target)
+    ]
+    assert flags == [True]
 
 
 class Linears(torch.nn.Module):

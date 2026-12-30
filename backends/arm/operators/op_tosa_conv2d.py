@@ -10,15 +10,23 @@ from executorch.backends.arm.operators.node_visitor import (
     register_node_visitor,
 )
 
+from executorch.backends.arm.operators.operator_validation_utils import (
+    validate_valid_dtype,
+)
+from executorch.backends.arm.tosa.mapping import MX_DTYPES
+
 
 @register_node_visitor
 class Conv2dVisitor(NodeVisitor):
     target = "tosa.CONV2D.default"
+    mx_dtypes = tuple(MX_DTYPES.values())
 
     def _get_tosa_op(self):
         return ts.Op.CONV2D
 
     def define_node(self, node, tosa_graph, inputs, output):
+        if isinstance(inputs[0].dtype, ts.ScaledDType):
+            validate_valid_dtype(self.target, inputs[:2], list(self.mx_dtypes))
         attributes = ts.TosaSerializerAttribute()
         attributes.setAttribute(
             self._get_tosa_op(),
@@ -29,7 +37,15 @@ class Conv2dVisitor(NodeVisitor):
             ],
         )
         zero_points = [
-            tosa_graph.addConst([1], tensor.dtype, [value]).name
+            tosa_graph.addConst(
+                [1],
+                (
+                    ts.DType.FP32
+                    if isinstance(tensor.dtype, ts.ScaledDType)
+                    else tensor.dtype
+                ),
+                [value],
+            ).name
             for tensor, value in zip(inputs[:2], node.args[-2:], strict=True)
         ]
         operands = [argument.name for argument in inputs[:3]] + zero_points

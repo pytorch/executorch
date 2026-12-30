@@ -51,11 +51,12 @@ struct ErrorStats {
 };
 
 /**
- * Compute error statistics between two floating-point tensors.
+ * Compute error statistics between two tensors.
  *
- * Float and Half tensors are supported. The tensors must have matching sizes
- * and scalar types, with compatible dense layouts. Incompatible or non-dense
- * layouts return Error::InvalidArgument.
+ * Float, Half, and signed 8-, 16-, and 32-bit integer tensors are supported.
+ * The tensors must have matching sizes and scalar types, with compatible dense
+ * layouts. Incompatible or non-dense layouts return Error::InvalidArgument.
+ * Other scalar types return Error::NotSupported.
  */
 ET_NODISCARD ErrorStats compute_tensor_error_stats(
     const Tensor& method_output,

@@ -212,6 +212,10 @@ test_cases = {
     "ceil_fallback": EspTestCase(
         EspAvgPool2d(supported=False, ceil_mode=True), (_input((1, 4, 7, 7)),)
     ),
+    "ceil_equivalent_fallback": EspTestCase(
+        EspAvgPool2d(supported=False, kernel_size=3, stride=2, ceil_mode=True),
+        (_input((1, 4, 7, 7)),),
+    ),
     "padding_divisor_fallback": EspTestCase(
         EspAvgPool2d(supported=False, padding=1), (_input((1, 4, 7, 7)),)
     ),

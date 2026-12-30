@@ -339,7 +339,7 @@ def test_include_all_operators_refused(component, tmp_path, capsys):
 def test_espnn_ci_program_ops_route(component, tmp_path):
     pytest.importorskip("torchao")
     programs = tmp_path / "programs"
-    subprocess.run(
+    export_result = subprocess.run(
         [
             sys.executable,
             str(REPO / "examples/espressif/export_espnn_test_programs.py"),
@@ -349,9 +349,11 @@ def test_espnn_ci_program_ops_route(component, tmp_path):
             "tiny-transformer,lstm-keywords,cpu-island-between-delegates,"
             "cumsum-on-cpu,transpose-select-stack",
         ],
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
     )
+    assert export_result.returncode == 0, export_result.stderr
     ops = (programs / "operators.txt").read_text().strip()
     assert run(component, tmp_path / "kernels", "--ops", ops) == 0
 

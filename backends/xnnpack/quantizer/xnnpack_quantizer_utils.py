@@ -5,6 +5,8 @@
 
 # mypy: allow-untyped-defs
 import itertools
+import operator
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
@@ -43,6 +45,20 @@ from torchao.quantization.pt2e.utils import (
     get_new_attr_name_with_prefix,
 )
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 __all__ = [
     "OperatorConfig",
     "OperatorPatternType",
@@ -66,6 +82,27 @@ AnnotatorType = Callable[
     Optional[list[list[Node]]],
 ]
 OP_TO_ANNOTATOR: dict[str, AnnotatorType] = {}
+
+
+@dataclass(frozen=True)
+class AnnotationFilter:
+    anchor: Callable[[Node], bool]
+    scope: Callable[[Node], bool] | None
+
+    def __call__(self, node: Node) -> bool:
+        return self.anchor(node) and self.includes(node)
+
+    def includes(self, *nodes: Node) -> bool:
+        return self.scope is None or all(self.scope(node) for node in nodes)
+
+
+def _allows_pattern(
+    filter_fn: Callable[[Node], bool] | None, anchor: Node, *fused: Node
+) -> bool:
+    return filter_fn is None or (
+        filter_fn(anchor)
+        and (not isinstance(filter_fn, AnnotationFilter) or filter_fn.includes(*fused))
+    )
 
 
 def register_annotator(op: str) -> Callable[[AnnotatorType], None]:
@@ -224,7 +261,7 @@ def _annotate_linear_relu(
         if _is_annotated(partition):
             continue
 
-        if filter_fn and not filter_fn(linear_node):
+        if not _allows_pattern(filter_fn, linear_node, relu_node):
             continue
 
         linear_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -264,7 +301,9 @@ def _do_annotate_conv(
         # So we skip if the conv node is consumed by a single relu node
         if len(conv_node.users) == 1:
             user = list(conv_node.users.keys())[0]
-            if is_relu_node(user):
+            if is_relu_node(user) and (
+                not isinstance(filter_fn, AnnotationFilter) or filter_fn.includes(user)
+            ):
                 continue
 
         # Tracks conditions for whether or not to skip
@@ -380,7 +419,7 @@ def _do_annotate_conv_relu(
         if (is_conv_transpose and groups != 1) or not _is_1d_or_2d_conv(weight_shape):
             continue
 
-        if filter_fn and not filter_fn(conv_node):
+        if not _allows_pattern(filter_fn, conv_node, relu_node):
             continue
 
         conv_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -543,6 +582,7 @@ def _do_annotate_conv_bn(  # noqa: C901
                 "conv": conv,
                 "weight": conv_weight,
                 "bias": conv_bias,
+                "batch_norm": bn,
                 "output": output,
             }
 
@@ -611,7 +651,9 @@ def _do_annotate_conv_bn(  # noqa: C901
             partition.append(bias_node)
         if _is_annotated(partition):
             continue
-        if filter_fn and not filter_fn(conv_node):
+        if not _allows_pattern(
+            filter_fn, conv_node, name_node_map["batch_norm"], output_node
+        ):
             continue
 
         # Annotate conv inputs and pattern output
@@ -831,7 +873,7 @@ def _annotate_add_relu(  # noqa: C901
         if _is_annotated(partition):
             continue
 
-        if filter_fn and not filter_fn(add_node):
+        if not _allows_pattern(filter_fn, add_node, relu_node):
             continue
 
         if _is_input_non_float_tensor(add_node):
@@ -961,7 +1003,7 @@ def _annotate_mul_relu(  # noqa: C901
         if _is_annotated(partition):
             continue
 
-        if filter_fn and not filter_fn(mul_node):
+        if not _allows_pattern(filter_fn, mul_node, relu_node):
             continue
 
         if _is_input_non_float_tensor(mul_node):
@@ -1172,6 +1214,9 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.reshape.default,
         torch.ops.aten.slice.Tensor,
         torch.ops.aten.slice_copy.Tensor,
+        torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
+        torch.ops.aten.split_with_sizes_copy.default,
         torch.ops.aten.flatten.using_ints,
         # Identity once not training, which is how a quantized model is deployed.
         torch.ops.aten.dropout.default,
@@ -1190,15 +1235,19 @@ def touches_bfloat16(node: Node) -> bool:
     )
 
 
-def propagate_annotation(model: torch.fx.GraphModule) -> None:
+def propagate_annotation(
+    model: torch.fx.GraphModule, scope: Callable[[Node], bool] | None = None
+) -> None:
     for n in model.graph.nodes:
         if n.op != "call_function" or not _is_share_obs_or_fq_op(n.target):
             continue
-        if touches_bfloat16(n):
+        if touches_bfloat16(n) or (scope is not None and not scope(n)):
             continue
 
         prev_node = n.args[0]
-        if not isinstance(prev_node, Node):
+        if not isinstance(prev_node, Node) or (
+            scope is not None and not scope(prev_node)
+        ):
             continue
 
         quantization_annotation = prev_node.meta.get(Q_ANNOTATION_KEY, None)
@@ -1222,6 +1271,11 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             output_qspec=shared_qspec,
             _annotated=True,
         )
+        for user in n.users:
+            if user.target == operator.getitem and (scope is None or scope(user)):
+                user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                    output_qspec=shared_qspec, _annotated=True
+                )
 
 
 # TODO: make the list of ops customizable
@@ -1248,7 +1302,7 @@ def _convert_scalars_to_attrs(model: torch.fx.GraphModule) -> torch.fx.GraphModu
             tensor_constant_name = get_new_attr_name(model)
             scalar_tensor = torch.tensor(args[i], dtype=n.meta["val"].dtype)
             model.register_buffer(tensor_constant_name, scalar_tensor)
-            fake_mode = n.meta["val"].fake_mode
+            fake_mode = get_fake_mode(n.meta["val"])
             with model.graph.inserting_before(n):
                 get_attr_node = model.graph.create_node(
                     "get_attr", tensor_constant_name, (), {}

@@ -7,7 +7,10 @@ from typing import List, Union
 
 import torch
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
-from executorch.backends.arm.tosa.dialect.ops._common import compute_pool2d_output_shape
+from executorch.backends.arm.tosa.dialect.ops._common import (
+    compute_pool2d_output_shape,
+    validate_nan_mode,
+)
 from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
 from executorch.backends.arm.tosa.specification import (
     get_context_spec,
@@ -52,7 +55,7 @@ def validate_max_pool2d_dtype(
 
 
 @register_tosa_op(
-    "MAX_POOL2D(Tensor input, int[2] kernel, int[2] stride, SymInt[4] pad) -> Tensor",
+    "MAX_POOL2D(Tensor input, int[2] kernel, int[2] stride, SymInt[4] pad, *, str nan_mode='PROPAGATE') -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
 )
 def MAX_POOL2D(
@@ -60,9 +63,12 @@ def MAX_POOL2D(
     kernel: List[int],
     stride: List[int],
     pad: List[Union[int, torch.SymInt]],
+    *,
+    nan_mode: str = "PROPAGATE",
 ) -> torch.Tensor:
     """Compute output meta for a TOSA MAX_POOL2D operation."""
     tosa_spec = get_context_spec()
+    validate_nan_mode(nan_mode, "MAX_POOL2D")
     validate_max_pool2d_dtype(tosa_spec, x, op="MAX_POOL2D")
     output_shape = compute_max_pool2d_output_shape(
         x,

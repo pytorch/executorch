@@ -65,16 +65,22 @@ bool have_compatible_dense_layouts(const Tensor& a, const Tensor& b) {
 }
 
 template <typename T>
-void update_error_stats(
-    const T* expected,
-    const T* actual,
-    int64_t numel,
-    double eps,
-    double& sum_abs,
-    double& max_abs,
-    double& sum_rel,
-    double& max_rel) {
+ErrorStats compute_error_stats(
+    const Tensor& method_output,
+    const Tensor& expected_output) {
+  static_assert(
+      !std::numeric_limits<T>::is_integer ||
+          std::numeric_limits<T>::digits <= std::numeric_limits<double>::digits,
+      "Integer error statistics require exact conversion to double");
+  const auto* expected = expected_output.const_data_ptr<T>();
+  const auto* actual = method_output.const_data_ptr<T>();
+  const int64_t numel = method_output.numel();
+  const double eps = 1e-8;
+  double sum_abs = 0.0, max_abs = 0.0;
+  double sum_rel = 0.0, max_rel = 0.0;
+
   for (int64_t index = 0; index < numel; ++index) {
+    // Convert before subtraction to avoid integer overflow.
     const double expected_value = static_cast<double>(expected[index]);
     const double actual_value = static_cast<double>(actual[index]);
     double abs_err;
@@ -98,6 +104,11 @@ void update_error_stats(
     sum_rel += relative_err;
     max_rel = std::max(max_rel, relative_err);
   }
+
+  if (numel == 0) {
+    return {Error::Ok, 0, 0, 0, 0};
+  }
+  return {Error::Ok, sum_abs / numel, max_abs, sum_rel / numel, max_rel};
 }
 
 #ifdef USE_ATEN_LIB
@@ -537,34 +548,17 @@ ET_NODISCARD ErrorStats compute_tensor_error_stats(
     return {Error::InvalidArgument, 0, 0, 0, 0};
   }
 
-  double sum_abs = 0.0, max_abs = 0.0;
-  double sum_rel = 0.0, max_rel = 0.0;
-  const double eps = 1e-8;
-  const int64_t numel = method_output.numel();
-
   switch (method_output.scalar_type()) {
     case ScalarType::Float:
-      update_error_stats(
-          expected_output.const_data_ptr<float>(),
-          method_output.const_data_ptr<float>(),
-          numel,
-          eps,
-          sum_abs,
-          max_abs,
-          sum_rel,
-          max_rel);
-      break;
+      return compute_error_stats<float>(method_output, expected_output);
     case ScalarType::Half:
-      update_error_stats(
-          expected_output.const_data_ptr<Half>(),
-          method_output.const_data_ptr<Half>(),
-          numel,
-          eps,
-          sum_abs,
-          max_abs,
-          sum_rel,
-          max_rel);
-      break;
+      return compute_error_stats<Half>(method_output, expected_output);
+    case ScalarType::Char:
+      return compute_error_stats<int8_t>(method_output, expected_output);
+    case ScalarType::Short:
+      return compute_error_stats<int16_t>(method_output, expected_output);
+    case ScalarType::Int:
+      return compute_error_stats<int32_t>(method_output, expected_output);
     default:
       ET_LOG(
           Error,
@@ -572,11 +566,6 @@ ET_NODISCARD ErrorStats compute_tensor_error_stats(
           static_cast<uint8_t>(method_output.scalar_type()));
       return {Error::NotSupported, 0, 0, 0, 0};
   }
-
-  if (numel == 0) {
-    return {Error::Ok, 0, 0, 0, 0};
-  }
-  return {Error::Ok, sum_abs / numel, max_abs, sum_rel / numel, max_rel};
 }
 
 ET_NODISCARD Error verify_method_outputs(

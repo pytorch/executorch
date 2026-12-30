@@ -66,6 +66,7 @@ jobs:
               "chenweng-quic", "qti-horodnic", "qti-mmadhava", "quic-boyuc", "zhaoxul-qti", "paul1106", "quic-xiyushi",
               "cymbalrush", "DenisVieriu97", "billmguo",
               "StrycekSimon", "jirioc", "robert-kalmar", "skywall", "MartinPavella", "roman-janik-nxp", "novak-vaclav", "irtrukhina",
+              "patrik-kostal", 
               "neuropilot-captain", "dijopaul", "cad-rlc", "cad-audio", "ynimmaga", "daniil-lyakhov",
               "emmanuel-ferdman", "cavusmustafa", "anzr299", "suryasidd", "Jiseong-oh", "alexdean08",
               // explicitly include the dependabot bot login seen in PRs

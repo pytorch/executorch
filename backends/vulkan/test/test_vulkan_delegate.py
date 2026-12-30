@@ -10,6 +10,7 @@ import ctypes
 import functools
 import operator
 import unittest
+from contextlib import nullcontext
 from typing import Tuple
 
 import executorch.backends.vulkan.test.utils as test_utils
@@ -29,10 +30,12 @@ from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
 from executorch.exir import (
     EdgeCompileConfig,
     EdgeProgramManager,
+    ExecutorchBackendConfig,
     ExecutorchProgramManager,
     to_edge_transform_and_lower,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.extension.pybindings.portable_lib import (  # @manual
     _load_for_executorch_from_buffer,
 )
@@ -1665,6 +1668,72 @@ class TestVulkanBackend(unittest.TestCase):
             compile_options={"alias_buffer_mutations": True},
         )
 
+    def test_vulkan_backend_copy_from_user_input(self) -> None:
+        class CopyInput(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, x):
+                previous = self.state + x
+                self.state.copy_(x)
+                return previous, x
+
+        first = torch.full((4,), 2.0)
+        second = torch.full((4,), 5.0)
+        for alias in (False, True):
+            with self.subTest(alias_buffer_mutations=alias):
+                program = lower_module(
+                    CopyInput(),
+                    (first,),
+                    compile_options={"alias_buffer_mutations": alias},
+                ).to_executorch()
+                self.check_vk_delegation(program)
+                module = _load_for_executorch_from_buffer(program.buffer)
+                self.assert_outputs_equal(
+                    module.run_method("forward", (first,)), (first, first)
+                )
+                self.assert_outputs_equal(
+                    module.run_method("forward", (second,)), (first + second, second)
+                )
+
+    def test_vulkan_backend_cross_buffer_copy(self) -> None:
+        class ShiftRegister(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("a", torch.zeros(4))
+                self.register_buffer("b", torch.ones(4))
+
+            def forward(self, x):
+                previous = self.a + 1
+                self.a.copy_(self.b)
+                self.b.copy_(x)
+                return previous, self.a + self.b
+
+        first = torch.full((4,), 2.0)
+        second = torch.full((4,), 5.0)
+        for alias in (False, True):
+            with self.subTest(alias_buffer_mutations=alias):
+                program = lower_module(
+                    ShiftRegister(),
+                    (first,),
+                    compile_options={"alias_buffer_mutations": alias},
+                ).to_executorch(
+                    ExecutorchBackendConfig(
+                        passes=[InitializedMutableBufferPass(["b_a", "b_b"])]
+                    )
+                )
+                self.check_vk_delegation(program)
+                module = _load_for_executorch_from_buffer(program.buffer)
+                self.assert_outputs_equal(
+                    module.run_method("forward", (first,)),
+                    (torch.ones_like(first), first + 1),
+                )
+                self.assert_outputs_equal(
+                    module.run_method("forward", (second,)),
+                    (torch.full_like(first, 2), first + second),
+                )
+
     def test_vulkan_backend_view_chain_collapsing_to_input_shape(self):
         # A chain of views whose net effect is the original shape. Fusing the
         # chain leaves a view onto the shape it started from, which the
@@ -1792,6 +1861,32 @@ class TestVulkanBackend(unittest.TestCase):
         self.lower_module_and_test_output(
             TestModule(),
             sample_inputs,
+        )
+
+    def test_vulkan_backend_cat_promoted_inputs(self):
+        class Cat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y])
+
+        self.lower_module_and_test_output(
+            Cat(), (torch.randn(2), torch.tensor([1, -2], dtype=torch.int32))
+        )
+
+    def test_vulkan_backend_cat_highdim(self):
+        class OuterCat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y, x, y], dim=0)
+
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.randn(2, 3, 4, 2, 5), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.empty(0), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(),
+            (torch.randn((2,) * 9), torch.randn((2,) * 9)),
+            expect_no_delegates=True,
         )
 
     def test_vulkan_backend_cat_with_zero_size(self):
@@ -3634,6 +3729,23 @@ class TestVulkanBackend(unittest.TestCase):
             atol=1e-2,
             rtol=1e-1,
         )
+
+    def test_vulkan_backend_xnnpack_pt2e_quantized_conv_with_valid_padding(self):
+        torch.manual_seed(0)
+        sample_inputs = (torch.randn(1, 8, 9, 9),)
+        quantizer = XNNPACKQuantizer()
+        quantizer.set_global(get_symmetric_quantization_config(is_per_channel=True))
+        # The op for 1x1 convolutions ignores groups, so the second one must not load
+        for groups, check in ((1, nullcontext()), (2, self.assertRaises(RuntimeError))):
+            with self.subTest(groups=groups):
+                module = torch.nn.Conv2d(8, 8, 1, padding="valid", groups=groups)
+                edge = quantize_and_lower_module(module, sample_inputs, quantizer)
+                program = edge.to_executorch()
+                self.check_vk_delegation(program)
+                with check:
+                    self.run_delegated_model_and_check_output(
+                        program, module, sample_inputs, atol=5e-2
+                    )
 
     @disable_test("Cannot run on swiftshader due to no integer dot product support")
     def test_vulkan_backend_xnnpack_pt2e_quantized_conv_sequence_all_reduced(self):
