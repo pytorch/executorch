@@ -4,14 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import warnings
-from typing import Dict
+from typing import Dict, List
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 import numpy as np
 
 import torch
-from executorch.backends.qualcomm.builders.utils import get_parameter
+from executorch.backends.qualcomm.builders.utils import deduce_dtype, get_parameter
+from executorch.backends.qualcomm.serialization.qc_schema import (
+    QnnExecuTorchBackendType,
+)
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_DATA,
     QCOM_QUANT_ATTRS,
@@ -21,7 +25,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 
 from .node_visitor import NodeVisitor, q_ops
 from .node_visitor_manager import register_node_visitor
-from .qnn_constants import OpRmsNorm, QNN_OP_PACKAGE_NAME_QTI_AISW
+from .qnn_constants import OpReshape, OpRmsNorm, QNN_OP_PACKAGE_NAME_QTI_AISW
 
 
 @register_node_visitor
@@ -31,11 +35,34 @@ class RmsNormVisitor(NodeVisitor):
     def __init__(self, *args) -> None:
         super().__init__(*args)
 
+    def _define_reshape(self, source_node, node, tensor, wrapper, nodes_to_wrappers):
+        is_input = source_node is not node
+        name = f"{node.name}_{'input' if is_input else 'output'}_2d"
+        tensor = tensor.flatten(0, -2)
+        quant_encoding, quant_configs = self.get_quant_encoding_conf(source_node, node)
+        wrapper_2d = self.define_custom_tensor_wrapper(
+            node_name=name,
+            tensor_type=PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_NATIVE,
+            dtype=self.get_data_type(tensor, quant_configs),
+            quant_encoding=quant_encoding,
+            quant_configs=quant_configs,
+            dims=tensor.size(),
+            tensor=tensor,
+            is_fake_tensor=True,
+            nodes_to_wrappers=nodes_to_wrappers,
+        )
+        reshape_op = PyQnnManager.PyQnnOpWrapper(
+            name, QNN_OP_PACKAGE_NAME_QTI_AISW, OpReshape.op_name
+        )
+        reshape_op.AddInputTensors([wrapper if is_input else wrapper_2d])
+        reshape_op.AddOutputTensors([wrapper_2d if is_input else wrapper])
+        return reshape_op, wrapper_2d
+
     def define_node(
         self,
         node: torch.fx.Node,
         nodes_to_wrappers: Dict[torch.fx.Node, PyQnnManager.TensorWrapper],
-    ) -> PyQnnManager.PyQnnOpWrapper:
+    ) -> List[PyQnnManager.PyQnnOpWrapper]:
         # args of node : ['input', 'normalized_shape', 'weight', 'eps']
         input_node = self.get_node(node.args[0])
         input_tensor = self.get_tensor(input_node, node)
@@ -136,6 +163,22 @@ class RmsNormVisitor(NodeVisitor):
             QNN_OP_PACKAGE_NAME_QTI_AISW,
             OpRmsNorm.op_name,
         )
+        op_wrapper_list = [rms_nrom_op]
+        if (
+            self.backend_type == QnnExecuTorchBackendType.kHtpBackend
+            and math.prod(input_tensor.shape[:-2]) != 1
+            and deduce_dtype(output_tensor, quant_attrs) != torch.uint16
+        ):
+            # TODO: remove this once HTP is right for a batch, as it is in uint16. See
+            # https://github.com/pytorch/executorch/issues/27305 (QNN SDK 2.51).
+            axes = [1]
+            input_reshape_op, input_tensor_wrapper = self._define_reshape(
+                input_node, node, input_tensor, input_tensor_wrapper, nodes_to_wrappers
+            )
+            output_reshape_op, output_tensor_wrapper = self._define_reshape(
+                node, node, output_tensor, output_tensor_wrapper, nodes_to_wrappers
+            )
+            op_wrapper_list = [input_reshape_op, rms_nrom_op, output_reshape_op]
 
         rms_nrom_op.AddInputTensors(
             [input_tensor_wrapper, weight_tensor_wrapper, bias_tensor_wrapper]
@@ -155,4 +198,4 @@ class RmsNormVisitor(NodeVisitor):
             True,
         )
 
-        return rms_nrom_op
+        return op_wrapper_list

@@ -800,6 +800,36 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertEqual(expected_eps, epsilon_call.args[2][QCOM_DATA])
 
+    def test_rms_norm_builder_reshapes_a_batch(self):
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        uint16 = {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 65535}
+        for name, shape, backend_type, quant_attrs, num_ops in (
+            ("batch", (2, 4, 16), htp, None, 3),
+            ("one matrix", (1, 4, 16), htp, None, 1),
+            ("vector", (16,), htp, None, 1),
+            ("uint16 batch", (2, 4, 16), htp, uint16, 1),
+            ("GPU batch", (2, 4, 16), gpu, None, 1),
+        ):
+            with self.subTest(name), patch(
+                "executorch.backends.qualcomm.builders.op_rms_norm.PyQnnManager."
+                "PyQnnOpWrapper"
+            ):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                node = graph.call_function(
+                    exir_ops.edge.aten.rms_norm.default, (x, [16])
+                )
+                x.meta["val"] = node.meta["val"] = torch.empty(shape)
+                if quant_attrs is not None:
+                    node.meta[QCOM_QUANT_ATTRS] = quant_attrs
+                visitor = get_node_visitors(MagicMock(), backend_type=backend_type)[
+                    "aten.rms_norm.default"
+                ]
+                visitor.define_tensor = MagicMock()
+                visitor.define_custom_tensor_wrapper = MagicMock()
+                self.assertEqual(len(visitor.define_node(node, {})), num_ops)
+
     def test_rms_norm_recomposition_rejects_scaled_eps(self):
         from executorch.backends.qualcomm._passes.recompose_rms_norm import (
             RecomposeRmsNorm,
