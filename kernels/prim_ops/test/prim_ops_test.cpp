@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <limits>
 #include <utility>
+#include <vector>
 
 using executorch::aten::SizesType;
 using torch::executor::Error;
@@ -512,6 +513,103 @@ TEST_F(RegisterPrimOpsTest, TestETCopyIndexMismatchShape) {
       context_,
       getOpsFn("executorch_prim::et_copy_index.tensor")(
           context_, Span<EValue*>(stack)));
+}
+
+TEST_F(RegisterPrimOpsTest, TestETCopyIndexDimensionLimit) {
+  constexpr size_t kLimit = executorch::runtime::kTensorDimensionLimit;
+  testing::TensorFactory<ScalarType::Int> tf;
+
+  // Exact limit: 16D copy_to + 15D copy_from succeeds.
+  {
+    std::vector<int32_t> copy_to_sizes(kLimit, 1);
+    copy_to_sizes[0] = 2;
+    std::vector<int32_t> copy_from_sizes(kLimit - 1, 1);
+    std::vector<int32_t> expected_sizes(kLimit, 1);
+
+#ifdef USE_ATEN_LIB
+    Tensor copy_to = tf.make(copy_to_sizes, {0, 0});
+#else
+    Tensor copy_to =
+        tf.make(copy_to_sizes, {0, 0}, {}, TensorShapeDynamism::DYNAMIC_BOUND);
+    std::vector<SizesType> initial_sizes(kLimit, 1);
+    initial_sizes[0] = 0;
+    Error err =
+        resize_tensor(copy_to, {initial_sizes.data(), initial_sizes.size()});
+    EXPECT_EQ(err, Error::Ok);
+#endif
+    Tensor copy_from = tf.make(copy_from_sizes, {42});
+    int64_t index = 0;
+
+    EValue values[3] = {EValue(copy_to), EValue(copy_from), EValue(index)};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+
+    getOpsFn("executorch_prim::et_copy_index.tensor")(
+        context_, Span<EValue*>(stack));
+    EXPECT_EQ(context_.failure_state(), Error::Ok);
+    EXPECT_EQ(copy_to.sizes()[0], 1);
+    EXPECT_TENSOR_EQ(copy_to, tf.make(expected_sizes, {42}));
+  }
+
+  // Past limit: 17D copy_to + 16D copy_from fails cleanly without stack
+  // overflow.
+  {
+    context_ = KernelRuntimeContext();
+    std::vector<int32_t> copy_to_sizes(kLimit + 1, 1);
+    std::vector<int32_t> copy_from_sizes(kLimit, 1);
+
+#ifdef USE_ATEN_LIB
+    Tensor copy_to = tf.make(copy_to_sizes, {0});
+#else
+    Tensor copy_to =
+        tf.make(copy_to_sizes, {0}, {}, TensorShapeDynamism::DYNAMIC_BOUND);
+#endif
+    Tensor copy_from = tf.make(copy_from_sizes, {42});
+    int64_t index = 0;
+
+    EValue values[3] = {EValue(copy_to), EValue(copy_from), EValue(index)};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::et_copy_index.tensor")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  }
+
+  // Underflow guard: copy_from.dim() > copy_to.dim() (1D copy_to + 2D
+  // copy_from).
+  {
+    context_ = KernelRuntimeContext();
+    Tensor copy_to = tf.make({2}, {0, 0});
+    Tensor copy_from = tf.make({2, 2}, {1, 2, 3, 4});
+    int64_t index = 0;
+
+    EValue values[3] = {EValue(copy_to), EValue(copy_from), EValue(index)};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::et_copy_index.tensor")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  }
+
+  // 0D copy_to + 0D copy_from fails cleanly.
+  {
+    context_ = KernelRuntimeContext();
+    Tensor copy_to = tf.make({}, {0});
+    Tensor copy_from = tf.make({}, {1});
+    int64_t index = 0;
+
+    EValue values[3] = {EValue(copy_to), EValue(copy_from), EValue(index)};
+    EValue* stack[3] = {&values[0], &values[1], &values[2]};
+
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        getOpsFn("executorch_prim::et_copy_index.tensor")(
+            context_, Span<EValue*>(stack)));
+    EXPECT_EQ(context_.failure_state(), Error::InvalidArgument);
+  }
 }
 
 TEST_F(RegisterPrimOpsTest, TestBooleanOps) {

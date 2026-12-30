@@ -14,14 +14,13 @@
 #include <executorch/runtime/platform/assert.h>
 
 using executorch::aten::SizesType;
+using executorch::runtime::kTensorDimensionLimit;
 using torch::executor::Error;
 using torch::executor::resize_tensor;
 
 namespace torch {
 namespace executor {
 namespace function {
-
-constexpr size_t kTensorDimensionLimit = 16;
 
 // This operator is currently only intended for use to support the map operator.
 // Below is a model with the map operator in it.
@@ -90,12 +89,21 @@ void et_copy_index(KernelRuntimeContext& context, Span<EValue*> stack) {
 
   ET_KERNEL_CHECK_MSG(
       context,
-      (copy_to.sizes().size() - copy_from.sizes().size()) == 1,
+      copy_to.sizes().size() == copy_from.sizes().size() + 1,
       InvalidArgument,
       /* void */,
       "Ranks of copy_to %zu and copy_from tensor %zu should only differ by 1.",
       copy_to.sizes().size(),
       copy_from.sizes().size());
+
+  ET_KERNEL_CHECK_MSG(
+      context,
+      copy_to.sizes().size() <= kTensorDimensionLimit,
+      InvalidArgument,
+      /* void */,
+      "Rank of copy_to %zu exceeds kTensorDimensionLimit %zu.",
+      copy_to.sizes().size(),
+      kTensorDimensionLimit);
 
   // Here we calculate the size of the out_tensor after copy_from has
   // been copied to it. This will be passed onto the resize call.
