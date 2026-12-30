@@ -23,9 +23,11 @@
 
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -86,7 +88,8 @@ constexpr bool isOpLoggingEnabled() {
 constexpr bool kEnableConstantZeroCopy = ET_MLX_ENABLE_CONSTANT_ZERO_COPY;
 
 using Tensor = ::mlx::core::array;
-using Value = std::variant<int32_t, float, bool>;
+// Tensor.item() can supply a fill value wider than a shape or an index.
+using Value = std::variant<int64_t, float, bool>;
 using StreamOrDevice = ::mlx::core::StreamOrDevice;
 
 struct ConstantData {
@@ -647,6 +650,15 @@ struct ExecutionState {
     return std::get<T>(*opt);
   }
 
+  inline int32_t int32_value(Vid id) const {
+    const auto value = const_value_ref<int64_t>(id);
+    if (value < std::numeric_limits<int32_t>::min() ||
+        value > std::numeric_limits<int32_t>::max()) {
+      throw std::out_of_range("MLX integer value exceeds int32 range");
+    }
+    return static_cast<int32_t>(value);
+  }
+
   inline const Value& const_value(Vid id) const {
     if (isOpLoggingEnabled()) {
       std::cout << "  in   v" << id.idx << std::flush;
@@ -754,13 +766,23 @@ inline int32_t clamp_to_int32(int64_t val64) {
   return static_cast<int32_t>(val64);
 }
 
+// Keep scalar arithmetic at full width. Only shapes and indices need
+// resolve_int's int32 conversion and slice sentinel handling.
+inline int64_t resolve_int64(
+    const std::variant<int64_t, Vid>& v,
+    const ExecutionState& st) {
+  return std::holds_alternative<int64_t>(v)
+      ? std::get<int64_t>(v)
+      : st.const_value_ref<int64_t>(std::get<Vid>(v));
+}
+
 inline int32_t resolve_int(
     const std::variant<int64_t, Vid>& v,
     const ExecutionState& st) {
   if (std::holds_alternative<int64_t>(v)) {
     return clamp_to_int32(std::get<int64_t>(v));
   }
-  return st.const_value_ref<int32_t>(std::get<Vid>(v));
+  return st.int32_value(std::get<Vid>(v));
 }
 
 inline std::vector<int32_t> resolve_ints(
@@ -786,8 +808,10 @@ inline Tensor resolve_fill(
     if (is_float) {
       return Tensor(static_cast<float>(x), dtype);
     }
-    if (dtype != ::mlx::core::bool_ && !(x >= -0x1p63 && x < 0x1p63)) {
-      throw std::runtime_error("resolve_fill: value does not fit int64");
+    if constexpr (std::is_floating_point_v<decltype(x)>) {
+      if (dtype != ::mlx::core::bool_ && !(x >= -0x1p63 && x < 0x1p63)) {
+        throw std::runtime_error("resolve_fill: value does not fit int64");
+      }
     }
     return dtype == ::mlx::core::bool_ ? Tensor(x, dtype)
                                        : Tensor(static_cast<int64_t>(x), dtype);
