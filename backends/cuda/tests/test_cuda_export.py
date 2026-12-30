@@ -226,6 +226,11 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
             uname.return_value.machine = "aarch64"
             self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
 
+    def test_slice_scatter_chunking_stays_off(self):
+        with torch._inductor.config.patch(disabled_passes="PASS1"):
+            options = CudaBackend.get_aoti_compile_options([])
+        self.assertEqual(options["disabled_passes"], "PASS1,slice_scatter_chunking")
+
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
             [CompileSpec(key="max_autotune", value=b"OFF")]
@@ -707,6 +712,21 @@ class TestCudaExport(unittest.TestCase):
         # Test export
         edge_program_manager = self._export_to_cuda_with_lower(module, inputs)
         self.assertIsNotNone(edge_program_manager, "Simple add operation export failed")
+
+    def test_tensor_filled_in_slices_feeding_another(self):
+        """With Inductor's slice_scatter_chunking pass on, torch 2.16 fails to
+        compile it (https://github.com/pytorch/pytorch/pull/210173)."""
+
+        class FillInSlices(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for _ in range(2):
+                    filled = torch.empty(6, 6, device=x.device)
+                    filled[:, :3] = x @ x[:, :3]
+                    filled[:, 3:] = x @ x[:, 3:]
+                    x = filled
+                return x
+
+        self._export_to_cuda_with_lower(FillInSlices(), (torch.randn(6, 6),))
 
     def test_grouped_mm_export(self):
         """A grouped GEMM lowers below sm_90, where Inductor offers its

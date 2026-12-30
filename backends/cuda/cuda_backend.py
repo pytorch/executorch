@@ -2089,6 +2089,12 @@ class CudaBackend(AotiBackend, BackendDetails):
             # Use TRITON backend for convolution operations tuning only to avoid using operators in libtorch
             "max_autotune_conv_backends": "TRITON",
             "aot_inductor.emit_multi_arch_kernel": emit_multi_arch_kernel,
+            # With torch 2.16, slice_scatter_chunking fails when a tensor filled in
+            # slices feeds a slice of another one.
+            # TODO: remove once every torch the repo installs has
+            # https://github.com/pytorch/pytorch/pull/210173.
+            "disabled_passes": torch._inductor.config.disabled_passes
+            + ",slice_scatter_chunking",
         }
 
         # Parse compile_specs to check for platform
