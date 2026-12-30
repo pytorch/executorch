@@ -174,10 +174,9 @@ def stride_from_dim_order(sizes: List[int], dim_order: List[int]) -> List[int]:
     ndim = len(sizes)
     strides[dim_order[ndim - 1]] = 1
     for i in range(ndim - 2, -1, -1):
-        if sizes[dim_order[i + 1]] == 0:
-            strides[dim_order[i]] = strides[dim_order[i + 1]]
-        else:
-            strides[dim_order[i]] = sizes[dim_order[i + 1]] * strides[dim_order[i + 1]]
+        # sym_max, because an unbacked size cannot be compared with 0
+        size = torch.sym_max(sizes[dim_order[i + 1]], 1)
+        strides[dim_order[i]] = size * strides[dim_order[i + 1]]
     return strides
 
 

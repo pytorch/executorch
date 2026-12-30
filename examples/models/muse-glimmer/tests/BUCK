@@ -10,6 +10,18 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 oncall("executorch")
 
 fbcode_target(
+    _kind = python_pytest,
+    name = "framing_test",
+    srcs = ["test_framing.py"],
+    deps = [
+        "//executorch/examples/llm_server/python:lib",
+        "//executorch/examples/models/muse-glimmer/serving:serving",
+        "fbsource//third-party/pypi/pytest:pytest",
+        "fbsource//third-party/pypi/regex:regex",
+    ],
+)
+
+fbcode_target(
     _kind = runtime.cxx_test,
     name = "native_vision_inputs_test",
     srcs = ["test_native_vision_inputs.cpp"],

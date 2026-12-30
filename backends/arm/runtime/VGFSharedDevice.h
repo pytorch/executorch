@@ -7,11 +7,11 @@
 #pragma once
 
 #include <executorch/backends/arm/runtime/VGFVulkanFeatures.h>
+#include <executorch/backends/vulkan/runtime/vk_api/vk_api.h>
 #include <executorch/backends/vulkan_shared/runtime/SharedVulkanDevice.h>
 #include <executorch/backends/vulkan_shared/runtime/SharedVulkanRuntimeConfig.h>
 #include <executorch/runtime/backend/backend_init_context.h>
 #include <executorch/runtime/core/result.h>
-#include <volk.h>
 
 #include <array>
 #include <memory>
@@ -80,6 +80,11 @@ runtime::Result<vulkan_shared::SharedVulkanDevicePtr> resolve_vgf_shared_device(
 
 runtime::Result<std::shared_ptr<VgfSharedDeviceState>>
 resolve_vgf_shared_device_state(const runtime::BackendInitContext& context);
+
+runtime::Result<std::shared_ptr<VgfSharedDeviceState>>
+resolve_vgf_shared_device_state(
+    const runtime::BackendInitContext& context,
+    const vulkan_shared::SharedVulkanDevice* borrowed_device);
 
 // Existing VGF device creation, with authoritative metadata and an optional
 // instance lifetime owner. A null command_pool skips per-delegate pool

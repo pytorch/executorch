@@ -6,6 +6,7 @@
  */
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -20,6 +21,7 @@ using executorch::runtime::CompileSpec;
 
 #include <volk.h>
 
+#include <executorch/backends/arm/runtime/VGFBorrowedViews.h>
 #include <executorch/backends/arm/runtime/VGFBoundaryIO.h>
 #include <executorch/backends/arm/runtime/VGFNeuralStatistics.h>
 #include <executorch/backends/arm/runtime/VGFSharedDevice.h>
@@ -30,6 +32,21 @@ using executorch::runtime::CompileSpec;
 namespace executorch {
 namespace backends {
 namespace vgf {
+
+namespace gpu_io::detail {
+class ApplicationLoad;
+} // namespace gpu_io::detail
+
+// Temporary registration data in Method argument order. The synchronous
+// prepare hook runs after decoding, before any ordinary boundary allocations.
+struct VgfExternalIoPlan {
+  std::array<uint32_t, 3> resources{};
+  std::vector<VgfZeroCopyIoMetadata> metadata;
+  std::array<VkMemoryRequirements, 3> requirements{};
+  std::array<bool, 3> dedicated{};
+  std::array<VkTensorDescriptionARM, 3> descriptions{};
+  std::function<bool()> prepare;
+};
 
 class VgfRepr;
 
@@ -144,7 +161,8 @@ class VgfRepr {
       const char* vgf_data,
       size_t vgf_size,
       ArrayRef<CompileSpec> specs,
-      executorch::runtime::EventTracer* event_tracer = nullptr);
+      executorch::runtime::EventTracer* event_tracer = nullptr,
+      VgfExternalIoPlan* external_plan = nullptr);
 
   /*
    * Execute the VGF we've previously processed.
@@ -168,6 +186,7 @@ class VgfRepr {
    * input and outputs from the VGF - these are memory mapped and populated
    * with the EValues coming the backend execute call
    */
+  gpu_io::detail::BorrowedIO borrowed;
   vector<IO> IOs;
   vector<VkDeviceMemory> intermediates;
   vector<int> model_input_io_index;
@@ -181,6 +200,12 @@ class VgfRepr {
   // later from the model boundary mapping and
   // must not be assumed from the IO index.
   std::vector<VgfZeroCopyIoMetadata> zero_copy_io_metadata;
+
+  // DirectMethod owns the claim until the delegate has released its views.
+  gpu_io::detail::ApplicationLoad* application = nullptr;
+  size_t application_input_bytes = 0;
+  size_t application_output_bytes = 0;
+  runtime::Error query_external_io(VgfExternalIoPlan& plan);
 
   // Mapping to persistent IO memory
   static bool map_io(IO* io, void** handle) {
