@@ -945,8 +945,10 @@ TEST_F(MultiTurnRunnerTest, ResetDropsLastTokenOfPreviousReply) {
   auto runner = createRunner();
   ASSERT_EQ(generate(*runner, "1a", 10), Error::Ok);
   runner->reset();
+  // As long as the first chat, so that pos_ is the same again.
+  ASSERT_TRUE(runner->prefill("1abc").ok());
   ASSERT_EQ(generate(*runner, "2a", 1), Error::Ok);
-  EXPECT_EQ(cache_, "2a");
+  EXPECT_EQ(cache_, "1abc2a");
 }
 
 TEST_F(MultiTurnRunnerTest, ContextLimitCountsLastTokenOfPreviousReply) {

@@ -173,13 +173,9 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
  private:
   friend struct RunnerFactoryTestAccess;
 
-  // Puts pending_token_ in front of tokens, unless it is a special token that
-  // they already start with.
+  // Puts pending_token_ in front of tokens, unless it is in the cache already
+  // or is a special token that they already start with.
   void add_pending_token(std::vector<uint64_t>& tokens) const;
-
-  // Prefills tokens at pos_ and drops pending_token_ once it is in the cache.
-  ::executorch::runtime::Result<uint64_t> prefill_tokens(
-      std::vector<uint64_t>& tokens);
 
   // Components
   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;
@@ -207,9 +203,10 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
   // Deprecated, we should rely on the temperature in GenerationConfig instead.
   float temperature_ = -1.0f;
 
-  // Last token of the previous reply. It is not in the KV cache yet, so the
-  // next prefill starts with it.
+  // Last token of the previous reply. It is not in the KV cache while pos_ is
+  // pending_pos_, so the next prefill starts with it.
   std::optional<uint64_t> pending_token_;
+  int64_t pending_pos_ = 0;
 
   // Token predicted by the last prefill() call, consumed by generate("").
   std::optional<uint64_t> prefill_next_token_;

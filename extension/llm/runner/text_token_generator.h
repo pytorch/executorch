@@ -113,6 +113,15 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   }
 
   /**
+   * The last token of the last successful generate() call. It was sampled but
+   * not run through the model, so it is not in the KV cache. Never set without
+   * a KV cache.
+   */
+  std::optional<uint64_t> last_token() const {
+    return last_token_;
+  }
+
+  /**
    * Stop the generation loop.
    */
   inline void stop() {
@@ -133,15 +142,6 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    */
   bool inline is_loaded() const {
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
-  }
-
-  /**
-   * The last token of the last successful generate() call. It was sampled but
-   * not run through the model, so it is not in the KV cache. Never set without
-   * a KV cache.
-   */
-  std::optional<uint64_t> last_token() const {
-    return last_token_;
   }
 
   bool is_eos(uint64_t token) const {

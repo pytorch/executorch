@@ -188,7 +188,7 @@ Error TextLLMRunner::generate(
     // Prefill first
     // Here feed all tokens to the model and get the next predicted token
     // after the prompt. After that we will enter generate loop.
-    auto prefill_res = prefill_tokens(prompt_tokens);
+    auto prefill_res = text_prefiller_->prefill(prompt_tokens, pos_);
     ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
     cur_token = prefill_res.get();
     prefill_next_token_.reset();
@@ -260,6 +260,7 @@ Error TextLLMRunner::generate(
 
   pos_ += num_generated_tokens;
   pending_token_ = text_token_generator_->last_token();
+  pending_pos_ = pos_;
 
   stats_->inference_end_ms = time_in_ms();
   if (!config.warming) {
@@ -292,7 +293,8 @@ Error TextLLMRunner::generate(
 }
 
 void TextLLMRunner::add_pending_token(std::vector<uint64_t>& tokens) const {
-  if (!pending_token_.has_value() || tokens.empty()) {
+  // If pos_ has moved, even in a call that failed, the token is in the cache.
+  if (!pending_token_.has_value() || pos_ != pending_pos_ || tokens.empty()) {
     return;
   }
   const uint64_t token = *pending_token_;
@@ -306,16 +308,6 @@ void TextLLMRunner::add_pending_token(std::vector<uint64_t>& tokens) const {
     }
   }
   tokens.insert(tokens.begin(), token);
-}
-
-Result<uint64_t> TextLLMRunner::prefill_tokens(std::vector<uint64_t>& tokens) {
-  const int64_t start_pos = pos_;
-  auto prefill_res = text_prefiller_->prefill(tokens, pos_);
-  // A failed prefill can still have moved pos_ past the pending token.
-  if (pos_ > start_pos) {
-    pending_token_.reset();
-  }
-  return prefill_res;
 }
 
 Result<uint64_t> TextLLMRunner::prefill(
@@ -336,7 +328,7 @@ Result<uint64_t> TextLLMRunner::prefill(
           input.get_text().c_str());
       std::vector<uint64_t> tokens = encode_res.get();
       add_pending_token(tokens);
-      auto prefill_res = prefill_tokens(tokens);
+      auto prefill_res = text_prefiller_->prefill(tokens, pos_);
       ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
       prefill_next_token_ = prefill_res.get();
       num_bos = 0;
