@@ -146,12 +146,15 @@ def save_pte_package(
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
 
 
-def _run(directory, text, phonemes=None, temperature=None, *, profile=True):
+def _run(
+    directory, text, phonemes=None, temperature=None, *, profile=True, flags=()
+):
     output = Path(directory) / "output.f32"
     command = [
         os.environ["ET_AUDIO"],
         f"--model_dir={directory}",
         f"--output={output}",
+        *flags,
     ]
     command += ["--phonemes_stdin"] if phonemes is not None else [f"--text={text}"]
     if temperature is not None:
@@ -167,9 +170,28 @@ def _run(directory, text, phonemes=None, temperature=None, *, profile=True):
     )
 
 
-def synthesize(directory, text=None, phonemes=None, temperature=None):
-    pcm, report = _run(directory, text, phonemes, temperature)
+def synthesize(directory, text=None, phonemes=None, temperature=None, flags=()):
+    pcm, report = _run(directory, text, phonemes, temperature, flags=flags)
     return pcm, "truncated" if "truncated" in report else "complete"
+
+
+UNSUPPORTED_OPTIONS = {
+    "--voice=alba": 'no voice choice, got "alba"',
+    "--language=en": 'no language choice, got "en"',
+    "--speed=1.5": "no speed control",
+    "--speed=nan": "no speed control",
+}
+
+
+def assert_rejects_unsupported_options(test, directory, text):
+    output = Path(directory) / "output.f32"
+    output.write_bytes(b"existing audio")
+    for flag, message in UNSUPPORTED_OPTIONS.items():
+        with test.subTest(package=Path(directory).name, flag=flag):
+            with test.assertRaises(subprocess.CalledProcessError) as error:
+                synthesize(directory, text, flags=[flag])
+            test.assertIn(message, error.exception.stderr)
+            test.assertEqual(output.read_bytes(), b"existing audio")
 
 
 def assert_mimi_profile(test, directory, text, expected):

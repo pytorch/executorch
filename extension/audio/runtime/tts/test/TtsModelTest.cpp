@@ -70,5 +70,48 @@ TEST(TtsModelTest, ChecksTemperatureRange) {
   }
 }
 
+TEST(TtsModelTest, ChecksSpeed) {
+  const TtsCapabilities adjustable{.speed = true};
+  EXPECT_NO_THROW(check_input({.text = "Hi."}, adjustable));
+  EXPECT_NO_THROW(check_input({.text = "Hi.", .speed = 1.5F}, adjustable));
+  EXPECT_THROW(
+      check_input({.text = "Hi.", .speed = 1.0F}, TtsCapabilities{}),
+      std::invalid_argument);
+  for (float speed :
+       {0.0f,
+        -1.0f,
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(speed);
+    EXPECT_THROW(
+        check_input({.text = "Hi.", .speed = speed}, adjustable),
+        std::invalid_argument);
+  }
+}
+
+TEST(TtsModelTest, ChecksVoiceAndLanguage) {
+  const TtsCapabilities choices{
+      .voices = {"alba", "marius"}, .languages = {"en", "fr"}};
+  EXPECT_NO_THROW(check_input({.text = "Hi."}, choices));
+  EXPECT_NO_THROW(
+      check_input({.text = "Hi.", .voice = "marius", .language = "fr"}, choices));
+  EXPECT_THROW(
+      check_input({.text = "Hi.", .language = "de"}, choices),
+      std::invalid_argument);
+  EXPECT_THROW(
+      check_input({.text = "Hi.", .voice = "alba"}, TtsCapabilities{}),
+      std::invalid_argument);
+  EXPECT_THROW(
+      check_input({.text = "Hi.", .language = "en"}, TtsCapabilities{}),
+      std::invalid_argument);
+  try {
+    check_input({.text = "Hi.", .voice = "javert"}, choices);
+    ADD_FAILURE() << "accepted an unknown voice";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_STREQ(
+        error.what(), "Unknown voice \"javert\"; choose from alba, marius");
+  }
+}
+
 } // namespace
 } // namespace executorch::extension::audio

@@ -251,3 +251,7 @@ class PhononSessionTest(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError) as error:
                     fixture.synthesize(eos, phonemes="hˈaɪ\n")
                 self.assertIn("raw text", error.exception.stderr)
+
+    def test_rejects_unsupported_options(self):
+        for package in (self.eos, self.eos_pte):
+            fixture.assert_rejects_unsupported_options(self, package, SHORT)

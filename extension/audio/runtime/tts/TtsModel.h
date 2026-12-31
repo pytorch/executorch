@@ -30,6 +30,9 @@ struct TtsInput {
   // Finite and nonnegative. Omit to use the model's default.
   std::optional<float> temperature;
   uint64_t seed = 0;
+  std::optional<std::string> voice;
+  std::optional<std::string> language;
+  std::optional<float> speed;
   // Set by synthesize_profiled for optional model/component timing scopes.
   // Valid only for this synchronous synthesis call; do not retain it.
   TtsProfile* profile = nullptr;
@@ -46,9 +49,11 @@ struct TtsCapabilities {
   enum class Input { kText, kPhonemeChunks };
   Input input = Input::kText;
   bool temperature = false;
+  bool speed = false;
+  std::vector<std::string> voices;
+  std::vector<std::string> languages;
 };
 
-// Throws std::invalid_argument on a capability mismatch or invalid temperature.
 void check_input(const TtsInput& input, const TtsCapabilities& capabilities);
 
 // Mono PCM at the contract's sample rate, in model-dependent chunks.

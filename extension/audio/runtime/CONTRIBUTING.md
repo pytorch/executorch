@@ -43,7 +43,7 @@ the model.
 
 For each supported format and backend, [compare PCM](tts/testing/BUCK)
 against eager PyTorch or the upstream runtime. Match the checkpoint,
-voice, input and seed. Use zero temperature when supported.
+voice, language, speed, input and seed. Use zero temperature when supported.
 
 For Native, run with defaults, then with the applicable [precision and
 exact flags](../../../backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp).

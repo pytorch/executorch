@@ -8,10 +8,35 @@
 
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 
 namespace executorch::extension::audio {
+namespace {
+
+void check_choice(
+    std::string_view name,
+    const std::optional<std::string>& value,
+    const std::vector<std::string>& choices) {
+  if (!value || std::ranges::find(choices, *value) != choices.end()) {
+    return;
+  }
+  if (choices.empty()) {
+    throw std::invalid_argument(
+        "This model has no " + std::string(name) + " choice, got \"" + *value +
+        "\"");
+  }
+  std::string message =
+      "Unknown " + std::string(name) + " \"" + *value + "\"; choose from ";
+  for (size_t i = 0; i < choices.size(); ++i) {
+    message += (i ? ", " : "") + choices[i];
+  }
+  throw std::invalid_argument(message);
+}
+
+} // namespace
 
 TtsStatus TtsSession::synthesize_profiled(
     const TtsInput& input,
@@ -57,6 +82,14 @@ void check_input(const TtsInput& input, const TtsCapabilities& capabilities) {
       (!std::isfinite(*input.temperature) || *input.temperature < 0)) {
     throw std::invalid_argument("Temperature must be finite and nonnegative");
   }
+  if (input.speed && !capabilities.speed) {
+    throw std::invalid_argument("This model has no speed control");
+  }
+  if (input.speed && (!std::isfinite(*input.speed) || *input.speed <= 0)) {
+    throw std::invalid_argument("Speed must be finite and positive");
+  }
+  check_choice("voice", input.voice, capabilities.voices);
+  check_choice("language", input.language, capabilities.languages);
 }
 
 } // namespace executorch::extension::audio

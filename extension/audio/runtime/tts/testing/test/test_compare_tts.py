@@ -125,3 +125,13 @@ class CompareTtsTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("--min_snr_db must not be NaN", result.stderr)
+
+    def test_rejects_unsupported_options(self):
+        reference = self.reference("exact.f32", self.expected)
+        for format_name in self.packages:
+            for flag, message in fixture.UNSUPPORTED_OPTIONS.items():
+                with self.subTest(format=format_name, flag=flag):
+                    result = self.compare(format_name, reference, flag)
+
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(message, result.stderr)

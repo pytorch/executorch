@@ -210,6 +210,10 @@ class PocketTtsSessionTest(unittest.TestCase):
                         fixture.synthesize(eos, text, phonemes=phonemes)
                     self.assertIn(message, error.exception.stderr)
 
+    def test_rejects_unsupported_options(self):
+        for package in (self.eos, self.eos_pte):
+            fixture.assert_rejects_unsupported_options(self, package, SHORT)
+
     def test_profiling_preserves_pcm_and_times_mimi(self):
         expected = self.eos_frames(SHORT, 5)
         for package in (self.eos, self.eos_pte):

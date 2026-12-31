@@ -32,6 +32,15 @@ DEFINE_string(reference, "", "Raw mono float32 PCM at the model sample rate");
 DEFINE_string(text, "", "Text to synthesize");
 DEFINE_bool(phonemes_stdin, false, "Read one pronunciation chunk per line");
 DEFINE_uint64(seed, 0, "Seed for synthesis");
+DEFINE_string(voice, "", "Voice name; empty uses the model's default");
+DEFINE_string(
+    language,
+    "",
+    "Language tag, for models that use it; empty uses the model's default");
+DEFINE_double(
+    speed,
+    -1,
+    "Speaking rate relative to normal; negative uses the model's default");
 DEFINE_double(
     temperature,
     0,
@@ -70,6 +79,15 @@ audio::TtsInput read_input(const audio::TtsCapabilities& capabilities) {
   audio::TtsInput input{.text = FLAGS_text, .seed = FLAGS_seed};
   if (capabilities.temperature || FLAGS_temperature != 0) {
     input.temperature = static_cast<float>(FLAGS_temperature);
+  }
+  if (!FLAGS_voice.empty()) {
+    input.voice = FLAGS_voice;
+  }
+  if (!FLAGS_language.empty()) {
+    input.language = FLAGS_language;
+  }
+  if (std::isnan(FLAGS_speed) || FLAGS_speed >= 0) {
+    input.speed = static_cast<float>(FLAGS_speed);
   }
   if (FLAGS_phonemes_stdin) {
     auto& chunks = input.text.emplace<audio::TtsInput::PhonemeChunks>();
