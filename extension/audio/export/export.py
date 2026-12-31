@@ -12,6 +12,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from importlib import import_module
 from operator import attrgetter
 from pathlib import Path
@@ -149,12 +150,27 @@ def export_audio(
             raise ValueError(
                 f"--family {family} conflicts with checkpoint family {spec.name}"
             )
-        assets_dir = source.resolve(options, runtime=target.runtime).directory
-    _check_assets(spec.assets(target.runtime), assets_dir)
-    adapter = spec.adapter()
+        checkpoint = source.resolve(options, runtime=target.runtime)
+        assets_dir, hub_files = checkpoint.directory, checkpoint.hub_files
+        _check_assets(checkpoint.spec.assets(target.runtime), assets_dir)
+    else:
+        hub_files = None
+        _check_assets(spec.for_options(options).assets(target.runtime), assets_dir)
+    adapter = spec.adapter(hub_files)
     if not isinstance(model, nn.Module):
         model = adapter.load(assets_dir, options)
     bundle = adapter.prepare(model, target, options)
+    bundle = replace(
+        bundle,
+        assets=tuple(
+            (
+                replace(asset, content=asset.content(assets_dir))
+                if callable(asset.content)
+                else asset
+            )
+            for asset in bundle.assets
+        ),
+    )
     prepared = resolved.apply(bundle) if plan.has_schemes or dtype else bundle
     result = lower(
         prepared,
@@ -338,7 +354,7 @@ def main(argv: list[str] | None = None) -> None:
         if source is not None:
             args.model = source
         path = export_audio(**vars(args))
-    except (ValueError, FileNotFoundError) as error:
+    except (ValueError, FileNotFoundError, ImportError) as error:
         parser.error(str(error))
     logger.info("Saved %s", path)
 

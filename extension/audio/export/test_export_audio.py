@@ -26,6 +26,7 @@ from executorch.extension.audio.export.adapter import (
     PreparedMethod,
     TargetProfile,
 )
+from executorch.extension.audio.export.backend_lint import BACKENDS
 from executorch.extension.audio.export.checkpoint import resolve_checkpoint
 from executorch.extension.audio.export.export import export_audio, main
 from executorch.extension.audio.export.lowering import (
@@ -41,6 +42,7 @@ from executorch.extension.audio.export.quantization import (
     quantize,
     QuantPlan,
     QuantScheme,
+    QuantScheme4w,
     QuantScheme8a4w,
     QuantScheme8da4w,
     QuantScheme8w,
@@ -49,10 +51,11 @@ from executorch.extension.audio.export.quantization import (
     Scheme,
     weight_info,
 )
-from executorch.extension.audio.export.registry import model_family
-from executorch.extension.audio.export.spec import Asset
+from executorch.extension.audio.export.registry import model_family, specs
+from executorch.extension.audio.export.spec import Asset, HubFile
 from executorch.extension.audio.export.verification import record_test_vectors
 from executorch.extension.export_util.weight_producers import supported_schemes
+from huggingface_hub.hf_api import BlobLfsInfo, RepoSibling
 from torchao.quantization.granularity import (
     PerAxis,
     PerGroup,
@@ -60,7 +63,7 @@ from torchao.quantization.granularity import (
     PerTensor,
     PerToken,
 )
-from transformers import WhisperConfig
+from transformers import GenerationConfig, WhisperConfig
 
 
 def _tiny_whisper_config() -> WhisperConfig:
@@ -92,6 +95,35 @@ def _require_mlx() -> None:
 
 
 class AudioExportTest(unittest.TestCase):
+    def test_backend_lint_covers_registered_backends(self):
+        registered = {backend for spec in specs() for backend in spec.backends}
+        self.assertLessEqual(
+            registered, BACKENDS, "Update backend_lint.py for new backends"
+        )
+
+    def test_every_spec_pins_repo_and_revision(self):
+        for spec in specs():
+            with self.subTest(family=spec.name):
+                self.assertTrue(spec.repo_id)
+                self.assertRegex(spec.revision or "", r"^[0-9a-f]{40}$")
+
+    def test_cli_reports_import_error_without_traceback(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        stderr = StringIO()
+        with (
+            patch(
+                "executorch.extension.audio.export.export.export_audio",
+                side_effect=ImportError("requires transformers >= 5.15.0"),
+            ),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as result,
+        ):
+            main(["--model", "local", "--family", "whisper", "--out-dir", "out"])
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("requires transformers >= 5.15.0", stderr.getvalue())
+
     def test_local_family_and_conflicting_layouts(self):
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
@@ -99,7 +131,9 @@ class AudioExportTest(unittest.TestCase):
             self.assertEqual(model_family(temp, None), "phonon")
             with self.assertRaisesRegex(ValueError, "conflicts"):
                 model_family(temp, "whisper")
-            (checkpoint / "tts_b6369a24.safetensors").touch()
+            weights = checkpoint / "languages/english/model.safetensors"
+            weights.parent.mkdir(parents=True)
+            weights.touch()
             with self.assertRaisesRegex(ValueError, "--family"):
                 model_family(temp, None)
             self.assertEqual(model_family(temp, "pocket_tts"), "pocket_tts")
@@ -121,11 +155,9 @@ class AudioExportTest(unittest.TestCase):
             ("example/pocket", False),
         ):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp)
-                weights = "tts_b6369a24.safetensors"
-                (path / weights).touch()
+                weights = "languages/english/model.safetensors"
                 info = SimpleNamespace(
-                    sha="f" * 40, siblings=[SimpleNamespace(rfilename=weights)]
+                    sha="f" * 40, siblings=[RepoSibling(rfilename=weights)]
                 )
                 with (
                     patch(
@@ -144,13 +176,88 @@ class AudioExportTest(unittest.TestCase):
                 self.assertEqual(download.call_args.kwargs["revision"], info.sha)
                 self.assertIn(weights, download.call_args.kwargs["allow_patterns"])
 
+    def test_pocket_catalog_downloads_only_selected_language(self):
+        from executorch.extension.audio.export.pocket_tts.spec import (
+            CATALOG_REVISION,
+            SPEC,
+        )
+
+        weights = "languages/french/model.safetensors"
+        voices = [
+            f"languages/french/embeddings/{name}.safetensors"
+            for name in ("anna", "estelle")
+        ]
+        lfs = BlobLfsInfo(size=9, sha256="e" * 64, pointer_size=1)
+        catalog = SimpleNamespace(
+            sha=CATALOG_REVISION,
+            siblings=[
+                RepoSibling(rfilename=weights),
+                *(RepoSibling(rfilename=voice, lfs=lfs) for voice in voices),
+            ],
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch(
+                "executorch.extension.audio.export.source.HfApi.model_info",
+                return_value=catalog,
+            ) as info,
+            patch(
+                "executorch.extension.audio.export.source.snapshot_download",
+                return_value=temp,
+            ) as download,
+        ):
+            resolved = resolve_checkpoint(SPEC.repo_id, options={"language": "fr"})
+        info.assert_called_once_with(
+            SPEC.repo_id, revision=CATALOG_REVISION, files_metadata=True
+        )
+        self.assertEqual(resolved.revision, CATALOG_REVISION)
+        download.assert_called_once()
+        self.assertEqual(
+            download.call_args.kwargs["allow_patterns"],
+            [
+                "config.json",
+                voices[1],
+                weights,
+                "languages/french/tokenizer.model",
+            ],
+        )
+        self.assertEqual(
+            resolved.hub_files,
+            {
+                voice: HubFile(SPEC.repo_id, CATALOG_REVISION, voice, 9, "e" * 64)
+                for voice in voices
+            },
+        )
+
+    def test_pocket_catalog_resolves_the_pinned_offline_snapshot(self):
+        from executorch.extension.audio.export.pocket_tts.spec import (
+            CATALOG_REVISION,
+            SPEC,
+        )
+
+        directory = Path("snapshots") / CATALOG_REVISION
+        with (
+            patch("executorch.extension.audio.export.source.HF_HUB_OFFLINE", True),
+            patch("executorch.extension.audio.export.source.HfApi.model_info") as info,
+            patch(
+                "executorch.extension.audio.export.source.snapshot_download",
+                return_value=str(directory),
+            ) as snapshot,
+        ):
+            resolved = resolve_checkpoint(SPEC.repo_id, options={"language": "fr"})
+        snapshot.assert_called_once_with(
+            SPEC.repo_id, revision=CATALOG_REVISION, local_files_only=True
+        )
+        info.assert_not_called()
+        self.assertEqual(resolved.directory, directory)
+
     def test_random_weights_fetches_tokenizer_without_weights(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             _tiny_whisper_config().save_pretrained(path)
             (path / "tokenizer.json").write_text("{}")
             info = SimpleNamespace(
-                sha="f" * 40, siblings=[SimpleNamespace(rfilename="model.safetensors")]
+                sha="f" * 40, siblings=[RepoSibling(rfilename="model.safetensors")]
             )
             with (
                 patch(
@@ -175,7 +282,13 @@ class AudioExportTest(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(
                 download.call_args.kwargs["allow_patterns"],
-                ["config.json", "generation_config.json", "tokenizer.json"],
+                [
+                    "config.json",
+                    "generation_config.json",
+                    "preprocessor_config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                ],
             )
 
     def test_dynamic_method_keeps_shape_contract_and_cache_after_rename(self):
@@ -251,6 +364,194 @@ class AudioExportTest(unittest.TestCase):
                         second.outputs[0], torch.full((1, 2), 3.0)
                     )
                 torch.testing.assert_close(method.module.previous, torch.zeros(1, 2))
+
+    def test_shared_buffer_examples_preserve_call_order_and_isolate_state(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        class Accumulator(torch.nn.Module):
+            def __init__(self, total):
+                super().__init__()
+                self.register_buffer("total", total, persistent=False)
+
+            def forward(self, value):
+                return self.total.add_(value).clone()
+
+        total = torch.zeros(1)
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("portable"),
+            {
+                name: PreparedMethod(Accumulator(total), (torch.ones(1),), None, {})
+                for name in ("start", "finish")
+            },
+            {},
+        )
+        [sequence] = record_test_vectors(bundle).samples
+        self.assertEqual([c.method for c in sequence.calls], ["start", "finish"])
+        self.assertEqual([c.outputs[0].item() for c in sequence.calls], [1, 2])
+        for module in bundle.modules.values():
+            self.assertEqual(module.total.item(), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = publish(lower(bundle), out_dir=Path(tmp))
+            program = _load_program_from_buffer(path.read_bytes())
+            for call in sequence.calls:
+                [output] = program.load_method(call.method)(call.inputs)
+                torch.testing.assert_close(torch.from_dlpack(output), call.outputs[0])
+            self.assertEqual(program.load_method("methods_share_state")([]), [1])
+
+        independent = replace(
+            bundle,
+            methods={
+                name: replace(method, module=Accumulator(total.clone()))
+                for name, method in bundle.methods.items()
+            },
+        )
+        first, second = record_test_vectors(independent).samples
+        self.assertEqual(first.calls[0].outputs[0].item(), 1)
+        self.assertEqual(second.calls[0].outputs[0].item(), 1)
+        self.assertNotIn(
+            "methods_share_state", lower(independent).description["constants"]
+        )
+
+    def test_rejects_different_mutable_buffers_with_one_name(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        class Accumulator(torch.nn.Module):
+            def __init__(self, total, scale=1.0, write=True):
+                super().__init__()
+                self.write = write
+                self.register_buffer("total", total, persistent=False)
+                self.register_buffer("scale", torch.tensor([scale]), persistent=False)
+
+            def forward(self, value):
+                if self.write:
+                    self.total.add_(value)
+                return self.total * self.scale * value
+
+        def lower_methods(backend, **modules):
+            methods = {
+                name: PreparedMethod(module, (torch.ones(1),), None, {})
+                for name, module in modules.items()
+            }
+            target = TargetProfile.for_backend(backend)
+            return lower(AudioExportBundle("small", target, methods, {}))
+
+        total = torch.zeros(1)
+        shared = {"start": Accumulator(total), "finish": Accumulator(total, scale=2.0)}
+        program = _load_program_from_buffer(
+            lower_methods("portable", **shared).program.get_pte_buffer()
+        )
+        for name, expected in (("start", 1.0), ("finish", 4.0)):
+            [output] = program.load_method(name)((torch.ones(1),))
+            self.assertEqual(torch.from_dlpack(output).item(), expected)
+
+        lower_methods("native", **shared)
+
+        for backend in ("portable", "native"):
+            for write in (True, False):
+                other = Accumulator(torch.zeros(1), write=write)
+                with (
+                    self.subTest(backend=backend, write=write),
+                    self.assertRaisesRegex(
+                        ValueError, "start, finish, other .*'total'"
+                    ),
+                ):
+                    lower_methods(backend, **shared, other=other)
+
+        independent = {
+            name: Accumulator(torch.zeros(1)) for name in ("start", "finish")
+        }
+        lower_methods("portable", **independent)
+        with self.assertRaisesRegex(ValueError, "start, finish .*'total'"):
+            lower_methods("native", **independent)
+
+    def test_rejects_shared_state_inside_a_delegate(self):
+        class Shared(torch.nn.Module):
+            def __init__(self, cache, write):
+                super().__init__()
+                self.write = write
+                self.register_buffer("cache", cache, persistent=False)
+
+            def forward(self, x):
+                if self.write:
+                    self.cache.copy_(x + x)
+                return x + self.cache
+
+        cache = torch.zeros(1, 4)
+        methods = {
+            name: PreparedMethod(Shared(cache, write), (torch.ones(1, 4),), None, {})
+            for name, write in (("write", True), ("read", False))
+        }
+        target = TargetProfile.for_backend("xnnpack")
+        with self.assertRaisesRegex(ValueError, "write, read share buffer .cache."):
+            lower(AudioExportBundle("small", target, methods, {}))
+        methods["read"] = replace(
+            methods["read"], module=Shared(torch.zeros(1, 4), write=False)
+        )
+        lower(AudioExportBundle("small", target, methods, {}))
+
+    def test_rejects_state_that_does_not_start_at_zero(self):
+        class Accumulator(torch.nn.Module):
+            def __init__(self, persistent):
+                super().__init__()
+                self.register_buffer("total", torch.ones(1), persistent=persistent)
+
+            def forward(self, value):
+                return self.total.add_(value).clone()
+
+        for backend, persistent in (
+            ("portable", False),
+            ("portable", True),
+            ("native", False),
+        ):
+            method = PreparedMethod(Accumulator(persistent), (torch.ones(1),), None, {})
+            target = TargetProfile.for_backend(backend)
+            with (
+                self.subTest(backend=backend, persistent=persistent),
+                self.assertRaisesRegex(ValueError, "'total' in method step"),
+            ):
+                lower(AudioExportBundle("small", target, {"step": method}, {}))
+
+        method = PreparedMethod(Accumulator(True), (torch.ones(1),), None, {})
+        target = TargetProfile.for_backend("native")
+        lower(AudioExportBundle("small", target, {"step": method}, {}))
+
+    def test_scoped_quantization_preserves_shared_state(self):
+        class Accumulator(torch.nn.Module):
+            def __init__(self, cache):
+                super().__init__()
+                self.proj = torch.nn.Linear(32, 32, bias=False)
+                self.register_buffer("cache", cache, persistent=False)
+
+            def forward(self, x):
+                return self.cache.add_(self.proj(x)).clone()
+
+        cache = torch.zeros(1, 32)
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("native"),
+            {
+                name: PreparedMethod(Accumulator(cache), (x,), None, {})
+                for name, x in (
+                    ("first", torch.ones_like(cache)),
+                    ("second", cache.clone()),
+                )
+            },
+            {},
+        )
+        result = quantize(bundle, QuantPlan(linear="8w", methods={"first"}))
+        self.assertEqual(set(result.method_quant), {"first"})
+        first, second = result.bundle.modules.values()
+        self.assertIs(first.cache, second.cache)
+        self.assertIsNot(first.cache, cache)
+        [sequence] = record_test_vectors(result.bundle).samples
+        start, finish = sequence.calls
+        torch.testing.assert_close(start.outputs, finish.outputs)
+        self.assertEqual(first.cache.count_nonzero().item(), 0)
 
     def test_publish_float_and_quantized_results_in_reverse_order(self):
         from executorch.extension.pybindings.portable_lib import (
@@ -509,10 +810,64 @@ class AudioExportTest(unittest.TestCase):
                 atol=0,
             )
 
+    def test_whisper_cli_quantization_scope(self):
+        from executorch.backends.native.serialization import deserialize_program
+
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            _tiny_whisper_config().save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text("{}")
+            path = checkpoint / "export" / "whisper.ptn"
+            main(
+                [
+                    "--model",
+                    temp,
+                    "--out-dir",
+                    str(path.parent),
+                    "--random-weights",
+                    "--quantize",
+                    "8w",
+                    "--qembedding",
+                    "4w",
+                    "--quant-scope",
+                    "encoder",
+                    "--quant-scope",
+                    "decoder=embedding",
+                ]
+            )
+            graph = deserialize_program(read_ptn(str(path))[0])
+        quantized = {
+            m.name: {
+                c.data_key: c.meta.quant.scheme.quant_min
+                for c in m.constants
+                if c.meta.quant is not None
+            }
+            for m in graph.methods
+        }
+        encoder = quantized["encoder"]
+        self.assertEqual(set(encoder.values()), {-128, -8})
+        for name, quant_min in encoder.items():
+            self.assertEqual(quant_min, -8 if "embed_positions" in name else -128, name)
+        self.assertEqual(quantized["cross_kv"], {})
+        self.assertEqual(set(quantized["decoder"].values()), {-8})
+        self.assertTrue(any("embed_tokens" in key for key in quantized["decoder"]))
+        self.assertTrue(any("embed_positions" in key for key in quantized["decoder"]))
+        self.assertTrue(all("embed" in key for key in quantized["decoder"]))
+
     def test_whisper_bundled_decoder_prefill_and_decode(self):
-        from executorch.extension.pybindings.portable_lib import (
-            _load_bundled_program_from_buffer,
+        from executorch.devtools.bundled_program.serialize import (
+            deserialize_from_flatbuffer_to_bundled_program,
         )
+        from executorch.exir.tensor import get_scalar_type
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        def tensor(value):
+            spec = value.val
+            return torch.frombuffer(
+                bytearray(spec.data), dtype=get_scalar_type(spec.scalar_type)
+            ).reshape(spec.sizes)
 
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
@@ -533,21 +888,34 @@ class AudioExportTest(unittest.TestCase):
             )
             manifest = json.loads((dest / "whisper.json").read_text())
             data = (dest / manifest["files"]["test_vectors"]).read_bytes()
-            sequences = manifest["test_vectors"]["examples"]["sequences"]
-            decoder = next(s for s in sequences if s[0]["method"] == "decoder")
-            self.assertEqual([c["case"] for c in decoder], [0, 1])
-            for sequence in sequences:
-                runtime = _load_bundled_program_from_buffer(data)
-                for call in sequence:
-                    runtime.verify_result_with_bundled_expected_output(
-                        call["method"], call["case"], rtol=1e-4, atol=1e-5
-                    )
+            [sequence] = manifest["test_vectors"]["examples"]["sequences"]
+            self.assertEqual(
+                [c["method"] for c in sequence],
+                ["encoder", "cross_kv", "decoder", "decoder"],
+            )
+            self.assertEqual([c["case"] for c in sequence], [0, 0, 0, 1])
+            bundle = deserialize_from_flatbuffer_to_bundled_program(data)
+            program = _load_program_from_buffer(bundle.program)
+            cases = {s.method_name: s.test_cases for s in bundle.method_test_suites}
+            methods = {name: program.load_method(name) for name in cases}
+            for call in sequence:
+                name = call["method"]
+                case = cases[name][call["case"]]
+                actual = methods[name]([tensor(v) for v in case.inputs])
+                expected = [tensor(v) for v in case.expected_outputs]
+                torch.testing.assert_close(
+                    [torch.from_dlpack(t) for t in actual],
+                    expected,
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
 
     def test_whisper_directory_from_local_config(self):
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
             config = _tiny_whisper_config()
             config.save_pretrained(checkpoint)
+            GenerationConfig(forced_decoder_ids=[[1, 10]]).save_pretrained(checkpoint)
             (checkpoint / "tokenizer.json").write_text('{"added_tokens": []}')
             dest = checkpoint / "export"
             with self.assertRaisesRegex(ValueError, "--quantize"):
@@ -563,10 +931,14 @@ class AudioExportTest(unittest.TestCase):
                 ]
             )
             examples = read_samples(str(dest / "whisper.ptn"))["examples"]
-            cached = next(
-                s.calls for s in examples.samples if s.calls[0].method == "decoder"
+            [sequence] = examples.samples
+            self.assertEqual(
+                [call.method for call in sequence.calls],
+                ["encoder", "cross_kv", "decoder", "decoder"],
             )
-            self.assertEqual(len(cached), 2)
+            _, cross, *cached = sequence.calls
+            self.assertEqual(len(cross.outputs), 0)
+            self.assertEqual([len(c.inputs) for c in cached], [2, 2])
             self.assertEqual(cached[1].inputs[1].item(), cached[0].inputs[0].shape[1])
             current = checkpoint / "current"
             current.mkdir()
@@ -585,7 +957,61 @@ class AudioExportTest(unittest.TestCase):
                 (checkpoint / "tokenizer.json").read_bytes(),
             )
             generation = json.loads((dest / "generation_config.json").read_text())
-            self.assertEqual(generation["decoder_start_token_id"], 2)
+            self.assertEqual(generation["prefix"], [2, 10])
+            self.assertEqual(generation["languages"], {})
+            self.assertEqual(generation["eos_token_id"], config.eos_token_id)
+            mel = json.loads((dest / "mel_config.json").read_text())
+            self.assertEqual(mel["n_mels"], config.num_mel_bins)
+            self.assertEqual(mel["n_fft"], 400)
+            self.assertEqual(mel["hop_length"], 160)
+
+    def test_whisper_exports_mel_config_from_checkpoint(self):
+        from transformers import (
+            WhisperFeatureExtractor,
+            WhisperForConditionalGeneration,
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            ckpt = Path(temp) / "ckpt"
+            ckpt.mkdir()
+            config = _tiny_whisper_config()
+            config.num_mel_bins = 128
+            model = WhisperForConditionalGeneration(config).eval()
+            model.save_pretrained(ckpt)
+            (ckpt / "tokenizer.json").write_text("{}")
+            fe = WhisperFeatureExtractor(feature_size=128, n_fft=512, hop_length=160)
+            (ckpt / "processor_config.json").write_text(
+                json.dumps({"feature_extractor": fe.to_dict()})
+            )
+            dest = Path(temp) / "out"
+            export_audio(ckpt, out_dir=dest)
+            mel = json.loads((dest / "mel_config.json").read_text())
+            self.assertEqual(mel["n_mels"], 128)
+            self.assertEqual(mel["n_fft"], 512)
+            self.assertEqual(mel["win_length"], 512)
+            self.assertEqual(mel["hop_length"], 160)
+            from executorch.extension.audio.export.mel_config import MelConfig
+
+            self.assertEqual(
+                MelConfig(**mel).to_json(),
+                (dest / "mel_config.json").read_text(),
+            )
+
+            in_mem = Path(temp) / "in_mem"
+            export_audio(model, family="whisper", assets_dir=ckpt, out_dir=in_mem)
+            self.assertEqual(json.loads((in_mem / "mel_config.json").read_text()), mel)
+
+            (ckpt / "processor_config.json").unlink()
+            (ckpt / "preprocessor_config.json").write_text(json.dumps(fe.to_dict()))
+            preproc = Path(temp) / "preproc"
+            export_audio(ckpt, out_dir=preproc, random_weights=True)
+            self.assertEqual(json.loads((preproc / "mel_config.json").read_text()), mel)
+
+            (ckpt / "preprocessor_config.json").write_text(
+                json.dumps({"sampling_rate": 24000})
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported Whisper"):
+                export_audio(ckpt, out_dir=Path(temp) / "bad", random_weights=True)
 
 
 class PhononCheckpointTest(unittest.TestCase):
@@ -880,7 +1306,7 @@ class WhisperOptionsTest(unittest.TestCase):
             info = SimpleNamespace(
                 sha="a" * 40,
                 siblings=[
-                    SimpleNamespace(rfilename=n)
+                    RepoSibling(rfilename=n)
                     for n in ("config.json", "model.safetensors")
                 ],
             )
@@ -934,6 +1360,26 @@ class WhisperOptionsTest(unittest.TestCase):
         for kwargs in ({"encoder_layers": -1}, {"decoder_layers": -1}):
             with self.assertRaisesRegex(ValueError, "nonnegative"):
                 WhisperOptions(**kwargs)
+
+    def test_rejects_layer_counts_above_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            _tiny_whisper_config().save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text("{}")
+            for kwargs, flag in (
+                ({"encoder_layers": 2}, "--encoder-layers"),
+                ({"decoder_layers": 2}, "--decoder-layers"),
+            ):
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaisesRegex(ValueError, f"{flag} \\(2\\) exceeds 1"),
+                ):
+                    export_audio(
+                        checkpoint,
+                        out_dir=checkpoint / "out",
+                        random_weights=True,
+                        **kwargs,
+                    )
 
 
 class QuantizationTest(unittest.TestCase):
@@ -1554,6 +2000,54 @@ class QuantizationTest(unittest.TestCase):
         self.assertEqual(type(shared.weight), torch.nn.Parameter)
         self.assertEqual(set(transformed.method_quant), {"first"})
 
+    def test_mixed_stream_preserves_eager_and_reference(self):
+        eager = torch.nn.Sequential(
+            torch.nn.Embedding(32, 64), torch.nn.Linear(64, 64)
+        ).eval()
+        inputs = (torch.tensor([0, 5]),)
+        reference = eager(*inputs).detach()
+        weights = [layer.weight for layer in eager]
+        snapshots = [
+            (w.untyped_storage().data_ptr(), w.detach().clone()) for w in weights
+        ]
+        bundle = AudioExportBundle(
+            "mixed",
+            TargetProfile.for_backend("native"),
+            {
+                "stream": PreparedMethod(eager, inputs, None, {}),
+                "reference": PreparedMethod(eager, inputs, None, {}),
+            },
+            {},
+        )
+        transformed = quantize(
+            bundle,
+            QuantPlan(
+                methods={"stream"}, linear=QuantScheme8w(), embedding=QuantScheme4w()
+            ),
+        )
+        self.assertIs(transformed.bundle.modules["reference"], eager)
+        for layer, original, (ptr, value) in zip(eager, weights, snapshots):
+            self.assertIs(layer.weight, original)
+            self.assertEqual(layer.weight.untyped_storage().data_ptr(), ptr)
+            torch.testing.assert_close(layer.weight, value, atol=0, rtol=0)
+        torch.testing.assert_close(eager(*inputs), reference, atol=0, rtol=0)
+        stream = transformed.bundle.modules["stream"]
+        self.assertEqual(
+            [weight_info(layer.weight).scheme for layer in stream], ["4w", "8w"]
+        )
+        self.assertEqual(set(transformed.method_quant), {"stream"})
+        program = lower(transformed).program.program
+        methods = {m.name: m for m in program.methods}
+        self.assertEqual(
+            {
+                c.meta.quant.scheme.quant_min
+                for c in methods["stream"].constants
+                if c.meta.quant
+            },
+            {-8, -128},
+        )
+        self.assertFalse(any(c.meta.quant for c in methods["reference"].constants))
+
     def test_storage_is_private_even_for_a_single_method_and_failed_conversion(self):
         from executorch.extension.export_util.weight_producers import WeightProducer
 
@@ -1684,7 +2178,7 @@ class QuantizationTest(unittest.TestCase):
                         )
 
     def test_cpu_exportable_producers(self):
-        for backend in ("xnnpack", "vulkan", "webgpu"):
+        for backend in ("native", "xnnpack", "vulkan", "webgpu"):
             self._check_producers(backend)
 
     def test_mlx_producers(self):

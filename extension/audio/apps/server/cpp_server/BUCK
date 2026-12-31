@@ -1,0 +1,57 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "lib",
+    srcs = [
+        "http_server.cpp",
+        "server.cpp",
+        "thread_worker.cpp",
+        "worker_client.cpp",
+    ],
+    exported_headers = [
+        "errors.h",
+        "http_server.h",
+        "protocol.h",
+        "server.h",
+        "worker_client.h",
+    ],
+    header_namespace = "executorch/extension/audio/apps/server/cpp_server",
+    exported_deps = [
+        "//executorch/extension/audio/apps/server/cpp:base64",
+    ],
+    exported_external_deps = ["nlohmann_json"],
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_binary(
+    name = "audio_server",
+    srcs = ["main.cpp"],
+    deps = [
+        ":lib",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "mock_worker",
+    srcs = ["tests/mock_worker_main.cpp"],
+    external_deps = ["nlohmann_json"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "test_audio_server",
+    srcs = ["tests/test_audio_server.cpp"],
+    preprocessor_flags = ["-DEXECUTORCH_AUDIO_SERVER_TEST_WORKER_LOOP"],
+    env = {
+        "MOCK_AUDIO_WORKER": "$(location :mock_worker)",
+    },
+    deps = [
+        ":lib",
+        "//executorch/extension/audio/apps/server/cpp:audio_worker_loop",
+    ],
+)

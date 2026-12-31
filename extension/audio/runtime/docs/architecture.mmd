@@ -1,0 +1,29 @@
+%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":12,"nodeSpacing":46,"rankSpacing":38},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"16px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; }"}}%%
+flowchart TB
+  export("export_audio --out-dir") -->|"--backend native"| dir["Model directory<br/>.ptn + model assets"]
+  export -->|"--backend xnnpack"| pdir["Model directory<br/>.pte + model assets"]
+  dir --> pkg("AudioPackage")
+  pdir --> pkg
+  cli("et_audio") --> pkg
+  python("Python bindings") --> pkg
+  pkg -->|create_tts_model| tts("TtsModel<br/>e.g. PocketTtsModel")
+  pkg -->|create_asr_model| asr("AsrModel<br/>e.g. WhisperModel")
+  wave["Mono waveform"] --> python
+  python --> frontend("Log-mel extractor")
+  frontend --> transcribe
+  tts -->|create_session| synth("TtsSession::synthesize<br/>Text or phoneme chunks → PCM")
+  asr -->|create_session| transcribe("AsrSession::transcribe<br/>Log-mel features → AsrResult")
+  synth -->|borrows| runner("RunnerRef")
+  transcribe -->|borrows| runner
+  runner -->|".ptn"| session("ptn::Session<br/>Runs methods on a ptn::EngineHost")
+  runner -->|".pte"| program("PteProgram<br/>Runs methods on ExecuTorch's Module")
+
+  linkStyle default stroke:#666666,stroke-width:1.5px
+  classDef command fill:#B63A20,stroke:#92301C,color:#FFFFFF
+  classDef model fill:#FDE3DC,stroke:#C73A1D,color:#262626
+  classDef asset fill:#FFFFFF,stroke:#888888,color:#262626
+  classDef native fill:#262626,stroke:#262626,color:#FFFFFF
+  class export,cli,python command
+  class tts,asr,synth,transcribe,frontend model
+  class dir,pdir,pkg,runner,wave asset
+  class session,program native

@@ -17,8 +17,28 @@ add_subdirectory(runner_utils)
 if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER)
   add_subdirectory(vision)
 endif()
-if(EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER)
-  add_subdirectory(audio)
+if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/runtime
+    ${CMAKE_CURRENT_BINARY_DIR}/extension_audio_runtime
+  )
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/apps/cli ${CMAKE_CURRENT_BINARY_DIR}/tts
+  )
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/apps/server/frontend
+    ${CMAKE_CURRENT_BINARY_DIR}/audio_server_frontend
+  )
+  if(EXECUTORCH_BUILD_NATIVE_GGML)
+    add_subdirectory(
+      ${EXECUTORCH_ROOT}/extension/audio/apps/server/cpp
+      ${CMAKE_CURRENT_BINARY_DIR}/audio_server
+    )
+  endif()
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/apps/server/cpp_server
+    ${CMAKE_CURRENT_BINARY_DIR}/audio_cpp_server
+  )
 endif()
 if(EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
   add_subdirectory(hf_llm/runtime)

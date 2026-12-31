@@ -18,6 +18,18 @@ def define_common_targets():
     )
 
     runtime.cxx_library(
+        name = "wav_loader",
+        exported_headers = [
+            "wav_loader.h",
+        ],
+        visibility = ["PUBLIC"],
+        exported_deps = [
+            "//executorch/runtime/core:core",
+            "//executorch/runtime/platform:platform",
+        ],
+    )
+
+    runtime.cxx_library(
         name = "llm_session",
         exported_headers = [
             "llm_session.h",
@@ -119,7 +131,6 @@ def define_common_targets():
         runtime.cxx_library(
             name = "multimodal_runner_lib" + aten_suffix,
             exported_headers = [
-                "wav_loader.h",
                 "multimodal_runner.h",
                 "multimodal_prefiller.h",
                 "multimodal_decoder_runner.h",
@@ -128,6 +139,7 @@ def define_common_targets():
                 "multimodal_prefiller.cpp",
             ],
             exported_deps = [
+                ":wav_loader",
                 ":text_decoder_runner" + aten_suffix,
                 ":text_prefiller" + aten_suffix,
                 ":image_prefiller" + aten_suffix,

@@ -20,7 +20,6 @@
 # - parakeet: Speech recognition model (CPU, CUDA, Metal, MLX)
 # - sortformer: Speaker diarization model (CPU, CUDA)
 # - nemotron3-diarization: Speaker diarization model (MLX, XNNPACK, CUDA, Vulkan)
-# - phonon:   Text-to-speech model (XNNPACK, CUDA, MLX, Vulkan)
 # - supertonic: Text-to-speech model (MLX)
 # - reverb:   Voice-cloning text-to-speech model (MLX, CPU)
 # - silero_vad: Voice activity detection model (CPU)
@@ -130,10 +129,6 @@ help:
 	@echo "  nemotron3-diarization-cpu - Build Nemotron 3 Diarization runner with XNNPACK backend"
 	@echo "  nemotron3-diarization-cuda - Build Nemotron 3 Diarization runner with CUDA backend"
 	@echo "  nemotron3-diarization-vulkan - Build Nemotron 3 Diarization runner with Vulkan backend"
-	@echo "  phonon-cpu          - Build Phonon runner with XNNPACK backend"
-	@echo "  phonon-cuda         - Build Phonon runner with CUDA backend"
-	@echo "  phonon-mlx          - Build Phonon runner with MLX backend"
-	@echo "  phonon-vulkan       - Build Phonon runner with Vulkan backend"
 	@echo "  supertonic-mlx      - Build Supertonic runner with MLX backend"
 	@echo "  reverb-mlx          - Build Reverb-TTS runner with MLX and XNNPACK backends"
 	@echo "  reverb-cpu          - Build Reverb-TTS runner with XNNPACK backend"
@@ -325,27 +320,6 @@ nemotron3-diarization-vulkan:
 	cmake --preset llm-release -DEXECUTORCH_BUILD_VULKAN=ON
 	cmake --build --preset llm-release-install
 	cd examples/models/nemotron3_diarization && cmake --workflow --preset nemotron3-diarization-vulkan
-
-.PHONY: phonon-cpu
-phonon-cpu:
-	cmake --workflow --preset llm-release
-	cd examples/models/phonon && cmake --workflow --preset phonon-cpu
-
-.PHONY: phonon-cuda
-phonon-cuda:
-	cmake --workflow --preset llm-release-cuda
-	cd examples/models/phonon && cmake --workflow --preset phonon-cuda
-
-.PHONY: phonon-mlx
-phonon-mlx:
-	cmake --workflow --preset mlx-release
-	cd examples/models/phonon && cmake --workflow --preset phonon-mlx
-
-.PHONY: phonon-vulkan
-phonon-vulkan:
-	cmake --preset llm-release -DEXECUTORCH_BUILD_VULKAN=ON
-	cmake --build --preset llm-release-install
-	cd examples/models/phonon && cmake --workflow --preset phonon-vulkan
 
 sortformer-cuda:
 	@echo "==> Building and installing ExecuTorch with CUDA..."

@@ -12,6 +12,26 @@ export SUPERTONIC_ASSETS="${TMPDIR:-/tmp}/supertonic-3"
 export SUPERTONIC_PTE="${SUPERTONIC_ASSETS}/supertonic_fp16_mlx.pte"
 ```
 
+## Export for the audio runtime
+
+Install the [example's Python dependencies](requirements.txt) before export.
+The shared audio exporter packages Supertonic 3 for Native ggml-cpu or XNNPACK.
+Its model directory contains a dynamic FP32 program, a Unicode token table, and
+the checkpoint's voice styles. The exporter computes NFKD expansions, combining
+classes, and character classes with Python. The audio runtime reads the table
+without ICU. The catalog lists the languages supported by the checkpoint, with
+English and F1 as defaults. The upstream `na` tag isn't a language choice.
+
+```bash
+python -m executorch.extension.audio.export \
+  --model Supertone/supertonic-3 --backend xnnpack --out-dir supertonic-xnnpack
+```
+
+Pass `--model "$SUPERTONIC_ASSETS"` to export from an existing download, or
+`--backend native` for `.ptn`. The `--max-text-length` and `--max-latent-length`
+options bound each synthesis chunk. The audio runtime uses five flow steps.
+The following sections cover the standalone MLX runner.
+
 ## 1. Download the model assets
 
 Install this example's Python dependencies, then download the exact reviewed

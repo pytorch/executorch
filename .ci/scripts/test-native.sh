@@ -38,7 +38,10 @@ case "${component}" in
   ggml-cpu)
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_GGML=ON
-      -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
+      -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
+      -DEXECUTORCH_BUILD_XNNPACK=ON
+      -DEXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON
+      -DEXECUTORCH_BUILD_KERNELS_LLM=ON
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_VISION_RUNNER=ON
       -DGGML_NATIVE=OFF
@@ -49,9 +52,10 @@ case "${component}" in
       -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON
       -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
     )
+    targets+=(compare_ptn compare_pte)
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
-    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
+    targets+=(run_hf_llm_ggml et_audio audio_worker audio_server extension_audio_runtime_test test_audio_frontend log_mel_cli test_audio_worker_loop test_audio_server_cpp native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
+    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_runtime_test$|^test_audio_(frontend|worker_loop|server_cpp)$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-dl)
     # Its check forces the x86-64 baseline CPU module, libggml-cpu-x64.so.
@@ -118,12 +122,13 @@ case "${component}" in
   vulkan)
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_VULKAN=ON
+      -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_VISION_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
       -DEXECUTORCH_VULKAN_SHADER_COMPILE_NTHREADS="${build_jobs}"
     )
-    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan native_vulkan_engine_test native_vulkan_passes_test native_runner_utils_test)
-    test_regex='^native_((vulkan_passes|runner_utils)_test|vulkan_engine_test(_writeback)?)$'
+    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan et_audio_vulkan extension_audio_runtime_test native_vulkan_engine_test native_vulkan_passes_test native_runner_utils_test)
+    test_regex='^native_((vulkan_passes|runner_utils)_test|vulkan_engine_test(_writeback)?)$|^extension_audio_runtime_test$'
     ;;
   *)
     echo "Unknown native component: ${component}" >&2
@@ -191,6 +196,24 @@ if [[ "${component}" == ggml* ]]; then
   glimmer_flags=()
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
+    AUDIO_WORKER="${PWD}/${build_dir}/backends/native/examples/audio_server/audio_worker" \
+      ET_AUDIO="${PWD}/${build_dir}/backends/native/examples/tts/et_audio" \
+      AUDIO_SERVER_CPP="${PWD}/${build_dir}/backends/native/examples/audio_server/audio_server" \
+      LOG_MEL_CLI="${PWD}/${build_dir}/backends/native/examples/audio_server_frontend/log_mel_cli" \
+      COMPARE_PTN="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_ptn" \
+      COMPARE_PTE="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_pte" \
+      TOKENIZER_RESOURCES="${PWD}/extension/llm/tokenizers/test/resources" \
+      python -m unittest \
+        extension/audio/apps/server/conformance/test_asr_e2e.py \
+        extension/audio/apps/server/conformance/test_tts_e2e.py \
+        extension/audio/apps/server/frontend/tests/test_whisper_log_mel_parity.py \
+        extension/audio/apps/server/python/tests/test_audio_server.py \
+        extension/audio/runtime/models/phonon/test/test_phonon_session.py \
+        extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py \
+        extension/audio/runtime/models/qwen3_tts/test/test_qwen3_tts_session.py \
+        extension/audio/runtime/models/supertonic/test/test_supertonic_session.py \
+        extension/audio/runtime/models/whisper/test/test_whisper_session.py \
+        extension/audio/runtime/tts/testing/test/test_compare_tts.py
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
     # native_batching_test skips without its packages, so export them and fail if
     # any case still skips.
@@ -218,9 +241,7 @@ if [[ "${component}" == ggml* ]]; then
       echo "native_batching_test skipped a case" >&2
       exit 1
     fi
-    NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
-      python -m pytest \
-      backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
+    python -m pytest backends/native/test/test_hf_whisper.py
     # The image encoder tests skip without the Transformers Native pins, which
     # this job installs, a PTN runner or the exporter's command line, so fail if
     # any case skips.

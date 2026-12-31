@@ -152,16 +152,19 @@ class RotaryCrossAttention(nn.Module):
         key = self._apply_rotary(key, key_sine, key_cosine)
         scores = self._scaled_scores(query, key)
         valid_keys = key_mask[:, 0, :] != 0
-        scores = scores.masked_fill(
-            ~valid_keys.unsqueeze(0).unsqueeze(2),
-            float("-inf"),
+        scores = torch.where(
+            valid_keys.unsqueeze(0).unsqueeze(2),
+            scores,
+            torch.full(
+                scores.shape, float("-inf"), dtype=scores.dtype, device=scores.device
+            ),
         )
         weights = torch.softmax(scores, dim=-1)
         valid_queries = query_mask[:, 0, :] != 0
         weights = torch.where(
             valid_queries.unsqueeze(0).unsqueeze(-1),
             weights,
-            torch.zeros_like(weights),
+            torch.full(weights.shape, 0.0, dtype=weights.dtype, device=weights.device),
         )
         attended = torch.matmul(weights, value)
         attended = attended.permute(1, 2, 0, 3).reshape(
@@ -248,7 +251,7 @@ class StyleAttention(nn.Module):
         weights = torch.where(
             query_mask.transpose(1, 2).unsqueeze(0) != 0,
             weights,
-            torch.zeros_like(weights),
+            torch.full(weights.shape, 0.0, dtype=weights.dtype, device=weights.device),
         )
         attended = torch.matmul(weights, projected_value)
         attended = torch.cat(torch.unbind(attended, dim=0), dim=-1)

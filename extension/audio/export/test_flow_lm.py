@@ -23,10 +23,7 @@ from executorch.extension.audio.export.flow_lm.mimi_step import (
     mimi_zero_state,
     MimiDecodeStep,
 )
-from executorch.extension.audio.export.flow_lm.options import (
-    FLOW_BACKENDS,
-    FlowLMOptions,
-)
+from executorch.extension.audio.export.flow_lm.options import FLOW_BACKENDS
 from executorch.extension.audio.export.flow_lm.rewrites import fuse_sdpa_with_kv_cache
 from executorch.extension.audio.export.lowering import lower
 from executorch.extension.audio.export.quantization import (
@@ -38,6 +35,7 @@ from executorch.extension.audio.export.quantization import (
 from executorch.extension.audio.export.registry import specs
 from executorch.extension.audio.export.tests.flow_lm_fixtures import (
     AVAILABLE_FAMILIES,
+    no_kv,
     random_model,
     tiny_config,
 )
@@ -49,7 +47,7 @@ def _native_package(model, **options):
     bundle = (
         next(s for s in specs() if s.name == model.family)
         .adapter()
-        .prepare(model, TargetProfile.for_backend("native"), FlowLMOptions())
+        .prepare(model, TargetProfile.for_backend("native"))
     )
     return lower(quantize(bundle, QuantPlan(**options))).program
 
@@ -79,13 +77,8 @@ class FlowLMExportTest(unittest.TestCase):
                         s.calls[0].method: s.calls
                         for s in record_test_vectors(bundle).samples
                     }
-                    prefill, decode = calls["flow_lm"]
-                    self.assertEqual(
-                        decode.inputs[1].item(), prefill.inputs[0].shape[1]
-                    )
-                    torch.testing.assert_close(
-                        prefill.inputs[1], torch.arange(prefill.inputs[0].shape[1])
-                    )
+                    positions = torch.cat([call.inputs[1] for call in calls["flow_lm"]])
+                    torch.testing.assert_close(positions, torch.arange(len(positions)))
                     first, second = calls["mimi_decode"]
                     if backend == "native":
                         self.assertEqual(
@@ -137,7 +130,9 @@ class FlowLMExportTest(unittest.TestCase):
                     bundle = adapter.prepare(
                         model,
                         TargetProfile.for_backend(backend),
-                        FlowLMOptions(webgpu_compat_ops=backend == "webgpu"),
+                        adapter.spec.options(
+                            {"webgpu_compat_ops": backend == "webgpu"}
+                        ),
                     )
                     method = bundle.methods["flow_lm"]
                     self.assertEqual(
@@ -242,7 +237,9 @@ class FlowLMExportTest(unittest.TestCase):
                         lm.out_eos(h),
                         lm.input_linear(latent)[:, None] + reference_flow.cond,
                     )
-                    actual = methods["flow_lm"](embeds, pos, noise)
+                    actual = methods["flow_lm"](
+                        embeds, pos, noise, *no_kv(model, length)
+                    )
                     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
                 for frames in (40, 8):
                     state = mimi_zero_state(cfg)

@@ -6,7 +6,7 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.python_library,
     name = "export_core",
-    srcs = ["adapter.py", "source.py", "spec.py"],
+    srcs = ["adapter.py", "mel_config.py", "source.py", "spec.py"],
     visibility = ["PUBLIC"],
     deps = [
         "//caffe2:torch",
@@ -100,12 +100,14 @@ fbcode_target(
         "phonon/checkpoint.py",
         "phonon/model.py",
         "phonon/spec.py",
+        "phonon/voices.py",
     ],
     visibility = ["PUBLIC"],
     deps = [
         ":export_core",
         ":flow_lm",
         "//caffe2:torch",
+        "fbsource//third-party/pypi/httpx:httpx",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
@@ -126,6 +128,49 @@ fbcode_target(
         "//caffe2:torch",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "qwen3_decoder",
+    srcs = ["qwen3_decoder.py"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/cache:positioned_static_layer",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "qwen3_tts",
+    srcs = glob(["qwen3_tts/**/*.py"]),
+    deps = [
+        ":export_core",
+        ":export_transforms",
+        ":qwen3_decoder",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "supertonic",
+    srcs = [
+        "supertonic/adapter.py",
+        "supertonic/rewrites.py",
+        "supertonic/spec.py",
+        "supertonic/unicode_table.py",
+    ],
+    deps = [
+        ":export_core",
+        "//caffe2:torch",
+        "//executorch/examples/models/supertonic:supertonic",
+        "fbsource//third-party/pypi/safetensors:safetensors",
     ],
 )
 
@@ -162,6 +207,8 @@ fbcode_target(
         ":export_quantization",
         ":phonon",
         ":pocket_tts",
+        ":qwen3_tts",
+        ":supertonic",
         ":whisper",
         "//caffe2:torch",
         "//executorch/extension/export_util:quantization",
@@ -181,14 +228,54 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_test,
+    name = "test_backend_lint",
+    srcs = [
+        "backend_lint.py",
+        "test_backend_lint.py",
+    ],
+    resources = glob(
+        ["**/*.py"],
+        exclude = ["backend_lint.py", "**/test_*.py", "**/tests/**/*.py"],
+    ),
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
     name = "test_export_audio",
-    srcs = ["test_export_audio.py"],
+    srcs = ["backend_lint.py", "test_export_audio.py", "test_supertonic.py"],
     preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
     deps = [
         ":export_audio_lib",
+        ":export_transforms",
+        ":supertonic",
+        "//executorch/examples/models/supertonic:supertonic",
+        "//executorch/devtools/bundled_program/serialize:lib",
+        "//executorch/exir:tensor",
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_qwen3_tts",
+    srcs = [
+        "tests/test_qwen3_tts_assets.py",
+        "tests/test_qwen3_tts_codec.py",
+        "tests/test_qwen3_tts_talker.py",
+    ],
+    env = {"MKL_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+    deps = [
+        ":export_core",
+        ":export_lowering",
+        ":qwen3_tts",
+        "//caffe2:torch",
+        "//executorch/extension/pybindings:portable_lib",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/tokenizers:tokenizers",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
@@ -200,6 +287,8 @@ fbcode_target(
         "test_flow_lm.py",
         "tests/flow_lm_fixtures.py",
         "tests/flow_lm_reference.py",
+        "tests/test_phonon.py",
+        "tests/test_pocket_tts.py",
     ],
     env = {
         "MKL_NUM_THREADS": "1",
@@ -211,6 +300,8 @@ fbcode_target(
         ":flow_lm",
         "//caffe2:torch",
         "//executorch/backends/native:lib",
+        "//executorch/backends/xnnpack/test/tester:tester",
+        "//executorch/extension/pybindings:portable_lib",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "//executorch/exir/native:native",
         "//executorch/exir:lib",

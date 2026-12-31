@@ -1,0 +1,39 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "et_audio",
+    visibility = ["PUBLIC"],
+    srcs = ["et_audio.cpp"],
+    deps = [
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/xnnpack:xnnpack_backend",
+        "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/runtime:audio_package",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/llm/custom_ops:custom_ops",
+    ],
+    external_deps = ["gflags"],
+    **CPU_COMPAT
+)
+
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "et_audio_vulkan",
+    visibility = ["PUBLIC"],
+    srcs = ["et_audio.cpp"],
+    preprocessor_flags = ["-DET_AUDIO_USE_VULKAN"],
+    deps = [
+        "//executorch/backends/native/runtime/vulkan:vulkan_engine",
+        "//executorch/extension/audio/runtime:audio_package_ptn",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+    ],
+    external_deps = ["gflags"],
+)

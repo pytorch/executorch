@@ -1,0 +1,70 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT", "TORCH_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_python_extension,
+    name = "_audio",
+    srcs = ["pybindings.cpp"],
+    base_module = "executorch.extension.audio.apps.python",
+    types = ["_audio.pyi"],
+    deps = [
+        "//executorch/backends/xnnpack:xnnpack_backend",
+        "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/apps/server/cpp:audio_ggml_host",
+        "//executorch/extension/audio/apps/server/frontend:audio_frontend",
+        "//executorch/extension/audio/runtime:audio_package",
+        "//executorch/extension/audio/runtime/asr:asr_model",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_model",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/llm/custom_ops:custom_ops",
+        "//executorch/runtime/platform:platform",
+    ],
+    external_deps = ["pybind11"],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "python_runtime",
+    srcs = ["__init__.py", "wav.py"],
+    base_module = "executorch.extension.audio.apps.python",
+    visibility = ["PUBLIC"],
+    deps = [
+        ":_audio",
+        "fbsource//third-party/pypi/numpy:numpy",
+    ],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_audio_python",
+    srcs = ["test/test_audio_python.py"],
+    env = {"ET_AUDIO_REQUIRE_PYTHON_BINDINGS": "1"},
+    deps = [
+        ":python_runtime",
+        "fbsource//third-party/pypi/numpy:numpy",
+    ],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_audio_python_fixture",
+    srcs = ["test/test_fixture.py"],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+    },
+    deps = [
+        ":python_runtime",
+        "//caffe2:torch",
+        "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+    **TORCH_COMPAT
+)

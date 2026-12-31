@@ -12,6 +12,8 @@
 - `/qualcomm` - Build, test, or develop the QNN (Qualcomm AI Engine Direct) backend
 - `/executorch-kb` - Search tribal knowledge base (known issues, quant recipes, debugging guides)
 
+For work under `extension/audio/`, read [extension/audio/AGENTS.md](extension/audio/AGENTS.md).
+
 Reference docs in `.claude/`: backends, runtime-api, quantization, llm-export, faq, tokenizers
 Tribal knowledge wiki in `.wiki/`: synthesized from 2,200+ GitHub issues
 

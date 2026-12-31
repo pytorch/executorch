@@ -1,7 +1,8 @@
 # Pocket TTS
 
-Export Kyutai's 100M-parameter English [Pocket TTS](https://github.com/kyutai-labs/pocket-tts)
-(`b6369a24`, the January 2026 model) to XNNPACK for 24 kHz speech synthesis.
+Export Kyutai's 100M-parameter [Pocket TTS](https://github.com/kyutai-labs/pocket-tts)
+for 24 kHz speech in
+[several languages](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning).
 This example reuses [Phonon's](../phonon) streaming transformer, Mimi decoder,
 KV-cache attention, and transposed-convolution rewrites. Pocket keeps its own
 1024-dimensional transformer, 512-dimensional flow head, variance-based time
@@ -13,86 +14,105 @@ installed from this checkout:
 
 ```bash
 ./install_executorch.sh
-python -m pip install safetensors huggingface_hub sentencepiece
+python -m pip install safetensors huggingface_hub
 
-python -m executorch.examples.models.pocket_tts.export_pocket_tts \
-  --backend xnnpack --output-dir pocket_tts_exports
-
-python -m executorch.examples.models.pocket_tts.run_pocket_tts \
-  --model pocket_tts_exports/pocket_tts.pte \
-  --text "Hello from Pocket TTS on ExecuTorch." --output hello.wav
+python -m executorch.extension.audio.export --model kyutai/pocket-tts-without-voice-cloning \
+  --backend xnnpack --out-dir pocket_tts_exports
 ```
 
-Export downloads the checkpoint, tokenizer, and Alba catalog voice from
-[`kyutai/pocket-tts-without-voice-cloning`](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/tree/d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3)
-at the pinned revision `d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3`.
-For an offline export, pass `--checkpoint-dir` containing
-`tts_b6369a24.safetensors`, `tokenizer.model`, and `embeddings/alba.safetensors`.
-Other Pocket model revisions are not supported by this example.
+To synthesize speech, build
+[`et_audio`](../../../extension/audio/runtime/README.md#building-the-cli-with-cmake),
+which writes mono float32 PCM:
 
-The output directory contains `pocket_tts.pte`, `pocket_tts.json` (method I/O,
-state shapes, constants, and delegation counts), `tokenizer.model`, and
-`alba.safetensors`. By default the program is FP32 and contains three compute methods:
+```bash
+et_audio --model_dir=pocket_tts_exports \
+  --text="Hello from Pocket TTS on ExecuTorch." --output=hello.f32
+```
+
+Export downloads the English checkpoint, its tokenizer and the Alba voice from the
+[pinned Pocket TTS release](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/tree/0fc18535ef60b43603130f82832a2b6dbbe6b04b).
+For an offline export, pass `--model` a local copy that contains
+`languages/english/model.safetensors`, `languages/english/tokenizer.model` and
+`languages/english/embeddings/alba.safetensors`.
+
+Pass `--language` to export another language with its default voice. Export each
+language to its own directory.
+
+The package's `voices.json` lists every voice for the language and where to
+download it. To add one, save its `source` file in the package under the name in
+`file`, and check it against `sha256`, because each language has different files with
+the same voice names. Then choose it with `--voice=<name>`. A local checkpoint or
+offline export lists only the default voice. Some voices are for non-commercial use
+only, as [NOTICE](NOTICE) explains.
+
+For XNNPACK, the output directory contains `pocket_tts.pte`, `pocket_tts.json` (method I/O,
+state shapes, constants, and delegation counts), `tokenizer.model`, `voices.json` and
+`voice-alba.safetensors`. By default the program is FP32 and contains three compute methods:
 
 | Method | Inputs | Outputs |
 | --- | --- | --- |
 | `text_embed` | token IDs `[1, S]` | text embeddings `[1, S, 1024]` |
-| `flow_lm` | embeddings `[1, S, 1024]`, start position `[1]`, noise `[1, 32]` | latent `[1, 32]`, EOS logit `[1, 1]`, next embeddings `[1, 1, 1024]` |
+| `flow_lm` | embeddings `[1, S, 1024]`, positions `[S]`, noise `[1, 32]`, `kv` `[12, S, 1024]`, `compute_kv` `[1]` | latent `[1, 32]`, EOS logit `[1, 1]`, next embeddings `[1, 1, 1024]` |
 | `mimi_decode` | latent `[1, 1, 32]`, streaming state | PCM `[1, 1, 1920]`, updated state |
 
 `S` ranges from 1 to 128. The FlowLM KV cache holds 1024 positions inside
-the program. Prefill the voice's `audio_prompt` embeddings directly, then
-the text embeddings, then generate from the `bos_embeds` constant method.
-The runner splits prefill into batches, supplies Gaussian noise scaled by
-`sqrt(temperature)`, and feeds back the generated embeddings. Starting at
-position zero replaces the previous utterance's valid cache prefix. Mimi's
+the program. Load a voice first, then prefill the text embeddings, then generate
+from the `bos_embeds` constant method.
+The audio runtime splits prefill into batches, supplies Gaussian noise scaled by
+`sqrt(temperature)`, and feeds back the generated embeddings. Each utterance starts
+right after the voice, so the voice stays in the cache for the next one. Mimi's
 state is explicit and starts at zero for each utterance.
+
+A voice file holds the keys and values of each layer, with rotary embeddings
+already applied to the keys. To load one, undo that rotation, put the even
+channels of each key head before the odd ones, and run `flow_lm` from position zero
+with the result in `kv` and `compute_kv` set to 0. For text and generation, `kv` is
+all zeros and `compute_kv` is 1.
 
 XNNPACK runs supported linear and convolution operations. FlowLM attention
 uses `llama::sdpa_with_kv_cache`; the runtime must include the LLM custom
-operators as well as XNNPACK and portable/optimized kernels, as in the Phonon
-CPU build. Encoding new voices is outside this export; `--voice` accepts
-another compatible catalog `.safetensors` file containing `audio_prompt`.
+operators as well as XNNPACK and portable/optimized kernels. Encoding new
+voices is outside this export.
 
-The Python runner handles one short utterance at a time and rejects text
-whose estimated generation length exceeds the cache. `--temperature` defaults
-to 0.7; use `--temperature 0` for deterministic comparison or `--seed` to
-control sampling. It performs basic capitalization, punctuation, and short
-prompt padding; it does not implement long-form sentence chunking or playback.
+To export an [ExecuTorch Native](../../../backends/native/README.md) package:
 
-Quantization follows Phonon's FlowLM-only policy:
+```bash
+python -m executorch.extension.audio.export \
+  --model kyutai/pocket-tts-without-voice-cloning --out-dir pocket_tts_native_exports
+```
+
+Pocket TTS supports these XNNPACK weight schemes.
 
 | Backend | `--quantize` | Linear scheme | Default weight group size |
 | --- | --- | --- | --- |
-| XNNPACK | `4bit` | dynamic INT8 activations, INT4 weights (`8da4w`) | 32 |
-| XNNPACK | `8bit` | dynamic INT8 activations, INT8 weights (`8da8w`) | 0 (per-channel) |
+| XNNPACK | `8da4w` | dynamic INT8 activations, INT4 weights (`8da4w`) | 32 |
+| XNNPACK | `8da8w` | dynamic INT8 activations, INT8 weights (`8da8w`) | 0 (per-channel) |
 
 ```bash
-python -m executorch.examples.models.pocket_tts.export_pocket_tts \
-  --backend xnnpack --quantize 8bit --output-dir pocket_tts_xnnpack_int8
+python -m executorch.extension.audio.export --model kyutai/pocket-tts-without-voice-cloning \
+  --backend xnnpack --quantize 8da8w --out-dir pocket_tts_xnnpack_int8
 ```
 
-Only compatible linear layers in the FlowLM transformer and flow network are
-quantized. Mimi, text embeddings, input projection, and the EOS head stay FP32,
-as do method inputs, outputs, and streaming state. Override the weight group
-size with `--quantize-group-size`; layers whose input dimensions are not
-divisible by the group size are skipped. The contract records `quantize`,
-`qlinear`, and the requested `quantize_group_size` (`null` uses the default).
-Quantization can change sampled speech and EOS timing; compare audio on representative prompts
-when choosing a scheme.
+By default, `--quantize` selects compatible linear layers in the FlowLM
+transformer and flow network. Mimi, the input projection, the end-of-speech
+head and text embeddings stay in FP32. Use `--quant-scope flow_lm` to include
+the input projection and end-of-speech head where supported, or
+`--quant-scope all` to include compatible linear layers in Mimi as well.
+
+Use `--quantize-group-size` to set the weight group size. Layers with an input
+dimension incompatible with that group size are skipped. For this export the
+manifest records `qlinear="8da8w"` and `quantize_group_size=0` (per-channel).
+Its `method_quant` entries record the actual block size of each converted weight.
+Quantization can change sampled speech and EOS timing. Compare audio on
+representative prompts when choosing a scheme.
 
 Tests use small random models and require no checkpoint downloads:
 
 ```bash
-python -m pytest examples/models/pocket_tts/tests -q
+python -m pytest extension/audio/export/tests/test_pocket_tts.py -q
 ```
 
 The tests cover strict checkpoint loading, Pocket's time normalization,
 interleaved-RoPE reference parity, streaming state, and loading and running
 FP32, INT4 and INT8 XNNPACK programs. See [NOTICE](NOTICE) for upstream attribution and
 the separate model license.
-
-The full FP32 export was also checked against `pocket-tts==1.0.3` with Alba
-and temperature zero. "The quick brown fox jumps over the lazy dog." produces
-38 frames (3.04 seconds) in both runtimes. With identical inputs per step,
-maximum latent error was `1.1e-5` and maximum PCM error was `3.1e-6`.

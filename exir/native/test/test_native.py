@@ -778,6 +778,97 @@ class ConstantNamespaceTest(unittest.TestCase):
                 ["state/shared"] if method.name == "update" else [],
             )
 
+    def test_non_persistent_reader_uses_persistent_writer_data(self):
+        shared = torch.arange(4.0)
+        programs = {
+            "read": self._buffer_program(shared, mutate=False, persistent=False),
+            "write": self._buffer_program(shared, mutate=True),
+        }
+        program, constants = self._read(to_native(programs))
+        torch.testing.assert_close(constants["state/shared"], shared)
+        for method in program.methods:
+            self.assertFalse(method.mutable_buffers)
+            (constant,) = method.constants
+            self.assertEqual(constant.data_key, "state/shared")
+
+    def test_rejects_data_backed_reader_of_zero_initialized_state(self):
+        programs = {
+            "read": self._buffer_program(torch.zeros(4), mutate=False),
+            "write": self._buffer_program(
+                torch.zeros(4), mutate=True, persistent=False
+            ),
+        }
+        with self.assertRaisesRegex(
+            ValueError, "state/shared.*zero-initialized.*data-backed"
+        ):
+            to_native(programs)
+
+    def test_non_persistent_reader_preserves_buffer_layout(self):
+        shared = torch.zeros(4, 2).t()
+        programs = {
+            "read": self._buffer_program(shared, mutate=False, persistent=False),
+            "write": self._buffer_program(shared, mutate=True, persistent=False),
+        }
+        native = to_native(programs)
+        program, constants = self._read(native)
+        self.assertEqual(constants, {})
+        for method in program.methods:
+            (buffer,) = method.mutable_buffers
+            graph = native.lowered_program(method.name).graph
+            node = next(n for n in graph.nodes if n.name == buffer.name)
+            meta = next(
+                v.meta for v in method.graph.tensor_values if v.name == buffer.name
+            )
+            self.assertEqual(meta.dim_order, list(node.meta["val"].dim_order()))
+
+    def test_write_only_buffer_shared_with_reader(self):
+        class Write(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("shared", torch.zeros(4), persistent=False)
+
+            def forward(self, x):
+                self.shared.copy_(x + x)
+                return ()
+
+        programs = {
+            "write": torch.export.export(Write(), (torch.ones(4),)),
+            "read": self._buffer_program(
+                torch.zeros(4), mutate=False, persistent=False
+            ),
+        }
+        program, constants = self._read(to_native(programs))
+        self.assertEqual(constants, {})
+        for method in program.methods:
+            self.assertEqual([b.fqn for b in method.mutable_buffers], ["state/shared"])
+        methods = {m.name: m for m in program.methods}
+        (write,) = methods["write"].output_specs
+        self.assertEqual(write.kind, OutputKind.BUFFER_MUTATION)
+        self.assertEqual(write.target, "state/shared")
+        (read,) = methods["read"].output_specs
+        self.assertEqual(read.kind, OutputKind.USER_OUTPUT)
+
+    def test_reader_keeps_unrelated_non_persistent_constants(self):
+        class Read(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("shared", torch.zeros(4), persistent=False)
+                self.register_buffer("bias", torch.ones(4), persistent=False)
+
+            def forward(self, x):
+                return x + self.shared + self.bias
+
+        programs = {
+            "read": torch.export.export(Read(), (torch.ones(4),)),
+            "write": self._buffer_program(
+                torch.zeros(4), mutate=True, persistent=False
+            ),
+        }
+        program, constants = self._read(to_native(programs))
+        self.assertEqual(set(constants), {"read/bias"})
+        for method in program.methods:
+            self.assertEqual([b.fqn for b in method.mutable_buffers], ["state/shared"])
+
     def test_conflicting_mutable_buffer_values_are_rejected(self):
         programs = {
             "read": self._buffer_program(torch.ones(4), mutate=False),

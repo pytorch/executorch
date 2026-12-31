@@ -16,15 +16,17 @@ head, the end-of-speech rule, and feeding next_embeds and the Mimi state back.
 """
 
 import argparse
+import json
 import math
 import re
 import time
 import wave
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
+from executorch.examples.audio.flow_lm_programs import ExecuTorchPrograms
 
 MAX_CHUNK_TOKENS = 50  # the official runtime's sentence chunk size
 
@@ -35,7 +37,7 @@ def prepare_text(text: str) -> Tuple[str, int]:
     letter or digit. Returns the text and how many frames to keep generating
     after the end-of-speech logit fires (3 for texts of up to 4 words, else 1).
 
-    Letters and digits are ASCII, as in the C++ runner. Numbers, symbols,
+    Only ASCII letters and digits and Latin-1 letters count. Numbers, symbols,
     abbreviations, URLs and other non-word input are not normalized (the
     official runtime has English rules for them)."""
     words = text.split()
@@ -43,9 +45,9 @@ def prepare_text(text: str) -> Tuple[str, int]:
     if not text:
         return text, 3
     frames_after_eos = 3 if len(words) <= 4 else 1
-    if "a" <= text[0] <= "z":
+    if re.match("[a-zà-öø-þ]", text):
         text = text[0].upper() + text[1:]
-    if text[-1].isascii() and text[-1].isalnum():
+    if re.search("[0-9A-Za-zªºÀ-ÖØ-öø-ÿ]$", text):
         text += "."
     return text, frames_after_eos
 
@@ -83,8 +85,9 @@ def frame_budget(num_tokens: int, frame_rate: float) -> int:
 
 
 class NoiseGenerator:
-    """Gaussian noise of the flow head, identical to phonon::NoiseGenerator in
-    the C++ runner: splitmix64 uniforms and the Box-Muller transform."""
+    """Gaussian noise of the flow head, identical to NoiseGenerator in
+    extension/audio/runtime/common: splitmix64 uniforms and the Box-Muller
+    transform."""
 
     MASK = (1 << 64) - 1
 
@@ -111,52 +114,14 @@ class NoiseGenerator:
         return torch.tensor(out[:count], dtype=torch.float32)
 
 
-class ExecuTorchPrograms:
-    """Methods of an exported phonon.pte, run with the ExecuTorch pybindings."""
+def load_voice(path: str | Path) -> torch.Tensor:
+    """Read speaker_wavs [1, D, T] as float32 speaker latents [1, T, D]."""
+    from safetensors.torch import load_file
 
-    def __init__(self, model_path: str, data_path: Optional[str] = None):
-        # Kernels for llama::sdpa_with_kv_cache (CPU backends) and quantized ops.
-        import executorch.extension.llm.custom_ops.custom_ops  # noqa: F401
-        from executorch.extension.pybindings.portable_lib import _load_for_executorch
-
-        try:
-            import executorch.kernels.quantized  # noqa: F401
-        except ImportError:
-            pass
-        self.module = _load_for_executorch(model_path, data_path=data_path)
-
-    def __call__(self, method: str, inputs: Sequence[torch.Tensor]) -> List:
-        return list(self.module.run_method(method, [x.contiguous() for x in inputs]))
-
-    def constant(self, name: str):
-        return self.module.run_method(name, [])[0]
-
-    def mimi_zero_state(self) -> List[torch.Tensor]:
-        meta = self.module.method_meta("mimi_decode")
-        return [
-            torch.zeros(tuple(meta.input_tensor_meta(i).sizes()))
-            for i in range(1, meta.num_inputs())
-        ]
-
-
-class EagerPrograms:
-    """The same methods as eager PyTorch modules (for parity checks)."""
-
-    def __init__(self, programs: dict, metadata: dict):
-        self.programs, self.metadata = programs, metadata
-
-    def __call__(self, method: str, inputs: Sequence[torch.Tensor]) -> List:
-        with torch.no_grad():
-            out = self.programs[method](*inputs)
-        return [t.clone() for t in (out if isinstance(out, tuple) else (out,))]
-
-    def constant(self, name: str):
-        return self.metadata[name]
-
-    def mimi_zero_state(self) -> List[torch.Tensor]:
-        from executorch.examples.models.phonon.model import mimi_zero_state
-
-        return mimi_zero_state(self.programs["mimi_decode"].cfg)
+    tensors = load_file(str(path))
+    if list(tensors) != ["speaker_wavs"]:
+        raise ValueError(f"{path}: expected one tensor named speaker_wavs")
+    return tensors["speaker_wavs"].float().transpose(1, 2).contiguous()
 
 
 def load_tokenizer(path: str | Path) -> Callable[[str], List[int]]:
@@ -185,7 +150,7 @@ class PhononRunner:
 
     def _flow(self, embeds, pos, noise):
         latent, eos, next_embeds = self.run(
-            "flow_lm", [embeds, torch.tensor([pos], dtype=torch.long), noise]
+            "flow_lm", [embeds, torch.arange(pos, pos + embeds.shape[1]), noise]
         )
         return latent, float(eos.reshape(-1)[0]), next_embeds
 
@@ -262,6 +227,12 @@ def write_wav(path: str | Path, pcm: np.ndarray, sample_rate: int) -> None:
         f.writeframes(pcm16.astype("<i2").tobytes())
 
 
+def default_voice_path(model_dir: Path) -> Path:
+    voices = json.loads((model_dir / "voices.json").read_text())["voices"]
+    paths = [model_dir / voice["file"] for voice in voices]
+    return next((path for path in paths if path.is_file()), paths[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="phonon.pte")
@@ -271,8 +242,7 @@ def main():
     )
     parser.add_argument(
         "--voice",
-        help="Voice .safetensors with speaker_wavs (default: default-voice.safetensors "
-        "next to the model)",
+        help="Voice .safetensors with speaker_wavs (default: the bundled voice)",
     )
     parser.add_argument("--text", required=True)
     parser.add_argument("--output", default="phonon.wav")
@@ -284,8 +254,6 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    from executorch.examples.models.phonon.model import load_voice
-
     model_dir = Path(args.model).parent
     t0 = time.perf_counter()
     runner = PhononRunner(
@@ -293,7 +261,7 @@ def main():
         load_tokenizer(args.tokenizer or model_dir / "tokenizer.json"),
     )
     load_s = time.perf_counter() - t0
-    voice = load_voice(args.voice or model_dir / "default-voice.safetensors")
+    voice = load_voice(args.voice or default_voice_path(model_dir))
     t0 = time.perf_counter()
     pcm, info = runner.synthesize(args.text, voice, args.temperature, args.seed)
     synth_s = time.perf_counter() - t0

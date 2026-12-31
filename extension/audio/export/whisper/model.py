@@ -38,38 +38,40 @@ class WhisperEncoder(nn.Module):
         return self.encoder(input_features=input_features).last_hidden_state
 
 
-class WhisperCrossKV(nn.Module):
-    """Return all decoder keys, then all values, each [1, heads, source_positions, head_dim]."""
+class CrossAttentionLayer(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        heads = config.decoder_attention_heads
+        shape = (1, heads, config.max_source_positions, config.d_model // heads)
+        self.register_buffer("keys", torch.zeros(shape), persistent=False)
+        self.register_buffer("values", torch.zeros(shape), persistent=False)
 
+
+class WhisperCrossKV(nn.Module):
     def __init__(self, model: WhisperForConditionalGeneration) -> None:
         super().__init__()
         layers = model.get_decoder().layers
         self.keys = nn.ModuleList(layer.encoder_attn.k_proj for layer in layers)
         self.values = nn.ModuleList(layer.encoder_attn.v_proj for layer in layers)
-        config = model.config
-        self.num_heads = config.decoder_attention_heads
-        self.head_dim = config.d_model // config.decoder_attention_heads
-        self.source_positions = config.max_source_positions
+        self.cross = nn.ModuleList(CrossAttentionLayer(model.config) for _ in layers)
 
-    def forward(self, encoder_hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        # Native export requires computation order to match output order.
-        shape = (1, self.source_positions, self.num_heads, self.head_dim)
-        keys = [
-            proj(encoder_hidden_states).view(*shape).transpose(1, 2).contiguous()
-            for proj in self.keys
-        ]
-        values = [
-            proj(encoder_hidden_states).view(*shape).transpose(1, 2).contiguous()
-            for proj in self.values
-        ]
-        return (*keys, *values)
+    def forward(self, encoder_hidden_states: torch.Tensor) -> tuple[()]:
+        for key, value, cache in zip(self.keys, self.values, self.cross):
+            batch, heads, frames, dim = cache.keys.shape
+            shape = (batch, frames, heads, dim)
+            cache.keys.copy_(key(encoder_hidden_states).view(shape).transpose(1, 2))
+            cache.values.copy_(value(encoder_hidden_states).view(shape).transpose(1, 2))
+        return ()
 
 
 class WhisperDecoder(nn.Module):
     """Cache self-attention K/V across decoder calls for one utterance."""
 
-    def __init__(self, model: WhisperForConditionalGeneration) -> None:
+    def __init__(
+        self, model: WhisperForConditionalGeneration, cross: nn.ModuleList
+    ) -> None:
         super().__init__()
+        self.cross = cross
         self.decoder = model.get_decoder()
         self.proj_out = model.proj_out
         config = model.config
@@ -109,20 +111,18 @@ class WhisperDecoder(nn.Module):
         self,
         decoder_input_ids: torch.Tensor,
         cache_position: torch.Tensor,
-        *cross_kv: torch.Tensor,
     ) -> torch.Tensor:
         for layer in self.self_cache.layers:
             layer.cumulative_length = cache_position[:1].clone()
             layer.positions = cache_position
-        num_layers = len(self.cross_cache.layers)
-        for layer_idx, layer in enumerate(self.cross_cache.layers):
-            layer.keys = cross_kv[layer_idx]
-            layer.values = cross_kv[num_layers + layer_idx]
+        for layer, cache in zip(self.cross_cache.layers, self.cross):
+            layer.keys = cache.keys
+            layer.values = cache.values
             layer.is_initialized = True
         hidden = self.decoder(
             input_ids=decoder_input_ids,
             # A non-None input enables cross-attention with the prefilled cache.
-            encoder_hidden_states=cross_kv[0],
+            encoder_hidden_states=self.cross[0].keys,
             past_key_values=self.cache,
             use_cache=True,
             cache_position=cache_position,

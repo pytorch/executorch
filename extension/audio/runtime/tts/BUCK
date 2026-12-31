@@ -1,0 +1,84 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "tts_model",
+    srcs = [
+        "TtsModel.cpp",
+        "TtsProfile.cpp",
+    ],
+    exported_headers = [
+        "TextNormalizer.h",
+        "TtsModel.h",
+        "TtsProfile.h",
+    ],
+    deps = ["//executorch/extension/audio/runtime/common:choices"],
+    exported_deps = [
+        "//executorch/extension/audio/runtime:audio_model_dir",
+        "//executorch/extension/audio/runtime/common:program",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_library(
+    name = "voices",
+    exported_headers = ["Voices.h"],
+    exported_deps = [
+        ":tts_model",
+        "//executorch/extension/audio/runtime/common:common",
+    ],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+runtime.cxx_library(
+    name = "tts_models",
+    srcs = ["TtsModels.cpp"],
+    exported_deps = [":tts_model"],
+    deps = [
+        "//executorch/extension/audio/runtime/models/phonon:phonon",
+        "//executorch/extension/audio/runtime/models/pocket_tts:pocket_tts",
+        "//executorch/extension/audio/runtime/models/qwen3_tts:qwen3_tts",
+        "//executorch/extension/audio/runtime/models/supertonic:supertonic",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "text_normalizer_test",
+    srcs = ["test/TextNormalizerTest.cpp"],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+    },
+    deps = [
+        ":tts_models",
+        "//executorch/extension/audio/runtime/common:common",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "tts_profile_test",
+    srcs = ["test/TtsProfileTest.cpp"],
+    deps = [":tts_model"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "voices_test",
+    srcs = ["test/VoicesTest.cpp"],
+    deps = [":voices"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "tts_model_test",
+    srcs = ["test/TtsModelTest.cpp"],
+    deps = [
+        ":tts_models",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)

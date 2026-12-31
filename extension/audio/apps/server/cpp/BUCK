@@ -1,0 +1,109 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "base64",
+    exported_headers = ["base64.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_library(
+    name = "audio_worker_loop",
+    exported_headers = ["audio_worker_loop.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    exported_deps = [
+        ":base64",
+        "//executorch/extension/audio/apps/server/frontend:audio_frontend",
+        "//executorch/extension/audio/runtime/asr:asr_model",
+        "//executorch/extension/audio/runtime/tts:tts_model",
+    ],
+    exported_external_deps = ["nlohmann_json"],
+    visibility = ["PUBLIC"],
+)
+
+# ggml's CPU backend only builds for Linux x86_64 and macOS arm64, so the xplat
+# target below serves .pte programs only.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "audio_worker_runtime",
+    srcs = ["audio_worker.cpp"],
+    exported_headers = ["audio_worker.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    deps = [
+        ":audio_ggml_host",
+        ":audio_worker_loop",
+        "//executorch/backends/xnnpack:xnnpack_backend",
+        "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/runtime:audio_package",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/llm/custom_ops:custom_ops",
+    ],
+    visibility = ["PUBLIC"],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "audio_worker",
+    srcs = ["audio_worker_main.cpp"],
+    deps = [":audio_worker_runtime"],
+    external_deps = ["gflags"],
+    visibility = ["PUBLIC"],
+    **CPU_COMPAT
+)
+
+non_fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "audio_worker_runtime",
+    srcs = ["audio_worker.cpp"],
+    exported_headers = ["audio_worker.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    preprocessor_flags = ["-DTTS_NO_GGML"],
+    deps = [
+        ":audio_worker_loop",
+        "//executorch/backends/xnnpack:xnnpack_backend",
+        "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/runtime:audio_package",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/llm/custom_ops:custom_ops",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+non_fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "audio_worker",
+    srcs = ["audio_worker_main.cpp"],
+    deps = [
+        ":audio_worker_runtime",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+    ],
+    external_deps = ["gflags"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "test_audio_worker_loop",
+    srcs = ["test_audio_worker_loop.cpp"],
+    deps = [
+        ":audio_worker_loop",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "audio_ggml_host",
+    srcs = ["audio_ggml_host.cpp"],
+    exported_headers = ["audio_ggml_host.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    visibility = ["//executorch/extension/audio/..."],
+    deps = ["//executorch/backends/native/runtime/engine:ggml_engine_cpu"],
+    **CPU_COMPAT
+)

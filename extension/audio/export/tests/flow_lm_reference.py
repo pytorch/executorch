@@ -22,13 +22,25 @@ def rope_interleaved(x, pos, max_period):
     return torch.stack([xr * c - xi * s, xr * s + xi * c], dim=-1).flatten(-2)
 
 
+def kv_input(kv, max_period):
+    """kv [2 * num_layers, T, H, hd] alternates keys, after RoPE, and values."""
+    pos = -torch.arange(kv.shape[1])
+    keys = rope_interleaved(kv[0::2], pos, max_period)
+    keys = torch.cat([keys[..., 0::2], keys[..., 1::2]], dim=-1)
+    return torch.stack([keys, kv[1::2]], dim=1).flatten(0, 1).flatten(2)
+
+
 class FlowLMReference:
     def __init__(self, model: FlowLMModel):
         assert model.rope_layout == "interleaved"
         self.m, self.cfg = model.flow_lm, model.cfg
         with torch.no_grad():
             self.cond = self.m.summed_conditions()
-            self.t_cond = self.m.flow_net.lsd_time_condition()
+            self.t_cond = (
+                None
+                if self.m.flow_net.drifting
+                else self.m.flow_net.lsd_time_condition()
+            )
         self.k = [None] * self.cfg.num_layers
         self.v = [None] * self.cfg.num_layers
         self.pos = 0
@@ -57,6 +69,12 @@ class FlowLMReference:
         self.pos += t
         return x
 
+    def load_kv(self, kv):
+        """kv [2 * num_layers, T, H, hd] alternates keys, after RoPE, and values."""
+        self.k = [keys[None] for keys in kv[0::2]]
+        self.v = [values[None] for values in kv[1::2]]
+        self.pos = kv.shape[1]
+
     def prompt(self, embeds):
         self.backbone(embeds)
 
@@ -67,7 +85,8 @@ class FlowLMReference:
         seq = m.bos_emb.view(1, 1, -1) if prev_latent is None else prev_latent
         x = m.input_linear(seq) + self.cond
         h = m.out_norm(self.backbone(x))[:, -1]
-        latent = noise + m.flow_net(h, noise, self.t_cond)
+        prediction = m.flow_net(h, noise, self.t_cond)
+        latent = prediction if m.flow_net.drifting else noise + prediction
         return latent.view(1, 1, -1), m.out_eos(h)
 
 
@@ -103,7 +122,7 @@ class MimiReference:
         self.kv = [[None, None] for _ in range(cfg.mimi_layers)]
         self.offset = 0
         dec = m.decoder.model
-        self.prev = {0: z(cfg.mimi_dim, dec[0].state_len)}
+        self.prev = {0: z(cfg.mimi_hidden_dim, dec[0].state_len)}
         self.partial = {}
         for j in range(len(cfg.ratios)):
             up, res = dec[2 + 3 * j], dec[3 + 3 * j]
@@ -114,7 +133,8 @@ class MimiReference:
     @torch.no_grad()
     def transformer(self, x):
         cfg = self.cfg
-        t, d, h, hd = x.shape[1], cfg.mimi_dim, cfg.mimi_heads, cfg.mimi_head_dim
+        x = self.m.decoder_transformer.input_proj(x)
+        t, d, h, hd = x.shape[1], cfg.mimi_hidden_dim, cfg.mimi_heads, cfg.mimi_head_dim
         pos = torch.arange(self.offset, self.offset + t)
         for i, layer in enumerate(self.m.decoder_transformer.transformer.layers):
             qkv = layer.self_attn.in_proj(layer.norm1(x)).view(1, t, 3, h, hd)

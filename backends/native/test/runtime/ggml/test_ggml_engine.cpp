@@ -1685,6 +1685,26 @@ TEST(GgmlEngineTest, SharedBufferLivesWithItsContext) {
   EXPECT_EQ(run_read(*reader), filled(6.0f));
 }
 
+TEST(GgmlEngineTest, WriteOnlyBufferSurvivesWriterRelease) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.buffer("state", {4});
+  program.end_method("write", "x", fbs::OutputKind::BUFFER_MUTATION, "state");
+  program.buffer("state", {4});
+  program.end_method("read", "state");
+
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish_program());
+  auto writer = context->compile("write");
+  ASSERT_EQ(writer->num_outputs(), 0);
+  const auto input = filled(5.0f);
+  writer->set_input(0, input.data(), input.size(), ScalarType::Float);
+  writer->execute();
+  writer.reset();
+  auto reader = context->compile("read");
+  EXPECT_EQ(run_read(*reader), input);
+}
+
 TEST(GgmlEngineTest, ContextsDoNotShareMutableBuffers) {
   auto host = GgmlEngineHost::create();
   const std::vector<uint8_t> program = make_counter_program();
@@ -1939,8 +1959,9 @@ TEST(GgmlEngineTest, SqrtRejectsUnsupportedTypes) {
   expect_compile_error(program.finish("y"), "F32");
 }
 
-// tanh of x [4, 3], or of its transpose.
-std::vector<uint8_t> make_tanh_program(
+// target of x [4, 3], or of its transpose.
+std::vector<uint8_t> make_unary_program(
+    const char* target,
     bool transposed,
     fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
   TestProgram program;
@@ -1957,7 +1978,7 @@ std::vector<uint8_t> make_tanh_program(
   }
   program.call(
       "y",
-      "torch.ops.aten.tanh.default",
+      target,
       {{"self", self}},
       dtype,
       transposed ? std::vector<int64_t>{3, 4} : std::vector<int64_t>{4, 3});
@@ -1985,7 +2006,8 @@ TEST(GgmlEngineTest, TanhMatchesLibmIncludingNonFiniteValues) {
       SCOPED_TRACE(std::to_string(transposed) + std::to_string(cached));
       auto host = GgmlEngineHost::create(
           GgmlEngineOptions{.max_cached_graphs = cached});
-      auto context = make_context(*host, make_tanh_program(transposed));
+      auto context = make_context(
+          *host, make_unary_program("torch.ops.aten.tanh.default", transposed));
       auto executable = context->compile("forward");
       for (const float scale : {1.0f, -0.5f}) {
         std::vector<float> input = x;
@@ -2018,8 +2040,54 @@ TEST(GgmlEngineTest, TanhMatchesLibmIncludingNonFiniteValues) {
 
 TEST(GgmlEngineTest, RejectsIntegerTanh) {
   expect_compile_error(
-      make_tanh_program(false, fbs::ScalarType::INT),
+      make_unary_program(
+          "torch.ops.aten.tanh.default", false, fbs::ScalarType::INT),
       "supports floating-point tensors only");
+}
+
+TEST(GgmlEngineTest, SinAndCosMatchLibm) {
+  const std::vector<float> x = {
+      0.0f,
+      0.5f,
+      -1.5f,
+      1.5707964f,
+      3.1415927f,
+      -3.1415927f,
+      10.0f,
+      -100.0f,
+      1000.0f,
+      1e-20f,
+      std::numeric_limits<float>::infinity(),
+      std::nanf("")};
+  const std::vector<std::pair<const char*, double (*)(double)>> functions = {
+      {"torch.ops.aten.sin.default", std::sin},
+      {"torch.ops.aten.cos.default", std::cos}};
+  for (const auto& [target, reference] : functions) {
+    for (const bool transposed : {false, true}) {
+      SCOPED_TRACE(target + std::to_string(transposed));
+      auto host = GgmlEngineHost::create();
+      auto context =
+          make_context(*host, make_unary_program(target, transposed));
+      auto executable = context->compile("forward");
+      executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+      executable->execute();
+      std::vector<float> y(x.size());
+      executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+      for (size_t i = 0; i < y.size(); ++i) {
+        const float value = x[transposed ? (i % 4) * 3 + i / 4 : i];
+        const double expected = reference(value);
+        SCOPED_TRACE(value);
+        if (std::isnan(expected)) {
+          EXPECT_TRUE(std::isnan(y[i])) << y[i];
+        } else {
+          EXPECT_NEAR(y[i], expected, 1e-6 * std::abs(expected));
+        }
+      }
+    }
+    expect_compile_error(
+        make_unary_program(target, false, fbs::ScalarType::INT),
+        "supports floating-point tensors only");
+  }
 }
 
 std::vector<uint8_t> make_elu_program(
@@ -2138,31 +2206,6 @@ TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
        {{2, 4}, kFloat, 2, "out of range"}});
 }
 
-// exp of x [4, 3], or of its transpose.
-std::vector<uint8_t> make_exp_program(
-    bool transposed,
-    fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
-  TestProgram program;
-  program.input("x", dtype, {4, 3});
-  std::string self = "x";
-  if (transposed) {
-    program.call(
-        "xt",
-        "torch.ops.aten.permute_copy.default",
-        {{"self", std::string("x")}, {"dims", std::vector<int64_t>{1, 0}}},
-        dtype,
-        {3, 4});
-    self = "xt";
-  }
-  program.call(
-      "y",
-      "torch.ops.aten.exp.default",
-      {{"self", self}},
-      dtype,
-      transposed ? std::vector<int64_t>{3, 4} : std::vector<int64_t>{4, 3});
-  return program.finish("y");
-}
-
 // Within 1e-6 relative of exp in double; NaN, infinities and zero exactly.
 TEST(GgmlEngineTest, ExpMatchesLibmIncludingNonFiniteValues) {
   constexpr float kInf = std::numeric_limits<float>::infinity();
@@ -2184,7 +2227,8 @@ TEST(GgmlEngineTest, ExpMatchesLibmIncludingNonFiniteValues) {
       SCOPED_TRACE(std::to_string(transposed) + std::to_string(cached));
       auto host = GgmlEngineHost::create(
           GgmlEngineOptions{.max_cached_graphs = cached});
-      auto context = make_context(*host, make_exp_program(transposed));
+      auto context = make_context(
+          *host, make_unary_program("torch.ops.aten.exp.default", transposed));
       auto executable = context->compile("forward");
       for (const float scale : {1.0f, -0.5f}) {
         std::vector<float> input = x;
@@ -2293,8 +2337,10 @@ TEST(GgmlEngineTest, ExpOfHalfAndBFloat16) {
           std::to_string(static_cast<int>(test_case.dtype)) +
           std::to_string(transposed));
       auto host = GgmlEngineHost::create();
-      auto context =
-          make_context(*host, make_exp_program(transposed, test_case.dtype));
+      auto context = make_context(
+          *host,
+          make_unary_program(
+              "torch.ops.aten.exp.default", transposed, test_case.dtype));
       auto executable = context->compile("forward");
       std::vector<uint16_t> input(test_case.x.size());
       std::ranges::transform(
@@ -2332,7 +2378,8 @@ TEST(GgmlEngineTest, RejectsIntegerExp) {
        {fbs::ScalarType::INT, fbs::ScalarType::LONG}) {
     SCOPED_TRACE(static_cast<int>(dtype));
     expect_compile_error(
-        make_exp_program(false, dtype), "supports floating-point tensors only");
+        make_unary_program("torch.ops.aten.exp.default", false, dtype),
+        "supports floating-point tensors only");
   }
 }
 
@@ -7202,7 +7249,7 @@ TEST(GgmlEngineTest, RejectsZeroWidthInt4Weights) {
       {1, 0});
   auto host = GgmlEngineHost::create();
   auto context = make_int4_context(*host, program.finish("rows"), 2, {});
-  expect_compile_error(*context, "affine weights must be int4 [N, K]");
+  expect_compile_error(*context, "affine weights must be int4 or int8 [N, K]");
 }
 
 TEST(GgmlEngineTest, RejectsPackedWeightOutsideLinearOrEmbedding) {

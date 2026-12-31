@@ -1,0 +1,46 @@
+%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":14,"nodeSpacing":48,"rankSpacing":52,"subGraphTitleMargin":{"top":8,"bottom":18}},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"15px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; } .cluster rect { rx: 6px; ry: 6px; } g.cluster[id$=cp] .cluster-label text { transform: translateX(-88px); font-weight: 600; } g.cluster[id$=cpp] .cluster-label text { transform: translateX(-62px); font-weight: 600; }"}}%%
+flowchart TB
+  client["HTTP client<br/>POST /v1/audio/speech<br/>POST /v1/audio/transcriptions<br/>GET /v1/models<br/>GET /health"]
+
+  subgraph cp["Server (Python: TTS only)"]
+    direction TB
+    server("HTTP server and protocol<br/>Check requests, send results,<br/>watch for disconnects")
+    wclient("AudioWorkerClient<br/>Starts the worker and sends<br/>it one request at a time")
+    server --> wclient
+  end
+
+  client <-->|"JSON or WAV upload / audio or transcript"| server
+
+  dir["Model directory<br/>.ptn or .pte, and assets"]
+
+  subgraph cpp["Worker (process or iOS thread)"]
+    direction TB
+    model("TtsModel or AsrModel<br/>Chosen by<br/>AudioPackage::task()")
+    loop("audio_worker_loop.h<br/>Reads requests, converts<br/>WAV to log-mels<br/>and audio to s16le")
+    session("TtsSession or AsrSession<br/>Generates audio<br/>or a transcript")
+    runner("RunnerRef")
+    ptn("ptn::Session<br/>Runs on GgmlEngineHost")
+    pte("PteProgram<br/>Runs on ExecuTorch Module")
+
+    model -->|create_session| session
+    loop -->|"AudioCallback / log-mels"| session
+    session -->|borrows| runner
+    runner -->|".ptn"| ptn
+    runner -->|".pte"| pte
+  end
+
+  dir -->|"AudioPackage"| model
+  wclient <-->|"JSON lines over pipes"| loop
+  wclient -.->|"Control pipe: ID to cancel"| loop
+
+  linkStyle default stroke:#666666,stroke-width:1.5px
+  classDef entry fill:#B63A20,stroke:#92301C,color:#FFFFFF
+  classDef runtime fill:#FDE3DC,stroke:#C73A1D,color:#262626
+  classDef io fill:#FFFFFF,stroke:#888888,color:#262626
+  classDef engine fill:#262626,stroke:#262626,color:#FFFFFF
+  class server,loop,runner entry
+  class wclient,model,session runtime
+  class client,dir io
+  class ptn,pte engine
+  style cp fill:#FFF7F4,stroke:#D59786,color:#262626
+  style cpp fill:#FFF7F4,stroke:#D59786,color:#262626

@@ -93,13 +93,13 @@ struct GgmlEngineOptions {
   // convolution; CUDA only.
   bool cuda_f32_accumulation_for_testing = false;
   // Testing only. Default (false): ggml backends quantize the activations of
-  // a matmul whose weights alone are quantized (int4 or GGUF) in the weights'
-  // block format, as llama.cpp does. Set: those weights load dequantized to
-  // F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k
-  // ~12x), and their matmuls run without activation quantization; weights of
-  // linears whose activations the model quantizes itself keep their blocks,
-  // as do weights only embeddings read. Ops: linear and expert gathers over
-  // weight-only quantized weights.
+  // a matmul whose weights alone are quantized (int4, int8 or GGUF) in the
+  // weights' block format, as llama.cpp does. Set: those weights load
+  // dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x,
+  // q4_k ~7x, q2_k ~12x), and their matmuls run without activation
+  // quantization; weights of linears whose activations the model quantizes
+  // itself keep their blocks, as do weights only embeddings read. Ops: linear
+  // and expert gathers over weight-only quantized weights.
   bool dequantize_weight_only_for_testing = false;
   // Testing only. Default (false): topk is llama.cpp's ggml_argsort_top_k, one
   // argsort that leaves a row holding NaN in an unspecified order.

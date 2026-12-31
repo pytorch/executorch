@@ -95,7 +95,13 @@ class RelativeMultiHeadAttention(nn.Module):
             query, relative_key.unsqueeze(0).transpose(-2, -1)
         )
         scores = scores + self._relative_to_absolute(relative_scores)
-        scores = scores.masked_fill(attention_mask == 0, -10000.0)
+        scores = torch.where(
+            attention_mask != 0,
+            scores,
+            torch.full(
+                scores.shape, -10000.0, dtype=scores.dtype, device=scores.device
+            ),
+        )
         weights = torch.softmax(scores, dim=-1)
 
         attended = torch.matmul(weights, value)
@@ -241,9 +247,9 @@ class TanhKeyAttention(nn.Module):
         ) / math.sqrt(self.channels)
         weights = torch.softmax(scores, dim=-1)
         weights = torch.where(
-            query_mask.transpose(1, 2).unsqueeze(0) == 0,
-            torch.zeros_like(weights),
+            query_mask.transpose(1, 2).unsqueeze(0) != 0,
             weights,
+            torch.full(weights.shape, 0.0, dtype=weights.dtype, device=weights.device),
         )
         attended = torch.matmul(weights, projected_value)
         attended = torch.cat(torch.unbind(attended, dim=0), dim=-1)

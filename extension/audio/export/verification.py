@@ -25,9 +25,11 @@ from .adapter import AudioExportBundle
 @torch.no_grad()
 def record_test_vectors(bundle: AudioExportBundle) -> SampleSet:
     sequences = []
+    state = {id(buffer): buffer.clone() for buffer in bundle.shared_state}
     for name, method in bundle.methods.items():
         original = method.module
-        module = deepcopy(original, {id(p): p for p in original.parameters()})
+        memo = {id(p): p for p in original.parameters()}
+        module = deepcopy(original, memo | state)
         calls = []
         inputs = method.example_inputs
         outputs = []
@@ -39,6 +41,8 @@ def record_test_vectors(bundle: AudioExportBundle) -> SampleSet:
             calls.append(Call(name, recorded_inputs, _snapshot(outputs)))
         sequences.append(Sample(calls))
         del module
+    if state:
+        sequences = [Sample([call for sample in sequences for call in sample.calls])]
     return SampleSet(sequences, description=f"{bundle.name} export examples")
 
 

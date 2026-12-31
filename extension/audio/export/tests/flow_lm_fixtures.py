@@ -62,3 +62,10 @@ def random_model(config: phonon.PhononConfig | pocket.PocketConfig, *, seed: int
     for parameter in model.parameters():
         parameter.copy_(torch.randn_like(parameter) * 0.2)
     return model
+
+
+def no_kv(model, length: int) -> tuple[torch.Tensor, ...]:
+    if model.family != "pocket_tts":
+        return ()
+    cfg = model.cfg
+    return torch.zeros(2 * cfg.num_layers, length, cfg.dim), torch.ones(1)

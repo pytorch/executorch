@@ -34,10 +34,10 @@ tokens; its state is stored value-major, `[B, H, V, K]`, and its reference in
 `custom_ops.py` defines it. With `snapshots` S > 1, its state is the S most
 recent states, newest first, `[B, S, H, V, K]`, for speculative decoding to
 roll back to. An engine that does not implement a `native::` op
-refuses the method at load. TorchAO int4 group-wise weights of `linear` and
-`embedding`, and block-quantized GGUF weights from
-`executorch.extension.llm.export.gguf`, are stored packed with their scheme in
-tensor metadata. Each method must lower wholly to one delegate; `to_native`
+refuses the method at load. TorchAO int4 and int8 group-wise weights of `linear`
+and `embedding`, and block-quantized GGUF weights from
+`executorch.extension.llm.export.gguf`, are stored with their scheme in tensor
+metadata. Each method must lower wholly to one delegate; `to_native`
 raises otherwise.
 
 Immutable constant keys are namespaced as `<method>/<key>`, even for a single
@@ -321,6 +321,7 @@ engine uses as they are. Each has a test in
 | F16 matrix multiplies accumulate in F16, as in llama.cpp; for testing, the engine option `cuda_f32_accumulation_for_testing` requests F32 accumulation on CUDA, at 2-3x prefill and 4x decode GEMM time | CUDA (cuBLAS); HIP on AMD GPUs other than CDNA and RDNA4 | F16 `linear` and `matmul`, a few 1e-2 in long sums |
 | Q4_1 and Q5_1 matrix multiplies that ggml routes to its MMVQ kernel (up to 8 activation rows) multiply each block's weight and activation scales, and its min and activation sum, in fp16, as in llama.cpp, which rounds small products and flushes tiny ones to zero | CUDA, HIP | Q4_1 and Q5_1 `linear`. The GPU sample tests allow this error per block where a linear's activations follow from the sample's inputs, directly or through other such linears. In `quantized_*` cases a linear feeds another op or, in Gated DeltaNet layers, reads the gated norm's output, which samples do not record; those cases keep the default judge, and the ones that fail are excluded on CUDA and HIP (`test/runtime/ggml/BUCK`) |
 | `tanh` and tanh GELU use fast-math `tanhf` | CUDA | errors of a few 1e-6 |
+| `sin` and `cos` use fast-math `sinf` and `cosf` | CUDA | errors grow with the input |
 | BF16 matrix multiplies round the product before the bias is added | HIP | BF16 `linear` with bias, one BF16 ulp |
 | Flash attention shrinks its outputs on CUDA, by rel_bias alone on F16 K and V: `sdpa_grouped_float.gqa6_d256_decode_f16` and `_prefill_f16` measure -8.24e-5 and -6.61e-5 while rmse, max_abs and abs_bias pass; the `_f32` IDs measure -9.38e-5 and -7.08e-5 and also fail rmse and max_abs from the F16 K and V read. Declared range: rel_bias -1.0e-4 to -6.0e-5 against judge bounds of 2.3e-5 to 4.0e-5. HIP (MI300X) fails these IDs by rmse too: on the `_f16` IDs rmse 9.0e-5 to 1.03e-4 (bounds 8.6e-5 and 9.3e-5), max_abs up to 7.9e-4, rel_bias -3.8e-5 to -7.0e-5 | CUDA (MMA kernel); HIP | `scaled_dot_product_attention` that ggml runs on the GPU. The samples (`test/samples/attention.py`): q [1, 24, T, 256] over k, v [1, 4, 256, 256], query head h reading KV head h // 6, mask `arange(256) <= positions`, scale 1/16, q, k and v drawn by `randn` from one generator seeded 0; decode T = 1 at positions 200 and 255, prefill T = 8 at 248-255. Excluded on CUDA and HIP (`test/runtime/ggml/BUCK`) |
 | The top-k of an F32 softmax over 2^n experts (up to 512), or 288, 384 or 576, which ggml-cuda fuses into one kernel as llama.cpp's MoE router, ranks NaN as -FLT_MAX and returns a NaN row's values as -FLT_MAX where eager returns NaN; for testing, the engine option `exact_topk_for_testing` takes eager's order | CUDA, HIP | `topk` of a `softmax` over its last dim, NaN logits |
@@ -626,34 +627,10 @@ and prints the selected engine and device and the top-5 logits. When
 invalid arguments, 2 for a loading or execution error, and 3 for a reference
 mismatch.
 
-## Whisper speech recognition runner
+## Whisper speech recognition
 
-`EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON` builds `run_whisper_ggml_cpu` from
-`examples/audio` with Native GGML on CPU. It requires gflags. Initialize the
-GGML submodule as described above, then:
-
-```sh
-cmake -S . -B cmake-out -DCMAKE_BUILD_TYPE=Release \
-  -DEXECUTORCH_BUILD_NATIVE=ON -DEXECUTORCH_BUILD_NATIVE_GGML=ON \
-  -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
-cmake --build cmake-out --target run_whisper_ggml_cpu
-cmake --install cmake-out --prefix install
-install/bin/run_whisper_ggml_cpu --cpu_threads 4 \
-  --package whisper_tiny.ptn --input input_features.bin \
-  --prompt prompt_ids.txt --expected expected_ids.txt --eos_ids 50257
-```
-
-Export the `.ptn` with
-[`export_hf_whisper.py`](examples/audio/export_hf_whisper.py); `--dump_dir` also
-writes the log-mel input, forced prompt, and eager greedy ids, and the exporter
-prints the model's EOS ids. The runner projects cross-attention K/V once, then
-preserves those inputs and its self-attention cache across prefill and decode,
-including GGML graph rebuilds. It greedily decodes until EOS or
-`--max_new_tokens` (default 32, matching the exporter), capped by the remaining
-decoder context. `--max_cached_graphs` defaults to 1; 0 rebuilds each call.
-When `--expected` is given, it exits nonzero if the generated ids differ from
-the reference. Use the same `--max_new_tokens` value when exporting reference
-vectors and running the comparison.
+[Export and run Whisper with `et_audio asr`](../../extension/audio/runtime/README.md#run-whisper-on-precomputed-log-mel-features).
+The runner takes one precomputed log-mel window per call.
 
 ## Native LLM runner
 
@@ -694,7 +671,7 @@ only that backend's GPUs. For GPU execution, enable the desired `GGML_*` backend
 configuring ExecuTorch, as above.
 GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
 For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
-quantized weights (int4 or GGUF) that linears and expert gathers read to F32
+quantized weights (int4, int8 or GGUF) that linears and expert gathers read to F32
 at load and runs those matmuls without activation quantization, at about 4-12x
 their packed weight memory by type: a tail it removes comes from activation quantization. The test
 drivers (`ptn_runner_main`, `sample_test_main`) take the same flag, and the

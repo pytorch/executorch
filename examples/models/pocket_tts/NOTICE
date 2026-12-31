@@ -1,11 +1,10 @@
 This example adapts Pocket TTS by Kyutai:
 https://github.com/kyutai-labs/pocket-tts
-Reference implementation: pocket-tts 1.0.3 (model b6369a24).
+Reference implementation: upstream revision
+796abfa0037a4172e9334566b3cfbf6df8eec240.
 
-The export model uses the streaming building blocks from ../phonon; see
-../phonon/NOTICE for their attribution. Pocket's time normalization and basic
-text preparation follow the Pocket TTS implementation. The upstream code is
-distributed under the following MIT license:
+The audio runtime's text preparation follows the Pocket TTS implementation. The
+upstream code is distributed under the following MIT license:
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -33,5 +32,9 @@ DEALINGS IN THE SOFTWARE.
 
 The checkpoint and catalog voice are downloaded separately from
 https://huggingface.co/kyutai/pocket-tts-without-voice-cloning
-at revision d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3. That model card declares
+at revision 0fc18535ef60b43603130f82832a2b6dbbe6b04b. That model card declares
 CC BY 4.0: https://creativecommons.org/licenses/by/4.0/.
+
+Each voice also has the license of the recording it was made from, listed at
+https://huggingface.co/kyutai/tts-voices. Some, such as Cosette, are for
+non-commercial use only.

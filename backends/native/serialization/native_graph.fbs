@@ -107,10 +107,10 @@ enum OutputValueKind : byte {
 // interpret it. The scheme set is append-only.
 
 // Affine group-wise quant along the last (reduction) axis:
-//   value = scale * ((qdata + quant_min) - zero_point)
-// qdata is stored unsigned in [0, quant_max - quant_min], LSB-first when packed
-// sub-byte (two int4 nibbles per byte), so quant_min is also the unsigned-to-logical
-// storage offset (logical q = qdata + quant_min, e.g. -8 for int4). quant_min and
+//   value = scale * (q - zero_point)
+// The range [-128, 127] stores q as signed int8 bytes. Other ranges store qdata =
+// q - quant_min, unsigned in [0, quant_max - quant_min] and LSB-first when packed
+// sub-byte (two int4 nibbles per byte), so int4 stores q + 8. quant_min and
 // quant_max give the logical range, hence the bitwidth and signedness. group_size is
 // the block length along the last axis; 0 means per-channel (one group over the whole
 // axis). Scales (and, if asymmetric, zero-points) are shipped out-of-line via the

@@ -11,6 +11,25 @@ import torch.nn.functional as F
 from torch import nn
 
 
+class ReplicatePad1d(nn.Module):
+    """Replicate padding that doesn't build gather indices."""
+
+    def __init__(self, padding: tuple[int, int]):
+        super().__init__()
+        self.left, self.right = padding
+        if self.left < 0 or self.right < 0:
+            raise ValueError("ReplicatePad1d expects nonnegative padding")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pieces = []
+        if self.left:
+            pieces.append(x[..., :1].expand(*x.shape[:-1], self.left))
+        pieces.append(x)
+        if self.right:
+            pieces.append(x[..., -1:].expand(*x.shape[:-1], self.right))
+        return torch.cat(pieces, dim=-1) if len(pieces) > 1 else x
+
+
 class LayerNormFromRMSNorm(nn.Module):
     """Use a linear mean and RMSNorm so WebGPU can resize the sequence dimension."""
 
@@ -85,6 +104,52 @@ class ConvTranspose1dAsConv1d(nn.Module):
         s = self.stride
         y = z.view(b, self.out_channels, s, n).transpose(2, 3)
         y = y.reshape(b, self.out_channels, n * s)
+        return y if self.bias is None else y + self.bias.view(1, -1, 1)
+
+
+class Conv1dAs2d(nn.Module):
+    """Keep the 4-D weight constant for backend prepacking."""
+
+    def __init__(self, conv: nn.Conv1d):
+        super().__init__()
+        self.weight = nn.Parameter(
+            conv.weight.detach().unsqueeze(2), requires_grad=False
+        )
+        self.bias = conv.bias
+        self.stride = (1, conv.stride[0])
+        self.padding = (0, conv.padding[0])
+        self.dilation = (1, conv.dilation[0])
+        self.groups = conv.groups
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, n = x.shape
+        y = F.conv2d(
+            x.reshape(b, c, 1, n),
+            self.weight,
+            self.bias,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+        )
+        return y.reshape(b, y.shape[1], y.shape[3])
+
+
+class UpsampleConv2d(nn.Module):
+    def __init__(self, conv: ConvTranspose1dAsConv1d):
+        super().__init__()
+        self.weight = nn.Parameter(
+            conv.weight.detach().unsqueeze(2), requires_grad=False
+        )
+        self.bias = conv.bias
+        self.out_channels = conv.out_channels
+        self.stride = conv.stride
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, n = x.shape
+        y = F.conv2d(x.reshape(b, c, 1, n), self.weight, padding=(0, 1))
+        y = y.reshape(b, self.out_channels, self.stride, n + 1).transpose(2, 3)
+        y = y.reshape(b, self.out_channels, (n + 1) * self.stride)
         return y if self.bias is None else y + self.bias.view(1, -1, 1)
 
 

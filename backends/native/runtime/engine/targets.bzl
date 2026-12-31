@@ -96,6 +96,8 @@ def define_common_targets():
             visibility = [
                 "//executorch/backends/native/...",
                 "//executorch/examples/models/muse-glimmer/...",
+                "//executorch/extension/audio/apps/cli/...",
+                "//executorch/extension/audio/apps/server/cpp/...",
             ],
             **compat
         )
@@ -109,7 +111,10 @@ def define_common_targets():
             external_deps = ["gflags"],
             labels = ggml_ci_labels(variant),
             platforms = None if variant == "cpu" else [CXX],
-            visibility = ["//executorch/backends/native/..."],
+            visibility = [
+                "//executorch/backends/native/...",
+                "//executorch/extension/audio/runtime/tts/testing/...",
+            ],
             **compat
         )
 

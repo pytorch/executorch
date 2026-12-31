@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -18,20 +19,23 @@ from .mimi_step import (
     MimiDecodeStep,
     StatefulMimiDecode,
 )
+from .step import FlowLMStep, KvInputFlowLMStep
 
 if TYPE_CHECKING:
     from .model import FlowLMModel
 
 
 def program_metadata(
-    model: FlowLMModel, mimi: MimiDecodeStep | StatefulMimiDecode
+    model: FlowLMModel,
+    flow_lm: FlowLMStep,
+    mimi: MimiDecodeStep | StatefulMimiDecode,
 ) -> dict[str, Any]:
     cfg = model.cfg
     stateful = isinstance(mimi, StatefulMimiDecode)
     num_states = (
         len(list(mimi.state.buffers())) if stateful else len(mimi_state_spec(cfg))
     )
-    return {
+    metadata = {
         "sample_rate": cfg.sample_rate,
         "frame_samples": cfg.frame_samples,
         "frame_rate": cfg.frame_rate,
@@ -44,6 +48,44 @@ def program_metadata(
         "num_mimi_state": num_states,
         "mimi_state_in_program": int(stateful),
     }
+    if isinstance(flow_lm, KvInputFlowLMStep):
+        metadata |= {
+            "flow_lm_layers": cfg.num_layers,
+            "flow_lm_heads": cfg.num_heads,
+            "flow_lm_max_period": cfg.max_period,
+        }
+    return metadata
+
+
+def _with_kv_inputs(method: PreparedMethod, cfg) -> PreparedMethod:
+    embeds, positions, noise = method.example_inputs
+    rows, count = 2 * cfg.num_layers, positions.numel()
+    generator = torch.Generator().manual_seed(0)
+    kv = torch.randn(rows, count, cfg.dim, generator=generator)
+    no_kv = torch.zeros_like(kv)
+    return replace(
+        method,
+        example_inputs=(embeds, positions, noise, kv, torch.zeros(1)),
+        dynamic_shapes=(*method.dynamic_shapes, method.dynamic_shapes[0], None),
+        io_contract={
+            **method.io_contract,
+            "inputs": [
+                *method.io_contract["inputs"],
+                tensor_spec("kv", [rows, "S", cfg.dim]),
+                tensor_spec("compute_kv", [1]),
+            ],
+        },
+        follow_up_calls=(
+            (embeds, positions + count, noise, no_kv, torch.ones(1)),
+            (
+                embeds[:, -1:],
+                positions[:1] + 2 * count,
+                noise,
+                no_kv[:, :1],
+                torch.ones(1),
+            ),
+        ),
+    )
 
 
 def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None):
@@ -53,7 +95,8 @@ def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None
     g = torch.Generator().manual_seed(0)
     seq = torch.export.Dim("seq", min=1, max=cfg.max_prefill)
     length = 5
-    voice_inputs = torch.randn(1, length, d, generator=g)
+    voice_dim = voice_embed.input_dim if voice_embed is not None else d
+    voice_inputs = torch.randn(1, length, voice_dim, generator=g)
     embeds = torch.randn(1, length, d, generator=g)
     noise = torch.zeros(1, ld)
     positions = torch.arange(length)
@@ -76,7 +119,7 @@ def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None
             (voice_inputs,),
             ({1: seq},),
             {
-                "inputs": [tensor_spec("voice", [1, "S", d])],
+                "inputs": [tensor_spec("voice", [1, "S", voice_dim])],
                 "outputs": [tensor_spec("embeds", [1, "S", d])],
             },
         )
@@ -98,6 +141,8 @@ def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None
         },
         follow_up_calls=((embeds[:, -1:], positions[:1] + length, noise),),
     )
+    if isinstance(flow_lm, KvInputFlowLMStep):
+        methods["flow_lm"] = _with_kv_inputs(methods["flow_lm"], cfg)
     methods["mimi_decode"] = PreparedMethod(
         mimi_decode,
         (latent, *((torch.ones(1),) if stateful else mimi_zero_state(cfg))),

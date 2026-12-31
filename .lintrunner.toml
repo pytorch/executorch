@@ -371,6 +371,15 @@ command = [
 ]
 
 [[linter]]
+code = 'AUDIOBACKEND'
+include_patterns = ['extension/audio/export/**/*.py']
+command = [
+    'python',
+    'extension/audio/export/backend_lint.py',
+    '@{{PATHSFILE}}',
+]
+
+[[linter]]
 code = 'ETJAVANEUTRAL'
 include_patterns = [
     'extension/java/**/*.kt',
@@ -423,6 +432,10 @@ exclude_patterns = [
     # muse_glimmer is a symlink to this directory; the linter resolves it and
     # then fails on a directory.
     'examples/models/muse-glimmer',
+    # With core.symlinks=false, Git checks out the link as a plain file.
+    # Otherwise lintrunner resolves it to the skills directory.
+    'extension/audio/.claude/skills',
+    'extension/audio/.agents/skills',
     # src/executorch/frontends is a symlink to this directory.
     'frontends',
     'backends/cadence/utils/FACTO',

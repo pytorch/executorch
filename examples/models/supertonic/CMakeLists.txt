@@ -35,8 +35,16 @@ set(_json_include
 )
 find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
 
-set(_helper_sources runtime/supertonic_runner.cpp runtime/text_processor.cpp
-                    runtime/style_loader.cpp runtime/wav_writer.cpp
+set(_supertonic_host
+    ${EXECUTORCH_SOURCE_ROOT}/extension/audio/runtime/models/supertonic
+)
+set(_helper_sources
+    runtime/apple_text_processor.cpp
+    runtime/supertonic_runner.cpp
+    runtime/style_loader.cpp
+    runtime/wav_writer.cpp
+    ${_supertonic_host}/text_processor.cpp
+    ${_supertonic_host}/unicode_token_table.cpp
 )
 
 enable_testing()
@@ -48,7 +56,7 @@ target_compile_definitions(
   supertonic_runtime_test PRIVATE SUPERTONIC_PURE_HELPERS_ONLY
 )
 target_include_directories(
-  supertonic_runtime_test PRIVATE runtime ${_json_include}
+  supertonic_runtime_test PRIVATE runtime ${_supertonic_host} ${_json_include}
 )
 target_link_libraries(
   supertonic_runtime_test PRIVATE ${COREFOUNDATION_FRAMEWORK}
@@ -84,7 +92,7 @@ add_executable(supertonic_runner runtime/main.cpp ${_helper_sources})
 target_compile_definitions(supertonic_runner PRIVATE EXECUTORCH_BUILD_MLX)
 target_include_directories(
   supertonic_runner PRIVATE ${EXECUTORCH_SOURCE_ROOT}/.. runtime
-                            ${_json_include}
+                            ${_supertonic_host} ${_json_include}
 )
 target_link_libraries(
   supertonic_runner

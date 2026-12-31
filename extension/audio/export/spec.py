@@ -6,12 +6,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+
 from abc import ABC, abstractmethod
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, fields
 from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path
+from types import MappingProxyType
 from typing import Callable
 
 
@@ -20,12 +25,23 @@ def tensor_spec(name: str, shape: list[int | str], dtype: str = "float32") -> di
 
 
 @dataclass(frozen=True)
+class HubFile:
+    repo: str
+    revision: str
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class Asset:
     filename: str
     source: str | Path | None = None
     role: str | None = None
     optional: bool = False
-    content: bytes | None = None
+    # download_patterns skips this, so list any checkpoint file it reads in
+    # ModelSpec.checkpoint_files.
+    content: bytes | Callable[[Path | None], bytes] | None = None
     validate: Callable[[Path], object] | None = None
 
     @property
@@ -33,7 +49,8 @@ class Asset:
         return Path(self.source or self.filename)
 
     def resolve(self, directory: Path | None) -> bytes | Path | None:
-        """Return embedded bytes, a local file, or None for an absent optional file."""
+        if callable(self.content):
+            return self.content(directory)
         if self.content is not None:
             return self.content
         path = self.source_path
@@ -46,6 +63,55 @@ class Asset:
         if not path.is_file():
             raise FileNotFoundError(path)
         return path
+
+
+def voice_catalog_asset(
+    languages: tuple[str, ...],
+    packaged: Mapping[str, Asset],
+    downloads: Mapping[str, HubFile] = MappingProxyType({}),
+) -> Asset:
+    """List packaged and downloadable voices in voices.json, the default first."""
+    voices = tuple(dict.fromkeys((*packaged, *downloads)))
+    if not packaged or any(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", voice) is None
+        for voice in voices
+    ):
+        raise ValueError("Voice catalogs require voice names safe for asset filenames")
+    if len(set(languages)) != len(languages) or any(
+        len(language) > 63
+        or re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", language) is None
+        for language in languages
+    ):
+        raise ValueError("Voice catalog languages must be distinct BCP 47 tags")
+
+    def entry(name: str, directory: Path | None) -> dict:
+        if (file := downloads.get(name)) is not None:
+            return {
+                "name": name,
+                "file": f"voice-{name}{Path(file.path).suffix}",
+                "size": file.size,
+                "sha256": file.sha256,
+                "source": {
+                    "repo": file.repo,
+                    "revision": file.revision,
+                    "path": file.path,
+                },
+            }
+        data = packaged[name].resolve(directory)
+        data = data.read_bytes() if isinstance(data, Path) else data
+        return {
+            "name": name,
+            "file": packaged[name].filename,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    def content(directory: Path | None) -> bytes:
+        entries = [entry(name, directory) for name in voices]
+        catalog = {"languages": languages, "voices": entries}
+        return (json.dumps(catalog, indent=2) + "\n").encode("utf-8")
+
+    return Asset("voices.json", role="voice_catalog", content=content)
 
 
 @dataclass(frozen=True)
@@ -74,10 +140,14 @@ class ModelSpec:
     assets: Callable[[str], tuple[Asset, ...]]
     repo_id: str | None = None
     revision: str | None = None
+    variant: Callable[[ModelOptions], ModelSpec] | None = None
 
-    def adapter(self):
+    def for_options(self, options: ModelOptions) -> ModelSpec:
+        return self.variant(options) if self.variant else self
+
+    def adapter(self, hub_files: Mapping[str, HubFile] | None = None):
         module = import_module(self.adapter_module, __package__)
-        return module.Adapter()
+        return module.Adapter(hub_files)
 
     def download_patterns(
         self, filenames: Set[str], runtime: str, *, weights: bool

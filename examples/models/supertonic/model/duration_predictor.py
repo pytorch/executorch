@@ -39,7 +39,12 @@ class SentenceEncoder(TextBackbone):
         text = self.text_embedder(text_ids, text_mask)
         token = self.sentence_token.expand(text.shape[0], -1, -1)
         hidden = torch.cat((token, text), dim=-1)
-        token_mask = torch.ones_like(text_mask[:, :, :1])
+        token_mask = torch.full(
+            (text_mask.shape[0], 1, 1),
+            1.0,
+            dtype=text_mask.dtype,
+            device=text_mask.device,
+        )
         mask = torch.cat((token_mask, text_mask), dim=-1)
         hidden = self.convnext(hidden, mask)
         hidden = (hidden + self.attn_encoder(hidden, mask)) * mask

@@ -55,9 +55,11 @@ void check_cache_positions(
 // match with neither present and feed q/k to the kernels unrotated, with an
 // aten.clone (.contiguous()) allowed in front of each permuted operand. A
 // positive literal SDPA scale is passed through to llama.custom_sdpa (Whisper
-// pre-scales q and passes scale=1). cache_position must be a graph input, and
-// causal_mask HF's static-cache causal mask over it, broadcast through any
-// clones, aliases, expands and unsqueezes. The mask's query positions and the
+// pre-scales q and passes scale=1). An identity view may sit between the SDPA
+// and the token-major permute, as FlowLM exports. cache_position must be a
+// graph input, and causal_mask HF's static-cache causal mask over it: the
+// bare [T, cache_len] comparison, or that broadcast through any clones,
+// aliases, expands and unsqueezes. The mask's query positions and the
 // RoPE position_ids are cache_position itself or, as transformers 5 builds
 // them, arange(T) + cache_position[0:1] with T the query's token count: the
 // SymInt that sizes the token axis of the view producing q, k or v, or a

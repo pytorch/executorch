@@ -1,0 +1,24 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "supertonic",
+    srcs = glob([
+        "model/*.py",
+        "loaders/*.py",
+    ]) + [
+        "export/common.py",
+        "preprocessing.py",
+        "source_transformations/mlx.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/audio/export:export_transforms",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/onnx:onnx",
+    ],
+)

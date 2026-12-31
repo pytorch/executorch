@@ -31,29 +31,51 @@ class PhononConfig(FlowLMTTSConfig):
     duration_dim: int = 128
     duration_scale: float = 1000.0
     duration_max_period: float = 10000.0
+    flow_dim: int | None = None
+    drifting: bool = False
+    audio_prompt_dim: int | None = None
+    languages: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PhononConfig":
         lm, mimi = data["flow_lm"], data["mimi"]
+        flow_type = lm.get("flow_type", "lsd")
+        if flow_type not in ("lsd", "drifting") or (
+            flow_type == "drifting" and lm.get("flow_decode") != "direct"
+        ):
+            raise ValueError(
+                f"Unsupported Phonon flow: {flow_type!r}, decode={lm.get('flow_decode')!r}"
+            )
         checks = {
-            "lsd_decode_steps": (data.get("lsd_decode_steps"), 1),
-            "flow_lm.time_rms_norm": (lm.get("time_rms_norm"), "rms"),
             "flow_lm.gelu": (lm.get("gelu"), "erf"),
             "mimi.gelu": (mimi.get("gelu"), "erf"),
             "mimi.channels": (mimi.get("channels"), 1),
             "mimi.n_residual_layers": (mimi.get("n_residual_layers"), 1),
             "flow_lm.lut_dim": (lm.get("lut_dim"), lm["d_model"]),
-            "flow_lm.flow_dim": (lm.get("flow_dim"), lm["d_model"]),
             "fuser.sum": (
                 data["fuser"]["sum"],
                 ["num_speakers", "duration_delta"],
             ),
         }
+        if flow_type == "lsd":
+            if lm.get("flow_decode") == "direct":
+                raise ValueError("Phonon LSD flow cannot use direct decoding")
+            checks.update(
+                {
+                    "lsd_decode_steps": (data.get("lsd_decode_steps"), 1),
+                    "flow_lm.time_rms_norm": (lm.get("time_rms_norm"), "rms"),
+                }
+            )
         for name, (got, want) in checks.items():
             if got != want:
                 raise ValueError(f"Unsupported Phonon config: {name}={got!r}")
         conds = {c["name"]: c for c in data["conditioners"]}
         ns, dd = conds["num_speakers"]["lut"], conds["duration_delta"]["continuous"]
+        mimi_hidden = mimi.get("transformer_d_model", mimi["dimension"])
+        if mimi.get("decoder_dimension", mimi_hidden) != mimi_hidden:
+            raise ValueError(
+                "Phonon Mimi decoder width must match its transformer width"
+            )
         return cls(
             dim=lm["d_model"],
             num_heads=lm["num_heads"],
@@ -63,6 +85,10 @@ class PhononConfig(FlowLMTTSConfig):
             text_bins=lm["n_bins"],
             latent_dim=lm["ldim"],
             flow_depth=lm["flow_depth"],
+            flow_dim=lm["flow_dim"],
+            drifting=flow_type == "drifting",
+            audio_prompt_dim=data.get("audio_prompt_dim", 512),
+            languages=tuple(data.get("languages", ())),
             eos_threshold=data["eos_threshold"],
             num_speakers_bins=ns["n_bins"],
             num_speakers_dim=ns["dim"],
@@ -73,6 +99,7 @@ class PhononConfig(FlowLMTTSConfig):
             sample_rate=mimi["sample_rate"],
             frame_rate=mimi["frame_rate"],
             mimi_dim=mimi["dimension"],
+            mimi_transformer_dim=mimi_hidden,
             n_filters=mimi["n_filters"],
             ratios=tuple(mimi["ratios"]),
             kernel_size=mimi["kernel_size"],
@@ -117,7 +144,7 @@ class Conditioners(nn.Module):
             embed=(cfg.num_speakers_bins + 1, cfg.num_speakers_dim),
             proj_in=cfg.num_speakers_dim,
         )
-        self.speaker_wavs = Conditioner(d, proj_in=d)
+        self.speaker_wavs = Conditioner(d, proj_in=cfg.audio_prompt_dim or d)
         self.transcript_in_segment = Conditioner(d, embed=(cfg.text_bins + 1, d))
 
 
@@ -145,7 +172,13 @@ class FlowLM(nn.Module):
         self.emb_mean = nn.Parameter(torch.zeros(ld))
         self.emb_std = nn.Parameter(torch.ones(ld))
         self.condition_provider = ConditionProvider(cfg)
-        self.flow_net = FlowNet(d, ld, cfg.flow_depth)
+        self.flow_net = FlowNet(
+            cfg.flow_dim or d,
+            ld,
+            cfg.flow_depth,
+            condition_dim=d,
+            drifting=cfg.drifting,
+        )
         self.input_linear = nn.Linear(ld, d, bias=False)
         self.out_eos = nn.Linear(d, 1)
         self.out_norm = nn.LayerNorm(d, eps=1e-5)
@@ -203,23 +236,13 @@ class Phonon(FlowLMModel):
         return cls(cfg).load_weights(path, TRAINING_ONLY_PREFIXES)
 
 
-def load_voice(path: str | Path) -> torch.Tensor:
-    """Load [1, D, T] speaker latents as contiguous float32 [1, T, D]."""
-    from safetensors.torch import load_file
-
-    tensors = load_file(str(path))
-    if list(tensors) != ["speaker_wavs"]:
-        raise ValueError(f"{path}: expected one tensor named speaker_wavs")
-    return tensors["speaker_wavs"].float().transpose(1, 2).contiguous()
-
-
 class VoiceEmbedding(nn.Module):
-    """Project float32 voice latents [1, T, D] to embeddings of the same shape."""
-
     def __init__(self, model: Phonon):
         super().__init__()
         self.proj = model.flow_lm.conditioners.speaker_wavs.output_proj
+        self.input_dim = self.proj.in_features
 
     def forward(self, voice: torch.Tensor) -> torch.Tensor:
-        d = voice.shape[2]
-        return self.proj(voice.reshape(-1, d)).reshape(1, -1, d)
+        return self.proj(voice.reshape(-1, self.input_dim)).reshape(
+            1, -1, self.proj.out_features
+        )

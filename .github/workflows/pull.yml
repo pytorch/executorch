@@ -395,14 +395,19 @@ jobs:
         export HF_HUB_CACHE="${HF_HOME}/hub"
 
         ./install_executorch.sh
-        pip install safetensors tokenizers huggingface_hub
-        python -m pytest examples/models/phonon/tests -q
-        python -m pytest examples/models/pocket_tts/tests -q
-        python -m executorch.examples.models.phonon.export_phonon \
-          --backend xnnpack --output-dir phonon_exports/xnnpack
-        make phonon-cpu
-        cmake-out/examples/models/phonon/phonon_runner \
-          --model_path phonon_exports/xnnpack/phonon.pte \
+        pip install safetensors tokenizers huggingface_hub "transformers>=5.26"
+        python -m pytest extension/audio/export/tests/test_phonon.py examples/models/phonon/test_run_phonon.py -q
+        python -m pytest extension/audio/export/tests/test_pocket_tts.py -q
+        audio_tests=extension/audio/export/test_export_audio.py
+        python -m pytest -q \
+          "${audio_tests}::AudioContractTest" \
+          "${audio_tests}::WhisperOptionsTest" \
+          "${audio_tests}::QuantizationTest::test_dynamic_int8_int4_preset_and_explicit_scheme" \
+          "${audio_tests}::QuantizationTest::test_unsupported_schemes_fail_before_checkpoint_access"
+        python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
+          --backend xnnpack --out-dir phonon_exports/xnnpack
+        python -m executorch.examples.models.phonon.run_phonon \
+          --model phonon_exports/xnnpack/phonon.pte \
           --text "Hello from ExecuTorch." \
           --output phonon.wav
         # 16-bit mono WAV with at least 0.5 s of audio at 24 kHz.

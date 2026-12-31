@@ -7,6 +7,7 @@
 import math
 
 import torch
+from executorch.extension.audio.export.transforms import ReplicatePad1d
 from torch import nn
 
 from ..model.duration_predictor import DurationPredictor
@@ -16,36 +17,16 @@ from ..model.vector_estimator import VectorEstimator
 from ..model.vocoder import Vocoder
 
 
-class MLXCausalPad1d(nn.Module):
-    """Replicate the first frame without dynamic clamp bounds."""
-
+class MLXCausalPad1d(ReplicatePad1d):
     def __init__(self, padding: int) -> None:
-        super().__init__()
+        super().__init__((padding, 0))
         self.padding = padding
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        if self.padding == 0:
-            return inputs
-        prefix = inputs[:, :, :1].expand(-1, -1, self.padding)
-        return torch.cat((prefix, inputs), dim=-1)
 
-
-class MLXSamePad1d(nn.Module):
-    """Replicate both boundary frames without dynamic clamp bounds."""
-
+class MLXSamePad1d(ReplicatePad1d):
     def __init__(self, padding: tuple[int, int]) -> None:
-        super().__init__()
+        super().__init__(padding)
         self.padding = padding
-
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        left, right = self.padding
-        pieces = []
-        if left:
-            pieces.append(inputs[:, :, :1].expand(-1, -1, left))
-        pieces.append(inputs)
-        if right:
-            pieces.append(inputs[:, :, -1:].expand(-1, -1, right))
-        return torch.cat(pieces, dim=-1)
 
 
 class MLXRelativeMultiHeadAttention(nn.Module):
@@ -206,8 +187,7 @@ class ExportableVectorEstimator(nn.Module):
         )
         conditional, unconditional = vector.chunk(2, dim=0)
         guided = 4.0 * conditional - 3.0 * unconditional
-        step = torch.reciprocal(total_step).reshape(-1, 1, 1)
-        return (noisy_latent + step * guided) * latent_mask
+        return (noisy_latent + guided / total_step.reshape(-1, 1, 1)) * latent_mask
 
 
 def exportable_vector_estimator(
