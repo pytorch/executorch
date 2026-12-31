@@ -48,6 +48,8 @@ def _fuse_quantized_cat(model: GraphModule) -> None:
         if (
             maybe_cat.op != "call_function"
             or maybe_cat.target != exir_ops.edge.aten.cat.default
+            # another user of cat would read the int8 values as floats
+            or len(maybe_cat.users) != 1
         ):
 
             continue
