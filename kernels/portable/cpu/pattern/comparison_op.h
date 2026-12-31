@@ -25,9 +25,12 @@ Tensor& comparison_tensor_out(
     Tensor& out) {
   // Common Dtype
   ScalarType common_type = promoteTypes(a.scalar_type(), b.scalar_type());
-  if (executorch::runtime::isFloatingType(common_type) &&
-      a.scalar_type() != b.scalar_type()) {
-    common_type = ScalarType::Float;
+  // As in ATen, a floating point 0-dim tensor does not widen a floating point
+  // tensor that has dimensions.
+  if (executorch::runtime::isFloatingType(a.scalar_type()) &&
+      executorch::runtime::isFloatingType(b.scalar_type()) &&
+      (a.dim() == 0) != (b.dim() == 0)) {
+    common_type = a.dim() == 0 ? b.scalar_type() : a.scalar_type();
   }
 
   // Check Dim Order
