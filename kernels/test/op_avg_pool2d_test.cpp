@@ -1150,3 +1150,29 @@ TEST_F(OpAvgPool2DOutTest, SingleElementPaddingExceedsHalfKernelOnOtherAxis) {
       op_avg_pool2d_out(
           in, kernel_size, stride, padding, false, false, {}, out));
 }
+
+TEST_F(OpAvgPool2DOutTest, InvalidZeroStride) {
+  torch::executor::testing::TensorFactory<ScalarType::Float> tf;
+  executorch::aten::Tensor in = tf.ones({1, 1, 4, 4});
+  executorch::aten::Tensor out = tf.zeros({1, 1, 2, 2});
+  int64_t kernel_size[] = {2, 2};
+  int64_t stride[] = {0, 1};
+  int64_t padding[] = {0, 0};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_avg_pool2d_out(
+          in, kernel_size, stride, padding, false, false, {}, out));
+}
+
+TEST_F(OpAvgPool2DOutTest, InvalidNegativeStride) {
+  torch::executor::testing::TensorFactory<ScalarType::Float> tf;
+  executorch::aten::Tensor in = tf.ones({1, 1, 4, 4});
+  executorch::aten::Tensor out = tf.zeros({1, 1, 2, 2});
+  int64_t kernel_size[] = {2, 2};
+  int64_t stride[] = {-1, 1};
+  int64_t padding[] = {0, 0};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_avg_pool2d_out(
+          in, kernel_size, stride, padding, false, false, {}, out));
+}

@@ -407,3 +407,39 @@ TEST_F(
       op_max_pool2d_with_indices_out(
           in, kernel_size, stride, padding, dilation, false, out, indices));
 }
+
+TEST_F(OpMaxPool2DWithIndicesOutTest, InvalidZeroStride) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Long>
+      tfLong;
+  executorch::aten::Tensor in = tf.ones({1, 1, 4, 4});
+  executorch::aten::Tensor out = tf.zeros({1, 1, 2, 2});
+  executorch::aten::Tensor indices = tfLong.zeros({1, 1, 2, 2});
+  int64_t kernel_size[] = {2, 2};
+  int64_t stride[] = {0, 1};
+  int64_t padding[] = {0, 0};
+  int64_t dilation[] = {1, 1};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_max_pool2d_with_indices_out(
+          in, kernel_size, stride, padding, dilation, false, out, indices));
+}
+
+TEST_F(OpMaxPool2DWithIndicesOutTest, InvalidZeroDilation) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Long>
+      tfLong;
+  executorch::aten::Tensor in = tf.ones({1, 1, 4, 4});
+  executorch::aten::Tensor out = tf.zeros({1, 1, 2, 2});
+  executorch::aten::Tensor indices = tfLong.zeros({1, 1, 2, 2});
+  int64_t kernel_size[] = {2, 2};
+  int64_t stride[] = {1, 1};
+  int64_t padding[] = {0, 0};
+  int64_t dilation[] = {0, 1};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_max_pool2d_with_indices_out(
+          in, kernel_size, stride, padding, dilation, false, out, indices));
+}
