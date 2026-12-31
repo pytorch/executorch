@@ -111,6 +111,12 @@ class XNNWeightsCache {
       size_t first_index,
       std::vector<FreeableBuffer>& out);
 
+  /**
+   * Frees the unpacked data that this cache still owns. Call it after a
+   * compile that failed, while the loader of the data exists.
+   */
+  void free_unpacked_data();
+
   // Taken from XNN_ALLOCATION_ALIGNMENT in xnnpack/common.h
   static const size_t kPackedAllocationAlignment = 64;
 

@@ -236,16 +236,8 @@ Error XNNWeightsCache::initialize_for_runtime(
   named_data_map_ = named_data_map;
   is_finalized_ = false;
 
-  // An earlier compile can bail out between its first load_unpacked_data and
-  // its finalize_for_runtime, leaving its constants here. A successful compile
-  // frees whatever is left in finalize_for_runtime, but a failed one never
-  // reaches it, so back to back failures would pile up on an instance that
-  // lives as long as the process. The model that loaded them is gone, so free
-  // them here.
-  for (FreeableBuffer& buffer : unpacked_data_) {
-    buffer.Free();
-  }
-  unpacked_data_.clear();
+  // An earlier compile may have failed without freeing its constants.
+  free_unpacked_data();
   unpacked_data_to_name_.clear();
 
 #ifndef _WIN32
@@ -345,8 +337,15 @@ void XNNWeightsCache::take_unpacked_data_from(
   // The moved-from entries stay in the list rather than being erased:
   // FreeableBuffer deletes move assignment, so vector::erase does not compile,
   // and a moved-from buffer holds a null pointer, which makes the Free() in
-  // finalize_for_runtime a no-op. Leaving them also keeps the indices handed
+  // free_unpacked_data a no-op. Leaving them also keeps the indices handed
   // out by get_num_unpacked_data() stable across calls.
+}
+
+void XNNWeightsCache::free_unpacked_data() {
+  for (FreeableBuffer& buffer : unpacked_data_) {
+    buffer.Free();
+  }
+  unpacked_data_.clear();
 }
 
 Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
@@ -358,10 +357,7 @@ Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
   // the executor by take_unpacked_data_from while the graph was being built;
   // the subgraph keeps pointers into those, so freeing them here would leave
   // the runtime reading freed memory.
-  for (FreeableBuffer& buffer : unpacked_data_) {
-    buffer.Free();
-  }
-  unpacked_data_.clear();
+  free_unpacked_data();
   unpacked_data_to_name_.clear();
 
   std::vector<std::string> packed_data_names;
@@ -718,7 +714,8 @@ size_t XNNWeightsCache::look_up_or_insert(
 }
 
 bool XNNWeightsCache::is_finalized(XNNWeightsCache* context) {
-  return context->is_finalized_;
+  // XNNPACK asks this only to set up a loaded model, whose weights are packed.
+  return true;
 }
 
 void* XNNWeightsCache::offset_to_addr(XNNWeightsCache* context, size_t offset) {

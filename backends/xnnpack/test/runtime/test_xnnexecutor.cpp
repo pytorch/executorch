@@ -410,6 +410,41 @@ TEST(XNNCompilerTest, MissingNamedConstantIsNotFound) {
   }
 }
 
+TEST(XNNCompilerTest, LoadedModelRunsAfterFailedLoad) {
+  runtime::runtime_init();
+  auto* backend = runtime::get_backend_class(xnnpack_backend_key);
+  ASSERT_NE(backend, nullptr);
+  const std::vector<uint8_t> payload = buildSharedBiasGraph();
+  const std::vector<float> weight(kChannels * kChannels, 1.0f);
+  const FreeCountingDataMap data_map(
+      {{"weight", weight}, {"bias", std::vector<float>(kChannels, 2.0f)}});
+  const FreeCountingDataMap map_without_bias({{"weight", weight}});
+  runtime::BackendOptions<1> options;
+  options.set_option(weight_cache_option_key, true);
+  std::array<uint8_t, 4096> memory{};
+  runtime::MemoryAllocator allocator(memory.size(), memory.data());
+  auto load = [&](const runtime::NamedDataMap* map) {
+    runtime::BackendInitContext context(
+        &allocator, nullptr, nullptr, map, {options.view().data(), 1});
+    runtime::FreeableBuffer processed(payload.data(), payload.size(), nullptr);
+    return backend->init(context, &processed, {});
+  };
+  auto handle = load(&data_map);
+  ASSERT_TRUE(handle.ok());
+  ASSERT_EQ(load(&map_without_bias).error(), Error::NotFound);
+  EXPECT_EQ(map_without_bias.frees("weight"), 1);
+
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  EValue input(tf.make({1, kChannels}, {1, 2, 3, 4}));
+  EValue output(tf.zeros({1, 1}));
+  std::array<EValue*, 2> args{&input, &output};
+  runtime::BackendExecutionContext context;
+  EXPECT_EQ(
+      backend->execute(context, handle.get(), {args.data(), 2}), Error::Ok);
+  EXPECT_EQ(output.toTensor().const_data_ptr<float>()[0], 10);
+  backend->destroy(handle.get());
+}
+
 } // namespace executorch::backends::xnnpack::delegate
 
 TEST(XNNExecutorTest, ArgumentWithTooManyDimensions) {
