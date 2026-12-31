@@ -2158,7 +2158,8 @@ class TestQNNFloatingPointOperator(TestQNN):
 
     def test_qnn_backend_max_dim(self):
         module = MaxDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
+        # 2 rows of values look like a pair of values and indices.
+        sample_input = (torch.tensor([[1.0, 5.0, 3.0], [9.0, 2.0, 7.0]]),)
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_max_pool2d(self):
@@ -2260,7 +2261,8 @@ class TestQNNFloatingPointOperator(TestQNN):
 
     def test_qnn_backend_min_dim(self):
         module = MinDim()  # noqa: F405
-        sample_input = (torch.randn(4, 10),)
+        # 2 rows of values look like a pair of values and indices.
+        sample_input = (torch.tensor([[1.0, 5.0, 3.0], [9.0, 2.0, 7.0]]),)
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_narrow(self):
