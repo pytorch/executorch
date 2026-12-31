@@ -16,7 +16,11 @@ from executorch.backends.qualcomm.builders.utils import (
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
-from executorch.exir.passes.constant_prop_pass import _PRIMITIVE_TYPES
+from executorch.exir.passes.constant_prop_pass import (
+    _custom_op_writes,
+    _fill_empty,
+    _PRIMITIVE_TYPES,
+)
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
 from torch._guards import detect_fake_mode
 from torch.utils import _pytree as pytree
@@ -137,6 +141,7 @@ class ConstantFolding(ExportPass):
                 return node_to_tensor.get(arg)
             return None
 
+        custom_op_writes = _custom_op_writes(graph_module)
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
                 continue
@@ -165,6 +170,8 @@ class ConstantFolding(ExportPass):
                     )
                     continue
 
+            if not custom_op_writes:
+                _fill_empty(node, result)
             # Save the node's result to the map.
             node_to_tensor[node] = result
 
