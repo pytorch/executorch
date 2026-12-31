@@ -472,9 +472,11 @@ Result<std::vector<Token>> TransducerRunner::transcribe(
       std::memcpy(
           g_proj_data.data(), new_g_proj.const_data_ptr(), g_proj_data.size());
 
-      t += dur;
+      // Standard RNN-T stays on the frame until the joint returns a blank.
+      const int64_t advance = is_tdt ? dur : 0;
+      t += advance;
 
-      if (dur == 0) {
+      if (advance == 0) {
         symbols_on_frame++;
         if (symbols_on_frame >= config_.max_symbols_per_step) {
           t++;
