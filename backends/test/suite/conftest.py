@@ -10,7 +10,10 @@ import pytest
 import torch
 
 from executorch.backends.test.suite.flow import all_flows, TestFlow
-from executorch.backends.test.suite.reporting import _sum_op_counts
+from executorch.backends.test.suite.reporting import (
+    _output_error_fields,
+    _sum_op_counts,
+)
 from executorch.backends.test.suite.runner import run_test
 
 
@@ -174,13 +177,7 @@ def pytest_json_runtest_metadata(item, call):
             )
 
             for output_idx, error_stats in enumerate(record.tensor_error_statistics):
-                subtest_metadata[f"Output {output_idx} Error Max"] = (
-                    f"{error_stats.error_max:.3f}"
-                )
-                subtest_metadata[f"Output {output_idx} Error MAE"] = (
-                    f"{error_stats.error_mae:.3f}"
-                )
-                subtest_metadata[f"Output {output_idx} SNR"] = f"{error_stats.sqnr:.3f}"
+                subtest_metadata.update(_output_error_fields(output_idx, error_stats))
 
             subtest_metadata["Delegated Nodes"] = _sum_op_counts(
                 record.delegated_op_counts

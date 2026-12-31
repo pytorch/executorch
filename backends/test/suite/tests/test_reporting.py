@@ -2,12 +2,16 @@ import json
 import unittest
 
 from csv import DictReader
+from dataclasses import replace
 from io import StringIO
+from types import SimpleNamespace
 
 import torch
 
+from executorch.backends.test.harness.error_statistics import ErrorStatistics
 from executorch.exir import to_edge
 
+from .. import conftest
 from ..reporting import (
     count_ops,
     RunSummary,
@@ -113,6 +117,41 @@ class Reporting(unittest.TestCase):
         self.assertEqual(
             records[3]["Params"], json.dumps({"use_dynamic_shapes": "True"})
         )
+
+    def _shape_mismatch_record(self):
+        return replace(
+            TEST_CASE_SUMMARIES[0],
+            result=TestResult.OUTPUT_MISMATCH_FAIL,
+            error=AssertionError("Output 0 has the wrong shape"),
+            tensor_error_statistics=[
+                ErrorStatistics.from_tensors(torch.ones(2), torch.ones(3)),
+                ErrorStatistics.from_tensors(torch.tensor([0.0, 2.0]), torch.zeros(2)),
+            ],
+        )
+
+    def _check_shape_mismatch(self, row, missing):
+        self.assertEqual(row["Result"], "Fail")
+        self.assertEqual(row["Result Detail"], "Output Mismatch")
+        self.assertEqual(row["Error"], "Output 0 has the wrong shape")
+        for metric in ("Error Max", "Error MAE", "SNR"):
+            self.assertEqual(row[f"Output 0 {metric}"], missing)
+        self.assertEqual(row["Output 1 Error Max"], "2.000")
+        self.assertEqual(row["Output 1 Error MAE"], "1.000")
+        self.assertEqual(row["Output 1 SNR"], "0.000")
+
+    def test_csv_shape_mismatch(self):
+        output = StringIO()
+        write_csv_header(output)
+        write_csv_row(self._shape_mismatch_record(), output)
+        output.seek(0)
+        self._check_shape_mismatch(next(DictReader(output)), "")
+
+    def test_json_shape_mismatch(self):
+        runner = SimpleNamespace(_results=[self._shape_mismatch_record()])
+        item = SimpleNamespace(funcargs={"test_runner": runner})
+        metadata = conftest.pytest_json_runtest_metadata(item, call=None)
+        row = json.loads(json.dumps(metadata))["subtests"][0]
+        self._check_shape_mismatch(row, None)
 
     def test_count_ops(self):
         """
