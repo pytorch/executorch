@@ -42,12 +42,13 @@
  * visible before that group's epilog runs. Per-row activation zp/scale
  * broadcasts are group-invariant and loaded once in the prologue.
  *
- * LDS layout for the MMA operands: K-slab split + ColumnMajor B + per-col
- * skew padding: the int8 WMMA matB lane layout wants 4 K-contiguous bytes
- * per lane, so a RowMajor B in LDS forces per-byte ds_load + v_perm repack
- * chains. ColumnMajor with a +1-uint skew per column gives one ds_load_b32
- * per lane with a bank-conflict-free col stride. Each uint holds 4 packed
- * int8.
+ * LDS layout for the MMA operands: K-slab split + ColumnMajor B: the int8
+ * WMMA matB lane layout wants 4 K-contiguous bytes per lane, so a RowMajor B
+ * in LDS forces per-byte ds_load + v_perm repack chains. The columns are
+ * tightly packed. Do not pad them by a single uint: the stride of
+ * OpCooperativeMatrixLoadKHR has to be a multiple of 16 bytes here
+ * (VUID-RuntimeSpirv-OpCooperativeMatrixLoadKHR-08986). Each uint holds 4
+ * packed int8.
  *
  * Tile hierarchy (yaml): MMA 16x16x16 int8, WG_TILE 128x64, WG_TILE_K = 32,
  * 4 subgroups x 64 threads. The double-buffered reference's subgroup-32
@@ -141,8 +142,7 @@ const uint MMAS_PER_SG_M = SG_TILE_M / MMA_M;
 const uint MMAS_PER_SG_N = SG_TILE_N / MMA_N;
 
 const uint A_SLAB_INT8     = WG_TILE_M * MMA_K;
-const uint B_USEFUL_U32    = MMA_K / 4u;
-const uint B_STRIDE_U32    = B_USEFUL_U32 + 1u; // +1 skew
+const uint B_STRIDE_U32    = MMA_K / 4u;
 const uint B_SLAB_U32      = WG_TILE_N * B_STRIDE_U32;
 const uint NUM_K_SLABS     = WG_TILE_K / MMA_K;
 
