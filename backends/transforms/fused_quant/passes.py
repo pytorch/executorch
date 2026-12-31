@@ -57,6 +57,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.remove_nop_u
 from executorch.backends.transforms.fused_quant.optimization_passes.replace_dequant_quant_with_requantize import (
     ReplaceDequantQuantWithRequantize,
 )
+from executorch.backends.transforms.fused_quant.optimization_passes.replace_shared_slope_prelu_with_leaky_relu import (
+    ReplaceSharedSlopePreluWithLeakyRelu,
+)
 from executorch.backends.transforms.fused_quant.optimization_passes.replace_sub_constant_with_add import (
     ReplaceSubConstantWithAdd,
 )
@@ -255,6 +258,7 @@ def get_optimization_passes(
         [
             ToConvolution(),
             ReplaceSubConstantWithAdd(),
+            ReplaceSharedSlopePreluWithLeakyRelu(),
             QuantAbsorptionPass(
                 absorb_with_fork=absorb_quant_with_fork,
                 absorb_into_inputs=absorb_quant_into_inputs,

@@ -60,6 +60,7 @@ def define_common_targets():
             ":quant_absorption",
             ":remove_nop_upsample",
             ":replace_dequant_quant_with_requantize",
+            ":replace_shared_slope_prelu_with_leaky_relu",
             ":replace_sub_constant_with_add",
             ":sink_constant_cat",
             ":split_linear_at_slices",
@@ -283,6 +284,22 @@ def define_common_targets():
         deps = [
             "//executorch/exir/dialects/fused_quant:ops",
             ":pass_base",
+            "//caffe2:torch",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/backends/transforms:utils",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+            "//executorch/exir/passes:constant_prop_pass",
+        ],
+    )
+
+    runtime.python_library(
+        name = "replace_shared_slope_prelu_with_leaky_relu",
+        srcs = ["optimization_passes/replace_shared_slope_prelu_with_leaky_relu.py"],
+        visibility = _VISIBILITY,
+        deps = [
+            ":graph_utils",
+            "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
             "//executorch/backends/transforms:permute_pass_utils",
             "//executorch/backends/transforms:utils",

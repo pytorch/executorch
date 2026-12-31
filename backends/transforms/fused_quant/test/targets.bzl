@@ -59,6 +59,21 @@ def define_common_targets():
     )
 
     runtime.python_test(
+        name = "test_replace_shared_slope_prelu_with_leaky_relu",
+        srcs = ["test_replace_shared_slope_prelu_with_leaky_relu.py"],
+        deps = [
+            ":test_helpers",
+            "//executorch/exir/dialects/fused_quant:ops",
+            "//executorch/backends/transforms/fused_quant:replace_shared_slope_prelu_with_leaky_relu",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/exir/dialects:lib",
+            "fbsource//third-party/pypi/parameterized:parameterized",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_replace_sub_constant_with_add",
         srcs = ["test_replace_sub_constant_with_add.py"],
         deps = [
