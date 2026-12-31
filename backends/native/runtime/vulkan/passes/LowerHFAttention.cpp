@@ -374,7 +374,8 @@ bool is_unsqueezed_positions(
 }
 
 // HF's static-cache causal mask le(kv_index, view(cache_position, [-1, 1])),
-// broadcast to [1, 1, T, cache_len] through any interleaving of clones,
+// bare [T, cache_len] or broadcast to [1, 1, T, cache_len] through any
+// interleaving of clones,
 // aliases, expands and unsqueezes. Every wrapper must preserve the query/key
 // axes, even when T == cache_len. The query positions may also take the form
 // transformers 5 builds. Sliding-window and padding masks add terms and do not
@@ -450,6 +451,7 @@ bool is_causal_mask(
 
 struct Match {
   NodeId sdpa_id;
+  std::optional<NodeId> output_view_id;
   NodeId output_permute_id;
   ValueId output; // [1, T, Hq, D], after the token-major permute
   // Set for RoPE blocks (Llama), whose q and k rotate alike; learned-position
@@ -537,10 +539,31 @@ std::optional<Match> match(const Graph& graph, NodeId sdpa_id) {
       graph.value(sdpa_out).consumer_ids.size() != 1) {
     return std::nullopt;
   }
-  const NodeId permute_id = graph.value(sdpa_out).consumer_ids.front();
+  std::optional<NodeId> output_view_id;
+  ValueId attention = sdpa_out;
+  NodeId permute_id = graph.value(sdpa_out).consumer_ids.front();
+  const Node& maybe_view = graph.node(permute_id);
+  if (maybe_view.is_call() && is_any(maybe_view.target, kViews) &&
+      maybe_view.outputs.size() == 1 &&
+      tensor_id(find_arg(maybe_view, "self", 0)) == sdpa_out) {
+    const ValueId viewed = maybe_view.outputs[0].value_id;
+    if (!valid(viewed) || !graph.value(viewed).is_tensor() ||
+        !graph.value(sdpa_out).is_tensor() ||
+        graph.value(viewed).tensor_meta().dtype !=
+            graph.value(sdpa_out).tensor_meta().dtype ||
+        sizes_of(graph, viewed) != sizes_of(graph, sdpa_out) ||
+        graph.value(viewed).tensor_meta().lower_bounds !=
+            graph.value(sdpa_out).tensor_meta().lower_bounds ||
+        graph.value(viewed).consumer_ids.size() != 1) {
+      return std::nullopt;
+    }
+    output_view_id = permute_id;
+    attention = viewed;
+    permute_id = graph.value(viewed).consumer_ids.front();
+  }
   const Node& permute = graph.node(permute_id);
   if (permute.outputs.size() != 1 ||
-      unpermuted(graph, permute.outputs[0].value_id) != sdpa_out) {
+      unpermuted(graph, permute.outputs[0].value_id) != attention) {
     return std::nullopt;
   }
 
@@ -600,6 +623,7 @@ std::optional<Match> match(const Graph& graph, NodeId sdpa_id) {
 
   Match m{
       .sdpa_id = sdpa_id,
+      .output_view_id = output_view_id,
       .output_permute_id = permute_id,
       .output = permute.outputs[0].value_id,
       .q_rope = q_rope,
@@ -698,11 +722,12 @@ class Lowering {
     graph_.replace_all_uses(m.output, output);
     graph_.replace_all_uses(k_written, m.k_write.cache, m.k_write.node_id);
     graph_.replace_all_uses(v_written, m.v_write.cache, m.v_write.node_id);
+    graph_.erase_node(m.output_permute_id);
+    if (m.output_view_id) {
+      graph_.erase_node(*m.output_view_id);
+    }
     for (const NodeId node_id :
-         {m.output_permute_id,
-          m.sdpa_id,
-          m.k_write.node_id,
-          m.v_write.node_id}) {
+         {m.sdpa_id, m.k_write.node_id, m.v_write.node_id}) {
       graph_.erase_node(node_id);
     }
   }

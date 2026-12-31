@@ -499,6 +499,39 @@ TEST(LowerHFAttentionTest, RewritesClonedRopeOutputs) {
   }
 }
 
+TEST(LowerHFAttentionTest, RewritesIdentityViewAfterAttention) {
+  for (const bool reshape : {false, true}) {
+    SCOPED_TRACE(reshape);
+    Graph graph = make_graph();
+    TensorMeta meta = graph.value(24).tensor_meta();
+    if (reshape) {
+      meta.sizes = {1, kHeads * kTokens, 1, kDim};
+    }
+    const ValueId viewed = graph.append_value(Value("viewed", meta));
+    graph.value(viewed).alias_id = 24;
+    graph.insert_node_before(
+        25,
+        call(
+            "viewed",
+            "torch.ops.aten.view.default",
+            {{.name = "self", .arg = TensorArg{24}},
+             {.name = "size", .arg = IntListArg{meta.sizes}}},
+            viewed));
+    graph.node(25).inputs[0].arg = TensorArg{viewed};
+    graph.rebuild_def_use();
+
+    EXPECT_EQ(lower_hf_attention(graph), reshape ? 0 : 1);
+    if (!reshape) {
+      const auto targets = scheduled_targets(graph);
+      EXPECT_EQ(
+          std::ranges::count(targets, "torch.ops.llama.custom_sdpa.default"),
+          1);
+      EXPECT_EQ(std::ranges::count(targets, "torch.ops.aten.view.default"), 0);
+    }
+    EXPECT_NO_THROW(validate_graph(graph));
+  }
+}
+
 TEST(LowerHFAttentionTest, ChecksBroadcastMaskAxesForFullCachePrefill) {
   for (const bool transposed : {false, true}) {
     SCOPED_TRACE(transposed);
