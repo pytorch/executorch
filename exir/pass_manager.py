@@ -7,6 +7,7 @@
 
 # pyre-strict
 import copy
+import inspect
 import logging
 import operator
 from typing import Callable, List, Optional, Type, TypeAlias, Union
@@ -120,6 +121,40 @@ class PassManager(fx.PassManager):
                 )
 
 
+def _run_graph_pass(
+    fn: Callable[[torch.fx.GraphModule], Optional[PassResult]],
+    exported_program: ExportedProgram,
+    input_program: ExportedProgram,
+) -> Optional[PassResult]:
+    """Run a GraphModule pass against the program the manager is transforming.
+
+    A pass built from the program given to the manager (``input_program``)
+    keeps that original, while the manager edits a shallow copy whose signature
+    is rebuilt after every modifying pass. Point the pass at the copy for the
+    call so signature and state dict edits land on the program being returned.
+    A pass holding no program, or another one, runs as it is.
+    """
+    # pass_result_wrapper copies the pass's __dict__ onto the wrapper, so the
+    # attribute has to be rebound on the pass itself.
+    target = inspect.unwrap(fn)
+    if getattr(target, "exported_program", None) is not input_program:
+        return fn(exported_program.graph_module)
+    try:
+        target.exported_program = exported_program
+    except AttributeError:
+        logger.warning(
+            "Pass %s holds the program being transformed in a read-only "
+            "exported_program attribute, so its signature and state dict edits "
+            "may not reach the transformed program.",
+            _get_pass_name(fn),
+        )
+        return fn(exported_program.graph_module)
+    try:
+        return fn(exported_program.graph_module)
+    finally:
+        target.exported_program = input_program
+
+
 class ExportedProgramPassManager(fx.PassManager):
     """
     Runs multiple passes on an ExportedProgram.
@@ -194,6 +229,7 @@ class ExportedProgramPassManager(fx.PassManager):
         if not self._validated:
             self.solve_constraints()
 
+        input_program = exported_program
         exported_program = copy.copy(exported_program)
 
         if override_verifiers:
@@ -210,7 +246,7 @@ class ExportedProgramPassManager(fx.PassManager):
                 pass_modified = False
                 try:
                     if not isinstance(fn, ExportedProgramPassBase):
-                        res = fn(exported_program.graph_module)
+                        res = _run_graph_pass(fn, exported_program, input_program)
                         if res is None:
                             raise TypeError(
                                 f"The result of pass {_get_pass_name(fn)} should be type PassResult. "

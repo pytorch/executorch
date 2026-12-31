@@ -16,6 +16,7 @@ from executorch.backends.transforms.utils import (
     get_constant,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.pass_manager import ExportedProgramPassManager
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.export import ExportedProgram
 from torch.export.graph_signature import (
@@ -24,6 +25,7 @@ from torch.export.graph_signature import (
     InputSpec,
     TensorArgument,
 )
+from torch.fx.passes.infra.pass_base import PassResult
 
 
 def _build_ep_with_divergent_const(
@@ -90,6 +92,21 @@ class AddConstantTest(unittest.TestCase):
             for s in ep.graph_signature.input_specs
             if getattr(s.arg, "name", None) == node_name
         )
+
+    def test_add_constant_inside_a_pass_reaches_the_transformed_program(self) -> None:
+        ep = _build_ep_with_divergent_const("c_s", "s", torch.ones(3))
+        anchor = self._find_node(ep, "c_s")
+        added = []
+
+        def add_pass(graph_module: torch.fx.GraphModule) -> PassResult:
+            added.append(
+                add_constant(ep, "t", torch.zeros(3), anchor, InputKind.CONSTANT_TENSOR)
+            )
+            return PassResult(graph_module, True)
+
+        transformed = ExportedProgramPassManager([add_pass])(ep).exported_program
+
+        self.assertEqual(self._spec_for(transformed, added[0].name).target, "t")
 
     def test_add_constant_uniquifies_target_against_existing_fqn(self) -> None:
         orig_val = torch.tensor([1.0, 2.0, 3.0])

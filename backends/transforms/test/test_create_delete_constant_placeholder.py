@@ -3,6 +3,11 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+import logging
+
+import pytest
+
 import torch
 from executorch.backends.transforms.utils import (
     create_constant_placeholder,
@@ -309,3 +314,125 @@ def test_delete_inside_a_pass_non_persistent_buffer():
 
 def test_delete_inside_a_pass_constant_tensor():
     _test_delete_inside_a_pass(InputKind.CONSTANT_TENSOR)
+
+
+class DeleteUnusedConstantPass:
+    def __init__(self, exported_program, node: torch.fx.Node) -> None:
+        self.exported_program = exported_program
+        self.node = node
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        delete_constant_placeholder(self.exported_program, self.node)
+        return PassResult(graph_module, True)
+
+
+def test_delete_inside_a_pass_after_a_modifying_pass():
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+    graph = exported_program.graph_module.graph
+    input_node = next(n for n in graph.nodes if n.op == "placeholder")
+    with graph.inserting_before(input_node):
+        const_node = create_constant_placeholder(
+            exp_program=exported_program,
+            graph=graph,
+            kind=InputKind.PARAMETER,
+            name="const",
+            data=torch.ones(1),
+        )
+
+    def modifying_pass(graph_module: torch.fx.GraphModule) -> PassResult:
+        return PassResult(graph_module, True)
+
+    delete_pass = DeleteUnusedConstantPass(exported_program, const_node)
+    result = ExportedProgramPassManager([modifying_pass, delete_pass])(exported_program)
+    transformed = result.exported_program
+
+    assert delete_pass.exported_program is exported_program
+    assert len(transformed.graph_signature.input_specs) == 1
+    assert "const" not in transformed.graph_signature.inputs_to_parameters
+    assert len(transformed.state_dict) == 0
+    assert transformed.module()(torch.zeros(1)) == 0
+
+
+class RecordProgramPass:
+    def __init__(self, exported_program) -> None:
+        self.exported_program = exported_program
+        self.seen = []
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        self.seen.append(self.exported_program)
+        return PassResult(graph_module, False)
+
+
+def test_manager_rebinds_only_a_pass_holding_its_input_program():
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+    other_program = copy.copy(exported_program)
+
+    holds_none = RecordProgramPass(None)
+    holds_other = RecordProgramPass(other_program)
+    holds_input = RecordProgramPass(exported_program)
+    result = ExportedProgramPassManager([holds_none, holds_other, holds_input])(
+        exported_program
+    )
+
+    assert holds_none.seen == [None]
+    assert holds_other.seen[0] is other_program
+    assert holds_input.seen[0] is result.exported_program
+    assert holds_input.exported_program is exported_program
+
+
+class ReadOnlyProgramPass:
+    def __init__(self, exported_program) -> None:
+        self._exported_program = exported_program
+        self.seen = []
+
+    @property
+    def exported_program(self):
+        return self._exported_program
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        self.seen.append(self.exported_program)
+        return PassResult(graph_module, False)
+
+
+def test_manager_warns_about_a_read_only_program_attribute(caplog):
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+
+    read_only = ReadOnlyProgramPass(exported_program)
+    with caplog.at_level(logging.WARNING, logger="executorch.exir.pass_manager"):
+        ExportedProgramPassManager([read_only])(exported_program)
+
+    assert read_only.seen[0] is exported_program
+    assert "ReadOnlyProgramPass" in caplog.text
+
+
+class RaisingPass:
+    def __init__(self, exported_program) -> None:
+        self.exported_program = exported_program
+        self.seen = []
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        self.seen.append(self.exported_program)
+        raise RuntimeError("pass failed")
+
+
+def test_manager_restores_the_program_when_a_pass_raises():
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+
+    raising = RaisingPass(exported_program)
+    with pytest.raises(Exception, match="'RaisingPass' pass"):
+        ExportedProgramPassManager([raising])(exported_program)
+
+    assert raising.seen[0] is not exported_program
+    assert raising.exported_program is exported_program
