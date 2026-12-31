@@ -9,6 +9,8 @@
 #include <c10/util/irange.h>
 #include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 
+#include <array>
+#include <cstdint>
 #include <numeric>
 
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
@@ -48,6 +50,106 @@ void check_dim_order_eq(
   }
 }
 } // namespace
+
+TEST_F(DimOrderUtilTest, Int32StrideBoundaries) {
+  const uint8_t order[] = {0, 1, 2, 3, 4};
+  const int32_t sizes[] = {0, 1, 1, 46340, 46340};
+  int32_t strides[5];
+  ASSERT_EQ(dim_order_to_stride(sizes, order, 5, strides), Error::Ok);
+  EXPECT_EQ(strides[0], 2147395600);
+
+  const int32_t exact[] = {1, INT32_MAX};
+  ASSERT_EQ(dim_order_to_stride(exact, order, 2, strides), Error::Ok);
+  EXPECT_EQ(strides[0], INT32_MAX);
+
+  // The outermost size does not contribute to any stored stride.
+  const int32_t outer[] = {INT32_MAX, 2};
+  ASSERT_EQ(dim_order_to_stride(outer, order, 2, strides), Error::Ok);
+  EXPECT_EQ(strides[0], 2);
+  EXPECT_EQ(strides[1], 1);
+}
+
+TEST_F(DimOrderUtilTest, ZeroSizePreservesStride) {
+  const uint8_t order[] = {0, 1, 2};
+  const int32_t sizes[] = {2, 0, 3};
+  int32_t strides[3];
+  ASSERT_EQ(dim_order_to_stride(sizes, order, 3, strides), Error::Ok);
+  EXPECT_EQ(strides[0], 3);
+  EXPECT_EQ(strides[1], 3);
+  EXPECT_EQ(strides[2], 1);
+}
+
+TEST_F(DimOrderUtilTest, OverflowLeavesStridesUnchanged) {
+  const int32_t sizes[] = {0, 1, 1, 46341, 46341};
+  const uint8_t orders[][5] = {{0, 1, 2, 3, 4}, {1, 2, 3, 4, 0}};
+  const std::array<int32_t, 5> original = {11, 12, 13, 14, 15};
+  for (const auto& order : orders) {
+    auto strides = original;
+    EXPECT_EQ(
+        dim_order_to_stride(sizes, order, 5, strides.data()),
+        Error::InvalidArgument);
+    EXPECT_EQ(strides, original);
+  }
+}
+
+TEST_F(DimOrderUtilTest, OutermostSizeDependsOnDimOrder) {
+  // Moving one of the two large dimensions outermost avoids overflow.
+  const int32_t sizes[] = {0, 1, 1, 46341, 46341};
+  const uint8_t order[] = {3, 0, 1, 2, 4};
+  std::array<int32_t, 5> strides{};
+  ASSERT_EQ(dim_order_to_stride(sizes, order, 5, strides.data()), Error::Ok);
+  const std::array<int32_t, 5> expected = {46341, 46341, 46341, 46341, 1};
+  EXPECT_EQ(strides, expected);
+}
+
+TEST_F(DimOrderUtilTest, StrideRangeDependsOnDestinationType) {
+  const uint8_t order[] = {0, 1, 2};
+  const int32_t sizes[] = {0, 46341, 46341};
+  int64_t wide[3];
+  ASSERT_EQ(dim_order_to_stride(sizes, order, 3, wide), Error::Ok);
+  EXPECT_EQ(wide[0], 2147488281LL);
+
+  const int64_t large[] = {1, int64_t{INT32_MAX} + 1};
+  int32_t narrow[] = {5, 7};
+  EXPECT_EQ(
+      dim_order_to_stride(large, order, 2, narrow), Error::InvalidArgument);
+  EXPECT_EQ(narrow[0], 5);
+  EXPECT_EQ(narrow[1], 7);
+
+  const int64_t overflow[] = {1, INT64_MAX, 2};
+  const std::array<int64_t, 3> original = {5, 7, 9};
+  auto strides = original;
+  EXPECT_EQ(
+      dim_order_to_stride(overflow, order, 3, strides.data()),
+      Error::InvalidArgument);
+  EXPECT_EQ(strides, original);
+}
+
+TEST_F(DimOrderUtilTest, UnsignedSizesAndStrides) {
+  const uint8_t order[] = {0, 1};
+  const uint64_t sizes[] = {1, UINT32_MAX};
+  uint32_t strides[2];
+  ASSERT_EQ(dim_order_to_stride(sizes, order, 2, strides), Error::Ok);
+  EXPECT_EQ(strides[0], UINT32_MAX);
+  int32_t signed_strides[] = {5, 7};
+  EXPECT_EQ(
+      dim_order_to_stride(sizes, order, 2, signed_strides),
+      Error::InvalidArgument);
+  EXPECT_EQ(signed_strides[0], 5);
+  EXPECT_EQ(signed_strides[1], 7);
+}
+
+TEST_F(DimOrderUtilTest, NegativeSizesLeaveStridesUnchanged) {
+  const uint8_t order[] = {0, 1};
+  const int32_t shapes[][2] = {{-1, 3}, {3, -1}};
+  for (const auto& sizes : shapes) {
+    int32_t strides[] = {5, 7};
+    EXPECT_EQ(
+        dim_order_to_stride(sizes, order, 2, strides), Error::InvalidArgument);
+    EXPECT_EQ(strides[0], 5);
+    EXPECT_EQ(strides[1], 7);
+  }
+}
 
 TEST_F(DimOrderUtilTest, DimOrderToStride) {
   executorch::aten::SizesType sizes_1[1] = {5};
