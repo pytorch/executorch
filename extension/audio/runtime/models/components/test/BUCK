@@ -16,6 +16,7 @@ fbcode_target(
         "fbsource//third-party/pypi/safetensors:safetensors",
     ],
     visibility = [
+        "//executorch/extension/audio/apps/python/...",
         "//executorch/extension/audio/apps/server/...",
         "//executorch/extension/audio/runtime/...",
     ],

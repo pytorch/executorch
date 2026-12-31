@@ -9,7 +9,7 @@
 #include <executorch/extension/audio/apps/server/cpp/audio_worker.h>
 
 #ifndef TTS_NO_GGML
-#include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/extension/audio/apps/server/cpp/audio_ggml_host.h>
 #endif
 #include <executorch/extension/audio/apps/server/cpp/audio_worker_loop.h>
 #include <executorch/extension/audio/apps/server/frontend/log_mel.h>
@@ -71,8 +71,7 @@ void run_audio_worker(
 #else
   constexpr bool kAllowPtn = true;
   const AudioPackage::PtnHostFactory make_host = [&options] {
-    return ptn::GgmlEngineHost::create(
-        {.cpu_threads = options.threads, .backend_dir = options.backend_dir});
+    return make_ggml_audio_host(options.threads, options.backend_dir);
   };
 #endif
   AudioPackage package(options.model_dir, /*allow_pte=*/true, kAllowPtn);

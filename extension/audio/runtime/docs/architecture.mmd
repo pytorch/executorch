@@ -2,10 +2,15 @@
 flowchart TB
   export("export_audio --out-dir") -->|"--backend native"| dir["Model directory<br/>.ptn + model assets"]
   export -->|"--backend xnnpack"| pdir["Model directory<br/>.pte + model assets"]
-  dir -->|AudioPackage| cli("et_audio")
-  pdir -->|AudioPackage| cli
-  cli -->|"tts / create_tts_model"| tts("TtsModel<br/>e.g. PocketTtsModel")
-  cli -->|"asr / create_asr_model"| asr("AsrModel<br/>e.g. WhisperModel")
+  dir --> pkg("AudioPackage")
+  pdir --> pkg
+  cli("et_audio") --> pkg
+  python("Python bindings") --> pkg
+  pkg -->|create_tts_model| tts("TtsModel<br/>e.g. PocketTtsModel")
+  pkg -->|create_asr_model| asr("AsrModel<br/>e.g. WhisperModel")
+  wave["Mono waveform"] --> python
+  python --> frontend("Log-mel extractor")
+  frontend --> transcribe
   tts -->|create_session| synth("TtsSession::synthesize<br/>Text or phoneme chunks → PCM")
   asr -->|create_session| transcribe("AsrSession::transcribe<br/>Log-mel features → AsrResult")
   synth -->|borrows| runner("RunnerRef")
@@ -18,7 +23,7 @@ flowchart TB
   classDef model fill:#FDE3DC,stroke:#C73A1D,color:#262626
   classDef asset fill:#FFFFFF,stroke:#888888,color:#262626
   classDef native fill:#262626,stroke:#262626,color:#FFFFFF
-  class export,cli command
-  class tts,asr,synth,transcribe model
-  class dir,pdir,runner asset
+  class export,cli,python command
+  class tts,asr,synth,transcribe,frontend model
+  class dir,pdir,pkg,runner,wave asset
   class session,program native

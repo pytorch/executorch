@@ -8,6 +8,8 @@ languages and controls.
 et_audio tts --model_dir=phonon --text="Hello there." --output=hello.wav
 ```
 
+For Python, see the [audio bindings](../apps/python/README.md).
+
 ## Model directories
 
 Place the model's assets beside its program. The [Native loader](AudioModelDir.h)
@@ -78,7 +80,7 @@ latents and Mimi to decode them into audio.
 
 ### Model and session creation
 
-![et_audio selects a TTS or ASR model and creates a session backed by a Native session or an ExecuTorch program.](docs/architecture.png)
+![The CLI and Python bindings open audio packages and use the matching task model and runner.](docs/architecture.png)
 
 ### Whisper transcription
 
@@ -121,12 +123,11 @@ For [speech synthesis](tts/TtsModel.h), depend on
 preparing input. The callback receives mono PCM. Copy any samples you need
 to keep before returning from the callback. Return `false` to stop synthesis.
 
-Some models clean up the text before they split it, such as its punctuation and
-capitals. To replace a model's rules, pass a
-[`TextNormalizer`](tts/TextNormalizer.h) to `create_session` and keep it alive as
-long as the session. To skip cleanup, set `TtsInput::normalize_text` to `false`.
-This also skips it for the pieces of a long sentence, which then get no capital or
-final period.
+Some models clean up text, such as its punctuation and capitals. To replace a
+model's rules, pass a [`TextNormalizer`](tts/TextNormalizer.h) to `create_session`
+and keep it alive as long as the session. To skip cleanup, set
+`TtsInput::normalize_text` to `false`. This also skips it for the pieces of a long
+sentence, which then get no capital or final period.
 
 For [transcription](asr/AsrModel.h), depend on
 [`asr:asr_models`](asr/AsrModels.cpp). Query the model's capabilities before

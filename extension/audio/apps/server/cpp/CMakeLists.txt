@@ -13,11 +13,20 @@ target_link_libraries(
                               nlohmann_json::nlohmann_json Threads::Threads
 )
 
+add_library(audio_ggml_host STATIC audio_ggml_host.cpp)
+target_compile_features(audio_ggml_host PRIVATE cxx_std_20)
+target_compile_options(
+  audio_ggml_host PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+                          $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+)
+target_include_directories(audio_ggml_host PRIVATE ${EXECUTORCH_ROOT}/..)
+target_link_libraries(audio_ggml_host PRIVATE native_ggml_engine)
+
 add_library(audio_worker_runtime STATIC audio_worker.cpp)
 target_link_libraries(
   audio_worker_runtime
   PUBLIC audio_worker_loop
-  PRIVATE native_ggml_engine
+  PRIVATE audio_ggml_host
 )
 if(EXECUTORCH_BUILD_XNNPACK)
   target_link_libraries(audio_worker_runtime PRIVATE extension_audio_pte)
@@ -29,6 +38,16 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     audio_worker PRIVATE audio_worker_runtime ${_native_runner_gflags}
   )
   install(TARGETS audio_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+option(EXECUTORCH_BUILD_AUDIO_PYBIND "Build ExecuTorch Audio Python bindings"
+       OFF
+)
+if(EXECUTORCH_BUILD_AUDIO_PYBIND)
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/apps/python
+    ${CMAKE_CURRENT_BINARY_DIR}/python_bindings
+  )
 endif()
 
 if(EXECUTORCH_BUILD_TESTS)
