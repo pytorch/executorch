@@ -74,3 +74,43 @@ def define_common_targets(is_fbcode = False):
             "//executorch/extension/llm/export:export_lib",
         ],
     )
+
+    runtime.python_library(
+        name = "dflash2",
+        srcs = [
+            "dflash2/__init__.py",
+            "dflash2/build_draft_vocab.py",
+            "dflash2/convert_draft.py",
+            "dflash2/decode.py",
+            "dflash2/proposer.py",
+            "dflash2/speculate.py",
+            "dflash2/target.py",
+        ],
+        _is_external_target = True,
+        base_module = "executorch.examples.models.lfm3",
+        deps = [
+            ":lfm3",
+            "//caffe2:torch",
+            "//executorch/examples/models/llama:llama_transformer",
+            "//executorch/examples/models/llama:transformer_modules",
+            "//executorch/examples/models/lfm2:lfm2",
+            "//executorch/examples/models/muse-glimmer/model:dflash_model",
+            "fbsource//third-party/pypi/safetensors:safetensors",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
+    python_unittest(
+        name = "test_dflash2",
+        srcs = ["dflash2/test_dflash2.py"],
+        base_module = "executorch.examples.models.lfm3",
+        deps = [
+            ":dflash2",
+            ":lfm3",
+            ":test_utils",
+            "//caffe2:torch",
+            "//executorch/examples/models/llama:llama_transformer",
+            "//executorch/examples/models/llama:transformer_modules",
+            "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        ],
+    )
