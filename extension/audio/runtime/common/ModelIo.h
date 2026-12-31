@@ -9,11 +9,15 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <executorch/extension/audio/runtime/AudioModelDir.h>
 #include <executorch/extension/audio/runtime/common/Program.h>
 
 namespace executorch::extension::audio {
@@ -25,6 +29,26 @@ void run(
     const std::vector<TensorArg>& outputs);
 
 void require(bool condition, const std::string& message);
+void require_finite(std::span<const float> values, std::string_view name);
+std::string shape_string(std::span<const int64_t> sizes);
+
+std::filesystem::path require_asset(
+    const AudioModelFiles& files,
+    std::string_view name);
+
+struct VoiceCatalog {
+  std::filesystem::path dir;
+  std::vector<std::string> languages;
+  // Installed voices, the default first.
+  std::vector<std::string> voices;
+  std::map<std::string, std::string> missing_voices;
+  std::map<std::string, std::string> files;
+
+  const std::string& resolve(const std::optional<std::string>& voice) const;
+  std::filesystem::path path(const std::string& voice) const;
+};
+
+VoiceCatalog load_voice_catalog(const AudioModelFiles& files);
 
 int64_t require_int(ProgramRef model, const std::string& key);
 int64_t

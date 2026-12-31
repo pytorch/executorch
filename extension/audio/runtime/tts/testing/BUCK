@@ -61,7 +61,6 @@ fbcode_target(
     target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
     deps = [
         "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
-        "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/sentencepiece:sentencepiece",
     ],
 )

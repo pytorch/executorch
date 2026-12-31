@@ -13,13 +13,10 @@ from pathlib import Path
 
 import numpy as np
 import sentencepiece
-import torch
 from executorch.extension.audio.runtime.models.components.test import (
     flow_tts_fixture as fixture,
 )
-from safetensors.torch import save_file
 
-VOICE_FRAMES = 3
 TEXT = "Hi there."
 
 
@@ -30,28 +27,14 @@ class CompareTtsTest(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         root = Path(cls.temp.name)
         tokens = sentencepiece.SentencePieceProcessor(str(fixture.TOKENIZER))
-        start = VOICE_FRAMES + len(tokens.encode(TEXT))
+        start = fixture.VOICE_FRAMES + len(tokens.encode(TEXT))
         # EOS fires on the first latent, then Pocket TTS keeps four more frames.
         cls.expected = fixture.frames(0, start, 5)
         cls.packages = {}
-        for format_name, voice in (
-            ("ptn", "default-voice.safetensors"),
-            ("pte", "alba.safetensors"),
-        ):
+        for format_name in ("ptn", "pte"):
             directory = root / format_name
             directory.mkdir()
-            pte = format_name == "pte"
-            save = fixture.save_pte_package if pte else fixture.save_package
-            save(
-                directory,
-                "pocket_tts",
-                fixture.export_programs(0, pte=pte),
-                frame_rate=10.0,
-            )
-            save_file(
-                {"audio_prompt": torch.zeros(1, VOICE_FRAMES, fixture.DIM)},
-                str(directory / voice),
-            )
+            fixture.save_pocket_package(directory, 0, 10.0, pte=format_name == "pte")
             cls.packages[format_name] = directory
 
     def reference(self, name, pcm):
@@ -129,7 +112,11 @@ class CompareTtsTest(unittest.TestCase):
     def test_rejects_unsupported_options(self):
         reference = self.reference("exact.f32", self.expected)
         for format_name in self.packages:
-            for flag, message in fixture.UNSUPPORTED_OPTIONS.items():
+            for flag, message in (
+                ("--voice=unknown", 'Unknown voice "unknown"'),
+                ("--language=fr", 'Unknown language "fr"'),
+                ("--speed=1.5", "no speed control"),
+            ):
                 with self.subTest(format=format_name, flag=flag):
                     result = self.compare(format_name, reference, flag)
 

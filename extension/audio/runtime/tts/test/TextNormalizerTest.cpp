@@ -137,7 +137,7 @@ class Shout final : public TextNormalizer {
   }
 };
 
-class TextNormalizerTest : public ::testing::TestWithParam<std::string> {
+class TextNormalizerTest : public ::testing::Test {
  protected:
   void SetUp() override {
     const char* resources = std::getenv("TOKENIZER_RESOURCES");
@@ -152,8 +152,7 @@ class TextNormalizerTest : public ::testing::TestWithParam<std::string> {
     constexpr int64_t kDim = FakeFlowTts::kDim;
     save_zeros(
         dir_ / "default-voice.safetensors", "speaker_wavs", {1, kDim, 1});
-    save_zeros(dir_ / "alba.safetensors", "audio_prompt", {1, 1, kDim});
-    files_ = {{GetParam(), 24000}, dir_, AudioModelFiles::Format::kPte};
+    files_ = {{"phonon", 24000}, dir_, AudioModelFiles::Format::kPte};
     model_ = create_tts_model(*files_, ProgramRef(program_));
     tokenizer_ = load_sentencepiece(*files_);
   }
@@ -187,21 +186,21 @@ class TextNormalizerTest : public ::testing::TestWithParam<std::string> {
 };
 
 // cppcheck-suppress syntaxError ; GoogleTest macro
-TEST_P(TextNormalizerTest, UsesTheModelsOwnUnlessTheInputTurnsItOff) {
+TEST_F(TextNormalizerTest, UsesTheModelsOwnUnlessTheInputTurnsItOff) {
   ASSERT_NE(model_->text_normalizer(), nullptr);
   const auto session = model_->create_session(RunnerRef(program_));
   EXPECT_EQ(speak(*session), tokens("Hi there."));
   EXPECT_EQ(speak(*session, /*normalize_text=*/false), tokens("hi there"));
 }
 
-TEST_P(TextNormalizerTest, UsesTheCallersInstead) {
+TEST_F(TextNormalizerTest, UsesTheCallersInstead) {
   const Shout shout;
   const auto session = model_->create_session(RunnerRef(program_), &shout);
   EXPECT_EQ(speak(*session), tokens("HI THERE"));
   EXPECT_EQ(speak(*session, /*normalize_text=*/false), tokens("hi there"));
 }
 
-TEST_P(TextNormalizerTest, CleansThePiecesOfALongSentence) {
+TEST_F(TextNormalizerTest, CleansThePiecesOfALongSentence) {
   const auto rest = [](int words) {
     std::string text;
     while (words-- > 0) {
@@ -212,15 +211,8 @@ TEST_P(TextNormalizerTest, CleansThePiecesOfALongSentence) {
   const auto session = model_->create_session(RunnerRef(program_));
   EXPECT_EQ(
       speak(*session, true, "a" + rest(59)),
-      GetParam() == "phonon" ? tokens("A" + rest(49) + ".", "A" + rest(9) + ".")
-                             : tokens("A" + rest(59) + "."));
+      tokens("A" + rest(49) + ".", "A" + rest(9) + "."));
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    Models,
-    TextNormalizerTest,
-    ::testing::Values("phonon", "pocket_tts"),
-    [](const auto& info) { return info.param; });
 
 } // namespace
 } // namespace executorch::extension::audio

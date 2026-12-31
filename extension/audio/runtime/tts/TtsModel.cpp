@@ -88,6 +88,14 @@ void check_input(const TtsInput& input, const TtsCapabilities& capabilities) {
   if (input.speed && (!std::isfinite(*input.speed) || *input.speed <= 0)) {
     throw std::invalid_argument("Speed must be finite and positive");
   }
+  if (input.voice) {
+    if (const auto it = capabilities.missing_voices.find(*input.voice);
+        it != capabilities.missing_voices.end()) {
+      throw std::invalid_argument(
+          "Voice \"" + *input.voice + "\" isn't installed. Add " + it->second +
+          " to the model directory.");
+    }
+  }
   check_choice("voice", input.voice, capabilities.voices);
   check_choice("language", input.language, capabilities.languages);
 }

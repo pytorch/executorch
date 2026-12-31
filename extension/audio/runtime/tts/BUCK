@@ -24,6 +24,17 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "voices",
+    exported_headers = ["Voices.h"],
+    exported_deps = [
+        ":tts_model",
+        "//executorch/extension/audio/runtime/common:common",
+    ],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "tts_models",
     srcs = ["TtsModels.cpp"],
     exported_deps = [":tts_model"],
@@ -52,6 +63,13 @@ fbcode_target(
     name = "tts_profile_test",
     srcs = ["test/TtsProfileTest.cpp"],
     deps = [":tts_model"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "voices_test",
+    srcs = ["test/VoicesTest.cpp"],
+    deps = [":voices"],
 )
 
 fbcode_target(

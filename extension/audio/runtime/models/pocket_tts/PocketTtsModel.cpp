@@ -11,8 +11,13 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <complex>
+#include <cstring>
+#include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <executorch/backends/native/runtime/api/SafeTensors.h>
 #include <executorch/extension/audio/runtime/common/ModelIo.h>
@@ -21,6 +26,7 @@
 #include <executorch/extension/audio/runtime/models/components/flow_lm/FlowLm.h>
 #include <executorch/extension/audio/runtime/models/components/mimi/Mimi.h>
 #include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsTextNormalizer.h>
+#include <executorch/extension/audio/runtime/tts/Voices.h>
 
 namespace executorch::extension::audio::pocket_tts {
 namespace {
@@ -63,37 +69,127 @@ std::vector<int64_t> sentence_ends(const tokenizers::SPTokenizer& tokenizer) {
   return tokens;
 }
 
-std::string shape_string(const std::vector<int64_t>& sizes) {
-  std::string out = "[";
-  for (size_t i = 0; i < sizes.size(); ++i) {
-    out += (i ? ", " : "") + std::to_string(sizes[i]);
-  }
-  return out + "]";
+int64_t read_scalar(const std::string& path, const std::string& key) {
+  const auto tensor = ptn::load_safetensor(path, key);
+  require(
+      tensor.dtype == ptn::kLong && tensor.sizes == std::vector<int64_t>{1} &&
+          tensor.data.size() == sizeof(int64_t),
+      path + ": " + key + " must be int64[1]");
+  int64_t value;
+  std::memcpy(&value, tensor.data.data(), sizeof(value));
+  return value;
 }
 
-std::vector<float> load_voice(
+// Voice files store keys after interleaved RoPE.
+void append_unrotated(
+    std::span<const float> keys,
+    int64_t position,
+    int64_t head_dim,
+    std::span<const float> inv_freq,
+    std::vector<float>& kv) {
+  const int64_t half = head_dim / 2;
+  std::vector<std::complex<float>> rotation;
+  rotation.reserve(half);
+  for (const float freq : inv_freq) {
+    rotation.push_back(std::polar(1.0f, -static_cast<float>(position) * freq));
+  }
+  const auto row = kv.size();
+  kv.resize(row + keys.size());
+  for (size_t head = 0; head < keys.size(); head += head_dim) {
+    for (int64_t i = 0; i < half; ++i) {
+      const auto key =
+          std::complex(keys[head + 2 * i], keys[head + 2 * i + 1]) *
+          rotation[i];
+      kv[row + head + i] = key.real();
+      kv[row + head + half + i] = key.imag();
+    }
+  }
+}
+
+struct Voice {
+  std::vector<float> kv;
+  int64_t frames = 0;
+};
+
+Voice load_voice_file(
+    const std::filesystem::path& file,
+    const flow_lm::Config& config,
+    int64_t heads,
+    std::span<const float> inv_freq) {
+  const auto path = file.string();
+  const int64_t head_dim = config.dim / heads;
+  std::vector<float> kv;
+  int64_t voice_frames = 0;
+  for (int64_t layer = 0; layer < config.kv_rows / 2; ++layer) {
+    const auto prefix =
+        "transformer.layers." + std::to_string(layer) + ".self_attn/";
+    const auto frames = read_scalar(path, prefix + "offset");
+    require(
+        frames > 0 && frames < config.max_context &&
+            (layer == 0 || frames == voice_frames),
+        path + ": " + prefix +
+            "offset is out of range or differs between layers");
+    require(
+        read_scalar(path, prefix + "pad") == 0,
+        path + ": " + prefix + "pad must be zero");
+    voice_frames = frames;
+    const auto cache = ptn::load_safetensor(path, prefix + "cache");
+    const auto& shape = cache.sizes;
+    require(
+        cache.dtype == ptn::kFloat && shape.size() == 5 && shape[0] == 2 &&
+            shape[1] == 1 && shape[2] >= frames && shape[3] == heads &&
+            shape[4] == head_dim,
+        path + ": " + prefix + "cache has invalid shape " +
+            shape_string(shape));
+    const auto data = to_floats(cache);
+    const auto row = kv.size();
+    for (int64_t frame = 0; frame < frames; ++frame) {
+      append_unrotated(
+          std::span(data).subspan(frame * config.dim, config.dim),
+          frame,
+          head_dim,
+          inv_freq,
+          kv);
+    }
+    const auto value_begin = data.begin() + shape[2] * config.dim;
+    kv.insert(kv.end(), value_begin, value_begin + frames * config.dim);
+    require_finite(
+        std::span(kv).subspan(row), path + ": " + prefix + "cache");
+  }
+  return {std::move(kv), voice_frames};
+}
+
+Voices<Voice> load_voices(
     const AudioModelFiles& files,
+    ProgramRef program,
     const flow_lm::Config& config) {
-  const std::string name = files.format == AudioModelFiles::Format::kPtn
-      ? "default-voice.safetensors"
-      : "alba.safetensors";
-  const auto path = files.asset(name);
-  require(path.has_value(), "Needs " + name + " in the model directory");
-  const ptn::OwnedTensor prompt =
-      ptn::load_safetensor(path->string(), "audio_prompt");
-  const std::vector<int64_t>& shape = prompt.sizes;
   require(
-      shape.size() == 3 && shape[0] == 1 && shape[1] > 0 &&
-          shape[1] < config.max_context && shape[2] == config.dim,
-      path->string() + ": audio_prompt must be [1, frames, " +
-          std::to_string(config.dim) + "] with 1 to " +
-          std::to_string(config.max_context - 1) + " frames, got " +
-          shape_string(shape));
-  auto voice = to_floats(prompt);
+      config.kv_rows > 0,
+      "Pocket TTS requires flow_lm_layers and a flow_lm with a kv input");
+  const int64_t heads = require_int(program, "flow_lm_heads", 1, config.dim);
+  const int64_t head_dim = config.dim / heads;
   require(
-      std::ranges::all_of(voice, [](float x) { return std::isfinite(x); }),
-      path->string() + ": audio_prompt contains non-finite values");
-  return voice;
+      config.dim % heads == 0 && head_dim % 2 == 0,
+      "Invalid FlowLM head dimensions");
+  const auto max_period = static_cast<float>(
+      require_double(program, "flow_lm_max_period", 1.0, 1e9));
+  const int64_t half = head_dim / 2;
+  std::vector<float> inv_freq;
+  inv_freq.reserve(half);
+  for (int64_t i = 0; i < half; ++i) {
+    inv_freq.push_back(
+        1.0f / std::pow(max_period, static_cast<float>(i) / half));
+  }
+  auto catalog = load_voice_catalog(files);
+  require(
+      catalog.languages.size() == 1,
+      "Pocket TTS requires voices.json with exactly one language");
+  return Voices<Voice>(
+      std::move(catalog),
+      [config, heads, inv_freq = std::move(inv_freq)](
+          const std::filesystem::path& path) {
+        return load_voice_file(path, config, heads, inv_freq);
+      });
 }
 
 struct Chunk {
@@ -106,30 +202,27 @@ class PocketTtsModel final : public TtsModel {
   PocketTtsModel(const AudioModelFiles& files, ProgramRef program)
       : flow_lm_(flow_lm::Config::load(program)),
         mimi_(mimi::Config::load(program)),
+        voices_(load_voices(files, program, flow_lm_)),
         tokenizer_(load_sentencepiece(files)),
-        sentence_ends_(sentence_ends(*tokenizer_)),
-        voice_(load_voice(files, flow_lm_)) {}
+        sentence_ends_(sentence_ends(*tokenizer_)) {}
 
   TtsCapabilities capabilities() const override {
-    return {.input = TtsCapabilities::Input::kText, .temperature = true};
+    return voices_.capabilities(
+        {.input = TtsCapabilities::Input::kText, .temperature = true});
   }
 
   const TextNormalizer* text_normalizer() const override {
     return &normalizer_;
   }
 
-  std::unique_ptr<TtsSession> create_session(
-      RunnerRef runner,
-      const TextNormalizer* normalizer) const override;
-
+  const Voices<Voice>& voices() const {
+    return voices_;
+  }
   const flow_lm::Config& flow_lm() const {
     return flow_lm_;
   }
   const mimi::Config& mimi() const {
     return mimi_;
-  }
-  std::span<const float> voice() const {
-    return voice_;
   }
 
   std::vector<Chunk> chunks(
@@ -156,13 +249,17 @@ class PocketTtsModel final : public TtsModel {
     return chunks;
   }
 
+  std::unique_ptr<TtsSession> create_session(
+      RunnerRef runner,
+      const TextNormalizer* normalizer) const override;
+
  private:
   flow_lm::Config flow_lm_;
   mimi::Config mimi_;
+  Voices<Voice> voices_;
   std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
   std::vector<int64_t> sentence_ends_;
   PocketTtsTextNormalizer normalizer_;
-  std::vector<float> voice_;
 };
 
 class PocketTtsSession final : public TtsSession {
@@ -185,7 +282,13 @@ class PocketTtsSession final : public TtsSession {
     NoiseGenerator noise(input.seed);
     const double stddev =
         std::sqrt(input.temperature.value_or(model_.flow_lm().temperature));
-    const int64_t voice_end = flow_lm_.prefill(model_.voice(), 0);
+    const int64_t voice_end =
+        voice_
+            .apply(
+                model_.voices(),
+                input.voice,
+                [&](const Voice& voice) { flow_lm_.load_kv(voice.kv); })
+            .frames;
     TtsStatus status = TtsStatus::kComplete;
     for (const Chunk& chunk : chunks) {
       mimi_.reset();
@@ -209,6 +312,7 @@ class PocketTtsSession final : public TtsSession {
   const TextNormalizer* normalizer_;
   flow_lm::FlowLm flow_lm_;
   mimi::Decoder mimi_;
+  Voices<Voice>::Cache voice_;
 };
 
 std::unique_ptr<TtsSession> PocketTtsModel::create_session(

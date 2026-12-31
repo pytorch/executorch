@@ -44,6 +44,7 @@ fbcode_target(
         "//executorch/extension/audio/runtime:audio_model_dir",
         "//pytorch/tokenizers:sentencepiece",
     ],
+    external_deps = ["nlohmann_json"],
     visibility = ["//executorch/extension/audio/runtime/..."],
 )
 

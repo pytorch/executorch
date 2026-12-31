@@ -14,11 +14,14 @@ fbcode_target(
         "PocketTtsModel.h",
         "PocketTtsTextNormalizer.h",
     ],
-    exported_deps = ["//executorch/extension/audio/runtime/tts:tts_model"],
-    deps = [
+    exported_deps = [
         "//executorch/extension/audio/runtime/common:common",
         "//executorch/extension/audio/runtime/models/components/flow_lm:flow_lm",
+        "//executorch/extension/audio/runtime/tts:tts_model",
+    ],
+    deps = [
         "//executorch/extension/audio/runtime/models/components/mimi:mimi",
+        "//executorch/extension/audio/runtime/tts:voices",
     ],
     visibility = ["//executorch/extension/audio/runtime/..."],
 )
@@ -26,7 +29,13 @@ fbcode_target(
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "pocket_tts_model_test",
-    srcs = ["test/PocketTtsModelTest.cpp"],
+    srcs = [
+        "test/PocketTtsModelTest.cpp",
+        "test/PocketTtsSessionTest.cpp",
+    ],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+    },
     deps = [":pocket_tts"],
 )
 
@@ -41,7 +50,6 @@ fbcode_target(
     target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
     deps = [
         "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
-        "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/sentencepiece:sentencepiece",
     ],
 )

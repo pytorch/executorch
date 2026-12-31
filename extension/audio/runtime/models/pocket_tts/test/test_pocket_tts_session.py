@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import os
 import subprocess
 import tempfile
@@ -16,9 +17,7 @@ import torch
 from executorch.extension.audio.runtime.models.components.test import (
     flow_tts_fixture as fixture,
 )
-from safetensors.torch import save_file
 
-VOICE_FRAMES = 3
 SHORT = "Hi there."
 FIVE_WORDS = "One two three four five."
 FIRST = (
@@ -30,6 +29,38 @@ SECOND = (
     "morning songs above the calm and quiet river today."
 )
 
+CATALOG_PCM_SCALE = 32768
+
+
+class CatalogMimi(torch.nn.Module):
+    def __init__(self, decoder):
+        super().__init__()
+        self.decoder = decoder
+
+    def forward(self, latent, state):
+        result = self.decoder(latent, state)
+        if isinstance(result, tuple):
+            pcm, next_state = result
+            return pcm / CATALOG_PCM_SCALE, next_state
+        return result / CATALOG_PCM_SCALE
+
+
+class CatalogFlowLm(fixture.FlowLm):
+    def __init__(self, eos_position):
+        super().__init__(eos_position)
+        cache = torch.zeros(1, 1, fixture.MAX_CONTEXT, fixture.DIM)
+        self.register_buffer("cache", cache, persistent=False)
+
+    def forward(self, embeds, positions, noise, kv, compute_kv):
+        last = embeds[:, -1, :]
+        position = positions[-1:].float().view(1, 1)
+        latent = torch.cat([position, last[:, :1] + noise[:, :1]], dim=1)
+        voice = kv[0] + 2 * kv[1] + 4 * kv[2] + 8 * kv[3]
+        rows = embeds * compute_kv + voice
+        self.cache.index_copy_(2, positions, rows.unsqueeze(1))
+        latent = latent + self.cache[0, 0, 17, 1:2]
+        return latent, position - self.eos_position, (last + 1).unsqueeze(1)
+
 
 class PocketTtsSessionTest(unittest.TestCase):
     @classmethod
@@ -38,60 +69,26 @@ class PocketTtsSessionTest(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         cls.tokens = sentencepiece.SentencePieceProcessor(str(fixture.TOKENIZER))
 
-        def package(
-            name,
-            eos_position,
-            frame_rate,
-            pte=False,
-            voice_shape=(1, VOICE_FRAMES, fixture.DIM),
-            voice_value=0.0,
-        ):
+        def package(name, eos_position, frame_rate, pte=False, **metadata):
             directory = Path(cls.temp.name) / name
             directory.mkdir()
-            save = fixture.save_pte_package if pte else fixture.save_package
-            save(
-                directory,
-                "pocket_tts",
-                fixture.export_programs(eos_position, pte=pte),
-                frame_rate,
+            fixture.save_pocket_package(
+                directory, eos_position, frame_rate, pte=pte, **metadata
             )
-            if voice_shape is not None:
-                voice = "alba.safetensors" if pte else "default-voice.safetensors"
-                save_file(
-                    {"audio_prompt": torch.full(voice_shape, voice_value)},
-                    str(directory / voice),
-                )
             return directory
 
         cls.eos_position = max(cls.start(SHORT), cls.start(FIVE_WORDS)) + 1
-        cls.eos = package("eos", cls.eos_position, frame_rate=10.0)
+        cls.eos = package("eos", cls.eos_position, 10.0)
         cls.eos_pte = package("eos_pte", cls.eos_position, 10.0, pte=True)
-        cls.early_eos = package("early_eos", 0, frame_rate=1.0)
+        cls.early_eos = package("early_eos", 0, 1.0)
         cls.early_eos_pte = package("early_eos_pte", 0, 1.0, pte=True)
-        cls.budget = package("budget", 10**6, frame_rate=0.25)
+        cls.budget = package("budget", 10**6, 0.25)
         cls.budget_pte = package("budget_pte", 10**6, 0.25, pte=True)
-        bad_voice = (1, VOICE_FRAMES, fixture.DIM + 1)
-        cls.bad_voice = package("bad_voice", 10**6, 1.0, voice_shape=bad_voice)
-        cls.bad_voice_pte = package(
-            "bad_voice_pte", 10**6, 1.0, pte=True, voice_shape=bad_voice
-        )
-        cls.no_voice_pte = package(
-            "no_voice_pte", 10**6, 1.0, pte=True, voice_shape=None
-        )
-        save_file(
-            {"audio_prompt": torch.zeros(1, VOICE_FRAMES, fixture.DIM)},
-            str(cls.no_voice_pte / "default-voice.safetensors"),
-        )
-        cls.nonfinite_voice = package(
-            "nonfinite_voice", 0, 1.0, voice_value=float("nan")
-        )
-        cls.nonfinite_voice_pte = package(
-            "nonfinite_voice_pte", 0, 1.0, pte=True, voice_value=float("nan")
-        )
+        cls.package = staticmethod(package)
 
     @classmethod
     def start(cls, text):
-        return VOICE_FRAMES + len(cls.tokens.encode(text))
+        return fixture.VOICE_FRAMES + len(cls.tokens.encode(text))
 
     def eos_frames(self, text, frames_from_eos):
         start = self.start(text)
@@ -161,8 +158,8 @@ class PocketTtsSessionTest(unittest.TestCase):
                     pcm,
                     np.concatenate(
                         [
-                            fixture.frames(0, VOICE_FRAMES + len(first), n1),
-                            fixture.frames(0, VOICE_FRAMES + len(second), n2),
+                            fixture.frames(0, self.start(FIRST), n1),
+                            fixture.frames(0, self.start(SECOND), n2),
                         ]
                     ),
                 )
@@ -178,31 +175,35 @@ class PocketTtsSessionTest(unittest.TestCase):
                 np.testing.assert_array_equal(sampled[:, :2], exact[:, :2])
                 self.assertTrue(np.all(sampled[:, 2] != exact[:, 2]))
 
-    def test_names_what_the_package_gets_wrong(self):
-        expected_voice = (
-            ": audio_prompt must be [1, frames, 4] with 1 to 511 frames, "
-            "got [1, 3, 5]"
-        )
-        for package, message in [
-            (self.bad_voice, "default-voice.safetensors" + expected_voice),
-            (self.bad_voice_pte, "alba.safetensors" + expected_voice),
-            (
-                self.nonfinite_voice,
-                "default-voice.safetensors: audio_prompt contains non-finite values",
-            ),
-            (
-                self.nonfinite_voice_pte,
-                "alba.safetensors: audio_prompt contains non-finite values",
-            ),
-            (
-                self.no_voice_pte,
-                "pocket_tts: Needs alba.safetensors in the model directory",
-            ),
-        ]:
-            with self.subTest(package=package.name):
-                with self.assertRaises(subprocess.CalledProcessError) as error:
+    def test_names_what_the_voice_gets_wrong(self):
+        shape = (1, 2, 1, fixture.VOICE_FRAMES, 1)
+        for pte in (False, True):
+            package = self.package(f"bad-voice-{pte}", 0, 1.0, pte=pte)
+            for caches, message in (
+                (
+                    torch.zeros(*shape, fixture.DIM + 1),
+                    "cache has invalid shape [2,1,3,1,5]",
+                ),
+                (
+                    torch.full((*shape, fixture.DIM), float("nan")),
+                    "cache contains non-finite values",
+                ),
+            ):
+                fixture.save_voice(package, "alba", fixture.VOICE_FRAMES, caches)
+                with self.subTest(pte=pte, message=message), self.assertRaises(
+                    subprocess.CalledProcessError
+                ) as error:
                     fixture.synthesize(package, SHORT)
-                self.assertIn(message, error.exception.stderr)
+                self.assertIn(
+                    f"voice-alba.safetensors: transformer.layers.0.self_attn/{message}",
+                    error.exception.stderr,
+                )
+            (package / "voices.json").unlink()
+            with self.subTest(pte=pte), self.assertRaises(
+                subprocess.CalledProcessError
+            ) as error:
+                fixture.synthesize(package, SHORT)
+            self.assertIn("Missing model asset voices.json", error.exception.stderr)
 
     def test_rejects_empty_text_and_pronunciation_chunks(self):
         for eos in (self.eos, self.eos_pte):
@@ -216,9 +217,93 @@ class PocketTtsSessionTest(unittest.TestCase):
                         fixture.synthesize(eos, text, phonemes=phonemes, flags=flags)
                     self.assertIn(message, error.exception.stderr)
 
-    def test_rejects_unsupported_options(self):
-        for package in (self.eos, self.eos_pte):
-            fixture.assert_rejects_unsupported_options(self, package, SHORT)
+    def test_catalog_selects_voice_and_checks_language(self):
+        for pte in (False, True):
+            decoder, decoder_args, _ = fixture.mimi_program(pte)
+            directory = self.package(
+                f"catalog-{pte}",
+                0,
+                10.0,
+                pte=pte,
+                flow_lm=CatalogFlowLm,
+                layers=2,
+                extra={"mimi_decode": (CatalogMimi(decoder), decoder_args, None)},
+            )
+            fixture.write_voice_catalog(directory, ["estelle", "anna", "alba"], "fr")
+            cases = (("alba", 18, 1.0), ("estelle", 20, 2.0))
+            for name, frames, value in cases:
+                capacity = frames + 3
+                cache = torch.arange(capacity * fixture.DIM, dtype=torch.float32)
+                keys = cache.reshape(1, capacity, 1, fixture.DIM)
+                caches = [
+                    torch.stack((keys + value + offset, keys + value + offset + 100))
+                    for offset in (0, 1000)
+                ]
+                fixture.save_voice(directory, name, frames, caches)
+            expected_audio = {}
+            for name, frames, value in cases:
+                flags = ["--language=fr"]
+                if name == "alba":
+                    flags.append("--voice=alba")
+                with self.subTest(pte=pte, voice=name):
+                    try:
+                        pcm, status = fixture.synthesize(
+                            directory, SHORT, temperature=0, flags=flags
+                        )
+                    except subprocess.CalledProcessError as error:
+                        self.fail(error.stderr)
+                    self.assertEqual(status, "complete")
+                    expected = fixture.frames(
+                        0, frames + len(self.tokens.encode(SHORT)), 5
+                    )
+                    # Channel 1 holds the real part of key channels 2 and 3 before RoPE.
+                    angle = 17 / math.sqrt(fixture.MAX_PERIOD)
+                    row = 4 * 17 + value
+                    for weight, offset in ((1, 0), (4, 1000)):
+                        real, imaginary = row + offset + 2, row + offset + 3
+                        expected[:, 1:] += weight * (
+                            real * math.cos(angle) + imaginary * math.sin(angle)
+                        )
+                    for weight, offset in ((2, 100), (8, 1100)):
+                        expected[:, 1:] += weight * (row + offset + 1)
+                    expected /= CATALOG_PCM_SCALE
+                    np.testing.assert_allclose(pcm, expected, rtol=1e-6)
+                    expected_audio[name] = pcm
+
+            for flag, message in (
+                ("--language=en", 'Unknown language "en"'),
+                ("--speed=1.5", "no speed control"),
+                (
+                    "--voice=unknown",
+                    'Unknown voice "unknown"; choose from estelle, alba',
+                ),
+                (
+                    "--voice=anna",
+                    'Voice "anna" isn\'t installed. Add voice-anna.safetensors',
+                ),
+            ):
+                with self.subTest(pte=pte, flag=flag), self.assertRaises(
+                    subprocess.CalledProcessError
+                ) as error:
+                    fixture.synthesize(directory, SHORT, temperature=0, flags=[flag])
+                self.assertIn(message, error.exception.stderr)
+
+            fixture.write_voice_catalog(directory, ["anna", "alba", "estelle"], "fr")
+            pcm, _ = fixture.synthesize(directory, SHORT, temperature=0)
+            np.testing.assert_array_equal(pcm, expected_audio["alba"])
+
+            for voices, message in (
+                (["anna"], "none of the listed voice files are in the package"),
+                (["estelle", "estelle"], "invalid or duplicate voice: estelle"),
+                (["../alba"], "invalid or duplicate voice: ../alba"),
+                (["a" * 60_000], "invalid or duplicate voice:"),
+            ):
+                fixture.write_voice_catalog(directory, voices, "fr")
+                with self.subTest(pte=pte, voices=voices), self.assertRaises(
+                    subprocess.CalledProcessError
+                ) as error:
+                    fixture.synthesize(directory, SHORT, temperature=0)
+                self.assertIn(message, error.exception.stderr)
 
     def test_profiling_preserves_pcm_and_times_mimi(self):
         expected = self.eos_frames(SHORT, 5)
@@ -227,15 +312,7 @@ class PocketTtsSessionTest(unittest.TestCase):
                 fixture.assert_mimi_profile(self, package, SHORT, expected)
 
     def test_invalid_sample_rate_fails_before_truncating_output_in_both_modes(self):
-        directory = Path(self.temp.name) / "invalid-rate"
-        directory.mkdir()
-        fixture.save_package(
-            directory,
-            "pocket_tts",
-            fixture.export_programs(self.eos_position),
-            frame_rate=10.0,
-            sample_rate=0,
-        )
+        directory = self.package("invalid-rate", 0, 10.0, sample_rate=0)
         output = directory / "existing.f32"
         output.write_bytes(b"existing audio")
         for enabled in ("false", "true"):

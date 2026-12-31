@@ -100,9 +100,11 @@ if(EXECUTORCH_BUILD_TESTS)
     common/test/TextTest.cpp
     models/phonon/test/PhononModelTest.cpp
     models/pocket_tts/test/PocketTtsModelTest.cpp
+    models/pocket_tts/test/PocketTtsSessionTest.cpp
     tts/test/TextNormalizerTest.cpp
     tts/test/TtsModelTest.cpp
     tts/test/TtsProfileTest.cpp
+    tts/test/VoicesTest.cpp
     tts/testing/test/PcmComparisonTest.cpp
   )
   target_link_libraries(

@@ -35,6 +35,16 @@ caller's `RunnerRef` to each component that runs a method.
 Register `create_model` in the [TTS model table](tts/TtsModels.cpp) and add
 the model's build target to [`tts_models`](tts/BUCK).
 
+#### Preset voices
+
+Models with preset voices use [`Voices`](tts/Voices.h), supplying one function
+that reads and checks a voice file from a path. It loads the default voice at
+startup, fills `TtsCapabilities`, resolves `input.voice`, and caches one
+additional voice per session in `Voices::Cache` so a damaged extra voice fails
+only that request and leaves the previous voice working. Call `select` when
+each request passes the voice data to the model, and `apply` when the voice is
+written into the model's cache.
+
 ### Optional stage timings
 
 Use [`TtsProfile::Scope`](tts/TtsProfile.h) with `input.profile` and a stage

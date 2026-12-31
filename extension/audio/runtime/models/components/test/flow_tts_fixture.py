@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import os
 import shutil
 import subprocess
@@ -13,10 +14,13 @@ import numpy as np
 import torch
 from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, to_edge
 from executorch.exir.native import to_native
+from safetensors.torch import save_file
 
 DIM, LATENT_DIM, FRAME_SAMPLES = 4, 2, 3
 SAMPLE_RATE = 24000
 MAX_PREFILL, MAX_CONTEXT = 16, 512
+MAX_PERIOD = 10000.0
+VOICE_FRAMES = 3
 AUDIO_BOS_ID = 65536
 BOS = 0.5
 TOKENIZER = Path(os.environ["TOKENIZER_RESOURCES"]) / "test_sentencepiece.model"
@@ -32,6 +36,11 @@ class FlowLm(torch.nn.Module):
         position = positions[-1:].float().view(1, 1)
         latent = torch.cat([position, last[:, :1] + noise[:, :1]], dim=1)
         return latent, position - self.eos_position, (last + 1).unsqueeze(1)
+
+
+class KvInputFlowLm(FlowLm):
+    def forward(self, embeds, positions, noise, kv, compute_kv):
+        return super().forward(embeds * compute_kv + kv[:1], positions, noise)
 
 
 class Mimi(torch.nn.Module):
@@ -142,6 +151,64 @@ def save_pte_package(
     if external_constants:
         program.write_tensor_data_to_file(directory)
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
+
+
+def write_voice_catalog(directory, voices, language):
+    entries = [{"name": name, "file": f"voice-{name}.safetensors"} for name in voices]
+    (directory / "voices.json").write_text(
+        json.dumps({"languages": [language], "voices": entries})
+    )
+
+
+def save_voice(directory, name, frames, caches):
+    """Each layer's cache is [2, 1, T, heads, head_dim], keys then values."""
+    tensors = {}
+    for layer, cache in enumerate(caches):
+        prefix = f"transformer.layers.{layer}.self_attn/"
+        tensors |= {
+            prefix + "offset": torch.tensor([frames]),
+            prefix + "pad": torch.tensor([0]),
+            prefix + "cache": cache,
+        }
+    save_file(tensors, str(directory / f"voice-{name}.safetensors"))
+
+
+def save_pocket_package(
+    directory,
+    eos_position,
+    frame_rate,
+    *,
+    pte=False,
+    flow_lm=KvInputFlowLm,
+    layers=1,
+    extra=None,
+    **metadata,
+):
+    seq = torch.export.Dim("seq", min=1, max=MAX_PREFILL)
+    inputs = (
+        torch.zeros(1, 2, DIM),
+        torch.arange(2),
+        torch.zeros(1, LATENT_DIM),
+        torch.zeros(2 * layers, 2, DIM),
+        torch.zeros(1),
+    )
+    shapes = ({1: seq}, {0: seq}, None, {1: seq}, None)
+    methods = {"flow_lm": (flow_lm(eos_position), inputs, shapes)} | (extra or {})
+    save = save_pte_package if pte else save_package
+    save(
+        directory,
+        "pocket_tts",
+        export_programs(eos_position, methods, pte=pte),
+        frame_rate,
+        flow_lm_layers=layers,
+        flow_lm_heads=1,
+        flow_lm_max_period=MAX_PERIOD,
+        **metadata,
+    )
+    write_voice_catalog(directory, ["alba"], "en")
+    save_voice(
+        directory, "alba", VOICE_FRAMES, torch.zeros(layers, 2, 1, VOICE_FRAMES, 1, DIM)
+    )
 
 
 def _run(directory, text, phonemes=None, temperature=None, *, profile=True, flags=()):

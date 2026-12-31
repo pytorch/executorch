@@ -44,6 +44,9 @@ Config Config::load(ProgramRef model) {
           : std::optional(require_int(
                 model, "audio_bos_id", 0, std::numeric_limits<int64_t>::max())),
   };
+  if (model.metadata_int("flow_lm_layers")) {
+    config.kv_rows = 2 * require_int(model, "flow_lm_layers", 1, 128);
+  }
   const int64_t d = config.dim, p = config.max_prefill;
   require_signature(
       model,
@@ -53,12 +56,18 @@ Config Config::load(ProgramRef model) {
   if (has_bos_method) {
     require_signature(model, "bos_embeds", {}, {{kFloat, {1, 1, d}}});
   }
+  std::vector<TensorSpec> inputs{
+      {kFloat, {1, p, d}, {1, 1, d}},
+      {kLong, {p}, {1}},
+      {kFloat, {1, config.latent_dim}}};
+  if (config.kv_rows > 0) {
+    inputs.push_back({kFloat, {config.kv_rows, p, d}, {config.kv_rows, 1, d}});
+    inputs.push_back({kFloat, {1}});
+  }
   require_signature(
       model,
       "flow_lm",
-      {{kFloat, {1, p, d}, {1, 1, d}},
-       {kLong, {p}, {1}},
-       {kFloat, {1, config.latent_dim}}},
+      inputs,
       {{kFloat, {1, config.latent_dim}},
        {kFloat, {1, 1}},
        {kFloat, {1, 1, d}}});
@@ -85,6 +94,24 @@ int64_t FlowLm::prefill(std::span<const float> embeds, int64_t pos) {
     pos += count;
   }
   return pos;
+}
+
+int64_t FlowLm::load_kv(std::span<const float> kv) {
+  const int64_t rows = config_.kv_rows, dim = config_.dim;
+  const auto seq = static_cast<int64_t>(kv.size()) / (rows * dim);
+  const std::vector<float> embeds(std::min(seq, config_.max_prefill) * dim);
+  std::fill(noise_.begin(), noise_.end(), 0.0f);
+  for (int64_t start = 0; start < seq; start += config_.max_prefill) {
+    const int64_t count = std::min(config_.max_prefill, seq - start);
+    std::vector<float> chunk;
+    chunk.reserve(rows * count * dim);
+    for (int64_t row = 0; row < rows; ++row) {
+      const auto values = kv.subspan((row * seq + start) * dim, count * dim);
+      chunk.insert(chunk.end(), values.begin(), values.end());
+    }
+    step(embeds.data(), count, start, chunk.data());
+  }
+  return seq;
 }
 
 std::vector<float> FlowLm::embed_tokens(std::span<const int64_t> tokens) const {
@@ -151,15 +178,32 @@ Stop FlowLm::generate(
   return Stop::kLimit;
 }
 
-float FlowLm::step(const float* embeds, int64_t seq, int64_t pos) {
+float FlowLm::step(
+    const float* embeds,
+    int64_t seq,
+    int64_t pos,
+    const float* kv) {
   std::vector<int64_t> positions(seq);
   std::iota(positions.begin(), positions.end(), pos);
+  std::vector<TensorArg> inputs{
+      {kFloat, {1, seq, config_.dim}, const_cast<float*>(embeds)},
+      {kLong, {seq}, positions.data()},
+      {kFloat, {1, config_.latent_dim}, noise_.data()}};
+  float compute_kv = kv == nullptr ? 1.0f : 0.0f;
+  if (config_.kv_rows > 0) {
+    if (kv == nullptr) {
+      const size_t size = config_.kv_rows * seq * config_.dim;
+      zero_kv_.resize(std::max(zero_kv_.size(), size));
+      kv = zero_kv_.data();
+    }
+    inputs.push_back(
+        {kFloat, {config_.kv_rows, seq, config_.dim}, const_cast<float*>(kv)});
+    inputs.push_back({kFloat, {1}, &compute_kv});
+  }
   float eos_logit = 0.0f;
   run(session_,
       "flow_lm",
-      {{kFloat, {1, seq, config_.dim}, const_cast<float*>(embeds)},
-       {kLong, {seq}, positions.data()},
-       {kFloat, {1, config_.latent_dim}, noise_.data()}},
+      inputs,
       {{kFloat, {1, config_.latent_dim}, latent_.data()},
        {kFloat, {1, 1}, &eos_logit},
        {kFloat, {1, 1, config_.dim}, next_embeds_.data()}});

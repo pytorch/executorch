@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -51,6 +52,8 @@ struct TtsCapabilities {
   bool temperature = false;
   bool speed = false;
   std::vector<std::string> voices;
+  // Files to add to the package, by voice name.
+  std::map<std::string, std::string> missing_voices;
   std::vector<std::string> languages;
 };
 
