@@ -29,7 +29,10 @@ class ActivationFusionPass(ExportPass):
     """Fuse activations into preceding Cortex-M quantized operators.
 
     Supported activation patterns:
-        q-> [conv2d, linear, max_pool2d] -> [relu, hardtanh, hardsigmoid, clamp] -> dq
+        q-> [conv2d, linear, add, sub, max_pool2d] -> [relu, hardtanh, hardsigmoid, clamp] -> dq
+
+    Independently quantized Hardsigmoid uses a lookup table when the
+    producer cannot represent its shifted zero point or is max pooling.
 
     Fusing works by clamping the quantized output range (and zero-point when
     required) of the preceding Cortex-M operator, then removing the activation
@@ -128,14 +131,14 @@ class ActivationFusionPass(ExportPass):
 
         return qparams_dict
 
-    def _update_qparams_hardsigmoid(self, quant_dict):
+    def _update_qparams_hardsigmoid(self, quant_dict, *, allow_lut: bool) -> bool:
         """
-        Returns quant_dict with scale and zp updated to match hardsigmoid activation.
+        Update scale and zero point, returning False if a LUT is needed.
 
         The quantized output from the hard sigmoid is defined by
             Q(y) = clamp(round(y/scale + zp), qmin, qmax)
             y = clamp(x/6 + 1/2, 0, 1)
-        where x is the output of the fused activation op, conv or linear.
+        where x is the output of the preceding operator.
 
         Q(y) can be rewritten as a function of only x:
             Q(y) = clamp(round(clamp(x/6 + 1/2, 0, 1)/scale + zp), qmin, qmax)
@@ -157,8 +160,12 @@ class ActivationFusionPass(ExportPass):
         new_zp = quant_dict["zp"] + round(1 / (2 * quant_dict["scale"]))
         clamped_new_zp = max(quant_dict["qmin"], min(quant_dict["qmax"], new_zp))
 
+        if allow_lut and new_zp != clamped_new_zp:
+            return False
+
         quant_dict["scale"] = new_scale
         quant_dict["zp"] = clamped_new_zp
+        return True
 
     def call(self, graph_module: GraphModule) -> PassResult:
         modified = False
@@ -195,7 +202,10 @@ class ActivationFusionPass(ExportPass):
                 continue
 
             if node.target == exir_ops.edge.aten.hardsigmoid.default:
-                self._update_qparams_hardsigmoid(qparams_dict)
+                if not self._update_qparams_hardsigmoid(
+                    qparams_dict, allow_lut=bool(node.meta.get("input_qparams"))
+                ):
+                    continue
 
             input_node.meta["output_qparams"][0] = QuantArgs(**qparams_dict)
             input_node.meta[FUSED_ACTIVATION_META] = True

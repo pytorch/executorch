@@ -250,9 +250,15 @@ def _via_torch(fn: Callable[[torch.Tensor], torch.Tensor]) -> Callable[[float], 
     return evaluate
 
 
+def _hardsigmoid(x: float) -> float:
+    return min(6.0, max(0.0, x + 3)) / 6
+
+
 _ACTIVATION_FNS: dict[EdgeOpOverload, Callable[[float], float]] = {
     exir_ops.edge.aten.sigmoid.default: _stable_sigmoid,
-    exir_ops.edge.aten.hardswish.default: lambda x: x * min(6.0, max(0.0, x + 3)) / 6,
+    # Fall back to a table when the producer cannot absorb the rescale.
+    exir_ops.edge.aten.hardsigmoid.default: _hardsigmoid,
+    exir_ops.edge.aten.hardswish.default: lambda x: x * _hardsigmoid(x),
     exir_ops.edge.aten.tanh.default: math.tanh,
     exir_ops.edge.aten.silu.default: _stable_silu,
     exir_ops.edge.aten.gelu.default: _gelu,

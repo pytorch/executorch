@@ -183,6 +183,8 @@ SOFTMAX_OP_PATTERNS = {
 }
 
 ACTIVATION_OP_PATTERNS = {
+    (torch.ops.aten.hardsigmoid.default,): CortexMActivationCheck,
+    (torch.ops.aten.hardsigmoid_.default,): CortexMActivationCheck,
     (torch.ops.aten.sigmoid.default,): CortexMActivationCheck,
     (torch.ops.aten.sigmoid_.default,): CortexMActivationCheck,
     (torch.ops.aten.tanh.default,): CortexMActivationCheck,

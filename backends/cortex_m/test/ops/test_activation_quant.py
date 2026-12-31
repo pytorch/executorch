@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -27,6 +28,17 @@ _OPS_AFTER = {
     "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
     "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
 }
+
+
+class _Hardsigmoid(torch.nn.Hardsigmoid):
+    ops_before_transforms = {
+        **_OPS_BEFORE,
+        "executorch_exir_dialects_edge__ops_aten_hardsigmoid_default": 1,
+    }
+    ops_after_transforms = {
+        **_OPS_AFTER,
+        "executorch_exir_dialects_edge__ops_aten_hardsigmoid_default": 0,
+    }
 
 
 class _Sigmoid(torch.nn.Module):
@@ -175,6 +187,26 @@ def _zero_input(shape):
 # non-zero `input_zp`, exercising the `(q - input_zp) * input_scale` term in
 # the LUT formula; all-zero inputs pin down the lut entry at `input_zp + 128`.
 test_cases = {
+    "hardsigmoid_rank1": McuTestCase(
+        model=_Hardsigmoid(),
+        example_inputs=(ramp_tensor(-5, 5, (11,)),),
+    ),
+    "hardsigmoid_rank4": McuTestCase(
+        model=_Hardsigmoid(),
+        example_inputs=(ramp_tensor(-4, 4, (1, 8, 4, 4)),),
+    ),
+    "hardsigmoid_saturating": McuTestCase(
+        model=_Hardsigmoid(),
+        example_inputs=(ramp_tensor(-50, 50, (32,)),),
+    ),
+    "hardsigmoid_asymmetric_zp": McuTestCase(
+        model=_Hardsigmoid(),
+        example_inputs=(ramp_tensor(-1, 9, (16,)),),
+    ),
+    "hardsigmoid_zero": McuTestCase(
+        model=_Hardsigmoid(),
+        example_inputs=(_zero_input((16,)),),
+    ),
     "sigmoid_rank1": McuTestCase(
         model=_Sigmoid(),
         example_inputs=(ramp_tensor(-6, 6, (16,)),),
@@ -195,12 +227,16 @@ test_cases = {
         model=_Sigmoid(),
         example_inputs=(_zero_input((16,)),),
     ),
-    # These three activate the placeholder itself, so calibration rewrites the
+    # These cases activate the placeholder itself, so calibration rewrites the
     # input tensor. Building it per call keeps one case from feeding the next;
     # within a case both sides still see the rewritten tensor, which narrows the
     # compared range. That is fine here -- they exist to prove the in-place
     # spelling gets annotated, and the functional siblings above already cover
     # the LUT over its full range -- but do not read them as range coverage.
+    "hardsigmoid_inplace": McuTestCase(
+        model=_Hardsigmoid(inplace=True),
+        example_inputs=lambda: (ramp_tensor(-4, 4, (1, 8, 4, 4)),),
+    ),
     "sigmoid_inplace": McuTestCase(
         model=_SigmoidInplace(),
         example_inputs=lambda: (ramp_tensor(-4, 4, (1, 8, 4, 4)),),
@@ -359,6 +395,9 @@ def test_dialect_quantized_activation(test_case, cortex_m_target):
         },
         qtol=1,
     )
+    if isinstance(test_case.model, _Hardsigmoid):
+        tester.to_executorch().serialize()
+        assert b"aten::hardsigmoid" not in tester.get_artifact()
 
 
 @parametrize("test_case", test_cases)
