@@ -92,6 +92,11 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
    * tokens to generate is reached or eos token is generated, then returns
    * generated text and perf stats through callbacks.
    *
+   * With a KV cache and without a reset() in between, the prompt continues the
+   * conversation. The last token of the previous reply is prefilled in front of
+   * the prompt, unless it is a special token, such as EOS, that the prompt
+   * already starts with.
+   *
    * @param prompt The input text to generate from
    * @param config Configuration parameters for text generation (e.g.,
    * max_new_tokens, temperature)
@@ -108,7 +113,8 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
 
   /**
    * Prefill multimodal inputs into the KV cache without generating.
-   * Only text inputs are processed; non-text inputs are skipped.
+   * Only text inputs are processed; non-text inputs are skipped. As in
+   * generate(), the last token of the previous reply goes in front.
    * @param inputs A vector of MultimodalInput objects.
    * @param num_bos Number of BOS tokens to prepend during text encoding.
    * @param num_eos Number of EOS tokens to append during text encoding.
@@ -167,6 +173,10 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
  private:
   friend struct RunnerFactoryTestAccess;
 
+  // Puts pending_token_ in front of tokens, unless it is in the cache already
+  // or is a special token that they already start with.
+  void add_pending_token(std::vector<uint64_t>& tokens) const;
+
   // Components
   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;
   std::unordered_map<std::string, int64_t> metadata_;
@@ -192,6 +202,11 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
   // temperature.
   // Deprecated, we should rely on the temperature in GenerationConfig instead.
   float temperature_ = -1.0f;
+
+  // Last token of the previous reply. It is not in the KV cache while pos_ is
+  // pending_pos_, so the next prefill starts with it.
+  std::optional<uint64_t> pending_token_;
+  int64_t pending_pos_ = 0;
 
   // Token predicted by the last prefill() call, consumed by generate("").
   std::optional<uint64_t> prefill_next_token_;

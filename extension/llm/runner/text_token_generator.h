@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <executorch/extension/llm/runner/stats.h>
@@ -112,6 +113,15 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   }
 
   /**
+   * The last token of the last successful generate() call. It was sampled but
+   * not run through the model, so it is not in the KV cache. Never set without
+   * a KV cache.
+   */
+  std::optional<uint64_t> last_token() const {
+    return last_token_;
+  }
+
+  /**
    * Stop the generation loop.
    */
   inline void stop() {
@@ -132,6 +142,10 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    */
   bool inline is_loaded() const {
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
+  }
+
+  bool is_eos(uint64_t token) const {
+    return eos_ids_->find(token) != eos_ids_->end();
   }
 
  private:
@@ -237,11 +251,14 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       }
 
       // data-dependent terminating condition: we have n_eos_ number of EOS
-      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
+      if (!ignore_eos_ && is_eos(cur_token)) {
         printf("\n");
         ET_LOG(Info, "\nReached to the end of generation");
         break;
       }
+    }
+    if (use_kv_cache_) {
+      last_token_ = cur_token;
     }
     return pos - start_pos;
   }
@@ -257,6 +274,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
   std::unique_ptr<std::unordered_set<uint64_t>> eos_ids_;
   bool use_kv_cache_;
   bool ignore_eos_ = false;
+  std::optional<uint64_t> last_token_;
 
   std::vector<std::shared_ptr<LogitProcessor>> logit_processors_;
 

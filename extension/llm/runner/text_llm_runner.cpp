@@ -144,6 +144,7 @@ Error TextLLMRunner::generate(
 
     // encode the (string) prompt into tokens sequence
     prompt_tokens = encode_res.get();
+    add_pending_token(prompt_tokens);
     num_prompt_tokens = prompt_tokens.size();
 
     ET_CHECK_OR_RETURN_ERROR(
@@ -258,6 +259,8 @@ Error TextLLMRunner::generate(
   int64_t num_generated_tokens = generate_result.get();
 
   pos_ += num_generated_tokens;
+  pending_token_ = text_token_generator_->last_token();
+  pending_pos_ = pos_;
 
   stats_->inference_end_ms = time_in_ms();
   if (!config.warming) {
@@ -289,6 +292,24 @@ Error TextLLMRunner::generate(
   return Error::Ok;
 }
 
+void TextLLMRunner::add_pending_token(std::vector<uint64_t>& tokens) const {
+  // If pos_ has moved, even in a call that failed, the token is in the cache.
+  if (!pending_token_.has_value() || pos_ != pending_pos_ || tokens.empty()) {
+    return;
+  }
+  const uint64_t token = *pending_token_;
+  if (tokens.front() == token) {
+    // Apps may already send the end token. It is not always in the EOS ids, so
+    // check for any special token. For other tokens the match is a coincidence.
+    auto text = tokenizer_->decode(token, token, /*skip_special_tokens=*/true);
+    if (text_token_generator_->is_eos(token) ||
+        (text.ok() && text.get().empty())) {
+      return;
+    }
+  }
+  tokens.insert(tokens.begin(), token);
+}
+
 Result<uint64_t> TextLLMRunner::prefill(
     const std::vector<MultimodalInput>& inputs,
     int32_t num_bos,
@@ -306,6 +327,7 @@ Result<uint64_t> TextLLMRunner::prefill(
           "Failed to encode prompt %s",
           input.get_text().c_str());
       std::vector<uint64_t> tokens = encode_res.get();
+      add_pending_token(tokens);
       auto prefill_res = text_prefiller_->prefill(tokens, pos_);
       ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
       prefill_next_token_ = prefill_res.get();
@@ -362,6 +384,7 @@ void TextLLMRunner::stop() {
 void TextLLMRunner::reset() {
   stats_->reset();
   pos_ = 0;
+  pending_token_.reset();
   prefill_next_token_.reset();
 }
 
