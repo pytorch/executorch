@@ -23,6 +23,7 @@ def define_common_targets():
             ] if aten else [],
             exported_deps = [
                 "//executorch/runtime/core/exec_aten:lib" + aten_suffix,
+                "//executorch/runtime/core/exec_aten/util:scalar_type_util" + aten_suffix,
                 "//executorch/runtime/platform:compiler",
             ],
         )
