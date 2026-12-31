@@ -224,6 +224,9 @@ struct CudaDFlashTestPeer {
         });
     return attempts;
   }
+  static Module& target_module(DFlash& executor) {
+    return executor.target_->module();
+  }
   static bool poisoned(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).poisoned;
   }
@@ -1183,6 +1186,84 @@ TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
     EXPECT_EQ(soft_tokens(cap).error(), rt::Error::InvalidArgument)
         << "cap=" << cap;
   }
+}
+
+TEST(Cuda8da4wVision, ImagesOffLeavesTheVisionEncoderUnloaded) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  // The program's target also serves without its draft.
+  const auto artifact = std::string(dir) + "/dflash2";
+  for (const bool use_dflash : {false, true}) {
+    std::vector<Tokens> text;
+    for (const bool images : {true, false}) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "dflash=" << use_dflash << " images=" << images);
+      llm::MuseGlimmerBackendConfig config;
+      config.backend = "cuda";
+      config.model_path = artifact + "/model.pte";
+      config.data_path = artifact + "/aoti_cuda_blob.ptd";
+      // Images off never reads the position table.
+      config.pos_embed_path =
+          artifact + (images ? "/pos_embed.bin" : "/missing_pos_embed.bin");
+      config.max_sessions = 1;
+      config.max_session_tokens = 48;
+      config.use_dflash = use_dflash;
+      config.enable_vision = images;
+      auto backend = llm::create_muse_glimmer_backend(config);
+      ASSERT_TRUE(backend.ok());
+      auto& executor = *backend->executor;
+      ASSERT_TRUE(executor.initialize());
+      EXPECT_EQ(backend->preparation->has_vision, images);
+      if (!images) {
+        EXPECT_FALSE(backend->preparation->has_video);
+      }
+      auto& module = use_dflash
+          ? Peer::target_module(static_cast<DFlash&>(executor))
+          : static_cast<cb::CudaExecutor&>(executor).module();
+      for (const auto* name :
+           {"vision_encoder", "embed_text", cb::kEmbeddingsMethod}) {
+        EXPECT_EQ(module.is_method_loaded(name), images) << name;
+      }
+
+      const auto sid = executor.open_session();
+      ASSERT_TRUE(sid);
+      executor.set_sampling(*sid, {}, 0);
+      Tokens tokens{11, 12, 13};
+      int position = 0;
+      for (int step = 0; step < 4; ++step) {
+        b::BatchOutput out;
+        const int next = position + static_cast<int>(tokens.size());
+        ASSERT_TRUE(executor.execute({{input(*sid, position, tokens)}}, out));
+        ASSERT_EQ(out.outputs.size(), 1);
+        ASSERT_TRUE(out.outputs[0] && !out.outputs[0]->tokens.empty());
+        const auto& emitted = out.outputs[0]->tokens;
+        if (images) {
+          text.push_back(emitted);
+        } else {
+          EXPECT_EQ(emitted, text[step]);
+        }
+        position = next + static_cast<int>(emitted.size()) - 1;
+        tokens = {emitted.back()};
+      }
+      executor.close_session(*sid);
+    }
+  }
+}
+
+TEST(MuseGlimmerBackendFactory, OtherBackendsRefuseImagesOff) {
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "other";
+  EXPECT_EQ(
+      llm::create_muse_glimmer_backend(config).error(),
+      rt::Error::NotSupported);
+  config.enable_vision = false;
+  EXPECT_EQ(
+      llm::create_muse_glimmer_backend(config).error(),
+      rt::Error::InvalidArgument);
 }
 
 // Exercise the production factory (including metadata validation) and the real

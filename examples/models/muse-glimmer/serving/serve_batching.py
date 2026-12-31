@@ -81,6 +81,14 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 def _add_vision_arguments(parser):
     parser.add_argument(
+        "--image",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="--backend cuda: serve images, and video where supported, when the "
+        "program has a vision encoder; --no-image serves text only and never loads "
+        "the encoder.",
+    )
+    parser.add_argument(
         "--native-vision-ptn",
         help="Optional Native image encoder PTN, exported from the base's model.",
     )
@@ -287,7 +295,10 @@ def _parse_args(argv=None):
     _validate_image_byte_limits(parser, args)
     if not (0 <= args.bos_id <= _UINT64_MAX and 0 <= args.eos_id <= _UINT64_MAX):
         parser.error("BOS and EOS IDs must be uint64 values")
-    if 4 * ((args.max_image_bytes + 2) // 3) + 1024 > args.max_request_bytes:
+    if (
+        args.image
+        and 4 * ((args.max_image_bytes + 2) // 3) + 1024 > args.max_request_bytes
+    ):
         parser.error("--max-request-bytes must fit the base64 image plus JSON framing")
     _validate_vision_flags(parser, args)
     _validate_backend(parser, args)
@@ -366,6 +377,8 @@ def _check_vision_provenance(parser, args):
 
 
 def _validate_vision_flags(parser, args):
+    if not args.image and args.backend != "cuda":
+        parser.error("--no-image requires --backend cuda")
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")
@@ -517,6 +530,7 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("image", None if args.image else "false"),
         ("kv_storage", args.kv_storage),
         ("kv_quant_impl", args.kv_quant_impl),
         ("native_device", args.native_device),

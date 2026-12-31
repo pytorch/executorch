@@ -790,7 +790,9 @@ bool CudaExecutor::initialize() {
       return false;
     }
   }
-  if (embeddings_method_ &&
+  // Only an embedder's steps run it, and it holds its own input and output
+  // buffers.
+  if (embedder_ &&
       module_->load_method(
           kEmbeddingsMethod,
           /*planned_memory=*/nullptr,
@@ -1338,7 +1340,7 @@ bool CudaExecutor::execute_embeddings(
   using ::executorch::aten::SizesType;
   const auto& embeddings = *step.embeddings;
   const int total = static_cast<int>(step.positions.size());
-  if (!embeddings_method_ || embeddings.dim() != 3 || embeddings.size(0) != 1 ||
+  if (!embedder_ || embeddings.dim() != 3 || embeddings.size(0) != 1 ||
       embeddings.size(1) != total ||
       embeddings.size(2) != embeddings_method_->hidden ||
       embeddings.scalar_type() != embeddings_method_->dtype ||
