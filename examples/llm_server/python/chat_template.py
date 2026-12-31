@@ -66,10 +66,22 @@ def _validated_system_profile(profile: Any) -> dict[str, str]:
     if not profile:
         raise ValueError("system profile must define at least one field")
     for key, value in profile.items():
-        if key not in ("model_identity", "tool_use_instruction"):
+        if key not in (
+            "model_identity",
+            "tool_use_instruction",
+            "tool_preamble",
+            "tool_recipient_order",
+        ):
             raise ValueError(f"unknown system profile field: {key!r}")
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"system profile field {key!r} must be a nonempty string")
+    if profile.get("tool_recipient_order", "declaration") not in (
+        "declaration",
+        "sorted",
+    ):
+        raise ValueError(
+            "system profile tool_recipient_order must be 'declaration' or 'sorted'"
+        )
     return dict(profile)
 
 
