@@ -199,7 +199,14 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         !tensor_abi(embed_output, dtype, {1, embed_capacity, hidden})) {
       return Error::InvalidProgram;
     }
-    const bool has_vision = names.count("vision_encoder") != 0;
+    const bool program_has_vision = names.count("vision_encoder") != 0;
+    const bool has_vision = program_has_vision && config.enable_vision;
+    if (program_has_vision && !has_vision) {
+      ET_LOG(
+          Info,
+          "Muse Glimmer MLX: images and video are off; vision_encoder stays "
+          "unloaded");
+    }
     muse_glimmer_abi::VisionCapabilities vision;
     if (has_vision) {
       ET_ASSIGN_OR_RETURN(

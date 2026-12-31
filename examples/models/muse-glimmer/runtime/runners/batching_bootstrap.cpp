@@ -60,8 +60,8 @@ DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
 DEFINE_bool(
     image,
     true,
-    "CUDA: serve images, and video where supported, when the program has a "
-    "vision_encoder; --image=false serves text only and never loads the "
+    "CUDA and MLX: serve images, and video where supported, when the program "
+    "has a vision_encoder; --image=false serves text only and never loads the "
     "encoder");
 #if defined(EXECUTORCH_BUILD_CUDA)
 DEFINE_string(backend, "cuda", "Executor backend");
@@ -216,8 +216,8 @@ create_muse_glimmer_batching_runtime(
     throw std::invalid_argument(
         "--kv_column_compaction_delay_ms requires --backend=cuda");
   }
-  if (!FLAGS_image && FLAGS_backend != "cuda") {
-    throw std::invalid_argument("--image=false requires --backend=cuda");
+  if (!FLAGS_image && FLAGS_backend != "cuda" && FLAGS_backend != "mlx") {
+    throw std::invalid_argument("--image=false requires --backend=cuda or mlx");
   }
   const auto column_compaction_delay =
       detail::kv_column_compaction_delay_from_flags();

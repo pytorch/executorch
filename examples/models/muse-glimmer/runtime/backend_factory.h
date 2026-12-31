@@ -22,9 +22,9 @@ struct MuseGlimmerBackendConfig {
   std::string model_path;
   std::string data_path;
   std::string pos_embed_path;
-  // CUDA only; other backends refuse false. False serves a program with a
-  // vision_encoder as text only, refusing images and video, without loading the
-  // encoder or its weights.
+  // CUDA and MLX only; other backends refuse false. False serves a program with
+  // a vision_encoder as text only, refusing images and video, without loading
+  // the encoder or its weights.
   bool enable_vision = true;
   int max_sessions = 4;
   int max_session_tokens = 0; // zero uses published context
