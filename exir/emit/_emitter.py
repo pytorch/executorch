@@ -523,11 +523,7 @@ class _Emitter(torch.fx.Interpreter):
 
             hashed = hashlib.sha256(buffer_data).hexdigest()
 
-            if allocation_info and spec.extra_tensor_info is None:
-                buffer_idx = self.program_state.cached_spec_mutable_hash_values.get(
-                    hashed, -1
-                )
-            elif (
+            if (
                 spec.extra_tensor_info is not None
                 and spec.extra_tensor_info.location == TensorDataLocation.EXTERNAL
             ):
@@ -546,6 +542,10 @@ class _Emitter(torch.fx.Interpreter):
                         constant_tag,
                         spec,
                     )
+            elif allocation_info:
+                buffer_idx = self.program_state.cached_spec_mutable_hash_values.get(
+                    hashed, -1
+                )
             else:
                 buffer_idx = self.program_state.cached_spec_hash_values.get(hashed, -1)
 

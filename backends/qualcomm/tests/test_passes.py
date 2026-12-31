@@ -2213,6 +2213,33 @@ class TestPasses(unittest.TestCase):
         with mode:
             self.assertEqual(graph_module(x)[0].device, x.device)
 
+    def test_constant_folding_fills_empty_unless_a_custom_op_writes(self):
+        @torch.library.custom_op("test_passes::write", mutates_args=("out",))
+        def write(out: torch.Tensor) -> None:
+            out.zero_()
+
+        class Empty(torch.nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+                self.register_buffer("w", torch.ones(4))
+
+            def forward(self, x):
+                y = self.w.new_empty(4)
+                self.op(y)
+                return x + y
+
+        # Makes new_empty return NaN.
+        torch.use_deterministic_algorithms(True)
+        self.addCleanup(torch.use_deterministic_algorithms, False)
+        for op in (torch.sin, write):
+            ep = to_edge(
+                torch.export.export(Empty(op), (torch.ones(4),), strict=True)
+            ).exported_program()
+            gm = ConstantFolding(ep)(ep.graph_module).graph_module
+            (constant,) = gm.buffers()
+            self.assertEqual(bool(constant.isnan().all()), op is write)
+
     def test_lpai_partition_fallback_support_preserve_io_qdq_normalizes_16a8w_boundary_dtype(
         self,
     ):

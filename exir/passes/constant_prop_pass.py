@@ -165,6 +165,28 @@ def _storages(node: torch.fx.Node) -> set[StorageWeakRef]:
     }
 
 
+def _custom_op_writes(graph_module: torch.fx.GraphModule) -> bool:
+    """Checks if a custom op writes. This can change all equal constants (#27385)."""
+    schemas = [
+        getattr(op, "_schema", None)
+        for module in graph_module.modules()
+        if isinstance(module, torch.fx.GraphModule)
+        for node in module.graph.nodes
+        # The first argument of auto_functionalized is the op that writes.
+        for op in (node.target, *node.args[:1])
+    ]
+    return any(s and s.is_mutable and not s.name.startswith("aten::") for s in schemas)
+
+
+def _fill_empty(node: torch.fx.Node, tensor: torch.Tensor) -> None:
+    """Fills the tensor with a fixed value if node is torch.empty or a variant of it."""
+    empty = ("aten::empty", "aten::new_empty", "dim_order_ops::_empty_dim_order")
+    schema = getattr(node.target, "_schema", None)
+    if schema and schema.name.startswith(empty) and tensor.layout == torch.strided:
+        # With 0, it could share a buffer with a cache of this or another method.
+        tensor.untyped_storage().fill_(1 if tensor.dtype == torch.bool else 0x33)
+
+
 def _hop_written_operands(
     graph_module: torch.fx.GraphModule, node: torch.fx.Node
 ) -> list[torch.fx.Node]:
@@ -266,6 +288,7 @@ def get_propagated_const_tensor_dict(
         # Default set of targets to skip.
         all_skip_targets = _DEFAULT_SKIP_TARGETS
 
+    custom_op_writes = _custom_op_writes(exported_program.graph_module)
     written_in_place = _nodes_written_in_place(exported_program.graph_module)
 
     for node in exported_program.graph.nodes:
@@ -301,6 +324,8 @@ def get_propagated_const_tensor_dict(
         with torch.no_grad():
             # Execute the `node.target` and create a new propagated constant tensor.
             prop_constant_tensor = node.target(*args_data, **kwargs_data)
+            if not custom_op_writes:
+                _fill_empty(node, prop_constant_tensor)
 
             # ExecuTorch doesn't support zero strides, so we need to ensure the tensor is contiguous
             # if it has any zero strides from broadcasting/expansion operations.
