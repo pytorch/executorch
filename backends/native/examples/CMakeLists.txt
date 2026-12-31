@@ -28,6 +28,12 @@ if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
   add_subdirectory(
     ${EXECUTORCH_ROOT}/extension/audio/apps/cli ${CMAKE_CURRENT_BINARY_DIR}/tts
   )
+  if(EXECUTORCH_BUILD_NATIVE_GGML)
+    add_subdirectory(
+      ${EXECUTORCH_ROOT}/extension/audio/apps/server/cpp
+      ${CMAKE_CURRENT_BINARY_DIR}/audio_server
+    )
+  endif()
 endif()
 if(EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
   add_subdirectory(hf_llm/runtime)

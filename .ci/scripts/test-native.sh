@@ -55,8 +55,8 @@ case "${component}" in
     )
     targets+=(compare_ptn compare_pte)
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu et_audio extension_audio_runtime_test native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
-    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_runtime_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
+    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu et_audio audio_worker extension_audio_runtime_test test_audio_worker_loop native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
+    test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_runtime_test$|^test_audio_worker_loop$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-dl)
     # Its check forces the x86-64 baseline CPU module, libggml-cpu-x64.so.
@@ -197,11 +197,14 @@ if [[ "${component}" == ggml* ]]; then
   glimmer_flags=()
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
-    ET_AUDIO="${PWD}/${build_dir}/backends/native/examples/tts/et_audio" \
+    AUDIO_WORKER="${PWD}/${build_dir}/backends/native/examples/audio_server/audio_worker" \
+      ET_AUDIO="${PWD}/${build_dir}/backends/native/examples/tts/et_audio" \
       COMPARE_PTN="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_ptn" \
       COMPARE_PTE="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_pte" \
       TOKENIZER_RESOURCES="${PWD}/extension/llm/tokenizers/test/resources" \
       python -m unittest \
+        extension/audio/apps/server/conformance/test_phonon_e2e.py \
+        extension/audio/apps/server/python/tests/test_audio_server.py \
         extension/audio/runtime/models/phonon/test/test_phonon_session.py \
         extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py \
         extension/audio/runtime/tts/testing/test/test_compare_tts.py

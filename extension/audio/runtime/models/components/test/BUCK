@@ -14,5 +14,8 @@ fbcode_target(
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/numpy:numpy",
     ],
-    visibility = ["//executorch/extension/audio/runtime/..."],
+    visibility = [
+        "//executorch/extension/audio/apps/server/...",
+        "//executorch/extension/audio/runtime/...",
+    ],
 )

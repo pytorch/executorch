@@ -67,6 +67,7 @@ on:
       - backends/xnnpack/third-party/pthreadpool
       - examples/models/llama/tokenizer/**
       - extension/audio/apps/cli/**
+      - extension/audio/apps/server/**
       - extension/audio/runtime/**
       - extension/llm/tokenizers
       - extension/llm/export/**
@@ -161,6 +162,6 @@ jobs:
           fi
 
           if [[ "${NATIVE_COMPONENT}" == ggml-cpu ]]; then
-            pip install sentencepiece safetensors
+            pip install sentencepiece safetensors -r extension/audio/apps/server/python/requirements.txt
           fi
           CMAKE_BUILD_PARALLEL_LEVEL=8 bash .ci/scripts/test-native.sh "${NATIVE_COMPONENT}"

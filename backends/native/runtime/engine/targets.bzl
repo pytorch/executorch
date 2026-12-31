@@ -97,6 +97,7 @@ def define_common_targets():
                 "//executorch/backends/native/...",
                 "//executorch/examples/models/muse-glimmer/...",
                 "//executorch/extension/audio/apps/cli/...",
+                "//executorch/extension/audio/apps/server/cpp/...",
             ],
             **compat
         )
