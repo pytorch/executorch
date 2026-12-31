@@ -46,6 +46,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       override;
 
  private:
+  friend struct MLXExecutorTestPeer;
   struct DFlash;
   struct SessionState {
     int32_t seq_id;

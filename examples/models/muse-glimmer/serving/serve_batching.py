@@ -84,9 +84,9 @@ def _add_vision_arguments(parser):
         "--image",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="--backend cuda: serve images, and video where supported, when the "
-        "program has a vision encoder; --no-image serves text only and never loads "
-        "the encoder.",
+        help="--backend cuda or mlx: serve images, and video where supported, when "
+        "the program has a vision encoder; --no-image serves text only and never "
+        "loads the encoder.",
     )
     parser.add_argument(
         "--native-vision-ptn",
@@ -377,8 +377,11 @@ def _check_vision_provenance(parser, args):
 
 
 def _validate_vision_flags(parser, args):
-    if not args.image and args.backend != "cuda":
-        parser.error("--no-image requires --backend cuda")
+    if not args.image and args.backend not in ("cuda", "mlx"):
+        parser.error(
+            "--no-image requires --backend cuda or mlx; native serves text only "
+            "without --native-vision-ptn"
+        )
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")

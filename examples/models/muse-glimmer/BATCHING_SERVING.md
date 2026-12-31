@@ -4,8 +4,8 @@ The batching runner and multiplexed worker support MLX and CUDA autoregressive
 generation with text only or with ordered images in the submitted conversation.
 The Native ggml worker supports text and, with a paired vision PTN, one image.
 These are opt-in entry points; the legacy runners and export defaults remain
-unchanged. DFlash batching runs on MLX (text only), on Native with a draft PTN,
-and on CUDA with images when exported with `--mmproj`.
+unchanged. DFlash batching runs on MLX and CUDA, with images when exported with
+`--mmproj`, and on Native with a draft PTN.
 CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
@@ -168,7 +168,17 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 ```
 
 Omit `--data-path` when weights are embedded in the program. For text-only
-artifacts, omit `--pos-embed-path`. The launcher uses one multiplexed worker
+artifacts, omit `--pos-embed-path`.
+
+On MLX and CUDA, `--no-image` serves an image artifact as text only: the worker
+never loads `vision_encoder` or its weights, refuses image and video prompts, and
+makes no use of `--pos-embed-path` or `--max-vision-patches`. It has no effect on a
+text-only artifact. Without `--dflash`, a DFlash artifact serves Solo decoding and
+never loads the draft, though its steps still return the hidden states the draft
+reads. One export with a vision encoder and a draft therefore covers Solo and
+DFlash, each with images on or off.
+
+The launcher uses one multiplexed worker
 process and the bundled Muse chat template with the Hugging Face tokenizer. The
 template preserves developer messages and assistant commentary with tool calls.
 It does not fall back to a
@@ -494,10 +504,7 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 ```
 
 `--data-path` is required. Image artifacts read `pos_embed.bin` beside
-`model.pte`, or `--pos-embed-path`. `--no-image` serves an image artifact as
-text only: the worker never loads `vision_encoder` or its weights, refuses image
-and video prompts, and makes no use of `--pos-embed-path` or
-`--max-vision-patches`. Every resident session reserves `--max-context` cells of the
+`model.pte`, or `--pos-embed-path`. Every resident session reserves `--max-context` cells of the
 pool: requests, `--prefix-cache-entries` snapshots, and the resolved number of
 capture slots when snapshots are enabled. `--prefix-capture-slots 0` (the default)
 matches request concurrency, including with `--prefix-checkpoint-prompt-end every`;
@@ -520,11 +527,7 @@ regrow the cache, copying live KV history and recapturing CUDA graphs.
 
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
-and `--max-draft-owners`), then add `--dflash` to the serve command above.
-Without `--dflash` the same artifact serves Solo decoding and never loads the
-draft methods, so one export with a vision encoder and a draft covers Solo and
-DFlash, each with images on or off (`--no-image`). Its Solo steps still return
-the hidden states the draft reads, which a Solo export does not. The
+and `--max-draft-owners`), then add `--dflash` to the serve command above. The
 CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.

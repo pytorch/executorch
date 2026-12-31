@@ -30,12 +30,18 @@ from executorch.examples.models.muse_glimmer.model.model import (
     MuseGlimmerConfig,
     MuseGlimmerModel,
 )
+from executorch.examples.models.muse_glimmer.model.vision_tower import (
+    MuseGlimmerVisionEncoder,
+)
 from executorch.examples.models.muse_glimmer.tests.dflash_controlled_fixture import (
     initialize_controlled_weights,
     RejectByAnchor,
 )
 from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
     write_dflash_gguf,
+)
+from executorch.examples.models.muse_glimmer.vision.precompute import (
+    MuseGlimmerVisionConfig,
 )
 from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.lowered_backend_module import LoweredBackendModule
@@ -280,6 +286,20 @@ def initialize_routing_weights(target, draft):
         layer.self_attn.o_proj.weight[0, 0] = 4
 
 
+def small_vision_encoder(hidden_size: int):
+    """One block at the patch, position and RoPE widths check_vision_abi requires,
+    and its position table."""
+    config = MuseGlimmerVisionConfig(
+        n_layers=1, mlp_hidden=64, adapter_dim=64, hidden_size=hidden_size
+    )
+    positions = torch.zeros(
+        config.pos_emb_grid_h * config.pos_emb_grid_w,
+        config.latent_dim,
+        dtype=torch.bfloat16,
+    )
+    return MuseGlimmerVisionEncoder(config).to(torch.float16).eval(), positions
+
+
 def export_fixture(
     directory: Path,
     reject_at: int,
@@ -288,6 +308,7 @@ def export_fixture(
     owner_sensitive: bool = False,
     block_size: int = 4,
     routing_sensitive: bool = False,
+    vision: bool = False,
 ):
     torch.manual_seed(73)
     config = MuseGlimmerConfig(
@@ -345,6 +366,9 @@ def export_fixture(
     if not controlled and not legacy:
         write_draft_reference(directory, target, draft, config, draft_config)
 
+    vision_model, pos_embed_table = (
+        small_vision_encoder(config.dim) if vision else (None, None)
+    )
     original_constants = export_dflash._dflash_constant_methods
 
     def constants(**kwargs):
@@ -359,8 +383,8 @@ def export_fixture(
             config,
             draft,
             draft_config,
-            None,
-            None,
+            vision_model,
+            pos_embed_table,
             str(directory),
             config.max_seq_len,
             torch.float16,
@@ -386,4 +410,6 @@ if __name__ == "__main__":
         args.output / "routing_legacy", -1, legacy=True, routing_sensitive=True
     )
 
+    # The same text weights as "random", with a vision encoder.
+    export_fixture(args.output / "vision", -1, controlled=False, vision=True)
     export_quantized_fixture(args.output / "quantized")

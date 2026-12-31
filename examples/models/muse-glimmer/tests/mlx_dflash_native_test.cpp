@@ -22,7 +22,17 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
+
+namespace executorch::extension::llm {
+struct MLXExecutorTestPeer {
+  static bool vision_encoder_loaded(batching::Executor& executor) {
+    return static_cast<MuseGlimmerMLXExecutor&>(executor)
+        .module_->is_method_loaded("vision_encoder");
+  }
+};
+} // namespace executorch::extension::llm
 
 namespace llm = executorch::extension::llm;
 namespace b = llm::batching;
@@ -674,6 +684,55 @@ void check_selector_metadata(const std::string& path) {
       "nonconstant selector metadata was accepted");
 }
 
+void check_images_off(const std::string& root) {
+  const auto start = [](const std::string& path,
+                        bool images,
+                        bool speculative,
+                        const std::string& pos_embed_path) {
+    llm::MuseGlimmerBackendConfig config;
+    config.backend = "mlx";
+    config.model_path = path;
+    config.pos_embed_path = pos_embed_path;
+    config.enable_vision = images;
+    config.use_dflash = speculative;
+    auto backend = llm::create_muse_glimmer_backend(config);
+    require(backend.ok(), ("factory rejected " + path).c_str());
+    return std::move(*backend);
+  };
+  // The programs share their text weights.
+  const auto vision = root + "/vision/model.pte";
+  const auto text = root + "/random/model.pte";
+  // Only serving images reads the position table.
+  const std::string missing = root + "/missing_pos_embed.bin";
+  for (bool speculative : {false, true}) {
+    require(
+        !start(vision, true, speculative, missing).executor->initialize(),
+        "images on did not read the position table");
+    std::vector<Tokens> expected;
+    for (const auto& [path, images, pos_embed_path] :
+         {std::tuple{text, true, std::string()},
+          std::tuple{text, false, std::string()},
+          std::tuple{vision, true, std::string()},
+          std::tuple{vision, false, missing}}) {
+      auto backend = start(path, images, speculative, pos_embed_path);
+      require(backend.executor->initialize(), "initialization failed");
+      const bool serves_images = path == vision && images;
+      require(
+          backend.preparation->has_vision == serves_images &&
+              llm::MLXExecutorTestPeer::vision_encoder_loaded(
+                  *backend.executor) == serves_images,
+          "the image setting does not decide whether images are served");
+      const auto outputs =
+          generate(*backend.executor, {{1, 2, 3}, {9, 5, 11, 2}}, 20);
+      require(outputs[0] != outputs[1], "text ignores the prompt");
+      if (expected.empty()) {
+        expected = outputs;
+      }
+      require(outputs == expected, "the image setting changed text");
+    }
+  }
+}
+
 void check_owner_proposals(const std::string& path) {
   for (int proposals : {1, 2, 3}) {
     for (bool reverse : {false, true}) {
@@ -888,6 +947,7 @@ int main(int argc, char** argv) {
     require(argc == 2, "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY");
     const std::string root = argv[1];
     check_selector_metadata(root + "/nonconstant_selector.pte");
+    check_images_off(root);
     {
       auto executor = create(root + "/single_proposal/model.pte", 1);
       const auto sid = executor->open_session();
