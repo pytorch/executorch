@@ -35,7 +35,26 @@ from torch._export.utils import (
     is_param,
 )
 from torch._ops import OpOverload
-from torch._subclasses.fake_tensor import FakeTensor, unset_fake_temporarily
+from torch._subclasses.fake_tensor import (
+    FakeTensor,
+    maybe_get_fake_constant,
+    unset_fake_temporarily,
+)
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch.export.graph_signature import InputKind
 
 _Dim = int | torch.SymInt
@@ -417,7 +436,7 @@ def _get_constant_scalar_value(value) -> float | None:
 
     # Export can also retain a real compile-time value on a FakeTensor constant.
     meta_value = value.meta.get("val")
-    constant = getattr(meta_value, "constant", None)
+    constant = maybe_get_fake_constant(meta_value)
     scalar = _tensor_constant_to_float(constant)
     if scalar is not None:
         return scalar
@@ -881,7 +900,10 @@ def permute_fake_tensor_metadata(
         device="meta",
         requires_grad=fake_tensor.requires_grad,
     )
-    return FakeTensor(fake_tensor.fake_mode, meta_tensor, fake_tensor.fake_device)
+    fake_mode = get_fake_mode(fake_tensor)
+    return fake_mode.fake_tensor_converter.from_meta_and_device(
+        fake_mode, meta_tensor, fake_tensor.device
+    )
 
 
 def get_mxfp_weight_type(node: torch.fx.Node) -> TosaMxType:
