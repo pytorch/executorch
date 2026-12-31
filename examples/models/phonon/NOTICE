@@ -9,7 +9,7 @@ The Phonon model, its weights, tokenizer and voices are by Gradium:
 
 Phonon builds on Pocket TTS and the Mimi codec, developed by Kyutai.
 
-The PyTorch model in model.py and the generation policy in run_phonon.py
+The Phonon PyTorch model and the generation policy in run_phonon.py
 (text preparation, frame budget and end-of-speech rule) follow the official
 Phonon runtime, xn-ptts:
 

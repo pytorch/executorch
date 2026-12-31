@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 
 #include <executorch/extension/tensor/tensor.h>
@@ -401,11 +402,13 @@ Runner::FlowOutput Runner::flow(const std::vector<float>& embeds, int64_t pos) {
 }
 
 Runner::FlowOutput Runner::flow(const float* embeds, int64_t seq, int64_t pos) {
-  int64_t input_pos = pos;
+  std::vector<int64_t> positions(seq);
+  std::iota(positions.begin(), positions.end(), pos);
   auto embeds_tensor = from_blob(
       const_cast<float*>(embeds),
       {1, static_cast<SizesType>(seq), static_cast<SizesType>(dim_)});
-  auto pos_tensor = from_blob(&input_pos, {1}, ScalarType::Long);
+  auto pos_tensor = from_blob(
+      positions.data(), {static_cast<SizesType>(seq)}, ScalarType::Long);
   auto noise_tensor =
       from_blob(noise_.data(), {1, static_cast<SizesType>(latent_dim_)});
   auto out =

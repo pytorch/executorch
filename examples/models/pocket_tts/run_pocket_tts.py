@@ -14,8 +14,8 @@ from pathlib import Path
 
 import sentencepiece
 import torch
-from executorch.examples.models.phonon.run_phonon import ExecuTorchPrograms
-from executorch.examples.models.pocket_tts.model import load_voice
+from executorch.examples.audio.flow_lm_programs import ExecuTorchPrograms
+from executorch.extension.audio.export.pocket_tts.voice import load_voice
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class PocketRunner:
                 "flow_lm",
                 (
                     chunk,
-                    torch.tensor([pos]),
+                    torch.arange(pos, pos + chunk.shape[1]),
                     torch.zeros(1, self.latent_dim),
                 ),
             )

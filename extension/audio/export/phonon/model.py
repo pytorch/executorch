@@ -203,16 +203,6 @@ class Phonon(FlowLMModel):
         return cls(cfg).load_weights(path, TRAINING_ONLY_PREFIXES)
 
 
-def load_voice(path: str | Path) -> torch.Tensor:
-    """Load [1, D, T] speaker latents as contiguous float32 [1, T, D]."""
-    from safetensors.torch import load_file
-
-    tensors = load_file(str(path))
-    if list(tensors) != ["speaker_wavs"]:
-        raise ValueError(f"{path}: expected one tensor named speaker_wavs")
-    return tensors["speaker_wavs"].float().transpose(1, 2).contiguous()
-
-
 class VoiceEmbedding(nn.Module):
     """Project float32 voice latents [1, T, D] to embeddings of the same shape."""
 

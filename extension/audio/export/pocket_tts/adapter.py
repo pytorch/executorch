@@ -9,8 +9,9 @@ from functools import partial
 from pathlib import Path
 
 from ..flow_lm.adapter import FlowLMAdapter
-from .model import load_voice, PocketTTS
+from .model import PocketTTS
 from .spec import SPEC, WEIGHTS
+from .voice import load_voice
 
 
 class Adapter(FlowLMAdapter):

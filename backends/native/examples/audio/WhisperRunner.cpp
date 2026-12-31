@@ -4,15 +4,6 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-// Run a Whisper PTN (encoder + cross_kv + decoder methods, see
-// export_hf_whisper) on a native engine: encode a raw fp32 log-mel
-// window once, project cross-attention K/V once, prefill the forced
-// decoder prefix into the static KV cache, then greedily decode one token
-// per call, advancing cache_position. Cross K/V are set as decoder inputs
-// once before prefill; input staging persists across execute() calls, so
-// decode steps only set the token and its position. Optionally compare
-// the id sequence with an eager reference. The decoder executable's cache
-// buffers are process-lifetime state: one run decodes one utterance.
 // Exit codes: 0 success, 1 invalid arguments, 2 execution error, 3 mismatch.
 
 #include <algorithm>
@@ -101,6 +92,7 @@ void print_ids(const char* label, const std::vector<int64_t>& ids) {
 
 namespace ptn {
 
+// cppcheck-suppress unusedFunction
 int run_whisper(const std::function<std::unique_ptr<EngineHost>()>& make_host) {
   if (FLAGS_package.empty() || FLAGS_input.empty() || FLAGS_prompt.empty() ||
       FLAGS_eos_ids.empty() || FLAGS_max_new_tokens < 1) {

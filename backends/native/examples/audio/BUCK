@@ -4,26 +4,20 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 oncall("executorch")
 
 fbcode_target(
-    _kind = runtime.python_library,
-    name = "hf_whisper",
-    srcs = ["export_hf_whisper.py"],
-    visibility = ["//executorch/backends/native/test/..."],
-    deps = [
-        "//caffe2:torch",
-        "//executorch/backends/native/examples/hf_llm:hf_utils",
-        "//executorch/exir:lib",
-        "//executorch/exir/native:native",
-        "fbsource//third-party/pypi/transformers:transformers",
-    ],
+    _kind = runtime.python_binary,
+    name = "export_hf_whisper",
+    main_src = "export_hf_whisper.py",
 )
 
 fbcode_target(
-    _kind = runtime.python_binary,
-    name = "export_hf_whisper",
-    main_function = "executorch.backends.native.examples.audio.export_hf_whisper.main",
+    _kind = runtime.python_library,
+    name = "whisper_runner_inputs",
+    srcs = ["whisper_runner_inputs.py"],
+    visibility = ["//executorch/backends/native/test/..."],
     deps = [
-        ":hf_whisper",
-        "fbsource//third-party/pypi/safetensors:safetensors",
+        "//caffe2:torch",
+        "//executorch/extension/audio/export:whisper",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )
 
