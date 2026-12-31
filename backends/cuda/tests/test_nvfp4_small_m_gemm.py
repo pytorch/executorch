@@ -45,7 +45,14 @@ def default_policy(monkeypatch):
 
 
 def native_fp4():
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 12
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and (
+            torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+            or torch.cuda.get_device_capability()[0] >= 12
+        )
+    )
 
 
 def weight(n, k, seed=0, scales=(0, 0x7F)):
@@ -339,7 +346,7 @@ def test_rows_serves_only_gpus_without_native_fp4():
     assert relative_error(y, reference(x, q, s, pts)) < 1e-2
 
 
-@pytest.mark.skipif(not native_fp4(), reason="SM120 required")
+@pytest.mark.skipif(not native_fp4(), reason="native FP4 required")
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("pts_kind", ["scalar", "row"])
 @pytest.mark.parametrize("m", [2, 8, 16])

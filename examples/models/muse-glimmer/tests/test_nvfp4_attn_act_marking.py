@@ -206,21 +206,21 @@ def export_gpu(capability):
 @unittest.skipUnless(
     HAS_TRITON, "the MXFP8 export GPU check imports the Triton NVFP4 kernels"
 )
-class TestMXFP8NeedsSM120(unittest.TestCase):
+class TestMXFP8NeedsNativeTensorCores(unittest.TestCase):
     MXFP8_ACTS = ("mxfp8", "mxfp8_prefill")
     BELOW_SM120 = (((8, 0), "sm_80"), ((8, 6), "sm_86"), ((9, 0), "sm_90"))
 
     def slow_message(self, act, arch):
         return (
-            f"--nvfp4-attn-act {act} needs native MXFP8 tensor cores (SM120, "
-            f"RTX 50-series); on this GPU ({arch}) it would run an exact but "
+            f"--nvfp4-attn-act {act} needs native MXFP8 tensor cores (SM100, "
+            f"SM103 or SM120+); on this GPU ({arch}) it would run an exact but "
             "3-4x slower emulation. Use --nvfp4-attn-act bf16."
         )
 
     def no_gpu_message(self, act):
         return (
-            f"--nvfp4-attn-act {act} needs native MXFP8 tensor cores (SM120, "
-            "RTX 50-series); no CUDA GPU is visible. Export on an SM120 GPU or "
+            f"--nvfp4-attn-act {act} needs native MXFP8 tensor cores (SM100, "
+            "SM103 or SM120+); no CUDA GPU is visible. Export on such a GPU or "
             "use --nvfp4-attn-act bf16."
         )
 
@@ -280,6 +280,23 @@ class TestMXFP8NeedsSM120(unittest.TestCase):
                     )
                     self.assertEqual(act_dtypes(m), before)
 
+    def test_apply_rejects_mxfp8_on_rocm(self):
+        # ROCm reports gfx10 GPUs as 10.x and gfx12 ones as 12.x.
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            apply_nvfp4_attn_act,
+        )
+
+        for act in self.MXFP8_ACTS:
+            for capability in ((10, 0), (10, 3), (12, 0)):
+                with (
+                    self.subTest(act=act, capability=capability),
+                    export_gpu(capability),
+                    mock.patch.object(torch.version, "hip", "6.2"),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    apply_nvfp4_attn_act(model(), "cuda", act)
+                self.assertEqual(str(raised.exception), self.slow_message(act, "ROCm"))
+
     def test_apply_rejects_mxfp8_without_a_gpu(self):
         from executorch.examples.models.muse_glimmer.export.export_solo import (
             apply_nvfp4_attn_act,
@@ -297,7 +314,7 @@ class TestMXFP8NeedsSM120(unittest.TestCase):
         )
 
         for act in self.MXFP8_ACTS:
-            for capability in ((12, 0), (12, 1)):
+            for capability in ((10, 0), (10, 3), (12, 0), (12, 1)):
                 with self.subTest(act=act, capability=capability):
                     m = model()
                     with export_gpu(capability):
@@ -466,8 +483,9 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
         HAS_TRITON
         and torch.cuda.is_available()
         and torch.version.hip is None
+        and torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
         and torch.cuda.get_device_capability()[0] < 12,
-        "needs an NVIDIA GPU below SM120",
+        "needs an NVIDIA GPU without native MXFP8",
     )
     def test_mxfp8_is_refused_on_this_gpu_before_loading(self):
         from executorch.examples.models.muse_glimmer.export import export_dflash

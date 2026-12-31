@@ -6,10 +6,10 @@
 
 """Bit-exactness of the NVFP4 KV encode/decode paths on every architecture.
 
-Pre-sm_89 GPUs take software E4M3 paths and pre-sm_120 GPUs software E2M1
-paths; newer GPUs use the native cvt instructions. Every check runs each
-``ARCH`` the device supports out of {80, 89, 120} (software only, native E4M3
-with software E2M1, all native) against an architecture-independent
+Pre-sm_89 GPUs take software E4M3 paths and GPUs without native FP4 software
+E2M1 paths; newer GPUs use the native cvt instructions. Every check runs each
+``ARCH`` the device supports out of {80, 89, 100, 103, 120} (software only, native
+E4M3 with software E2M1, all native) against an architecture-independent
 reference, so one run on a new GPU checks every path it can execute.
 
 * E4M3 encode: every fp32 bit pattern in [0, 448] vs torch float8_e4m3fn (RN-even).
@@ -44,7 +44,7 @@ dev = "cuda"
 
 def arches():
     """The ARCH values the current device can execute."""
-    return [a for a in (80, 89, 120) if a <= K.cuda_arch()]
+    return [a for a in (80, 89, 100, 103, 120) if a <= K.cuda_arch()]
 
 
 @triton.jit

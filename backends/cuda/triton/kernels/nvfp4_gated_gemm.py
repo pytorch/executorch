@@ -24,7 +24,11 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _w4a4,
     SPLIT_K_CANDIDATES,
 )
-from executorch.backends.cuda.triton.kernels.nvfp4_tuning import launch_nvfp4_kernel
+from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
+    is_sm100,
+    launch_nvfp4_kernel,
+    sm100_scaled_gemm,
+)
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
     _QUEUING_ONLY,
@@ -33,7 +37,7 @@ from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
     autotune_do_bench,
 )
 from torch.library import triton_op, wrap_triton
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -130,6 +134,9 @@ def _gate_up(
         )
 
 
+_gate_up_sm100 = sm100_scaled_gemm(_gate_up)
+
+
 @triton.jit
 def _reduce_gate_up(
     P,
@@ -179,7 +186,7 @@ def _launch_w4a4_gate_up_impl(
         )
 
     launch_nvfp4_kernel(
-        _gate_up,
+        _gate_up_sm100 if is_sm100() else _gate_up,
         grid,
         (a, sa, g, qdata, scale, pts, partial, m, n, k, split_k),
         7,
@@ -219,7 +226,7 @@ def nvfp4_nvfp4_gate_up(
     _check_static_scale(static_scale, x)
     if not _has_native_fp4_conversion():
         raise RuntimeError(
-            "The fused NVFP4 gate/up GEMM requires an SM120 or newer CUDA target"
+            "The fused NVFP4 gate/up GEMM requires an SM100, SM103 or SM120+ CUDA target"
         )
     launch = _launch_w4a4_gate_up if split_k < 0 else _launch_w4a4_gate_up_impl
     kwargs = {} if split_k < 0 else {"split_k": split_k}
