@@ -103,6 +103,26 @@ from executorch.runtime import Runtime
 program = Runtime.get().load_program("encoder.pte", data_path="encoder.ptd")
 ```
 
+On Linux, the `.pte` contains a shared library that the export compiles with the system's C++ compiler, so the program needs a glibc about as new as the export machine's. An export on Ubuntu 24.04 (glibc 2.39), for example, can need glibc 2.38 and then fail to load on Ubuntu 22.04 with ``version `GLIBC_2.38' not found``. The export logs the version each compiled library needs, at the `INFO` level. To fail the export instead when that is too new for the systems you target, set the oldest glibc to support:
+
+```python
+partitioner = CudaPartitioner([
+    CudaBackend.generate_method_name_compile_spec("forward"),
+    CompileSpec("min_glibc_version", b"2.34"),
+])
+```
+
+This only checks the result. To lower the version, export on an older system, or set `CXX` to a compiler that links against an older glibc, such as the one from conda-forge. On x86-64:
+
+```bash
+conda create -p ./gxx -c conda-forge gxx_linux-64=11 sysroot_linux-64=2.28
+export CXX=$PWD/gxx/bin/x86_64-conda-linux-gnu-g++
+```
+
+On aarch64, use `gxx_linux-aarch64`, `sysroot_linux-aarch64` and `aarch64-conda-linux-gnu-g++`.
+
+The check covers glibc only. The library also needs a libstdc++ about as new as its compiler's, and an older one fails with ``version `GLIBCXX_...' not found``. An older GCC lowers that too, or ship a newer `libstdc++.so.6` with your application.
+
 If an export runs out of GPU memory while AOTInductor compiles its kernels, `CompileSpec("low_memory_mode", b"ON")` can help. It changes several compile steps to use less GPU memory, and not every model compiles with all of them, so turn it on only when you need it. One of those steps moves the weights to a file in the Inductor cache directory during the final autotuning pass, instead of keeping them on the GPU. Good to know:
 
 - The move needs PyTorch 2.15, or a nightly from 2026-09-24 or later. Older PyTorch keeps the weights on the GPU.

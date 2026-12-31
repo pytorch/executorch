@@ -7,6 +7,7 @@
 # Example script for exporting simple models to flatbuffer with CUDA delegate.
 
 import argparse
+import logging
 import pathlib
 
 import torch
@@ -58,6 +59,10 @@ def parse_args() -> argparse.Namespace:
         help="Explicitly enable or disable PTX in the exported CUDA AOTI library",
     )
     parser.add_argument(
+        "--min_glibc_version",
+        help="Oldest glibc to support, e.g. 2.34; fail if the program needs a newer one",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         help="Seed model initialization and example input generation",
@@ -103,6 +108,8 @@ def save_example_io(model, example_args, base_name: str, output_dir: pathlib.Pat
 
 def main():
     args = parse_args()
+    logging.basicConfig()
+    logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
 
     if args.model_name not in MODEL_NAME_TO_MODEL:
         raise RuntimeError(
@@ -133,6 +140,10 @@ def main():
     if args.cuda_include_ptx is not None:
         compile_specs.append(
             CompileSpec("cuda_include_ptx", args.cuda_include_ptx.encode())
+        )
+    if args.min_glibc_version is not None:
+        compile_specs.append(
+            CompileSpec("min_glibc_version", args.min_glibc_version.encode())
         )
     partitioner = CudaPartitioner(compile_specs)
 
