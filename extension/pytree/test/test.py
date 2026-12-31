@@ -121,6 +121,61 @@ class TestPytree(unittest.TestCase):
         self.assertTrue(_spec((1)) != _spec([1]))
         self.assertTrue(_spec((1)) == _spec((2)))
 
+    def test_tree_unflatten_leaf_count(self):
+        spec = _spec((1, [2]))
+        for leaves, message in [
+            ([1], "too few leaves.*expected 2"),
+            ([1, 2, 3], "too many leaves.*expected 2"),
+        ]:
+            with self.subTest(leaves=leaves, api="tree_unflatten"):
+                with self.assertRaisesRegex(ValueError, message):
+                    tree_unflatten(leaves, spec)
+            with self.subTest(leaves=leaves, api="TreeSpec.tree_unflatten"):
+                with self.assertRaisesRegex(ValueError, message):
+                    spec.tree_unflatten(iter(leaves))
+
+    def test_tree_unflatten_iterator(self):
+        spec = _spec((1, [None]))
+        self.assertEqual(spec.tree_unflatten(iter([1, None])), (1, [None]))
+        empty = _spec([])
+        self.assertEqual(tree_unflatten(iter([]), empty), [])
+        with self.assertRaisesRegex(ValueError, "too many leaves"):
+            tree_unflatten(iter([None]), empty)
+
+    def test_tree_unflatten_stops_at_exhaustion(self):
+        spec = _spec(0)
+        for unflatten in (spec.tree_unflatten, lambda it: tree_unflatten(it, spec)):
+            source = iter([1, 2, 3, 4])
+            self.assertEqual(unflatten(zip(source, [0])), (1, 0))
+            # zip consumes 2 when it first encounters the end of [0].
+            self.assertEqual(next(source), 3)
+
+            extra = iter([1, 2, 3])
+            with self.assertRaisesRegex(ValueError, "too many leaves"):
+                unflatten(extra)
+            self.assertEqual(next(extra), 3)
+
+    def test_tree_unflatten_iterator_error(self):
+        def broken():
+            yield 1
+            raise RuntimeError("producer failed")
+
+        for spec in (_spec(0), _spec([0, 0])):
+            with self.assertRaisesRegex(RuntimeError, "producer failed"):
+                spec.tree_unflatten(broken())
+
+    def test_tree_unflatten_short_custom_node(self):
+        class Pair:
+            pass
+
+        def unflatten(children, context):
+            raise AssertionError("received incomplete children")
+
+        register_custom(Pair, lambda pair: ([1, 2], None), unflatten)
+        spec = _spec({"pair": Pair()})
+        with self.assertRaisesRegex(ValueError, "too few leaves.*expected 2"):
+            tree_unflatten(iter([1]), spec)
+
     def test_flatten_unflatten_leaf(self):
         def run_test_with_leaf(leaf):
             values, treespec = tree_flatten(leaf)
