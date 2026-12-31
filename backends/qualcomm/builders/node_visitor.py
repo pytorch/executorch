@@ -185,6 +185,13 @@ class NodeVisitor:
             tensor = tensor.permute(dims=op_node.meta[QCOM_AXIS_ORDER]).contiguous()
         return tensor
 
+    def make_index_positive(self, source, index, size):
+        """Returns the index and its wrapper_idx. HTP misreads a negative constant."""
+        if is_parameter(source, self.edge_program) and isinstance(size, int):
+            # The size is the wrapper_idx, because each size needs a tensor of its own.
+            return torch.where(index < 0, index + size, index).to(index.dtype), size
+        return index, 0
+
     def make_qnn_per_block_config(self, node: torch.fx.Node, quant_attrs: Dict):
         import math
 

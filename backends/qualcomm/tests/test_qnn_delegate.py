@@ -1617,6 +1617,11 @@ class TestQNNFloatingPointOperator(TestQNN):
                     skip_mutable_buffer=test[QCOM_MODULE].skip_mutable_buffer,
                 )
 
+    def test_qnn_backend_index_negative(self):
+        module = IndexNegative()  # noqa: F405
+        sample_input = (torch.arange(24.0).flip(0).view(2, 3, 2, 2),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_index_put(self):
         skip_mutable_buffer = [False, True]
         total_test_combo = []
@@ -1813,6 +1818,12 @@ class TestQNNFloatingPointOperator(TestQNN):
         )
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_index_with_sum(self):
+        module = IndexWithSum()  # noqa: F405
+        ids = torch.tensor([[1, 1], [0, 0], [1, 2], [0, 1]])
+        sample_input = (torch.arange(20.0).view(4, 5), ids)
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
+
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405
         sample_input = (torch.randn([4, 32, 16, 16]),)
@@ -1883,6 +1894,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = Int64Counter()  # noqa: F405
         sample_input = (torch.tensor([[0.1, 0.9, 0.2], [0.7, 0.1, 0.3]]),)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_int64_sum(self):
+        module = Int64Sum()  # noqa: F405
+        sample_input = (torch.tensor([[[1.0, 1], [0, 1]]]), torch.arange(4).view(2, 2))
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
 
     def test_qnn_backend_interpolate_bicubic(self):
         modules = [
@@ -5237,6 +5253,15 @@ class TestQNNQuantizedOperator(TestQNN):
                     skip_mutable_buffer=test[QCOM_MODULE].skip_mutable_buffer,
                 )
 
+    def test_qnn_backend_index_negative(self):
+        # The default rtol of 1 would pass zeros.
+        self.rtol = 1e-1
+        module = IndexNegative()  # noqa: F405
+        # index_put takes the range of x from x[0, 0], so that has the maximum.
+        sample_input = (torch.arange(24.0).flip(0).view(2, 3, 2, 2),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_index_put(self):
         skip_mutable_buffer = [False, True]
         total_test_combo = []
@@ -5438,6 +5463,15 @@ class TestQNNQuantizedOperator(TestQNN):
         )
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_index_with_sum(self):
+        # The default rtol of 1 would pass zeros.
+        self.rtol = 1e-1
+        module = IndexWithSum()  # noqa: F405
+        ids = torch.tensor([[1, 1], [0, 0], [1, 2], [0, 1]])
+        sample_input = (torch.arange(20.0).view(4, 5), ids)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
 
     def test_qnn_backend_instance_norm_2d(self):
         modules = [InstanceNorm2d(32), InstanceNorm2d(32, affine=False)]  # noqa: F405

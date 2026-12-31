@@ -1714,6 +1714,18 @@ class IndexCopy(torch.nn.Module):
         return k_out + 0
 
 
+class IndexNegative(torch.nn.Module):
+    def forward(self, x):
+        last = torch.tensor([-1])
+        return (
+            x[last][:, last],
+            # QNN refuses -1 here in fp16 and on LPAI, so the CPU does these.
+            x[None][torch.tensor([-1, -1], dtype=torch.int32)],
+            x[0, :1][torch.tensor([[-1]], dtype=torch.int32)],
+            x.index_put((last, last), x[0, 0]),
+        )
+
+
 class IndexPut(torch.nn.Module):
     def __init__(self, skip_mutable_buffer=False, mode=0):
         super().__init__()
@@ -1780,6 +1792,15 @@ class IndexSelect(torch.nn.Module):
         return torch.index_select(x, self.dim, indices)
 
 
+class IndexWithSum(torch.nn.Module):
+    def forward(self, x, ids):
+        # The CPU computes this index, in int64.
+        index = ids.sum(-1)
+        rows = (x * 2)[index].index_select(-1, index) * 2
+        # A constant index needs no Cast.
+        return rows[torch.triu_indices(3, 3)].index_select(1, index[0]) + 1
+
+
 class InstanceNorm2d(torch.nn.Module):
     def __init__(self, n_features, affine=True):
         super().__init__()
@@ -1798,6 +1819,21 @@ class Int64Counter(torch.nn.Module):
     def forward(self, x):
         self.count.add_(x.argmax(-1))
         return x * 2, self.count + 0
+
+
+class Int64Sum(torch.nn.Module):
+    def forward(self, x, ids):
+        # HTP computes the ones, so their zeros_like must stay in the QNN graph.
+        zeros = torch.zeros_like(torch.ones_like(x * 2, dtype=torch.int64))
+        # I64toI32 casts ids to int32, but not the sums.
+        count = (x + zeros > 0).sum(-1)
+        return (
+            torch.ones_like(count),
+            torch.ones_like(count[0].max(0).values),
+            torch.ones_like(count[0].min(0).values),
+            count.masked_scatter(count > 1, ids),
+            ids.index_put((torch.tensor([0]),), count),
+        )
 
 
 class IsInf(torch.nn.Module):

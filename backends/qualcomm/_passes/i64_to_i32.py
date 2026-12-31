@@ -50,6 +50,11 @@ class I64toI32(ExportPass):
         exir_ops.edge.aten.scatter_add.default: [2],
         exir_ops.edge.aten.scatter_reduce.two: [2],
     }
+    # Args that must share one dtype. A sum stays int64, inputs and constants get int32.
+    SAME_DTYPE_ARGS = {
+        exir_ops.edge.aten.index_put.default: [0, 2],
+        exir_ops.edge.aten.masked_scatter.default: [0, 2],
+    }
     copy_op = exir_ops.edge.aten._to_copy.default
 
     def __init__(
@@ -66,6 +71,13 @@ class I64toI32(ExportPass):
         return isinstance(node_val, FakeTensor) and node_val.dtype == dtype
 
     def call_operator(self, op, args, kwargs, meta):
+        arg_of = {args[i].data.dtype: i for i in self.SAME_DTYPE_ARGS.get(op, [])}
+        if arg_of.keys() == {torch.int32, torch.int64}:
+            i = arg_of[torch.int32]
+            cast = super().call_operator(
+                self.copy_op, (args[i],), {"dtype": torch.int64}, meta
+            )
+            args = (*args[:i], cast, *args[i + 1 :])
         if op in self.I64_OPS and self._is_tensor_of_dtype(meta["val"], torch.int64):
             res = super().call_operator(op, args, kwargs, meta)
             return super().call_operator(

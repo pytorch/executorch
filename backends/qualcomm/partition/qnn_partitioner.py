@@ -6,6 +6,7 @@
 import copy
 import functools
 import logging
+import operator
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -162,6 +163,15 @@ class QnnOperatorSupport(OperatorSupportBase):
 
         return True
 
+    def _is_full_like_of_cpu_int64(self, node: torch.fx.Node) -> bool:
+        # The export stops if only full_like reads an input: its builder declares none.
+        if node.target != exir_ops.edge.aten.full_like.default:
+            return False
+        value = node.args[0]
+        source = value.args[0] if value.target is operator.getitem else value
+        is_int64 = value.meta["val"].dtype == torch.int64
+        return is_int64 and not self.is_node_supported(None, source)
+
     def is_node_supported(self, _, node: torch.fx.Node) -> bool:  # noqa: C901
         if node.op != "call_function" or node.target in not_supported_operator:
             return False
@@ -205,6 +215,12 @@ class QnnOperatorSupport(OperatorSupportBase):
         if has_data_dependent_shape(node):
             logger.info(
                 f"[{self.phase}] {node.target.__name__} | Skipped, data-dependent shape"
+            )
+            return False
+
+        if self._is_full_like_of_cpu_int64(node):
+            logger.info(
+                f"[{self.phase}] {node.target.__name__} | Skipped, int64 input from CPU"
             )
             return False
 

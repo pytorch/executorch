@@ -552,6 +552,7 @@ ConvBackward uses this path to reuse the forward Conv2d's QNN weight wrapper and
 | `aten.convolution_backward.default` | `ConvBackward` | `Transpose` → `TransposeConv2d` |
 | `aten.copy.default` | `Copy` | `Reshape` → `Tile` |
 | `aten.embedding.default` | `Embedding` | `Convert` → `Gather` or `Gather` → `Convert` |
+| `aten.index.Tensor`, `aten.index_select.default` | `Index` | `Cast` of an int64 index → `Gather` |
 | `aten.index_put.default` | `IndexPutVisitor` | tensor preparation → `ScatterNd` |
 
 ## Issues
