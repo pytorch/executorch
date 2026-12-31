@@ -6,6 +6,8 @@ oncall("executorch")
 fbcode_target(_kind = runtime.python_library,
     name = "export_util",
     srcs = [
+        "__init__.py",
+        "deployment_manifest.py",
         "utils.py",
     ],
     _is_external_target = True,
@@ -13,8 +15,21 @@ fbcode_target(_kind = runtime.python_library,
     deps = [
         "//caffe2:torch",
         "//executorch/exir:lib",
+        "//executorch/exir:schema",
         "//executorch/exir:tracer",
         "//executorch/exir/program:lib",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_deployment_manifest",
+    srcs = ["test_deployment_manifest.py"],
+    deps = [
+        ":export_util",
+        "//caffe2:torch",
+        "//executorch/exir:lib",
+        "//executorch/exir/backend/test:op_partitioner_demo",
     ],
 )
 
