@@ -73,6 +73,12 @@ def insert_prepack_nodes(program: ExportedProgram) -> ExportedProgram:  # noqa: 
 
             if node in user.args and user.args.index(node) == primary_arg_idx:
                 nodes_to_replace_input.append(user)
+            elif is_mutable_buffer_node(node, program):
+                # An operator's private prepack would miss subsequent updates.
+                raise ValueError(
+                    f"Vulkan cannot prepack mutable buffer {node.name} as a "
+                    f"constant for {user.target}"
+                )
 
         if len(nodes_to_replace_input) == 0:
             continue

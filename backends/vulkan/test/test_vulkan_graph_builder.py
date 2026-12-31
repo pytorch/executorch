@@ -138,11 +138,8 @@ class TestVkGraphBuilderBufferMutations(unittest.TestCase):
                 for i, entry in enumerate(graph.values)
                 if isinstance(entry.value, VkTensor) and entry.value.persistent
             ]
-            if alias:
-                (state,) = builder.buffer_mutation_inputs.values()
-                self.assertEqual(persistent, [builder.node_to_value_ids[state]])
-            else:
-                self.assertEqual(persistent, [])
+            (state,) = builder.buffer_mutation_inputs.values()
+            self.assertEqual(persistent, [builder.node_to_value_ids[state]])
 
     def test_copy_from_user_input_keeps_mutation_output(self) -> None:
         class CopyInput(torch.nn.Module):
@@ -168,7 +165,7 @@ class TestVkGraphBuilderBufferMutations(unittest.TestCase):
             alias_buffer_mutations=True,
         )
         graph = builder.build_graph()
-        self.assertNotIn(mutation_name, builder.buffer_mutation_inputs)
+        self.assertNotIn(mutation, builder.buffer_mutation_inputs)
         self.assertEqual(graph.output_ids, [builder.node_to_value_ids[mutation]] * 2)
 
     def test_cross_buffer_copy_keeps_mutation_outputs(self) -> None:

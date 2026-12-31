@@ -57,17 +57,26 @@ class VkGraphBuilder:
         self.downcast_64_bit = downcast_64_bit
         self.force_fp16 = force_fp16
         self.persistent_tensors: set[Node] = set()
-        self.buffer_mutation_inputs: Dict[str, Node] = {}
+        self.alias_buffer_mutations = alias_buffer_mutations
+        self.buffer_mutation_inputs: Dict[Node, Node] = {}
         self.buffer_mutation_user_outputs: set[str] = set()
-        if alias_buffer_mutations:
+        buffers_to_mutate = program.graph_signature.buffers_to_mutate
+        if buffers_to_mutate:
             nodes_by_name = {
                 node.name: node for node in program.graph_module.graph.nodes
             }
-            mutated_targets = set(program.graph_signature.buffers_to_mutate.values())
+            mutated_targets = set(buffers_to_mutate.values())
+            self.buffer_mutation_user_outputs = set(
+                program.graph_signature.user_outputs
+            )
             buffer_inputs_by_target: Dict[str, Node] = {}
             for name, target in program.graph_signature.inputs_to_buffers.items():
-                if name not in nodes_by_name:
+                if target not in mutated_targets or name not in nodes_by_name:
                     continue
+                if name in self.buffer_mutation_user_outputs:
+                    raise ValueError(
+                        f"Vulkan cannot return the original value of mutated buffer {target}"
+                    )
                 buffer_input = nodes_by_name[name]
                 prepack = next(
                     (
@@ -78,19 +87,18 @@ class VkGraphBuilder:
                     ),
                     None,
                 )
-                if prepack is not None and target in mutated_targets:
+                if prepack is not None:
                     self.persistent_tensors.add(prepack)
-                buffer_inputs_by_target[target] = prepack or buffer_input
+                    buffer_inputs_by_target[target] = prepack
+                elif alias_buffer_mutations:
+                    buffer_inputs_by_target[target] = buffer_input
             self.buffer_mutation_inputs = {
-                output_name: buffer_inputs_by_target[target]
-                for output_name, target in program.graph_signature.buffers_to_mutate.items()
+                nodes_by_name[output_name]: buffer_inputs_by_target[target]
+                for output_name, target in buffers_to_mutate.items()
                 if target in buffer_inputs_by_target
                 and output_name in nodes_by_name
                 and nodes_by_name[output_name].op != "placeholder"
             }
-            self.buffer_mutation_user_outputs = set(
-                program.graph_signature.user_outputs
-            )
         self.chain = []
         self.values = []
         self.input_ids = []
@@ -201,10 +209,8 @@ class VkGraphBuilder:
         return constant_id
 
     def create_node_value(self, node: Node) -> int:
-        # In-place mutations (e.g. llama.update_cache) leave the buffer
-        # placeholder itself as the mutation output; it needs its own value.
-        if node.op != "placeholder" and node.name in self.buffer_mutation_inputs:
-            input_node = self.buffer_mutation_inputs[node.name]
+        if self.alias_buffer_mutations and node in self.buffer_mutation_inputs:
+            input_node = self.buffer_mutation_inputs[node]
             if input_node not in self.node_to_value_ids:
                 raise AssertionError(
                     "Cannot alias a buffer mutation before its input is serialized"
@@ -491,14 +497,19 @@ class VkGraphBuilder:
 
         # Add output node
         operator_call_args.append(self.create_node_value(node))
+        operator_name = node.target.__name__
+        if node.target == torch.ops.aten.scalar_tensor.default:
+            operator_name = "aten.scalar_tensor.default"
+        self._append_operator_call(node, operator_name, operator_call_args)
+
+    def _append_operator_call(
+        self, node: Node, operator_name: str, operator_call_args: List[int]
+    ) -> None:
         operator_node_id = (
             0
             if not self.delegate_mapping_builder
             else self.delegate_mapping_builder.insert_delegate_mapping_entry(node)
         )
-        operator_name = node.target.__name__
-        if node.target == torch.ops.aten.scalar_tensor.default:
-            operator_name = "aten.scalar_tensor.default"
         self.chain.append(
             vk_graph_schema.OperatorCall(
                 node_id=operator_node_id,  # pyre-ignore[6]: this is going to be an int
@@ -559,18 +570,9 @@ class VkGraphBuilder:
                     "the output node is being serialized before its corresponding "
                     "internal node which is not allowed."
                 )
-            # A mutation whose buffer is aliased to its input is applied in
-            # place, so its slot is not an output of the delegate call. Decide
-            # per slot rather than per node: the mutation and a user output can
-            # be the same node, and matching by name alone would either keep
-            # both or drop both.
-            #
-            # Only the aliased case is filtered here. Without aliasing the
-            # mutation still needs a slot to carry the new buffer value back,
-            # so the old rule stands: dropping the slot would leave the graph
-            # accepted but never updating the buffer, which is worse than the
-            # argument-count rejection it would otherwise get.
-            if out_node.name in self.buffer_mutation_inputs:
+            # Delegate-owned mutations are applied by alias or writeback. Only
+            # user output slots for the same node belong in the delegate call.
+            if out_node in self.buffer_mutation_inputs:
                 is_user_output = self._is_user_output_slot(idx)
                 if is_user_output is not None:
                     if not is_user_output:
@@ -611,10 +613,10 @@ class VkGraphBuilder:
         if node.op == "placeholder":
             self.process_placeholder_node(node)
         elif node.op == "call_function":
+            node.meta["debug_handle"] = call_node_debug_hdl
             if node.target == operator.getitem:
                 self.process_getitem_node(node)
             else:
-                node.meta["debug_handle"] = call_node_debug_hdl
                 self.process_call_function_node(node)
         elif node.op == "get_attr":
             self.process_getattr_node(node)
@@ -628,6 +630,20 @@ class VkGraphBuilder:
         for node in self.program.graph_module.graph.nodes:
             self.process_node(node, call_node_debug_hdl)
             call_node_debug_hdl += 1
+
+        # Write back only after all operators have read the previous state.
+        if not self.alias_buffer_mutations:
+            for mutation, state in self.buffer_mutation_inputs.items():
+                self.seen_ops.add(exir_ops.edge.aten.clone.default)
+                self._append_operator_call(
+                    mutation,
+                    "aten.clone.default",
+                    [
+                        self.node_to_value_ids[mutation],
+                        self.create_null_value(),
+                        self.node_to_value_ids[state],
+                    ],
+                )
 
         logger.info("Operators included in this Vulkan partition: ")
         for op in self.seen_ops:
