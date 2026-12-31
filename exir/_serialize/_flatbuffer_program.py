@@ -8,6 +8,7 @@
 import enum
 import functools
 import importlib
+import math
 import pkgutil
 import tempfile
 
@@ -38,6 +39,7 @@ from executorch.exir._serialize.generated import executorch_flatbuffer as _gener
 from executorch.exir._serialize.generated.executorch_flatbuffer import (
     BackendDelegateInlineData as _BackendDelegateInlineData,
     Buffer as _Buffer,
+    Double as _Double,
     InstructionArguments as _InstructionArguments,
     KernelTypes as _KernelTypes,
 )
@@ -138,9 +140,19 @@ def _pack_backend_delegate_inline_data(self: Any, builder: Any) -> int:
     return _BackendDelegateInlineData.BackendDelegateInlineDataEnd(builder)
 
 
+def _pack_double(self: Any, builder: Any) -> int:
+    _Double.DoubleStart(builder)
+    # The builder omits a field equal to its default, and -0.0 == 0.0.
+    builder.ForceDefaults(math.copysign(1.0, self.doubleVal) < 0)
+    _Double.DoubleAddDoubleVal(builder, self.doubleVal)
+    builder.ForceDefaults(False)
+    return _Double.DoubleEnd(builder)
+
+
 @functools.lru_cache(maxsize=1)
 def _install_fast_packers() -> None:
     _Buffer.BufferT.Pack = _pack_buffer
+    _Double.DoubleT.Pack = _pack_double
     _BackendDelegateInlineData.BackendDelegateInlineDataT.Pack = (
         _pack_backend_delegate_inline_data
     )
