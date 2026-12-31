@@ -75,6 +75,29 @@ class TestXnnpackPartitioner(unittest.TestCase):
         def forward(self, x):
             return self.linear(x)
 
+    def test_affine_precision_filter(self):
+        import torchao.quantization.quant_primitives  # noqa: F401
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import (
+            XnnpackDynamicallyQuantizedPartitioner,
+            XnnpackFloatingPointPartitioner,
+        )
+
+        ep = export(self.SimpleModel(), (torch.randn(1, 10),))
+        fp_ops, fp_filter = XnnpackFloatingPointPartitioner().ops_to_not_decompose(ep)
+        dynamic = XnnpackDynamicallyQuantizedPartitioner()
+        dynamic_ops, dynamic_filter = dynamic.ops_to_not_decompose(ep)
+        graph = torch.fx.Graph()
+        for op in (
+            torch.ops.torchao.quantize_affine.default,
+            torch.ops.torchao.dequantize_affine.default,
+            torch.ops.torchao.choose_qparams_affine.default,
+        ):
+            node = graph.call_function(op)
+            self.assertNotIn(op, fp_ops)
+            self.assertFalse(fp_filter(node))
+            self.assertIn(op, dynamic_ops)
+            self.assertTrue(dynamic_filter(node))
+
     def test_deprecation_warning_for_to_backend_workflow(self):
         """
         Test that the deprecated to_edge + to_backend workflow shows a deprecation warning.

@@ -16,7 +16,7 @@ from torch.export import ExportedProgram
 
 class QDQAffineConfigs(XNNPartitionerConfig):
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
-        return True
+        return ConfigPrecisionType.DYNAMIC_QUANT in self.enabled_precision_types
 
     def get_node_and_deps(
         self, node: torch.fx.Node, ep: ExportedProgram
@@ -33,6 +33,9 @@ class QuantizeAffineConfig(QDQAffineConfigs):
     target_name = "quantize_affine.default"
 
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        if ConfigPrecisionType.DYNAMIC_QUANT not in self.enabled_precision_types:
+            return None
+
         import torchao.quantization.quant_primitives  # noqa
 
         return torch.ops.torchao.quantize_affine.default
@@ -42,6 +45,9 @@ class DeQuantizeAffineConfig(QDQAffineConfigs):
     target_name = "dequantize_affine.default"
 
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        if ConfigPrecisionType.DYNAMIC_QUANT not in self.enabled_precision_types:
+            return None
+
         import torchao.quantization.quant_primitives  # noqa
 
         return torch.ops.torchao.dequantize_affine.default
@@ -51,6 +57,9 @@ class ChooseQParamsAffineConfig(QDQAffineConfigs):
     target_name = "choose_qparams_affine.default"
 
     def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        if ConfigPrecisionType.DYNAMIC_QUANT not in self.enabled_precision_types:
+            return None
+
         import torchao.quantization.quant_primitives  # noqa
 
         return torch.ops.torchao.choose_qparams_affine.default
