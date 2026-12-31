@@ -730,6 +730,39 @@ class TestEmit(unittest.TestCase):
         self.assertEqual(num_add, 1)
         self.assertEqual(num_other, 0)
 
+    def test_run_emit_cond_view_of_outputs(self) -> None:
+        """Views of cond outputs read the tensors that the branches move into them."""
+
+        class CondViews(torch.nn.Module):
+            def forward(
+                self, pred: torch.Tensor, x: torch.Tensor
+            ) -> Tuple[torch.Tensor, torch.Tensor]:
+                a, b = torch_cond(
+                    pred, lambda x: (x + 1, x * 2), lambda x: (x - 1, x * 3), (x,)
+                )
+                return a.view(-1) * 2, b.view(3, 2) + 1
+
+        f = CondViews()
+        x = torch.arange(6.0).reshape(2, 3)
+        module = to_edge(
+            export(f, (torch.tensor(True), x), strict=True),
+            compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+        ).to_executorch(exir.ExecutorchBackendConfig(remove_view_copy=True))
+        op_names = [
+            op.name for op in module.executorch_program.execution_plan[0].operators
+        ]
+        self.assertIn("executorch_prim::et_view", op_names)
+
+        loaded_model = _load_for_executorch_from_buffer(module.buffer)
+        for pred in (torch.tensor(True), torch.tensor(False)):
+            et_outputs = loaded_model((pred, x))
+            eager_outputs = f(pred, x)
+            for i in range(2):
+                self.assertTrue(
+                    torch.allclose(et_outputs[i], eager_outputs[i]),
+                    f"pred={bool(pred)}, output {i}: {et_outputs[i]} vs {eager_outputs[i]}",
+                )
+
     def test_emit_map(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
