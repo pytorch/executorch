@@ -69,6 +69,40 @@ TEST(SamplerTest, TestBFloat16SamplingUsesFloatArithmetic) {
       float_sampler.sample(float_logits.data()));
 }
 
+TEST(SamplerTest, TestFP16SamplingUsesFloatArithmetic) {
+  // Equal logits: a half-precision sum of 1.0s stops growing at 2048, so tokens
+  // past that index would never be sampled.
+  constexpr int kVocabSize = 32000;
+  constexpr unsigned long long kSeed = 42;
+  Sampler float_sampler{kVocabSize, 1.0f, 1.0f, kSeed};
+  Sampler fp16_sampler{kVocabSize, 1.0f, 1.0f, kSeed};
+
+  for (int i = 0; i < 20; i++) {
+    std::vector<float> float_logits(kVocabSize, 0.0f);
+    std::vector<executorch::aten::Half> fp16_logits(kVocabSize, 0.0f);
+    EXPECT_EQ(
+        fp16_sampler.sample(fp16_logits.data()),
+        float_sampler.sample(float_logits.data()));
+  }
+}
+
+TEST(SamplerTest, TestUInt16SamplingUsesFloatArithmetic) {
+  constexpr int kVocabSize = 4;
+  constexpr unsigned long long kSeed = 42;
+  for (const float topp : {0.9f, 1.0f}) {
+    Sampler float_sampler{kVocabSize, 1.0f, topp, kSeed};
+    Sampler uint16_sampler{kVocabSize, 1.0f, topp, kSeed};
+
+    for (int i = 0; i < 20; i++) {
+      std::vector<float> float_logits(kVocabSize, 1.0f);
+      std::vector<uint16_t> uint16_logits(kVocabSize, 1);
+      EXPECT_EQ(
+          uint16_sampler.sample(uint16_logits.data()),
+          float_sampler.sample(float_logits.data()));
+    }
+  }
+}
+
 TEST(SamplerTest, TestTopKRestrictsToCandidates) {
   // With topk=3, sampling must always return one of the top-3 indices,
   // regardless of the random draw.

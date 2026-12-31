@@ -84,10 +84,6 @@ class ET_EXPERIMENTAL Sampler {
   std::vector<float> float_logits_buffer_;
 };
 
-template <>
-int32_t Sampler::sample<executorch::aten::BFloat16>(
-    executorch::aten::BFloat16* logits);
-
 } // namespace llm
 } // namespace extension
 } // namespace executorch

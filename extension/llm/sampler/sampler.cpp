@@ -36,6 +36,7 @@
 #include <executorch/extension/llm/sampler/sampler.h>
 #include <algorithm>
 #include <ctime>
+#include <type_traits>
 
 namespace executorch {
 namespace extension {
@@ -223,10 +224,15 @@ static float random_f32(unsigned long long* state) { // random float32 in [0,1)
 template <typename T>
 int32_t Sampler::sample(T* logits) {
   // sample the token given the logits and some hyperparameters
-  int next;
   if (inv_temperature_ == 0.0f) {
     // greedy argmax sampling: take the token with the highest probability
-    next = sample_argmax(logits);
+    return sample_argmax(logits);
+  }
+  if constexpr (!std::is_same_v<T, float>) {
+    // Softmax and the CDF need float arithmetic: reduced-precision sums stop
+    // growing on large vocabularies and integer probabilities truncate to 0.
+    float_logits_buffer_.assign(logits, logits + vocab_size_);
+    return sample(float_logits_buffer_.data());
   } else {
     // apply the temperature to the logits
     for (int q = 0; q < vocab_size_; q++) {
@@ -239,33 +245,23 @@ int32_t Sampler::sample(T* logits) {
     // we sample from this distribution to get the next token
     if (topk_ > 0 && topk_ < vocab_size_) {
       // top-k sampling, restrict to the k most likely tokens
-      next = sample_topk(logits, coin);
-    } else if (topp_ <= 0 || topp_ >= 1) {
-      // simply sample from the predicted probability distribution
-      next = sample_mult(logits, coin);
-    } else {
-      // top-p (nucleus) sampling, clamping the least likely tokens to zero
-      next = sample_topp(logits, coin);
+      return sample_topk(logits, coin);
     }
+    if (topp_ <= 0 || topp_ >= 1) {
+      // simply sample from the predicted probability distribution
+      return sample_mult(logits, coin);
+    }
+    // top-p (nucleus) sampling, clamping the least likely tokens to zero
+    return sample_topp(logits, coin);
   }
-  return next;
-}
-
-template <>
-int32_t Sampler::sample<executorch::aten::BFloat16>(
-    executorch::aten::BFloat16* logits) {
-  float_logits_buffer_.resize(vocab_size_);
-  for (int i = 0; i < vocab_size_; i++) {
-    float_logits_buffer_[i] = static_cast<float>(logits[i]);
-  }
-
-  return sample(float_logits_buffer_.data());
 }
 
 template int32_t Sampler::sample<float>(float* logits);
 template int32_t Sampler::sample<uint16_t>(uint16_t* logits);
 template int32_t Sampler::sample<executorch::aten::Half>(
     executorch::aten::Half* logits);
+template int32_t Sampler::sample<executorch::aten::BFloat16>(
+    executorch::aten::BFloat16* logits);
 
 } // namespace llm
 } // namespace extension
