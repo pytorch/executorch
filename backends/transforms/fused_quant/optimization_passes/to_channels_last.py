@@ -62,7 +62,7 @@ def _permute_qparams(
     ]
 
 
-def _convert_convolution_to_channels_last(node: fx.Node) -> None:
+def _convert_convolution_to_channels_last(node: fx.Node) -> bool:
     """Convert a fused_quant.convolution node to fused_quant.convolution_channels_last.
 
     This function:
@@ -124,9 +124,10 @@ def _convert_convolution_to_channels_last(node: fx.Node) -> None:
 
     node.replace_all_uses_with(out_nchw)
     graph.erase_node(node)
+    return True
 
 
-def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> None:
+def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> bool:
     """Convert both max_pool2d_with_indices tuple outputs to channels-last."""
     graph = node.graph
     inp = get_arg(node, "inp", fx.Node)
@@ -180,9 +181,10 @@ def _convert_max_pool2d_with_indices_to_channels_last(node: fx.Node) -> None:
             graph.erase_node(user)
 
     graph.erase_node(node)
+    return True
 
 
-def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> None:
+def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> bool:
     graph = node.graph
     inp = get_arg(node, "inp", fx.Node)
     nchw_to_nhwc = [0, 2, 3, 1]
@@ -217,9 +219,10 @@ def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> None:
 
     node.replace_all_uses_with(output_nchw)
     graph.erase_node(node)
+    return True
 
 
-def _convert_upsample_nearest2d_to_channels_last(node: fx.Node) -> None:
+def _convert_upsample_nearest2d_to_channels_last(node: fx.Node) -> bool:
     graph = node.graph
     inp = get_arg(node, "inp", fx.Node)
     nchw_to_nhwc = [0, 2, 3, 1]
@@ -244,17 +247,50 @@ def _convert_upsample_nearest2d_to_channels_last(node: fx.Node) -> None:
 
     node.replace_all_uses_with(output_nchw)
     graph.erase_node(node)
+    return True
+
+
+def _convert_prelu_to_channels_last(node: fx.Node) -> bool:
+    graph = node.graph
+    inp = get_arg(node, "inp", fx.Node)
+    ndim = inp.meta["val"].dim()
+    if ndim < 2:
+        # There is no channel dim.
+        return False
+    nchw_to_nhwc = [0, *range(2, ndim), 1]
+    nhwc_to_nchw = [0, ndim - 1, *range(1, ndim - 1)]
+
+    with graph.inserting_before(node):
+        # The channels of a rank 2 input are already last.
+        output = insert_op_with_source_meta(
+            node,
+            exir_ops.edge.fused_quant.prelu_channels_last.default,
+            (
+                insert_permute_copy(node, inp, nchw_to_nhwc) if ndim > 2 else inp,
+                *_permute_qparams(node, "inp", nchw_to_nhwc),
+                *_permute_qparams(node, "out", nchw_to_nhwc),
+                get_arg(node, "weight", fx.Node),
+            ),
+            inherit_source_identity=True,
+        )
+        if ndim > 2:
+            output = insert_permute_copy(node, output, nhwc_to_nchw)
+
+    node.replace_all_uses_with(output)
+    graph.erase_node(node)
+    return True
 
 
 class ToChannelsLast(ExportPass):
     """
-    Convert fused quant convolution and pool ops to channels-last layout.
+    Convert fused quant convolution, pool and prelu ops to channels-last layout.
 
     This pass identifies:
         fused_quant.convolution (NCHW layout)
         fused_quant.max_pool2d_with_indices (NCHW layout)
         fused_quant.avg_pool2d (NCHW layout)
         fused_quant.upsample_nearest2d (NCHW layout)
+        fused_quant.prelu (NCHW layout)
 
     and replaces it with:
         permute (NCHW->NHWC) -> fused_quant.convolution_channels_last -> permute (NHWC->NCHW)
@@ -264,6 +300,10 @@ class ToChannelsLast(ExportPass):
             -> permute (NHWC->NCHW)
         permute (NCHW->NHWC) -> fused_quant.upsample_nearest2d_channels_last
             -> permute (NHWC->NCHW)
+        permute (NCHW->NHWC) -> fused_quant.prelu_channels_last
+            -> permute (NHWC->NCHW)
+
+    A prelu of a rank 0 or 1 input has no channel dim, so it is left as is.
 
     Unbatched pool inputs are viewed as a batch of 1 so the channels-last ops
     always see a leading batch dimension.
@@ -300,15 +340,17 @@ class ToChannelsLast(ExportPass):
                 exir_ops.edge.fused_quant.upsample_nearest2d.default,
                 _convert_upsample_nearest2d_to_channels_last,
             ),
+            (exir_ops.edge.fused_quant.prelu.default, _convert_prelu_to_channels_last),
         )
 
         modified = False
+        # Each conversion returns whether it converted the node.
         for target, convert in conversions:
             for node in graph.find_nodes(op="call_function", target=target):
                 if is_colored(node):
                     continue
-                convert(node)
-                modified = True
+                if convert(node):
+                    modified = True
 
         if modified:
             graph_module.recompile()
