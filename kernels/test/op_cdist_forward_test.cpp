@@ -142,10 +142,66 @@ class OpCdistForwardOutTest : public ::testing::Test {
     op_cdist_forward_out(x1, x2, INFINITY, compute_mode, out);
     EXPECT_TENSOR_CLOSE(out, linf);
   }
+
+  template <ScalarType DTYPE>
+  void test_nan() {
+    TensorFactory<DTYPE> tf;
+
+    if ((DTYPE == ScalarType::Half || DTYPE == ScalarType::BFloat16) &&
+        torch::executor::testing::SupportedFeatures::get()->is_aten) {
+      // ATen doesn't support Half/BFloat for this op.
+      return;
+    }
+
+    // As in eager on CPU, a NaN makes the p = 0 distance NaN, while the cdist
+    // infinity norm ignores it.
+    optional<int64_t> compute_mode = optional<int64_t>();
+    Tensor x2 = tf.make({2, 2}, {1, 2, 0, 5});
+    Tensor out = tf.zeros({1, 2});
+    op_cdist_forward_out(tf.make({1, 2}, {0, NAN}), x2, 0.0, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 2}, {NAN, NAN}));
+
+    op_cdist_forward_out(
+        tf.make({1, 2}, {0, NAN}), x2, INFINITY, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 2}, {1, 0}));
+
+    x2 = tf.make({2, 2}, {1, 2, 0, 0});
+    op_cdist_forward_out(tf.make({1, 2}, {NAN, 0}), x2, 0.0, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 2}, {NAN, NAN}));
+
+    op_cdist_forward_out(
+        tf.make({1, 2}, {NAN, 0}), x2, INFINITY, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 2}, {2, 0}));
+
+    Tensor x1 = tf.make({2, 2}, {1, 2, 0, 5});
+    x2 = tf.make({1, 2}, {0, NAN});
+    out = tf.zeros({2, 1});
+    op_cdist_forward_out(x1, x2, 0.0, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({2, 1}, {NAN, NAN}));
+
+    op_cdist_forward_out(x1, x2, INFINITY, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({2, 1}, {1, 0}));
+
+    // inf - inf is NaN.
+    x1 = tf.make({1, 2}, {INFINITY, 0});
+    x2 = tf.make({1, 2}, {INFINITY, 1});
+    out = tf.zeros({1, 1});
+    op_cdist_forward_out(x1, x2, 0.0, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 1}, {NAN}));
+
+    op_cdist_forward_out(x1, x2, INFINITY, compute_mode, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1, 1}, {1}));
+  }
 };
 
 TEST_F(OpCdistForwardOutTest, SmokeTest) {
 #define TEST_ENTRY(ctype, dtype) test_dtype<ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
+#undef TEST_ENTRY
+}
+
+TEST_F(OpCdistForwardOutTest, NanFollowsEager) {
+#define TEST_ENTRY(ctype, dtype) test_nan<ScalarType::dtype>();
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
 #undef TEST_ENTRY
 }
