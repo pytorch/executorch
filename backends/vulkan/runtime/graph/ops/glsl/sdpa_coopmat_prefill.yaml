@@ -1,0 +1,32 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# Name: d<HEAD_DIM>_t<WG_TILE_M>x<WG_TILE_N>s<SUBGROUP_SIZE>. The variants are
+# listed in impl/SdpaCoopmat.cpp; the two must stay in sync.
+#
+# WG_TILE_M is 16 or 32, and WG_TILE_N * WG_TILE_M / SUBGROUP_SIZE a multiple of
+# 8: an invocation owns whole groups of 8 columns of one row.
+
+sdpa_coopmat_prefill:
+  parameter_names_with_default_values:
+    DTYPE: half
+    PRECISION: highp
+    STORAGE: buffer
+    HEAD_DIM: 64
+    WG_TILE_M: 32
+    WG_TILE_N: 32
+    SUBGROUP_SIZE: 32
+  generate_variant_forall:
+    STORAGE:
+      - VALUE: buffer
+    DTYPE:
+      - VALUE: half
+  shader_variants:
+    - NAME: sdpa_coopmat_prefill_d64_t32x32s32
+    - NAME: sdpa_coopmat_prefill_d128_t16x64s32
+      HEAD_DIM: 128
+      WG_TILE_M: 16
+      WG_TILE_N: 64
