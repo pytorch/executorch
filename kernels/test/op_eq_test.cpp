@@ -62,6 +62,14 @@ class OpEqScalarOutTest : public OperatorTest {
   }
 };
 
+class OpEqTensorOutTest : public OperatorTest {
+ protected:
+  Tensor&
+  op_eq_tensor_out(const Tensor& self, const Tensor& other, Tensor& out) {
+    return torch::executor::aten::eq_outf(context_, self, other, out);
+  }
+};
+
 TEST_F(OpEqScalarOutTest, AllRealInputBoolOutputSupport) {
 #define TEST_ENTRY(ctype, dtype) test_eq_scalar_out<ScalarType::dtype>();
   ET_FORALL_REALHBF16_TYPES(TEST_ENTRY);
@@ -180,4 +188,36 @@ TEST_F(OpEqScalarOutTest, DynamicShapeUnbound) {
       {1, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_UNBOUND);
   op_eq_scalar_out(x, other, out);
   EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST_F(OpEqTensorOutTest, DoubleWithOtherDtype) {
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Bool> tf_bool;
+
+  // Each pair would be equal if a were converted to float.
+  Tensor a = tf_double.make({4}, {16777217.0, 16777216.0, 16777215.9, 0.1});
+  Tensor b = tf_float.make({4}, {16777216.0f, 16777216.0f, 16777216.0f, 0.1f});
+  Tensor out = tf_bool.zeros({4});
+  op_eq_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({4}, {false, true, false, false}));
+
+  a = tf_double.make({3}, {16777217.0, 16777216.0, 16777215.9});
+  b = tf_long.make({3}, {16777216, 16777216, 16777216});
+  out = tf_bool.zeros({3});
+  op_eq_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({3}, {false, true, false}));
+
+  // A 0-dim double does not widen a float tensor, but the opposite does.
+  a = tf_float.make({1}, {0.1f});
+  b = tf_double.make({}, {0.1});
+  out = tf_bool.zeros({1});
+  op_eq_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({1}, {true}));
+
+  a = tf_double.make({1}, {0.1});
+  b = tf_float.make({}, {0.1f});
+  op_eq_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({1}, {false}));
 }

@@ -201,3 +201,35 @@ TEST_F(OpNeScalarOutTest, DynamicShapeUnbound) {
   op_ne_scalar_out(x, other, out);
   EXPECT_TENSOR_EQ(out, expected);
 }
+
+TEST_F(OpNeTest, DoubleWithOtherDtype) {
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Bool> tf_bool;
+
+  // Each pair would be equal if a were converted to float.
+  Tensor a = tf_double.make({4}, {16777217.0, 16777216.0, 16777215.9, 0.1});
+  Tensor b = tf_float.make({4}, {16777216.0f, 16777216.0f, 16777216.0f, 0.1f});
+  Tensor out = tf_bool.zeros({4});
+  op_ne_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({4}, {true, false, true, true}));
+
+  a = tf_double.make({3}, {16777217.0, 16777216.0, 16777215.9});
+  b = tf_long.make({3}, {16777216, 16777216, 16777216});
+  out = tf_bool.zeros({3});
+  op_ne_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({3}, {true, false, true}));
+
+  // A 0-dim double does not widen a float tensor, but the opposite does.
+  a = tf_float.make({1}, {0.1f});
+  b = tf_double.make({}, {0.1});
+  out = tf_bool.zeros({1});
+  op_ne_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({1}, {false}));
+
+  a = tf_double.make({1}, {0.1});
+  b = tf_float.make({}, {0.1f});
+  op_ne_tensor_out(a, b, out);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({1}, {true}));
+}
