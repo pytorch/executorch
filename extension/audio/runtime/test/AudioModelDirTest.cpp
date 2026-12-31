@@ -7,6 +7,7 @@
  */
 
 #include <executorch/extension/audio/runtime/AudioModelDir.h>
+#include <executorch/extension/audio/runtime/PteModelDir.h>
 
 #include <filesystem>
 #include <fstream>
@@ -132,6 +133,29 @@ TEST_F(AudioModelDirTest, ResolvesAssetsForARelativePath) {
   EXPECT_EQ(
       AudioModelDir::load(relative.string()).asset("tokenizer.json"),
       relative / "tokenizer.json");
+}
+
+TEST_F(AudioModelDirTest, DetectsOnlyRegularPteFiles) {
+  EXPECT_FALSE(PteModelDir::exists((dir_ / "missing").string()));
+  fs::create_directory(dir_ / "nested.pte");
+  touch(dir_ / "model.ptn");
+  EXPECT_FALSE(PteModelDir::exists((dir_ / "model.ptn").string()));
+  EXPECT_FALSE(PteModelDir::exists(dir_.string()));
+  touch(dir_ / "model.pte");
+  EXPECT_TRUE(PteModelDir::exists(dir_.string()));
+}
+
+TEST_F(AudioModelDirTest, ReportsPteLoadError) {
+  const auto path = dir_ / "bad.pte";
+  touch(path, std::vector<uint8_t>(128, 0));
+  try {
+    PteModelDir::load(dir_.string());
+    FAIL() << "Invalid program loaded";
+  } catch (const std::runtime_error& error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find(path.string()), std::string::npos) << message;
+    EXPECT_NE(message.find("Error::InvalidProgram"), std::string::npos) << message;
+  }
 }
 
 TEST_F(AudioModelDirTest, RequiresExactlyOnePackage) {

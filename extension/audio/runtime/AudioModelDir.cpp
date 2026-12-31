@@ -31,10 +31,12 @@ auto require(const std::string& key, Read read) {
   throw std::runtime_error("Package lacks metadata " + key);
 }
 
-fs::path find_package(const fs::path& dir) {
+} // namespace
+
+fs::path find_package(const fs::path& dir, std::string_view extension) {
   std::vector<std::string> names;
   for (const fs::directory_entry& entry : fs::directory_iterator(dir)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".ptn") {
+    if (entry.is_regular_file() && entry.path().extension() == extension) {
       names.push_back(entry.path().filename().string());
     }
   }
@@ -45,13 +47,12 @@ fs::path find_package(const fs::path& dir) {
       listed += (listed.empty() ? " (" : ", ") + name;
     }
     throw std::runtime_error(
-        dir.string() + " must hold exactly one .ptn package, not " +
-        std::to_string(names.size()) + (listed.empty() ? "" : listed + ")"));
+        dir.string() + " must hold exactly one " + std::string(extension) +
+        " package, not " + std::to_string(names.size()) +
+        (listed.empty() ? "" : listed + ")"));
   }
   return dir / names.front();
 }
-
-} // namespace
 
 std::optional<fs::path> AudioModelFiles::asset(std::string_view name) const {
   fs::path path = dir / name;
@@ -62,7 +63,7 @@ std::optional<fs::path> AudioModelFiles::asset(std::string_view name) const {
 }
 
 AudioModelDir AudioModelDir::load(const std::string& dir) {
-  ptn::Model model = ptn::Model::load_file(find_package(dir).string());
+  ptn::Model model = ptn::Model::load_file(find_package(dir, ".ptn").string());
   AudioContract contract{
       require(
           "model",

@@ -24,6 +24,11 @@ struct AudioContract {
   int64_t sample_rate = 0;
 };
 
+// Throws std::runtime_error unless exactly one regular file has `extension`.
+std::filesystem::path find_package(
+    const std::filesystem::path& dir,
+    std::string_view extension);
+
 struct AudioModelFiles {
   AudioContract contract;
   std::filesystem::path dir;
