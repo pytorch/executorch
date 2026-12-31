@@ -1391,6 +1391,27 @@ class GgmlOpsTest(unittest.TestCase):
                     rtol=rtol,
                 )
 
+    def test_sin_and_cos(self):
+        x = torch.linspace(-3.0, 3.0, 24).reshape(2, 3, 4)
+        for fn in (torch.sin, torch.cos):
+            for dtype, atol in (
+                (torch.float32, 1e-6),
+                (torch.float16, 1e-3),
+                (torch.bfloat16, 8e-3),
+            ):
+                with self.subTest(fn=fn.__name__, dtype=dtype):
+                    self._check(Lambda(fn), (x.to(dtype),), atol=atol)
+
+    def test_sin_and_cos_of_a_constant(self):
+        x = torch.linspace(-3.0, 3.0, 24).reshape(2, 3, 4)
+        self._check(Lambda(lambda y: y + torch.sin(x) * torch.cos(x)), (x,))
+
+    @unittest.skipIf(_BACKEND == "cuda", "ggml-cuda uses fast-math sinf and cosf")
+    def test_sin_and_cos_of_large_inputs(self):
+        for fn in (torch.sin, torch.cos):
+            with self.subTest(fn=fn.__name__):
+                self._check(Lambda(fn), (torch.linspace(-4096.0, 4096.0, 64)[None],))
+
     def test_neg(self):
         self._check(Lambda(torch.neg), (torch.randn(2, 3, 4),))
 
