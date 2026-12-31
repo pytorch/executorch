@@ -26,18 +26,22 @@ constexpr DtypeGroup<
     dtype_bit(::executorch::aten::ScalarType::Char) |
     dtype_bit(::executorch::aten::ScalarType::Short) |
     dtype_bit(::executorch::aten::ScalarType::Int) |
-    dtype_bit(::executorch::aten::ScalarType::Long) |
-    dtype_bit(::executorch::aten::ScalarType::Bool)>
+    dtype_bit(::executorch::aten::ScalarType::Long)>
+    kIntDtypeGroup{};
+constexpr DtypeGroup<
+    kIntDtypeGroup.kMask | dtype_bit(::executorch::aten::ScalarType::Bool)>
     kIntBDtypeGroup{};
 constexpr DtypeGroup<
-    dtype_bit(::executorch::aten::ScalarType::Half) |
     dtype_bit(::executorch::aten::ScalarType::Float) |
-    dtype_bit(::executorch::aten::ScalarType::Double) |
+    dtype_bit(::executorch::aten::ScalarType::Double)>
+    kFloatDtypeGroup{};
+constexpr DtypeGroup<
+    kFloatDtypeGroup.kMask | dtype_bit(::executorch::aten::ScalarType::Half) |
     dtype_bit(::executorch::aten::ScalarType::BFloat16)>
     kFloatHBF16DtypeGroup{};
-constexpr DtypeGroup<
-    kIntBDtypeGroup.kMask | dtype_bit(::executorch::aten::ScalarType::Float) |
-    dtype_bit(::executorch::aten::ScalarType::Double)>
+constexpr DtypeGroup<kIntDtypeGroup.kMask | kFloatDtypeGroup.kMask>
+    kRealDtypeGroup{};
+constexpr DtypeGroup<kIntBDtypeGroup.kMask | kFloatDtypeGroup.kMask>
     kRealBDtypeGroup{};
 constexpr DtypeGroup<kIntBDtypeGroup.kMask | kFloatHBF16DtypeGroup.kMask>
     kRealHBBF16DtypeGroup{};
@@ -46,9 +50,12 @@ constexpr DtypeGroup<
     ~dtype_bit(::executorch::aten::ScalarType::Bool)>
     kRealHBF16DtypeGroup{};
 constexpr DtypeGroup<
-    dtype_bit(::executorch::aten::ScalarType::ComplexHalf) |
     dtype_bit(::executorch::aten::ScalarType::ComplexFloat) |
     dtype_bit(::executorch::aten::ScalarType::ComplexDouble)>
+    kComplexDtypeGroup{};
+constexpr DtypeGroup<
+    kComplexDtypeGroup.kMask |
+    dtype_bit(::executorch::aten::ScalarType::ComplexHalf)>
     kComplexHDtypeGroup{};
 
 /// The tag dispatch_dtype calls its function with. Source is the

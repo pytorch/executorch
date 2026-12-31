@@ -227,6 +227,9 @@ command = [
     '--extra-arg=--suppress=toomanyconfigs',
     '--extra-arg=--suppress=unusedFunction:*.h',
     '--extra-arg=--suppress=unusedFunction:*.hpp',
+    # Portable kernels' elementwise lambdas take their scalar values by value, as
+    # GCC compiles them to faster code than references.
+    '--extra-arg=--suppress=passedByValue:*kernels/portable/cpu/*',
     # Prim ops use the same ExecuTorch macro idioms as portable kernels.
     '--extra-arg=--suppress=unknownMacro:*kernels/prim_ops/*',
     '--extra-arg=--suppress=syntaxError:*kernels/prim_ops/*',

@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/comparison_op.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 
 #include <functional>
 
@@ -19,10 +20,12 @@ Tensor& ge_tensor_out(
     const Tensor& a,
     const Tensor& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&ge_tensor_out>();
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "ge.Tensor_out");
-  return internal::comparison_tensor_out<std::greater_equal, op_name>(
-      ctx, a, b, out);
+  return internal::comparison_tensor_out<std::greater_equal>(
+      kSelectedDtypes, ctx, a, b, out, op_name);
 }
 
 Tensor& ge_scalar_out(
@@ -30,10 +33,12 @@ Tensor& ge_scalar_out(
     const Tensor& a,
     const Scalar& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&ge_scalar_out>();
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "ge.Scalar_out");
-  return internal::comparison_scalar_out<std::greater_equal, op_name>(
-      ctx, a, b, out);
+  return internal::comparison_scalar_out<std::greater_equal>(
+      kSelectedDtypes, ctx, a, b, out, op_name);
 }
 
 } // namespace native

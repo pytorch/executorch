@@ -15,6 +15,7 @@
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
 #include <executorch/kernels/portable/cpu/util/math_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -27,6 +28,10 @@ using Tensor = executorch::aten::Tensor;
 
 namespace {
 
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
+using ::executorch::runtime::kIntDtypeGroup;
+using ::executorch::runtime::kRealBDtypeGroup;
+
 template <typename CTYPE_OUT, typename CTYPE_CAST>
 /** Check if val, when cast to CTYPE_CAST, is not in the range of CTYPE_OUT */
 bool is_out_of_bounds(CTYPE_CAST val_cast) {
@@ -35,12 +40,14 @@ bool is_out_of_bounds(CTYPE_CAST val_cast) {
       val_cast > static_cast<CTYPE_CAST>(std::numeric_limits<CTYPE_OUT>::max());
 }
 
+template <typename OutDtypes>
 ET_NODISCARD bool check_bounds(
     KernelRuntimeContext& ctx,
     const Scalar& val_scalar,
     const torch::executor::native::ScalarType& val_type,
-    const torch::executor::native::ScalarType& out_type,
+    const OutDtypes& out_dtypes,
     const char* val_name) {
+  const ScalarType out_type = out_dtypes.arg().scalar_type();
   auto is_valid = true;
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
@@ -48,24 +55,47 @@ ET_NODISCARD bool check_bounds(
 
   if (isIntegralType(out_type, /*includeBool=*/false)) {
     const int64_t val_long = utils::scalar_to<int64_t>(val_scalar);
-    ET_SWITCH_INT_TYPES(out_type, ctx, op_name, CTYPE_OUT, [&]() {
+    dispatch(kIntDtypeGroup, out_dtypes, ctx, op_name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       if (is_out_of_bounds<CTYPE_OUT, int64_t>(val_long)) {
         ET_LOG(Error, "%s value out of bounds", val_name);
         is_valid = false;
       }
     });
   } else if (isFloatingType(out_type)) {
-    ET_SWITCH_FLOATHBF16_TYPES(out_type, ctx, op_name, CTYPE_OUT, [&]() {
-      const double val_double = utils::scalar_to<double>(val_scalar);
-      if (std::isfinite(val_double) &&
-          is_out_of_bounds<CTYPE_OUT, double>(val_double)) {
-        ET_LOG(Error, "%s value out of bounds", val_name);
-        is_valid = false;
-      }
-    });
+    dispatch(
+        kFloatHBF16DtypeGroup, out_dtypes, ctx, op_name, [&](auto out_dtype) {
+          using CTYPE_OUT = typename decltype(out_dtype)::type;
+          const double val_double = utils::scalar_to<double>(val_scalar);
+          if (std::isfinite(val_double) &&
+              is_out_of_bounds<CTYPE_OUT, double>(val_double)) {
+            ET_LOG(Error, "%s value out of bounds", val_name);
+            is_valid = false;
+          }
+        });
   }
 
   return is_valid;
+}
+
+// clamp_out requires out to have the common dtype, so out's dtype determines
+// the compute dtype whatever the Scalars' dtypes.
+constexpr ScalarType clamp_compute_dtype(ScalarType out) {
+  return utils::get_compute_type(out);
+}
+
+// A None min or max is Undefined, and clamp_tensor_out leaves it out of the
+// common dtype.
+constexpr ScalarType
+clamp_tensor_common_dtype(ScalarType in, ScalarType min, ScalarType max) {
+  ScalarType common_type = in;
+  if (min != ScalarType::Undefined) {
+    common_type = promoteTypes(common_type, min);
+  }
+  if (max != ScalarType::Undefined) {
+    common_type = promoteTypes(common_type, max);
+  }
+  return common_type;
 }
 
 } // namespace
@@ -76,6 +106,13 @@ Tensor& clamp_out(
     const std::optional<Scalar>& min_opt,
     const std::optional<Scalar>& max_opt,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&clamp_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&clamp_compute_dtype>(out_dtypes);
+
   bool has_min = min_opt.has_value();
   bool has_max = max_opt.has_value();
 
@@ -110,14 +147,14 @@ Tensor& clamp_out(
   if (has_min) {
     ET_KERNEL_CHECK(
         ctx,
-        check_bounds(ctx, min_opt.value(), min_type, out_type, "minimum"),
+        check_bounds(ctx, min_opt.value(), min_type, out_dtypes, "minimum"),
         InvalidArgument,
         out);
   }
   if (has_max) {
     ET_KERNEL_CHECK(
         ctx,
-        check_bounds(ctx, max_opt.value(), max_type, out_type, "maximum"),
+        check_bounds(ctx, max_opt.value(), max_type, out_dtypes, "maximum"),
         InvalidArgument,
         out);
   }
@@ -130,34 +167,33 @@ Tensor& clamp_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
 
-  // Compute Dtype
-  ScalarType compute_type = utils::get_compute_type(common_type);
-
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "clamp.out");
 
-  ET_SWITCH_REALB_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    utils::apply_unitensor_elementwise_fn<
-        CTYPE_COMPUTE,
-        op_name,
-        utils::SupportedTensorDtypes::SAME_AS_COMMON>(
-        [has_min, min_opt, has_max, max_opt](const auto& val_in) {
-          auto val_out = val_in;
-          if (has_min) {
-            val_out = utils::max_override(
-                val_out, utils::scalar_to<CTYPE_COMPUTE>(min_opt.value()));
-          }
-          if (has_max) {
-            val_out = utils::min_override(
-                val_out, utils::scalar_to<CTYPE_COMPUTE>(max_opt.value()));
-          }
-          return val_out;
-        },
-        ctx,
-        in,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        out);
-  });
+  dispatch(
+      kRealBDtypeGroup, compute_dtypes, ctx, op_name, [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        utils::apply_selected_elementwise_fn(
+            [has_min, min_opt, has_max, max_opt](const auto& val_in) {
+              auto val_out = val_in;
+              if (has_min) {
+                val_out = utils::max_override(
+                    val_out, utils::scalar_to<CTYPE_COMPUTE>(min_opt.value()));
+              }
+              if (has_max) {
+                val_out = utils::min_override(
+                    val_out, utils::scalar_to<CTYPE_COMPUTE>(max_opt.value()));
+              }
+              return val_out;
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<
+                utils::SupportedTensorDtypes::SAME_AS_COMMON>(out_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::REALHBBF16>(
+                in_dtypes));
+      });
 
   return out;
 }
@@ -168,6 +204,18 @@ Tensor& clamp_tensor_out(
     const std::optional<Tensor>& min_opt,
     const std::optional<Tensor>& max_opt,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&clamp_tensor_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto min_dtypes = kSelectedDtypes.arg_dtypes<2>(min_opt);
+  const auto max_dtypes = kSelectedDtypes.arg_dtypes<3>(max_opt);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto common_dtypes =
+      kSelectedDtypes.compute_dtypes<&clamp_tensor_common_dtype>(
+          in_dtypes, min_dtypes, max_dtypes);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&utils::compute_type_of>(common_dtypes);
+
   bool has_min = min_opt.has_value();
   bool has_max = max_opt.has_value();
 
@@ -182,13 +230,7 @@ Tensor& clamp_tensor_out(
   const Tensor& max = has_max ? max_opt.value() : in;
 
   // Common Dtype
-  ScalarType common_type = in.scalar_type();
-  if (has_min) {
-    common_type = promoteTypes(common_type, min.scalar_type());
-  }
-  if (has_max) {
-    common_type = promoteTypes(common_type, max.scalar_type());
-  }
+  ScalarType common_type = common_dtypes.dtype();
 
   // Check Common Dtype
   ET_KERNEL_CHECK(
@@ -208,40 +250,40 @@ Tensor& clamp_tensor_out(
       InvalidArgument,
       out);
 
-  // Compute Dtype
-  ScalarType compute_type = utils::get_compute_type(common_type);
-
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "clamp.Tensor_out");
 
-  ET_SWITCH_REALB_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    utils::apply_tritensor_elementwise_fn<
-        CTYPE_COMPUTE,
-        op_name,
-        utils::SupportedTensorDtypes::REALHBBF16>(
-        [has_min, has_max](
-            const CTYPE_COMPUTE val_in,
-            const CTYPE_COMPUTE val_min,
-            const CTYPE_COMPUTE val_max) {
-          // TODO: rewrite this to be vectorization-capable.
-          CTYPE_COMPUTE val_out = val_in;
-          if (has_min) {
-            val_out = utils::max_override(val_out, val_min);
-          }
-          if (has_max) {
-            val_out = utils::min_override(val_out, val_max);
-          }
-          return val_out;
-        },
-        ctx,
-        in,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        min,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        max,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        out);
-  });
+  dispatch(
+      kRealBDtypeGroup, compute_dtypes, ctx, op_name, [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        // A None min or max is in, so its recorded dtypes don't cover it.
+        utils::apply_selected_elementwise_fn(
+            [has_min, has_max](
+                const CTYPE_COMPUTE val_in,
+                const CTYPE_COMPUTE val_min,
+                const CTYPE_COMPUTE val_max) {
+              // TODO: rewrite this to be vectorization-capable.
+              CTYPE_COMPUTE val_out = val_in;
+              if (has_min) {
+                val_out = utils::max_override(val_out, val_min);
+              }
+              if (has_max) {
+                val_out = utils::min_override(val_out, val_max);
+              }
+              return val_out;
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::REALHBBF16>(
+                out_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::REALHBBF16>(
+                in_dtypes),
+            utils::tensor_with_any_dtype<
+                utils::SupportedTensorDtypes::REALHBBF16>(min),
+            utils::tensor_with_any_dtype<
+                utils::SupportedTensorDtypes::REALHBBF16>(max));
+      });
 
   return out;
 }

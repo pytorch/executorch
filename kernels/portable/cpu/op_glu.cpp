@@ -9,6 +9,7 @@
 #include <c10/util/irange.h>
 #include <executorch/kernels/portable/cpu/util/activation_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 #include <cinttypes>
@@ -23,6 +24,12 @@ using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
 
 namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
+
+constexpr ScalarType glu_compute_dtype(ScalarType self) {
+  return executorch::runtime::isFloatingType(self) ? self : ScalarType::Float;
+}
 
 struct SplitGLUInputTensor {
   explicit SplitGLUInputTensor(const Tensor& self, int64_t dim);
@@ -74,42 +81,52 @@ SplitGLUInputTensor::SplitGLUInputTensor(const Tensor& self, int64_t dim)
  *  1. The input shall be in any float types (Float, Double)
  *  2. The output shall be in float types (Float, Double)
  */
-template <typename CTYPE_IN, typename CTYPE_OUT>
+template <
+    typename CTYPE_IN,
+    typename CTYPE_OUT,
+    typename Self,
+    typename Out,
+    typename Compute>
 Tensor& glu_out_tensor(
     KernelRuntimeContext& ctx,
-    const Tensor& self,
+    const Self& self_dtypes,
     int64_t dim,
-    Tensor& out) {
+    const Out& out_dtypes,
+    const Compute& compute_dtypes) {
+  const Tensor& self = self_dtypes.arg();
+  Tensor& out = out_dtypes.arg();
   ET_KERNEL_CHECK(
       ctx,
       self.dim() <= static_cast<ssize_t>(kTensorDimensionLimit),
       InvalidArgument,
       out);
   SplitGLUInputTensor split_input(self, dim);
-  ScalarType compute_type =
-      executorch::runtime::isFloatingType(self.scalar_type())
-      ? self.scalar_type()
-      : ScalarType::Float;
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "glu.out");
-  ET_SWITCH_FLOATHBF16_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    utils::apply_bitensor_elementwise_fn<
-        CTYPE_COMPUTE,
-        op_name,
-        utils::SupportedTensorDtypes::FLOATHBF16>(
-        [](const auto val_a, const auto val_b) -> CTYPE_COMPUTE {
-          // TODO: rewrite this to be vectorization-capable?
-          const auto one = static_cast<decltype(val_a)>(1.0);
-          return val_a * (one / (one + std::exp(-val_b)));
-        },
-        ctx,
-        split_input.first_half,
-        utils::SupportedTensorDtypes::FLOATHBF16,
-        split_input.second_half,
-        utils::SupportedTensorDtypes::FLOATHBF16,
-        out,
-        utils::internal::SupportNoncontiguousInputTensors());
-  });
+  dispatch(
+      kFloatHBF16DtypeGroup,
+      compute_dtypes,
+      ctx,
+      op_name,
+      [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        utils::apply_selected_elementwise_fn(
+            utils::internal::SupportNoncontiguousInputTensors(),
+            [](const auto val_a, const auto val_b) -> CTYPE_COMPUTE {
+              // TODO: rewrite this to be vectorization-capable?
+              const auto one = static_cast<decltype(val_a)>(1.0);
+              return val_a * (one / (one + std::exp(-val_b)));
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::FLOATHBF16>(
+                out_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::FLOATHBF16>(
+                self_dtypes, split_input.first_half),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::FLOATHBF16>(
+                self_dtypes, split_input.second_half));
+      });
   return out;
 }
 } // namespace
@@ -128,6 +145,13 @@ Tensor& glu_out(
     const Tensor& self,
     int64_t dim,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&glu_out>();
+  const auto self_dtypes = kSelectedDtypes.arg_dtypes<1>(self);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<3>(out);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&glu_compute_dtype>(self_dtypes);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -139,12 +163,15 @@ Tensor& glu_out(
   ET_KERNEL_CHECK(ctx, check_glu_args(self, dim, out), InvalidArgument, out);
 
   const size_t non_negative_dim = dim < 0 ? dim + self.dim() : dim;
-  const auto in_dtype = self.scalar_type();
 
-  ET_SWITCH_FLOATHBF16_TYPES(in_dtype, ctx, "glu", CTYPE_IN, [&]() {
-    ET_SWITCH_FLOATHBF16_TYPES(out.scalar_type(), ctx, "glu", CTYPE_OUT, [&]() {
-      glu_out_tensor<CTYPE_IN, CTYPE_OUT>(ctx, self, non_negative_dim, out);
-    });
+  dispatch(kFloatHBF16DtypeGroup, self_dtypes, ctx, "glu", [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(
+        kFloatHBF16DtypeGroup, out_dtypes, ctx, "glu", [&](auto out_dtype) {
+          using CTYPE_OUT = typename decltype(out_dtype)::type;
+          glu_out_tensor<CTYPE_IN, CTYPE_OUT>(
+              ctx, self_dtypes, non_negative_dim, out_dtypes, compute_dtypes);
+        });
   });
 
   return out;

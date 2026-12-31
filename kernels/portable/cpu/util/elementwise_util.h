@@ -624,6 +624,15 @@ namespace internal {
 template <typename Arg, ScalarType compute, typename Source>
 constexpr ::executorch::runtime::DtypeMask kArgDtypesIn =
     Arg::dtypes_in(::executorch::runtime::DtypeTag<compute, Source>{});
+
+// Stands in for the handle of a tensor whose recorded dtypes aren't known.
+struct AnyDtypes {
+  static constexpr bool kWritable = false;
+  template <typename Tag>
+  static constexpr ::executorch::runtime::DtypeMask dtypes_in(Tag) {
+    return ::executorch::runtime::kAllDtypes;
+  }
+};
 } // namespace internal
 
 /// A tensor of apply_selected_elementwise_fn: the argument of Arg, a handle
@@ -635,20 +644,38 @@ struct DtypeSelectedTensor {
 
 /// The tensor of handle arg_dtypes, for apply_selected_elementwise_fn.
 /// supported is the dtypes the tensor may have, as in main's (tensor,
-/// SupportedTensorDtypes) argument pairs.
+/// SupportedTensorDtypes) argument pairs. An optional tensor must have a value.
 template <SupportedTensorDtypes supported, typename Arg>
 DtypeSelectedTensor<supported, Arg> tensor_from_dtypes(const Arg& arg_dtypes) {
-  return {arg_dtypes.arg()};
+  if constexpr (std::is_same_v<typename Arg::Type, std::optional<Tensor>>) {
+    return {*arg_dtypes.arg()};
+  } else {
+    return {arg_dtypes.arg()};
+  }
 }
 
-/**
- * apply_bitensor_elementwise_fn and friends for a dispatch on a kernel's
- * compute_dtypes: computes in compute_dtype, that dispatch's tag, and
- * instantiates each tensor's converters only for the dtypes recorded for it in
- * the calls that compute in compute_dtype. out comes first. name is used in
- * diagnostics.
- */
+/// A tensor derived from the argument of handle arg_dtypes with the same dtype,
+/// such as a view of it, for apply_selected_elementwise_fn.
+template <SupportedTensorDtypes supported, typename Arg>
+DtypeSelectedTensor<supported, Arg> tensor_from_dtypes(
+    const Arg& /*arg_dtypes*/,
+    const Tensor& tensor) {
+  return {tensor};
+}
+
+/// A tensor of apply_selected_elementwise_fn whose recorded dtypes aren't
+/// known, such as one standing in for a None optional: it keeps every dtype of
+/// supported.
+template <SupportedTensorDtypes supported>
+DtypeSelectedTensor<supported, internal::AnyDtypes> tensor_with_any_dtype(
+    const Tensor& tensor) {
+  return {tensor};
+}
+
+namespace {
+
 template <
+    bool support_noncontiguous_tensors,
     typename Op,
     ScalarType compute,
     typename Source,
@@ -656,10 +683,10 @@ template <
     typename OutArg,
     SupportedTensorDtypes... supported,
     typename... Args>
-inline void apply_selected_elementwise_fn(
+inline void apply_selected_elementwise_fn_impl(
     const Op& compute_fun,
     KernelRuntimeContext& ctx,
-    const char* name,
+    [[maybe_unused]] const char* name,
     ::executorch::runtime::DtypeTag<compute, Source> /*compute_dtype*/,
     DtypeSelectedTensor<out_supported, OutArg> selected_out,
     DtypeSelectedTensor<supported, Args>... inputs) {
@@ -692,7 +719,7 @@ inline void apply_selected_elementwise_fn(
       internal::dtype_specialized_elementwise_fn_impl<
           CTYPE_COMPUTE,
           typename ScalarTypeToCppType<out_specialized_scalar_type>::type,
-          /*support_noncontiguous_tensors*/ false>(
+          support_noncontiguous_tensors>(
           compute_fun, ctx, out, std::make_pair(&inputs.tensor, supported)...);
       return;
     }
@@ -711,15 +738,16 @@ inline void apply_selected_elementwise_fn(
           CTYPE_COMPUTE,
           supported,
           internal::kArgDtypesIn<Args, compute, Source>>(
-          ctx, inputs.tensor, name),
+          inputs.tensor.scalar_type()),
       reinterpret_cast<const char*>(inputs.tensor.const_data_ptr()),
       inputs.tensor.element_size(),
   })...};
 
   const auto store_compute_to_out = internal::
       get_selected_store_fn<CTYPE_COMPUTE, out_supported, out_selected>(
-          ctx, out, name);
-  // A converter is null if dtype selective build pruned its dtype.
+          out.scalar_type());
+  // The tensors' dtypes were validated, so a converter is null only if dtype
+  // selective build pruned its dtype.
   constexpr bool kPruned =
       (internal::supported_dtypes<CTYPE_COMPUTE>(out_supported) &
        ~out_selected) != 0 ||
@@ -727,8 +755,20 @@ inline void apply_selected_elementwise_fn(
          ~internal::kArgDtypesIn<Args, compute, Source>) != 0) ||
        ...);
   if constexpr (kPruned) {
-    if (ctx.failure_state() != Error::Ok) {
-      return;
+    [[maybe_unused]] const ScalarType input_dtypes[] = {
+        inputs.tensor.scalar_type()...};
+    for (size_t i = 0; i <= kNumInputs; ++i) {
+      const bool kept = i == kNumInputs
+          ? store_compute_to_out != nullptr
+          : inputs_info[i].load_to_compute != nullptr;
+      if (!kept) {
+        [[maybe_unused]] const ScalarType t =
+            i == kNumInputs ? out.scalar_type() : input_dtypes[i];
+        ctx.fail(Error::NotSupported);
+        ET_LOG(
+            Error, "dtype %s not selected for operator %s", toString(t), name);
+        return;
+      }
     }
   }
   char* const data_out = reinterpret_cast<char*>(out.mutable_data_ptr());
@@ -740,7 +780,8 @@ inline void apply_selected_elementwise_fn(
       ::executorch::extension::internal::GRAIN_SIZE,
       [&](const auto begin, const auto end) {
         const auto range =
-            BroadcastIndexesRange<kNumInputs>(out, inputs.tensor...);
+            BroadcastIndexesRange<kNumInputs, support_noncontiguous_tensors>(
+                out, inputs.tensor...);
         auto begin_it = range.begin();
         begin_it += begin;
         for (; (*begin_it)[0] < end; ++begin_it) {
@@ -758,6 +799,55 @@ inline void apply_selected_elementwise_fn(
         }
       });
 }
+
+/**
+ * apply_bitensor_elementwise_fn and friends for a dispatch on a kernel's
+ * compute_dtypes: computes in compute_dtype, that dispatch's tag, and
+ * instantiates each tensor's converters only for the dtypes recorded for it in
+ * the calls that compute in compute_dtype. out comes first. name is used in
+ * diagnostics.
+ */
+template <
+    typename Op,
+    ScalarType compute,
+    typename Source,
+    SupportedTensorDtypes out_supported,
+    typename OutArg,
+    SupportedTensorDtypes... supported,
+    typename... Args>
+ET_INLINE void apply_selected_elementwise_fn(
+    const Op& compute_fun,
+    KernelRuntimeContext& ctx,
+    const char* name,
+    ::executorch::runtime::DtypeTag<compute, Source> compute_dtype,
+    DtypeSelectedTensor<out_supported, OutArg> selected_out,
+    DtypeSelectedTensor<supported, Args>... inputs) {
+  apply_selected_elementwise_fn_impl</*support_noncontiguous_tensors*/ false>(
+      compute_fun, ctx, name, compute_dtype, selected_out, inputs...);
+}
+
+/// apply_selected_elementwise_fn for inputs that may be noncontiguous.
+template <
+    typename Op,
+    ScalarType compute,
+    typename Source,
+    SupportedTensorDtypes out_supported,
+    typename OutArg,
+    SupportedTensorDtypes... supported,
+    typename... Args>
+ET_INLINE void apply_selected_elementwise_fn(
+    internal::SupportNoncontiguousInputTensors,
+    const Op& compute_fun,
+    KernelRuntimeContext& ctx,
+    const char* name,
+    ::executorch::runtime::DtypeTag<compute, Source> compute_dtype,
+    DtypeSelectedTensor<out_supported, OutArg> selected_out,
+    DtypeSelectedTensor<supported, Args>... inputs) {
+  apply_selected_elementwise_fn_impl</*support_noncontiguous_tensors*/ true>(
+      compute_fun, ctx, name, compute_dtype, selected_out, inputs...);
+}
+
+} // namespace
 
 } // namespace utils
 } // namespace native

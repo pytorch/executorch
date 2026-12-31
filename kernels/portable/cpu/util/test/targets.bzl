@@ -45,7 +45,7 @@ def define_common_targets():
             ],
         )
 
-    dtype_selection_kernels = ["op_add.cpp", "op_cat.cpp", "op_flip.cpp", "op_mul.cpp"]
+    dtype_selection_kernels = ["op_add.cpp", "op_cat.cpp", "op_eq.cpp", "op_flip.cpp", "op_mm.cpp"]
     copy_files(
         "dtype_selection_kernels",
         "//executorch/kernels/portable/cpu:portable_source_files",

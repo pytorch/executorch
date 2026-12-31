@@ -56,6 +56,11 @@ constexpr bool is_tensor_param =
     std::is_same_v<T, std::optional<::executorch::aten::Tensor>> ||
     is_tensor_list<T>;
 
+template <typename T>
+constexpr bool is_scalar_param =
+    std::is_same_v<T, ::executorch::aten::Scalar> ||
+    std::is_same_v<T, std::optional<::executorch::aten::Scalar>>;
+
 // Whether an argument deduced as T&& is an lvalue of a parameter's declared
 // type P, so that a const Tensor& input can't stand for a Tensor& out.
 template <typename T, typename P>
@@ -72,8 +77,9 @@ constexpr DtypeMask tensor_bit(::executorch::aten::ScalarType t) {
                                                         : dtype_bit(t);
 }
 
-// A tensor argument's dtype as dtype selective build records it: a tensor's,
-// the first tensor of a list's, or Undefined.
+// An argument's dtype as dtype selective build records it: a tensor's, the
+// first tensor of a list's, or Undefined; for a Scalar, the dtype the recorder
+// would record.
 inline ::executorch::aten::ScalarType recorded_dtype(
     const ::executorch::aten::Tensor& t) {
   return t.scalar_type();
@@ -102,6 +108,22 @@ inline ::executorch::aten::ScalarType recorded_dtype(
   return ::executorch::aten::ScalarType::Undefined;
 }
 
+inline ::executorch::aten::ScalarType recorded_dtype(
+    const ::executorch::aten::Scalar& s) {
+  if (s.isBoolean()) {
+    return ::executorch::aten::ScalarType::Bool;
+  }
+  return s.isIntegral(/*includeBool=*/false)
+      ? ::executorch::aten::ScalarType::Long
+      : ::executorch::aten::ScalarType::Double;
+}
+
+inline ::executorch::aten::ScalarType recorded_dtype(
+    const std::optional<::executorch::aten::Scalar>& s) {
+  return s.has_value() ? recorded_dtype(*s)
+                       : ::executorch::aten::ScalarType::Undefined;
+}
+
 } // namespace internal
 
 template <typename Calls, auto kernel>
@@ -109,6 +131,9 @@ class DtypeSelection;
 
 template <typename Selection, size_t I>
 class ArgDtypes;
+
+template <typename Selection, size_t I>
+class ScalarDtypes;
 
 template <typename Selection, auto compute, typename... Inputs>
 class ComputeDtypes;
@@ -125,7 +150,9 @@ class ComputeDtypes;
  * Parameters are numbered as in the kernel's signature, from 0 for its
  * KernelRuntimeContext. Kernels dispatch through handles: arg_dtypes<I>(t) for
  * the dtypes of tensor parameter I, and compute_dtypes<compute>(handles...) for
- * a dtype the kernel derives from them, with dispatch(group, handle, ...).
+ * a dtype the kernel derives from them, with dispatch(group, handle, ...). A
+ * compute function may also depend on a Scalar parameter, through
+ * scalar_dtypes<I>(s).
  */
 template <typename Calls, auto kernel>
 class DtypeSelection {
@@ -134,6 +161,8 @@ class DtypeSelection {
 
   template <typename, size_t>
   friend class ArgDtypes;
+  template <typename, size_t>
+  friend class ScalarDtypes;
   template <typename, auto, typename...>
   friend class ComputeDtypes;
 
@@ -148,18 +177,34 @@ class DtypeSelection {
     return ArgDtypes<DtypeSelection, I>(t);
   }
 
+  /// A handle on the dtype of Scalar parameter I, which is s, for
+  /// compute_dtypes.
+  template <size_t I, typename T>
+  ScalarDtypes<DtypeSelection, I> scalar_dtypes(T&& s) const {
+    static_assert(I < Params::kCount, "the kernel has no such parameter");
+    static_assert(
+        internal::is_scalar_param<typename Params::template Type<I>>,
+        "the kernel parameter is not a Scalar");
+    static_assert(
+        internal::is_declared_as<T, typename Params::template Declared<I>>,
+        "scalar_dtypes<I> takes the kernel's parameter I");
+    return ScalarDtypes<DtypeSelection, I>(s);
+  }
+
   /// A handle on a dtype the kernel derives from its arguments: compute(the
-  /// dtypes of inputs), where each input is one of the kernel's arg_dtypes or
-  /// compute_dtypes handles. compute is constexpr, and also gives the dtypes
-  /// the recorded calls derive. The handle computes its dtype once, which the
-  /// kernel reads with dtype() rather than deriving it again.
+  /// dtypes of inputs), where each input is one of the kernel's arg_dtypes,
+  /// scalar_dtypes or compute_dtypes handles. compute is constexpr, and also
+  /// gives the dtypes the recorded calls derive, taking a Scalar the recorder
+  /// did not record to be any of Bool, Long and Double. The handle computes
+  /// its dtype once, which the kernel reads with dtype() rather than deriving
+  /// it again.
   template <auto compute, typename... Inputs>
   ComputeDtypes<DtypeSelection, compute, Inputs...> compute_dtypes(
       const Inputs&... inputs) const {
     static_assert(
         (IsHandle<Inputs>::value && ...),
-        "compute_dtypes takes the kernel's arg_dtypes and compute_dtypes "
-        "handles");
+        "compute_dtypes takes the kernel's arg_dtypes, scalar_dtypes and "
+        "compute_dtypes handles");
     static_assert(
         std::is_same_v<
             decltype(compute(
@@ -218,6 +263,8 @@ class DtypeSelection {
   struct IsHandle : std::false_type {};
   template <size_t I>
   struct IsHandle<ArgDtypes<DtypeSelection, I>> : std::true_type {};
+  template <size_t I>
+  struct IsHandle<ScalarDtypes<DtypeSelection, I>> : std::true_type {};
   template <auto c, typename... In>
   struct IsHandle<ComputeDtypes<DtypeSelection, c, In...>> : std::true_type {};
 
@@ -246,8 +293,8 @@ class ArgDtypes {
       typename Selection::Params::template Declared<I>,
       ::executorch::aten::Tensor&>;
 
-  /// The argument.
-  const Type& arg() const {
+  /// The argument, writable if the kernel's parameter is.
+  std::conditional_t<kWritable, Type&, const Type&> arg() const {
     return arg_;
   }
 
@@ -296,8 +343,9 @@ class ArgDtypes {
         kComputeTag, "the tag is not from the kernel's compute_dtypes");
     if constexpr (kComputeTag) {
       return Selection::fold([](const typename Selection::Call& call) {
-        return Compute::compute_for(call) == S ? internal::tensor_bit(call[I])
-                                               : DtypeMask{0};
+        return (Compute::compute_dtypes_for(call) & dtype_bit(S)) != 0
+            ? internal::tensor_bit(call[I])
+            : DtypeMask{0};
       });
     } else {
       return 0;
@@ -314,7 +362,30 @@ class ArgDtypes {
   struct IsOwnCompute<ComputeDtypes<Selection, compute, Inputs...>>
       : std::true_type {};
 
-  explicit ArgDtypes(const Type& arg) : arg_(arg) {}
+  explicit ArgDtypes(std::conditional_t<kWritable, Type&, const Type&> arg)
+      : arg_(arg) {}
+
+  std::conditional_t<kWritable, Type&, const Type&> arg_;
+};
+
+/**
+ * A handle on the dtype of a kernel's Scalar parameter I, from
+ * DtypeSelection::scalar_dtypes, for compute_dtypes.
+ */
+template <typename Selection, size_t I>
+class ScalarDtypes {
+ public:
+  using Type = typename Selection::Params::template Type<I>;
+
+  /// The argument.
+  const Type& arg() const {
+    return arg_;
+  }
+
+ private:
+  friend Selection;
+
+  explicit ScalarDtypes(const Type& arg) : arg_(arg) {}
 
   const Type& arg_;
 };
@@ -330,7 +401,7 @@ class ComputeDtypes {
   /// The dtypes the recorded calls compute in.
   static constexpr DtypeMask dtypes() {
     return Selection::fold([](const typename Selection::Call& call) {
-      return dtype_bit(compute_for(call));
+      return compute_dtypes_for(call);
     });
   }
 
@@ -360,17 +431,6 @@ class ComputeDtypes {
   template <typename, auto, typename...>
   friend class ComputeDtypes;
 
-  // Whether T is a ComputeDtypes, and the parameter an ArgDtypes handles.
-  template <typename T>
-  struct IsCompute : std::false_type {};
-  template <auto c, typename... In>
-  struct IsCompute<ComputeDtypes<Selection, c, In...>> : std::true_type {};
-  template <typename T>
-  struct ParamOf;
-  template <size_t I>
-  struct ParamOf<ArgDtypes<Selection, I>> : std::integral_constant<size_t, I> {
-  };
-
   explicit ComputeDtypes(const Inputs&... inputs)
       : dtype_(compute(dtype_of(inputs)...)) {}
 
@@ -383,21 +443,88 @@ class ComputeDtypes {
     }
   }
 
-  // The compute dtype of a recorded call.
-  static constexpr ::executorch::aten::ScalarType compute_for(
+  // The dtypes a recorded call computes in.
+  static constexpr DtypeMask compute_dtypes_for(
       const typename Selection::Call& call) {
-    return compute(recorded_for<Inputs>(call)...);
+    std::array<::executorch::aten::ScalarType, sizeof...(Inputs)> dtypes{};
+    return compute_over_inputs<0>(call, dtypes);
   }
 
-  // Input's dtype in a recorded call.
-  template <typename Input>
-  static constexpr ::executorch::aten::ScalarType recorded_for(
-      const typename Selection::Call& call) {
-    if constexpr (IsCompute<Input>::value) {
-      return Input::compute_for(call);
+  // compute over every dtype the recorded call could have given each input
+  // from the K-th on.
+  template <size_t K>
+  static constexpr DtypeMask compute_over_inputs(
+      const typename Selection::Call& call,
+      std::array<::executorch::aten::ScalarType, sizeof...(Inputs)>& dtypes) {
+    if constexpr (K == sizeof...(Inputs)) {
+      return dtype_bit(
+          apply_compute(dtypes, std::index_sequence_for<Inputs...>{}));
     } else {
-      return call[ParamOf<Input>::value];
+      DtypeMask mask = 0;
+      using Input = std::tuple_element_t<K, std::tuple<Inputs...>>;
+      for_each_recorded_dtype<Input>(
+          call, [&](::executorch::aten::ScalarType t) {
+            dtypes[K] = t;
+            mask |= compute_over_inputs<K + 1>(call, dtypes);
+          });
+      return mask;
     }
+  }
+
+  // Whether T is a ComputeDtypes, and the parameter an ArgDtypes or
+  // ScalarDtypes handles.
+  template <typename T>
+  struct IsCompute : std::false_type {};
+  template <auto c, typename... In>
+  struct IsCompute<ComputeDtypes<Selection, c, In...>> : std::true_type {};
+  template <typename T>
+  struct ParamOf;
+  template <size_t I>
+  struct ParamOf<ArgDtypes<Selection, I>> : std::integral_constant<size_t, I> {
+  };
+  template <size_t I>
+  struct ParamOf<ScalarDtypes<Selection, I>>
+      : std::integral_constant<size_t, I> {};
+
+  // Calls f with every dtype the recorded call could have given Input.
+  template <typename Input, typename F>
+  static constexpr void for_each_recorded_dtype(
+      const typename Selection::Call& call,
+      F&& f) {
+    using ::executorch::aten::ScalarType;
+    if constexpr (IsCompute<Input>::value) {
+      const DtypeMask mask = Input::compute_dtypes_for(call);
+      for (size_t t = 0; t < static_cast<size_t>(ScalarType::NumOptions); ++t) {
+        if ((mask & dtype_bit(static_cast<ScalarType>(t))) != 0) {
+          f(static_cast<ScalarType>(t));
+        }
+      }
+    } else {
+      constexpr size_t kParam = ParamOf<Input>::value;
+      using Param = typename Selection::Params::template Type<kParam>;
+      if constexpr (internal::is_scalar_param<Param>) {
+        if (call[kParam] == ScalarType::Undefined) {
+          // An optional Scalar may also be None, which is Undefined.
+          if (!std::is_same_v<Param, ::executorch::aten::Scalar>) {
+            f(ScalarType::Undefined);
+          }
+          for (auto t :
+               {ScalarType::Bool, ScalarType::Long, ScalarType::Double}) {
+            f(t);
+          }
+          return;
+        }
+      }
+      f(call[kParam]);
+    }
+  }
+
+  template <size_t... J>
+  static constexpr ::executorch::aten::ScalarType apply_compute(
+      const std::array<::executorch::aten::ScalarType, sizeof...(Inputs)>&
+          dtypes,
+      std::index_sequence<J...>) {
+    return compute(dtypes[J]...);
   }
 
   ::executorch::aten::ScalarType dtype_;

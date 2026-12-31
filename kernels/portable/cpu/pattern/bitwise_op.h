@@ -158,6 +158,136 @@ Tensor& bitwise_scalar_out(
   return out;
 }
 
+constexpr ScalarType bitwise_tensor_common_dtype(ScalarType a, ScalarType b) {
+  return promoteTypes(a, b);
+}
+
+constexpr ScalarType bitwise_scalar_common_dtype(ScalarType a, ScalarType b) {
+  return utils::promote_type_with_scalar_dtype(a, b);
+}
+
+/// bitwise_tensor_out for a kernel with dtype selection selected_dtypes and
+/// parameters (ctx, a, b, out).
+template <template <typename> class BitOp, typename Selection>
+Tensor& bitwise_tensor_out(
+    const Selection& selected_dtypes,
+    RuntimeContext& ctx,
+    const Tensor& a,
+    const Tensor& b,
+    Tensor& out,
+    const char* op_name) {
+  const auto a_dtypes = selected_dtypes.template arg_dtypes<1>(a);
+  const auto b_dtypes = selected_dtypes.template arg_dtypes<2>(b);
+  const auto out_dtypes = selected_dtypes.template arg_dtypes<3>(out);
+  const auto common_dtypes =
+      selected_dtypes.template compute_dtypes<&bitwise_tensor_common_dtype>(
+          a_dtypes, b_dtypes);
+  const auto compute_dtypes =
+      selected_dtypes.template compute_dtypes<&utils::compute_type_of>(
+          common_dtypes);
+
+  // Common Dtype
+  ScalarType common_type = common_dtypes.dtype();
+
+  // Check Common Dtype
+  ET_KERNEL_CHECK(
+      ctx, canCast(common_type, out.scalar_type()), InvalidArgument, out);
+
+  // Check Dim Order
+  ET_KERNEL_CHECK(
+      ctx, tensors_have_same_dim_order(a, b, out), InvalidArgument, out);
+
+  // Resize
+  ET_KERNEL_CHECK(
+      ctx,
+      resize_to_broadcast_target_size(a, b, out) == Error::Ok,
+      InvalidArgument,
+      out);
+
+  dispatch(
+      ::executorch::runtime::kIntBDtypeGroup,
+      compute_dtypes,
+      ctx,
+      op_name,
+      [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        utils::apply_selected_elementwise_fn(
+            // TODO: rewrite this to be vectorization-capable.
+            BitOp<CTYPE_COMPUTE>(),
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::REALHBBF16>(
+                out_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::INTB>(
+                a_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::INTB>(
+                b_dtypes));
+      });
+
+  return out;
+}
+
+/// bitwise_scalar_out for a kernel with dtype selection selected_dtypes and
+/// parameters (ctx, a, b, out).
+template <template <typename> class BitOp, typename Selection>
+Tensor& bitwise_scalar_out(
+    const Selection& selected_dtypes,
+    RuntimeContext& ctx,
+    const Tensor& a,
+    const Scalar& b,
+    Tensor& out,
+    const char* op_name) {
+  const auto a_dtypes = selected_dtypes.template arg_dtypes<1>(a);
+  const auto b_dtypes = selected_dtypes.template scalar_dtypes<2>(b);
+  const auto out_dtypes = selected_dtypes.template arg_dtypes<3>(out);
+  const auto common_dtypes =
+      selected_dtypes.template compute_dtypes<&bitwise_scalar_common_dtype>(
+          a_dtypes, b_dtypes);
+  const auto compute_dtypes =
+      selected_dtypes.template compute_dtypes<&utils::compute_type_of>(
+          common_dtypes);
+
+  // Common Dtype
+  ScalarType common_type = common_dtypes.dtype();
+
+  // Check Common Dtype
+  ET_KERNEL_CHECK(
+      ctx, canCast(common_type, out.scalar_type()), InvalidArgument, out);
+
+  // Check Dim Order
+  ET_KERNEL_CHECK(
+      ctx, tensors_have_same_dim_order(a, out), InvalidArgument, out);
+
+  // Resize
+  ET_KERNEL_CHECK(
+      ctx, resize_tensor(out, a.sizes()) == Error::Ok, InvalidArgument, out);
+
+  dispatch(
+      ::executorch::runtime::kIntBDtypeGroup,
+      compute_dtypes,
+      ctx,
+      op_name,
+      [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        const CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(b);
+        utils::apply_selected_elementwise_fn(
+            [val_b](const CTYPE_COMPUTE val_a) {
+              // TODO: rewrite this to be vectorization-capable.
+              return BitOp<CTYPE_COMPUTE>()(val_a, val_b);
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::REALHBBF16>(
+                out_dtypes),
+            utils::tensor_from_dtypes<utils::SupportedTensorDtypes::INTB>(
+                a_dtypes));
+      });
+
+  return out;
+}
+
 } // namespace internal
 } // namespace native
 } // namespace executor

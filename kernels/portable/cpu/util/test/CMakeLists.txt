@@ -28,7 +28,9 @@ target_compile_definitions(
   kernels_portable_cpu_util_test PRIVATE ET_USE_PYTORCH_HEADERS
 )
 
-set(_dtype_selection_kernels op_add.cpp op_cat.cpp op_flip.cpp op_mul.cpp)
+set(_dtype_selection_kernels op_add.cpp op_cat.cpp op_eq.cpp op_flip.cpp
+                             op_mm.cpp
+)
 list(TRANSFORM _dtype_selection_kernels
      PREPEND ${EXECUTORCH_ROOT}/kernels/portable/cpu/
 )

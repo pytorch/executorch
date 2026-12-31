@@ -8,6 +8,7 @@
 
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
 #include <executorch/kernels/portable/cpu/util/math_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 #include <cmath>
@@ -16,14 +17,35 @@
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealDtypeGroup;
+using utils::SupportedTensorDtypes;
+
+constexpr ScalarType floor_divide_common_dtype(ScalarType a, ScalarType b) {
+  return ::executorch::runtime::promoteTypes(a, b);
+}
+
+} // namespace
 
 Tensor& floor_divide_out(
     KernelRuntimeContext& ctx,
     const Tensor& a,
     const Tensor& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&floor_divide_out>();
+  const auto a_dtypes = kSelectedDtypes.arg_dtypes<1>(a);
+  const auto b_dtypes = kSelectedDtypes.arg_dtypes<2>(b);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<3>(out);
+  const auto common_dtypes =
+      kSelectedDtypes.compute_dtypes<&floor_divide_common_dtype>(
+          a_dtypes, b_dtypes);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&utils::compute_type_of>(common_dtypes);
+
   // Common Dtype
-  ScalarType common_type = promoteTypes(a.scalar_type(), b.scalar_type());
+  ScalarType common_type = common_dtypes.dtype();
 
   // Check Common Dtype
   ET_KERNEL_CHECK(
@@ -44,37 +66,37 @@ Tensor& floor_divide_out(
       InvalidArgument,
       out);
 
-  // Compute Dtype
-  ScalarType compute_type = utils::get_compute_type(common_type);
-
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "floor_divide.out");
 
   bool div_by_zero_error = false;
 
-  ET_SWITCH_REAL_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    utils::apply_bitensor_elementwise_fn<
-        CTYPE_COMPUTE,
-        op_name,
-        utils::SupportedTensorDtypes::REALHBF16>(
-        [&div_by_zero_error](
-            const CTYPE_COMPUTE val_a, const CTYPE_COMPUTE val_b) {
-          // TODO: rewrite this to be vectorization-capable.
-          if (is_integral_type<CTYPE_COMPUTE, /*includeBool=*/true>::value) {
-            if (val_b == 0) {
-              div_by_zero_error = true;
-              return static_cast<CTYPE_COMPUTE>(0);
-            }
-          }
-          return utils::floor_divide(val_a, val_b);
-        },
-        ctx,
-        a,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        b,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        out);
-  });
+  dispatch(
+      kRealDtypeGroup, compute_dtypes, ctx, op_name, [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        utils::apply_selected_elementwise_fn(
+            [&div_by_zero_error](
+                const CTYPE_COMPUTE val_a, const CTYPE_COMPUTE val_b) {
+              // TODO: rewrite this to be vectorization-capable.
+              if (is_integral_type<CTYPE_COMPUTE, /*includeBool=*/true>::
+                      value) {
+                if (val_b == 0) {
+                  div_by_zero_error = true;
+                  return static_cast<CTYPE_COMPUTE>(0);
+                }
+              }
+              return utils::floor_divide(val_a, val_b);
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBF16>(
+                out_dtypes),
+            utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                a_dtypes),
+            utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                b_dtypes));
+      });
 
   ET_KERNEL_CHECK_MSG(
       ctx,
