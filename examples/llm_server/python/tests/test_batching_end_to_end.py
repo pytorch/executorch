@@ -18,7 +18,10 @@ from executorch.examples.llm_server.python.chat_template import ChatTemplate
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     spawn_multiplexed_worker,
 )
-from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+from executorch.examples.llm_server.python.protocol import (
+    ChatCompletionRequest,
+    ChatMessage,
+)
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.serving_chat import ServingChat
 from executorch.examples.llm_server.python.session_runtime import (
@@ -339,6 +342,98 @@ async def test_http_missing_native_reset_clears_transcript_and_is_idempotent(
     assert response.json()["usage"]["completion_tokens"] == 4
     assert serving._transcript._turns["named"]
     assert runtime.healthy
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("dialect", ["openai", "openrouter"])
+async def test_the_worker_context_check_matches_the_python_one(
+    native_worker, stream, dialect
+):
+    worker, _ = await native_worker()
+    assert worker.checked_context_length == 4096
+    worker_checks = SessionRuntime(worker)
+    # Fake output depends on the seed and the number of sessions opened before,
+    # so equal text needs a second worker that sees the same requests.
+    old_worker, _ = await native_worker()
+    old_worker.checked_context_length = 0
+    python_checks = SessionRuntime(old_worker)
+    template = ChatTemplate(allow_fallback=True)
+    counted = []
+
+    def count_tokens(text):  # as the test worker's byte tokenizer does
+        counted.append(len(text.encode("utf-8")))
+        return counted[-1]
+
+    template.count_tokens = count_tokens
+    overhead = len(template.render([ChatMessage(role="user", content="")]))
+
+    async def post(runtime, prompt_tokens, fields):
+        serving = ServingChat(
+            runtime,
+            template,
+            "test-model",
+            max_context=4096,
+            default_max_tokens=20,
+            api_dialect=dialect,
+        )
+        content = "x" * (prompt_tokens - overhead)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=build_app(serving, "test-model")),
+            base_url="http://testserver",  # @lint-ignore: in-process ASGI test URL
+        ) as client:
+            return await client.post(
+                "/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": content}],
+                    "stream": stream,
+                    "stream_options": {"include_usage": True},
+                    "seed": 1,
+                    **fields,
+                },
+            )
+
+    def answer(response):
+        """The text, finish reason and usage of a successful response."""
+        if not stream:
+            body = response.json()
+            (choice,) = body["choices"]
+            return choice["message"]["content"], choice["finish_reason"], body["usage"]
+        records = [
+            line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+        ]
+        assert records.pop() == "[DONE]"
+        chunks = [json.loads(record) for record in records]
+        assert all("error" not in chunk for chunk in chunks)
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        (finish,) = [c["finish_reason"] for c in choices if c.get("finish_reason")]
+        (usage,) = [chunk["usage"] for chunk in chunks if chunk.get("usage")]
+        text = "".join(choice["delta"].get("content", "") for choice in choices)
+        return text, finish, usage
+
+    for prompt_tokens, fields, status, completion_tokens in (
+        (4000, {}, 200, 20),
+        (4095, {}, 200, 1),
+        (4000, {"max_tokens": 96}, 200, 96),
+        (4000, {"max_tokens": 97}, 400, None),
+        (4096, {}, 400, None),
+        (4096, {"max_tokens": 5}, 400, None),
+        (5000, {}, 400, None),
+    ):
+        expected = await post(python_checks, prompt_tokens, fields)
+        assert counted == [prompt_tokens]
+        response = await post(worker_checks, prompt_tokens, fields)
+        assert counted == [prompt_tokens]
+        counted.clear()
+        assert response.status_code == expected.status_code == status
+        if status == 400:
+            assert response.json() == expected.json()
+            continue
+        text, finish, usage = answer(response)
+        assert (text, finish, usage) == answer(expected)
+        assert finish == "length"
+        assert len(text) == usage["completion_tokens"] == completion_tokens
+        assert usage["prompt_tokens"] == prompt_tokens
 
 
 @pytest.mark.anyio

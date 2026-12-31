@@ -253,6 +253,7 @@ int main(int argc, char** argv) {
   serving::ServingRuntimeConfig config;
   config.max_sessions = 8;
   config.max_context_length = 4096;
+  config.reject_truncated_completion = true;
   config.prefix_cache_capacity = prefix_cache ? 2 : 0;
   executor.capacity = static_cast<int>(
       config.max_sessions +

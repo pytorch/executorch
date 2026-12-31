@@ -32,6 +32,7 @@ from .errors import (
     SessionCapacity,
 )
 from .hud.metrics import record_error, Turn
+from .multiplexed_worker_client import RequestFrameTooLarge
 from .openai_transcript import OpenAITranscriptState
 from .protocol import (
     _new_id,
@@ -474,6 +475,13 @@ class ServingChat:
         #    cleanup of already-parsed visible content.
         self._stops = template.turn_stop_sequences()
         self._native_stops = getattr(runtime, "default_stop_strings", None)
+        # A worker with this same limit refuses a prompt or an explicit max_tokens
+        # that does not fit and reports the counts, so counting here would only
+        # tokenize twice.
+        self._worker_checks_context = (
+            bool(max_context)
+            and getattr(runtime, "checked_context_length", 0) == max_context
+        )
         handled = content_filter_specials or set()
         self._content_specials = [
             t for t in template.special_tokens() if t not in handled
@@ -980,13 +988,13 @@ class ServingChat:
         self, req: ChatCompletionRequest, prompt_tokens: Optional[int] = None
     ) -> int:
         """The request's output cap: its own, else the server default clamped
-        to the context left after the prompt, else -1 (the worker's limit)."""
+        to the context left after the prompt (the whole context when it was not
+        counted), else -1 (the worker's limit)."""
         if not self._uses_default_max_tokens(req):
             return req.resolved_max_tokens()
-        if self._max_context and prompt_tokens is not None:
-            return max(
-                1, min(self._default_max_tokens, self._max_context - prompt_tokens)
-            )
+        if self._max_context:
+            available = self._max_context - (prompt_tokens or 0)
+            return max(1, min(self._default_max_tokens, available))
         return self._default_max_tokens
 
     def _options(
@@ -1350,6 +1358,44 @@ class ServingChat:
                 total += c
         return total
 
+    def _check_context(
+        self, req: ChatCompletionRequest, prompt: PromptInput
+    ) -> Optional[int]:
+        """Pre-flight context check against the tokens the worker will actually
+        assemble: for segments that is sum(len(ids)) + tokenized text, not the
+        rendered string, so a near-limit prompt agrees with the worker rather
+        than false-400ing or failing mid-decode. Returns the prompt's token
+        count, or None when it is left to the worker."""
+        if not self._max_context or self._leaves_context_check_to_worker(req):
+            return None
+        return self._count_within_context(req, prompt)
+
+    def _leaves_context_check_to_worker(self, req: ChatCompletionRequest) -> bool:
+        # Past a finite preflight timeout the worker's refusal is an SSE error,
+        # so only the count here can still answer with a 400. A max_tokens that
+        # never fits may also exceed the worker protocol's int32.
+        return (
+            self._worker_checks_context
+            and req.resolved_max_tokens() < self._max_context
+            and not (req.stream and self._streaming_preflight_timeout is not None)
+        )
+
+    def _count_within_context(
+        self, req: ChatCompletionRequest, prompt: PromptInput
+    ) -> Optional[int]:
+        count = self._count_prompt_tokens(prompt)
+        if count is None:
+            return None
+        requested = req.resolved_max_tokens()
+        # An explicit max_tokens that wouldn't fit alongside the prompt must be
+        # rejected here, not run until the worker hits the context limit
+        # mid-decode (a 500 / streaming error after partial output).
+        if count >= self._max_context or (
+            requested > 0 and count + requested > self._max_context
+        ):
+            raise ContextLengthExceeded(count, self._max_context, requested)
+        return count
+
     @asynccontextmanager
     async def _transaction(self, session_id):
         admission = _AdmissionState()
@@ -1496,22 +1542,7 @@ class ServingChat:
             tools=template_tools,
             template_kwargs=template_kwargs,
         )
-        # Pre-flight context check against the tokens the worker will actually
-        # assemble: for segments that is sum(len(ids)) + tokenized text, not the
-        # rendered string, so a near-limit prompt agrees with the worker rather
-        # than false-400ing or failing mid-decode. Only when a tokenizer exists.
-        count = None
-        if self._max_context:
-            count = self._count_prompt_tokens(prompt_input)
-            if count is not None:
-                requested = req.resolved_max_tokens()
-                if count >= self._max_context:
-                    raise ContextLengthExceeded(count, self._max_context, requested)
-                # An explicit max_tokens that wouldn't fit alongside the prompt
-                # must be rejected here, not run until the worker hits the context
-                # limit mid-decode (a 500 / streaming error after partial output).
-                if requested > 0 and count + requested > self._max_context:
-                    raise ContextLengthExceeded(count, self._max_context, requested)
+        count = self._check_context(req, prompt_input)
         # Per-path worker stop set (see __init__ for the two sets and why): tool
         # turns use the narrow set; plain chat adds the broad content specials.
         gen_stops = self._generation_stops(req)
@@ -1605,8 +1636,16 @@ class ServingChat:
                 )
             except (WorkerError, APIError) as error:
                 if not await self._retry_admission(error, admission):
+                    if isinstance(
+                        error, RequestFrameTooLarge
+                    ) and self._leaves_context_check_to_worker(req):
+                        # The worker never saw the prompt to check it.
+                        try:
+                            self._count_within_context(req, prompt_input)
+                        except ContextLengthExceeded as overflow:
+                            error = overflow
                     self._log_turn_error(req.session_id, error)
-                    raise
+                    raise error
 
     async def _start_response(
         self,

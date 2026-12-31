@@ -197,6 +197,10 @@ struct ET_EXPERIMENTAL ServingInfo {
   // The runtime will never become ready: its configuration is invalid or its
   // executor failed to initialize.
   bool failed = false;
+  // Mirrors ServingRuntimeConfig::reject_truncated_completion: a prompt or an
+  // explicit completion budget that does not fit the context is an error with
+  // counts, never a shorter completion.
+  bool rejects_truncated_completion = false;
 };
 
 } // namespace serving

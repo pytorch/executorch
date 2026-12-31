@@ -2362,6 +2362,40 @@ TEST_F(TextGenerationTest, StrictCompletionBudgetClampsADefaultBudget) {
   EXPECT_EQ(event->terminal->stats.completion_tokens, 3u);
 }
 
+TEST_F(TextGenerationTest, PromptOverflowReservesNoDefaultBudget) {
+  config.max_context_length = 5;
+  config.reject_truncated_completion = true;
+  start();
+  for (const bool is_default : {false, true}) {
+    GenerationOptions options;
+    options.max_new_tokens = 4;
+    options.max_new_tokens_is_default = is_default;
+    auto full = output();
+    submit(full, ids({1, 2, 3, 4, 5}), options).wait();
+    // Preparation can also refuse the prompt itself.
+    auto refused = output();
+    auto result = runtime->generate(
+        std::nullopt,
+        PromptPreparation{
+            [](const PromptPreparationContext&) -> PromptPreparationResult {
+              return context_length_error(7, 5);
+            }},
+        options,
+        [refused](GenerationEvent update) {
+          refused->accept(std::move(update));
+        });
+    ASSERT_TRUE(std::holds_alternative<RequestHandle>(result));
+    std::get<RequestHandle>(result).wait();
+    for (const auto& event : {full, refused}) {
+      ASSERT_TRUE(event->terminal && event->terminal->error);
+      ASSERT_TRUE(event->terminal->error->context_overflow);
+      EXPECT_EQ(
+          event->terminal->error->context_overflow->completion_tokens,
+          is_default ? 1u : 4u);
+    }
+  }
+}
+
 TEST_F(TextGenerationTest, UnknownContextUsesServiceDefaultOnlyForUnsetLimit) {
   config.max_context_length = 0;
   config.default_max_new_tokens = 2;

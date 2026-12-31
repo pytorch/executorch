@@ -148,7 +148,9 @@ usage-only chunk described above.
 
 `--streaming-preflight-timeout` waits for first output, including prefill. The default
 `none` preserves an indefinite wait, while finite nonnegative values allow SSE headers
-before first output. Once headers are sent, later failures are SSE error events.
+before first output. Once headers are sent, later failures are SSE error events. With
+a finite value the server checks the context length of text prompts before generation,
+so an overflow is still an HTTP 400.
 This bounds generation-readiness waiting, not waiting for a session transaction
 lease or preparing the request before generation starts.
 
@@ -264,6 +266,19 @@ ID:
 Despite its legacy name, `max_named_sessions` reports the shared capacity for
 named and anonymous sessions; there is no additional reserved anonymous slot.
 
+Optional `checked_context_length` is the context length the worker enforces, as an
+integer. A worker that reports it refuses a prompt that fills this context, or an
+explicit `max_new_tokens` past the space left, with `context_length_exceeded` and
+the counts; it never shortens an explicit budget. Zero or no field means the worker
+does not promise this, or does not know its context length.
+
+The server leaves the check to the worker, instead of tokenizing the prompt a second
+time, only when this value equals its own context limit. It still counts text
+prompts itself for streaming requests with a finite `--streaming-preflight-timeout`,
+where the refusal could arrive after the HTTP headers, for a `max_tokens` at or above
+the context length, and for a request over the frame limit, which never reaches the
+worker.
+
 Every subsequent request has an explicit `op` and positive uint64 `request_id`.
 Clients allocate IDs monotonically and guarantee lifetime uniqueness, but requests
 may arrive out of order after reservation. The worker remembers only in-flight
@@ -285,8 +300,12 @@ are encoded individually and IDs appended verbatim. Optional `session_id` names 
 persistent session; it must be a nonempty string of at most 1024 UTF-8 bytes.
 The full prompt is supplied each time, not a token delta. `max_new_tokens` is an
 integer in `[-1, INT32_MAX]`; omitted or `-1` selects the runtime's automatic
-budget. Sampling fields must be numeric, never booleans: temperature is finite
-and nonnegative, top_p is in `(0, 1]`, top_k is a nonnegative int32, and seed is a
+budget. `max_new_tokens_is_default` is a JSON boolean, default `false`; `true` marks
+`max_new_tokens` as the server's default rather than the client's. The worker must
+clamp such a budget to the space left instead of refusing it, and when the prompt
+itself does not fit, `context_overflow` reports `completion_tokens: 1`. Sampling
+fields must be numeric, never booleans: temperature is finite and nonnegative, top_p
+is in `(0, 1]`, top_k is a nonnegative int32, and seed is a
 uint64 (zero preserves the existing unset/random sentinel). `stop` is an array
 of strings. `ignore_eos` is a JSON boolean, default `false`; it suppresses
 service-default stop tokens while preserving explicit stop strings. Unknown

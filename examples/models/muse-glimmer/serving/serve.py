@@ -20,7 +20,7 @@ from executorch.examples.llm_server.python.chat_template import (
     add_template_config_arguments,
     template_config_kwargs,
 )
-from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
+from executorch.examples.llm_server.python.errors import APIError
 from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 from executorch.examples.llm_server.python.server import build_app
@@ -545,16 +545,7 @@ class MuseGlimmerServingChat(ServingChat):
             history_messages=history_req.messages,
         )
         prompt_input = self._with_images(prompt_input, images)
-        count = None
-        if self._max_context:
-            count = self._count_prompt_tokens(prompt_input)
-            if count is not None:
-                requested = req.resolved_max_tokens()
-                if count >= self._max_context:
-                    raise ContextLengthExceeded(count, self._max_context, requested)
-                if requested > 0 and count + requested > self._max_context:
-                    raise ContextLengthExceeded(count, self._max_context, requested)
-
+        count = self._check_context(req, prompt_input)
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops, count)
         preamble = self._resolve_preamble(
