@@ -1,31 +1,35 @@
-%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":14,"nodeSpacing":48,"rankSpacing":52,"subGraphTitleMargin":{"top":8,"bottom":18}},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"15px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; } .cluster rect { rx: 6px; ry: 6px; } g.cluster[id$=py] .cluster-label text { transform: translateX(-95px); font-weight: 600; } g.cluster[id$=cpp] .cluster-label text { transform: translateX(-62px); font-weight: 600; }"}}%%
+%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":14,"nodeSpacing":48,"rankSpacing":52,"subGraphTitleMargin":{"top":8,"bottom":18}},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"15px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; } .cluster rect { rx: 6px; ry: 6px; } g.cluster[id$=cp] .cluster-label text { transform: translateX(-95px); font-weight: 600; } g.cluster[id$=cpp] .cluster-label text { transform: translateX(-75px); font-weight: 600; }"}}%%
 flowchart TB
   client["HTTP client<br/>POST /v1/audio/speech<br/>GET /v1/models<br/>GET /health"]
 
-  subgraph py["Python server (FastAPI)"]
+  subgraph cp["Server (C++ or Python)"]
     direction TB
-    server("server.py and protocol.py<br/>Check requests, send audio,<br/>watch for disconnects")
-    wclient("worker_client.py<br/>Starts the worker and sends<br/>it one request at a time")
+    server("HTTP server and protocol<br/>Check requests, send audio,<br/>watch for disconnects")
+    wclient("AudioWorkerClient<br/>Starts the worker and sends<br/>it one request at a time")
     server --> wclient
   end
 
   client <-->|"JSON request / WAV or s16le PCM"| server
 
-  dir["Model directory<br/>.ptn, tokenizer and voice"]
+  dir["Model directory<br/>.ptn or .pte, and assets"]
 
-  subgraph cpp["C++ worker (audio_worker)"]
+  subgraph cpp["Worker (audio_worker)"]
     direction TB
-    tts("TtsModel<br/>Configuration, tokenizer and voice")
+    model("TtsModel<br/>Selected by create_tts_model")
     loop("audio_worker_loop.h<br/>Reads requests, converts<br/>float32 audio to s16le")
-    synth("TtsSession<br/>Splits the text and generates audio in chunks")
-    ptn("ptn::Session<br/>Runs methods on GgmlEngineHost")
+    session("TtsSession<br/>Splits the text and generates audio in chunks")
+    runner("RunnerRef")
+    ptn("ptn::Session<br/>Runs on GgmlEngineHost")
+    pte("PteProgram<br/>Runs on ExecuTorch Module")
 
-    tts -->|create_session| synth
-    loop -->|"AudioCallback (false stops)"| synth
-    synth -->|borrows| ptn
+    model -->|create_session| session
+    loop -->|"AudioCallback (false stops)"| session
+    session -->|borrows| runner
+    runner -->|".ptn"| ptn
+    runner -->|".pte"| pte
   end
 
-  dir -->|"AudioModelDir::load, create_tts_model"| tts
+  dir -->|"AudioModelDir or PteModelDir"| model
   wclient <-->|"JSON lines on stdin and stdout"| loop
   wclient -.->|"Control pipe: ID to cancel"| loop
 
@@ -33,10 +37,10 @@ flowchart TB
   classDef entry fill:#B63A20,stroke:#92301C,color:#FFFFFF
   classDef runtime fill:#FDE3DC,stroke:#C73A1D,color:#262626
   classDef io fill:#FFFFFF,stroke:#888888,color:#262626
-  classDef native fill:#262626,stroke:#262626,color:#FFFFFF
-  class server,loop entry
-  class wclient,tts,synth runtime
+  classDef engine fill:#262626,stroke:#262626,color:#FFFFFF
+  class server,loop,runner entry
+  class wclient,model,session runtime
   class client,dir io
-  class ptn native
-  style py fill:#FFF7F4,stroke:#D59786,color:#262626
+  class ptn,pte engine
+  style cp fill:#FFF7F4,stroke:#D59786,color:#262626
   style cpp fill:#FFF7F4,stroke:#D59786,color:#262626

@@ -12,9 +12,10 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_test,
-    name = "test_phonon_e2e",
-    srcs = ["test_phonon_e2e.py"],
+    name = "test_tts_e2e",
+    srcs = ["test_tts_e2e.py"],
     env = {
+        "AUDIO_SERVER_CPP": "$(location //executorch/extension/audio/apps/server/cpp_server:audio_server)",
         "AUDIO_WORKER": "$(location //executorch/extension/audio/apps/server/cpp:audio_worker)",
         "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
         "ET_AUDIO": "$(location //executorch/extension/audio/apps/cli:et_audio)",

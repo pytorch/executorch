@@ -35,11 +35,13 @@ def run_conformance_checks(
     sample_rate = matching[0]["sample_rate"]
     test_case.assertGreater(sample_rate, 0)
 
-    def post_speech(payload: dict) -> urllib.response.addinfourl:
+    def post_speech(
+        payload: dict, content_type: str = "application/json"
+    ) -> urllib.response.addinfourl:
         req = urllib.request.Request(
             f"{base}/v1/audio/speech",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": content_type},
             method="POST",
         )
         return urllib.request.urlopen(req, timeout=60)
@@ -92,6 +94,27 @@ def run_conformance_checks(
     test_case.assertEqual(ctx.exception.code, 400)
     err = json.loads(ctx.exception.read())["error"]
     test_case.assertEqual(err["code"], "unsupported_parameter")
+
+    with test_case.assertRaises(urllib.error.HTTPError) as ctx:
+        post_speech(
+            {
+                "model": model_id,
+                "input": "Hi there.",
+                "voice": "default",
+                "seed": 2**64,
+            }
+        )
+    test_case.assertEqual(ctx.exception.code, 400)
+    err = json.loads(ctx.exception.read())["error"]
+    test_case.assertEqual(err["code"], "invalid_value")
+    test_case.assertIn("seed", err["message"])
+
+    with test_case.assertRaises(urllib.error.HTTPError) as ctx:
+        post_speech(
+            {"model": model_id, "input": "Hi there.", "voice": "default"},
+            content_type="text/plain",
+        )
+    test_case.assertEqual(ctx.exception.code, 422)
 
     with test_case.assertRaises(urllib.error.HTTPError) as ctx:
         post_speech(

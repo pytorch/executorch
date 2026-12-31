@@ -1,0 +1,1074 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#include <executorch/extension/audio/apps/server/cpp_server/errors.h>
+#include <executorch/extension/audio/apps/server/cpp_server/protocol.h>
+#include <executorch/extension/audio/apps/server/cpp_server/server.h>
+#include <executorch/extension/audio/apps/server/cpp_server/worker_client.h>
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace executorch::extension::audio::server {
+namespace {
+
+std::vector<std::string> mock_worker_cmd(
+    std::initializer_list<std::string> extra_args = {}) {
+  const char* env_bin = std::getenv("MOCK_AUDIO_WORKER");
+  if (env_bin == nullptr || *env_bin == '\0') {
+    throw std::runtime_error("MOCK_AUDIO_WORKER environment variable not set");
+  }
+  std::vector<std::string> cmd{env_bin};
+  cmd.insert(cmd.end(), extra_args.begin(), extra_args.end());
+  return cmd;
+}
+
+bool wait_until(
+    const std::function<bool()>& predicate,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(10000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+int connect_loopback(int port, int recv_buffer_bytes = 0) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    throw std::runtime_error("socket failed");
+  }
+  timeval tv{};
+  tv.tv_sec = 10;
+  tv.tv_usec = 0;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  if (recv_buffer_bytes > 0) {
+    (void)::setsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_RCVBUF,
+        &recv_buffer_bytes,
+        sizeof(recv_buffer_bytes));
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    throw std::runtime_error("connect failed");
+  }
+  return fd;
+}
+
+void send_all_or_throw(int fd, std::string_view data) {
+  size_t off = 0;
+  while (off < data.size()) {
+    const ssize_t n = ::send(fd, data.data() + off, data.size() - off, 0);
+    if (n <= 0) {
+      throw std::runtime_error("send failed");
+    }
+    off += static_cast<size_t>(n);
+  }
+}
+
+struct ClientResponse {
+  int status = 0;
+  std::unordered_map<std::string, std::string> headers;
+  std::vector<uint8_t> body;
+  bool chunked_complete = true;
+
+  nlohmann::json json() const {
+    return nlohmann::json::parse(body.begin(), body.end());
+  }
+};
+
+std::string lower_ascii(std::string_view sv) {
+  std::string out(sv.size(), '\0');
+  for (size_t i = 0; i < sv.size(); ++i) {
+    out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
+  }
+  return out;
+}
+
+ClientResponse read_http_response(int fd) {
+  std::string raw;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+    if (n <= 0) {
+      break;
+    }
+    raw.append(buf.data(), static_cast<size_t>(n));
+  }
+
+  ClientResponse resp;
+  const size_t split = raw.find("\r\n\r\n");
+  EXPECT_NE(split, std::string::npos) << "Malformed HTTP response: " << raw;
+  if (split == std::string::npos) {
+    return resp;
+  }
+
+  const std::string_view head(raw.data(), split);
+  const size_t first_crlf = head.find("\r\n");
+  const std::string_view status_line =
+      first_crlf == std::string_view::npos ? head : head.substr(0, first_crlf);
+  const size_t sp1 = status_line.find(' ');
+  EXPECT_NE(sp1, std::string_view::npos);
+  if (sp1 != std::string_view::npos) {
+    resp.status =
+        std::atoi(std::string(status_line.substr(sp1 + 1, 3)).c_str());
+  }
+
+  if (first_crlf != std::string_view::npos) {
+    size_t pos = first_crlf + 2;
+    while (pos < head.size()) {
+      const size_t next = head.find("\r\n", pos);
+      const std::string_view line = next == std::string_view::npos
+          ? head.substr(pos)
+          : head.substr(pos, next - pos);
+      const size_t colon = line.find(':');
+      if (colon != std::string_view::npos) {
+        std::string key = lower_ascii(line.substr(0, colon));
+        std::string_view val = line.substr(colon + 1);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+          val.remove_prefix(1);
+        }
+        resp.headers[std::move(key)] = std::string(val);
+      }
+      if (next == std::string_view::npos) {
+        break;
+      }
+      pos = next + 2;
+    }
+  }
+
+  const std::string_view wire_body = std::string_view(raw).substr(split + 4);
+  const auto te_it = resp.headers.find("transfer-encoding");
+  if (te_it != resp.headers.end() &&
+      lower_ascii(te_it->second).find("chunked") != std::string::npos) {
+    resp.chunked_complete = false;
+    size_t pos = 0;
+    while (pos < wire_body.size()) {
+      const size_t crlf = wire_body.find("\r\n", pos);
+      if (crlf == std::string_view::npos) {
+        break;
+      }
+      const std::string size_hex(wire_body.substr(pos, crlf - pos));
+      const size_t chunk_len = std::stoul(size_hex, nullptr, 16);
+      pos = crlf + 2;
+      if (chunk_len == 0) {
+        if (pos + 2 <= wire_body.size() && wire_body[pos] == '\r' &&
+            wire_body[pos + 1] == '\n') {
+          resp.chunked_complete = true;
+        }
+        break;
+      }
+      if (pos + chunk_len + 2 > wire_body.size()) {
+        break;
+      }
+      const auto* ptr =
+          reinterpret_cast<const uint8_t*>(wire_body.data() + pos);
+      resp.body.insert(resp.body.end(), ptr, ptr + chunk_len);
+      pos += chunk_len + 2;
+    }
+  } else {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(wire_body.data());
+    resp.body.assign(ptr, ptr + wire_body.size());
+  }
+  return resp;
+}
+
+ClientResponse http_request(
+    int port,
+    std::string_view method,
+    std::string_view path,
+    std::string_view body = "",
+    std::string_view content_type = "application/json") {
+  const int fd = connect_loopback(port);
+  std::string req = std::string(method) + " " + std::string(path) +
+      " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n";
+  if (!body.empty() || method == "POST") {
+    req += "Content-Type: " + std::string(content_type) + "\r\n";
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  req += "Connection: close\r\n\r\n";
+  req.append(body.data(), body.size());
+  send_all_or_throw(fd, req);
+  ClientResponse resp = read_http_response(fd);
+  ::close(fd);
+  return resp;
+}
+
+ClientResponse http_get(int port, std::string_view path) {
+  return http_request(port, "GET", path);
+}
+
+ClientResponse
+http_post_json(int port, std::string_view path, const nlohmann::json& payload) {
+  return http_request(port, "POST", path, payload.dump());
+}
+
+int open_pcm_stream(
+    int port,
+    std::string_view input,
+    int recv_buffer_bytes = 0) {
+  const std::string body =
+      nlohmann::json{
+          {"model", "phonon-test"},
+          {"input", input},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      }
+          .dump();
+  const int fd = connect_loopback(port, recv_buffer_bytes);
+  send_all_or_throw(
+      fd,
+      "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Content-Type: application/json\r\nContent-Length: " +
+          std::to_string(body.size()) + "\r\n\r\n" + body);
+  char first_byte = 0;
+  EXPECT_EQ(::recv(fd, &first_byte, 1, 0), 1);
+  return fd;
+}
+
+std::vector<int16_t> unpack_s16le(std::span<const uint8_t> bytes) {
+  EXPECT_EQ(bytes.size() % 2, 0u);
+  std::vector<int16_t> samples(bytes.size() / 2);
+  for (size_t i = 0; i < samples.size(); ++i) {
+    const uint16_t lo = bytes[2 * i];
+    const uint16_t hi = bytes[2 * i + 1];
+    samples[i] = static_cast<int16_t>(lo | (hi << 8));
+  }
+  return samples;
+}
+
+uint16_t read_u16_le(std::span<const uint8_t> data, size_t offset) {
+  return static_cast<uint16_t>(data[offset]) |
+      static_cast<uint16_t>(static_cast<uint16_t>(data[offset + 1]) << 8);
+}
+
+uint32_t read_u32_le(std::span<const uint8_t> data, size_t offset) {
+  return static_cast<uint32_t>(data[offset]) |
+      (static_cast<uint32_t>(data[offset + 1]) << 8) |
+      (static_cast<uint32_t>(data[offset + 2]) << 16) |
+      (static_cast<uint32_t>(data[offset + 3]) << 24);
+}
+
+struct RunningServer {
+  std::unique_ptr<AudioWorkerClient> worker;
+  std::unique_ptr<AudioServer> server;
+  int port = 0;
+
+  RunningServer() = default;
+  RunningServer(RunningServer&&) = default;
+  RunningServer& operator=(RunningServer&&) = default;
+
+  ~RunningServer() {
+    if (server) {
+      server->stop();
+    }
+    if (worker) {
+      worker->close();
+    }
+  }
+};
+
+RunningServer start_test_server(
+    bool supports_temperature = true,
+    bool allow_openai_voice_aliases = false,
+    size_t max_input_chars = 4096,
+    double cancel_grace_s = 5.0,
+    std::vector<std::string> extra_worker_args = {}) {
+  std::vector<std::string> cmd = mock_worker_cmd();
+  if (supports_temperature) {
+    cmd.push_back("--supports-temperature");
+  }
+  cmd.insert(cmd.end(), extra_worker_args.begin(), extra_worker_args.end());
+
+  RunningServer rs;
+  rs.worker = spawn_audio_worker(cmd, cancel_grace_s);
+  AudioServerConfig cfg{
+      .model_id = "phonon-test",
+      .max_input_chars = max_input_chars,
+      .allow_openai_voice_aliases = allow_openai_voice_aliases,
+      .host = "127.0.0.1",
+      .port = 0,
+  };
+  rs.server = std::make_unique<AudioServer>(*rs.worker, std::move(cfg));
+  rs.server->start_background();
+  rs.port = rs.server->bound_port();
+  return rs;
+}
+
+// cppcheck-suppress syntaxError ; GoogleTest macro
+TEST(ProtocolUnitTest, Base64StrictValidation) {
+  EXPECT_EQ(base64_decode_strict(""), std::vector<uint8_t>{});
+  EXPECT_EQ(base64_decode_strict("AAAA"), (std::vector<uint8_t>{0, 0, 0}));
+  EXPECT_EQ(base64_decode_strict("AQ=="), std::vector<uint8_t>{1});
+  EXPECT_EQ(base64_decode_strict("AQI="), (std::vector<uint8_t>{1, 2}));
+  EXPECT_FALSE(base64_decode_strict("A").has_value());
+  EXPECT_FALSE(base64_decode_strict("!!!=").has_value());
+  EXPECT_FALSE(base64_decode_strict("AA=A").has_value());
+  EXPECT_FALSE(base64_decode_strict("A===AAAA").has_value());
+}
+
+TEST(ProtocolUnitTest, BuildWavHeaderAndPayload) {
+  const std::vector<uint8_t> pcm = {0x00, 0x00, 0xFF, 0x7F};
+  const std::vector<uint8_t> wav = build_wav(16000, pcm);
+  ASSERT_EQ(wav.size(), 48u);
+  EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
+  EXPECT_EQ(read_u32_le(wav, 4), 40u);
+  EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 16), "WAVEfmt ");
+  EXPECT_EQ(read_u32_le(wav, 16), 16u);
+  EXPECT_EQ(read_u16_le(wav, 20), 1u);
+  EXPECT_EQ(read_u16_le(wav, 22), 1u);
+  EXPECT_EQ(read_u32_le(wav, 24), 16000u);
+  EXPECT_EQ(read_u32_le(wav, 28), 32000u);
+  EXPECT_EQ(read_u16_le(wav, 32), 2u);
+  EXPECT_EQ(read_u16_le(wav, 34), 16u);
+  EXPECT_EQ(std::string(wav.begin() + 36, wav.begin() + 40), "data");
+  EXPECT_EQ(read_u32_le(wav, 40), 4u);
+  EXPECT_EQ(std::vector<uint8_t>(wav.begin() + 44, wav.end()), pcm);
+}
+
+TEST(ProtocolUnitTest, NonFiniteSpeedAndTemperatureRejected) {
+  const WorkerCapabilities caps{
+      .task = "tts",
+      .model = "mock",
+      .sample_rate = 24000,
+      .voices = {"default"},
+      .input_kind = "text",
+      .supports_temperature = true,
+      .supports_speed = true,
+      .supports_cancel = true,
+  };
+
+  SpeechRequest req;
+  req.model = "m";
+  req.input = "hi";
+  req.voice = "default";
+  req.speed = std::numeric_limits<double>::quiet_NaN();
+  try {
+    (void)validate_speech_request(req, "m", caps, 100, false);
+    FAIL() << "Expected ApiError";
+  } catch (const ApiError& err) {
+    EXPECT_EQ(err.status(), 400);
+    EXPECT_EQ(err.code(), "invalid_value");
+  }
+
+  req.speed = 0.0;
+  try {
+    (void)validate_speech_request(req, "m", caps, 100, false);
+    FAIL() << "Expected ApiError";
+  } catch (const ApiError& err) {
+    EXPECT_EQ(err.status(), 400);
+    EXPECT_EQ(err.code(), "invalid_value");
+  }
+
+  req.speed = std::nullopt;
+  req.temperature = std::numeric_limits<double>::infinity();
+  try {
+    (void)validate_speech_request(req, "m", caps, 100, false);
+    FAIL() << "Expected ApiError";
+  } catch (const ApiError& err) {
+    EXPECT_EQ(err.status(), 400);
+    EXPECT_EQ(err.code(), "invalid_value");
+  }
+}
+
+TEST(AudioServerContractTest, HealthAndModels) {
+  auto rs = start_test_server();
+
+  const auto health = http_get(rs.port, "/health");
+  EXPECT_EQ(health.status, 200);
+  EXPECT_EQ(health.json(), (nlohmann::json{{"status", "ok"}}));
+
+  const auto models = http_get(rs.port, "/v1/models");
+  EXPECT_EQ(models.status, 200);
+  const auto body = models.json();
+  EXPECT_EQ(body.at("object"), "list");
+  ASSERT_EQ(body.at("data").size(), 1u);
+  const auto& card = body.at("data").at(0);
+  EXPECT_EQ(card.at("id"), "phonon-test");
+  EXPECT_EQ(card.at("object"), "model");
+  EXPECT_EQ(card.at("owned_by"), "executorch");
+  EXPECT_TRUE(card.at("created").is_number_integer());
+  EXPECT_EQ(card.at("task"), "tts");
+  EXPECT_EQ(card.at("sample_rate"), 24000);
+  EXPECT_EQ(card.at("voices"), nlohmann::json::array({"default"}));
+
+  rs.worker->close();
+  const auto down = http_get(rs.port, "/health");
+  EXPECT_EQ(down.status, 503);
+  EXPECT_EQ(down.json(), (nlohmann::json{{"status", "unavailable"}}));
+}
+
+TEST(AudioServerContractTest, WavDefaultAndExactSamplesAndTruncatedStatus) {
+  auto rs = start_test_server();
+
+  const auto resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Hello."},
+          {"voice", "default"},
+          {"user", "tester"},
+          {"metadata", {{"trace", "1"}}},
+      });
+  ASSERT_EQ(resp.status, 200);
+  EXPECT_EQ(resp.headers.at("content-type"), "audio/wav");
+  EXPECT_EQ(resp.headers.at("x-sample-rate"), "24000");
+  EXPECT_EQ(resp.headers.at("x-executorch-tts-status"), "complete");
+
+  ASSERT_GT(resp.body.size(), 44u);
+  EXPECT_EQ(std::string(resp.body.begin(), resp.body.begin() + 4), "RIFF");
+  EXPECT_EQ(
+      std::string(resp.body.begin() + 8, resp.body.begin() + 16), "WAVEfmt ");
+  EXPECT_EQ(read_u16_le(resp.body, 22), 1u);
+  EXPECT_EQ(read_u16_le(resp.body, 34), 16u);
+  EXPECT_EQ(read_u32_le(resp.body, 24), 24000u);
+  const uint32_t data_bytes = read_u32_le(resp.body, 40);
+  ASSERT_EQ(resp.body.size() - data_bytes, 44u);
+
+  const std::vector<int16_t> expected = {0, 16384, 32767, -32767, -16384};
+  EXPECT_EQ(
+      unpack_s16le(std::span<const uint8_t>(resp.body).subspan(44)), expected);
+
+  const auto trunc = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "TRUNCATE"},
+          {"voice", "default"},
+          {"response_format", "wav"},
+      });
+  EXPECT_EQ(trunc.status, 200);
+  EXPECT_EQ(trunc.headers.at("x-executorch-tts-status"), "truncated");
+}
+
+TEST(AudioServerContractTest, PcmStreamingAndEarlyError) {
+  auto rs = start_test_server();
+
+  const auto resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Stream me."},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+          {"temperature", 0.25},
+          {"seed", 7},
+      });
+  ASSERT_EQ(resp.status, 200);
+  EXPECT_TRUE(resp.chunked_complete);
+  EXPECT_EQ(resp.headers.at("content-type"), "audio/pcm");
+  EXPECT_EQ(resp.headers.at("x-sample-rate"), "24000");
+  const std::vector<int16_t> expected = {0, 16384, 32767, -32767, -16384};
+  EXPECT_EQ(unpack_s16le(resp.body), expected);
+
+  const auto err = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "EARLY_ERROR"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      });
+  EXPECT_EQ(err.status, 500);
+  EXPECT_EQ(err.json().at("error").at("type"), "server_error");
+  EXPECT_EQ(err.json().at("error").at("code"), "non_finite_output");
+
+  const auto invalid_arg = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "INVALID_ARG_ERROR"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      });
+  EXPECT_EQ(invalid_arg.status, 400);
+  EXPECT_EQ(invalid_arg.json().at("error").at("type"), "invalid_request_error");
+  EXPECT_EQ(invalid_arg.json().at("error").at("code"), "invalid_value");
+
+  const auto empty = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "EMPTY_DONE"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      });
+  EXPECT_EQ(empty.status, 200);
+  EXPECT_TRUE(empty.chunked_complete);
+  EXPECT_TRUE(empty.body.empty());
+
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+}
+
+TEST(AudioServerContractTest, MidStreamErrorAbortsChunkedStream) {
+  auto rs = start_test_server();
+
+  const auto resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "MID_STREAM_ERROR"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      });
+  EXPECT_EQ(resp.status, 200);
+  EXPECT_FALSE(resp.chunked_complete);
+  EXPECT_EQ(unpack_s16le(resp.body), (std::vector<int16_t>{1000, -1000}));
+
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+}
+
+TEST(AudioServerContractTest, StrictValidation422And404And400) {
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/16);
+
+  const std::vector<nlohmann::json> bad_422 = {
+      {{"model", "phonon-test"}, {"input", ""}, {"voice", "default"}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"seed", 1.5}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"seed", true}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"temperature", true}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"unknown_field", 1}},
+      {{"model", 123}, {"input", "hi"}, {"voice", "default"}},
+      {{"model", "phonon-test"}, {"input", "hi"}},
+      nlohmann::json::array({1, 2, 3}),
+  };
+  for (const auto& payload : bad_422) {
+    const auto resp = http_post_json(rs.port, "/v1/audio/speech", payload);
+    EXPECT_EQ(resp.status, 422) << payload.dump();
+    const auto err = resp.json().at("error");
+    EXPECT_EQ(err.at("type"), "invalid_request_error") << payload.dump();
+    EXPECT_EQ(err.at("code"), "invalid_value") << payload.dump();
+  }
+
+  const auto bad_json =
+      http_request(rs.port, "POST", "/v1/audio/speech", "{not json");
+  EXPECT_EQ(bad_json.status, 422);
+  EXPECT_EQ(bad_json.json().at("error").at("code"), "invalid_value");
+
+  const auto ok_defaults = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "hi"},
+          {"voice", "default"},
+          {"speed", 1.0},
+          {"response_format", nullptr},
+          {"stream_format", nullptr},
+          {"instructions", nullptr},
+          {"temperature", nullptr},
+          {"seed", nullptr},
+      });
+  EXPECT_EQ(ok_defaults.status, 200);
+  EXPECT_EQ(ok_defaults.headers.at("content-type"), "audio/wav");
+
+  const auto missing = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "other"}, {"input", "hi"}, {"voice", "default"}});
+  EXPECT_EQ(missing.status, 404);
+  EXPECT_EQ(missing.json().at("error").at("code"), "model_not_found");
+
+  const auto too_long = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"},
+       {"input", std::string(17, 'x')},
+       {"voice", "default"}});
+  EXPECT_EQ(too_long.status, 400);
+  EXPECT_EQ(too_long.json().at("error").at("code"), "input_too_long");
+
+  const std::vector<nlohmann::json> unsupported = {
+      {{"response_format", "mp3"}},
+      {{"response_format", "opus"}},
+      {{"response_format", "aac"}},
+      {{"response_format", "flac"}},
+      {{"stream_format", "sse"}},
+      {{"speed", 1.25}},
+      {{"instructions", "speak softly"}},
+      {{"temperature", 0.5}},
+  };
+  for (const auto& extra : unsupported) {
+    nlohmann::json payload = {
+        {"model", "phonon-test"},
+        {"input", "hi"},
+        {"voice", "default"},
+    };
+    payload.update(extra);
+    const auto resp = http_post_json(rs.port, "/v1/audio/speech", payload);
+    EXPECT_EQ(resp.status, 400) << extra.dump();
+    EXPECT_EQ(resp.json().at("error").at("code"), "unsupported_parameter")
+        << extra.dump();
+  }
+
+  const std::vector<nlohmann::json> invalid_400 = {
+      {{"voice", "alloy"}},
+      {{"response_format", "ogg"}},
+      {{"stream_format", "binary"}},
+      {{"seed", -1}},
+      {{"speed", 0}},
+  };
+  for (const auto& extra : invalid_400) {
+    nlohmann::json payload = {
+        {"model", "phonon-test"},
+        {"input", "hi"},
+        {"voice", "default"},
+    };
+    payload.update(extra);
+    const auto resp = http_post_json(rs.port, "/v1/audio/speech", payload);
+    EXPECT_EQ(resp.status, 400) << extra.dump();
+    EXPECT_EQ(resp.json().at("error").at("code"), "invalid_value")
+        << extra.dump();
+  }
+}
+
+TEST(AudioServerContractTest, VoiceAliasesOptInAndNegativeTemperature) {
+  auto rs = start_test_server(
+      /*supports_temperature=*/true,
+      /*allow_openai_voice_aliases=*/true);
+
+  const auto ok = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "hi"}, {"voice", "alloy"}});
+  EXPECT_EQ(ok.status, 200);
+
+  const auto neg_temp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "hi"},
+          {"voice", "default"},
+          {"temperature", -0.1},
+      });
+  EXPECT_EQ(neg_temp.status, 400);
+  EXPECT_EQ(neg_temp.json().at("error").at("code"), "invalid_value");
+}
+
+TEST(AudioServerContractTest, PhonemeChunksAndNonTtsFailStartupPreflight) {
+  auto phoneme_worker =
+      spawn_audio_worker(mock_worker_cmd({"--input-kind=phoneme_chunks"}));
+  try {
+    AudioServerConfig cfg{.model_id = "kokoro-test", .port = 0};
+    AudioServer server(*phoneme_worker, cfg);
+    FAIL() << "Expected preflight RuntimeError for phoneme_chunks";
+  } catch (const std::runtime_error& err) {
+    EXPECT_NE(std::string(err.what()).find("phoneme_chunks"), std::string::npos)
+        << err.what();
+  }
+  phoneme_worker->close();
+
+  auto asr_worker = spawn_audio_worker(mock_worker_cmd({"--task=asr"}));
+  try {
+    AudioServerConfig cfg{.model_id = "whisper-test", .port = 0};
+    AudioServer server(*asr_worker, cfg);
+    FAIL() << "Expected preflight RuntimeError for task=asr";
+  } catch (const std::runtime_error& err) {
+    EXPECT_NE(std::string(err.what()).find("asr"), std::string::npos)
+        << err.what();
+  }
+  asr_worker->close();
+}
+
+TEST(AudioServerContractTest, KeepAliveExpectContinueChunkedRequestAndRouting) {
+  auto rs = start_test_server();
+
+  const int fd = connect_loopback(rs.port);
+  const std::string req1 =
+      "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+  const std::string req2 =
+      "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  send_all_or_throw(fd, req1);
+  send_all_or_throw(fd, req2);
+
+  std::string raw;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+    if (n <= 0) {
+      break;
+    }
+    raw.append(buf.data(), static_cast<size_t>(n));
+  }
+  ::close(fd);
+  EXPECT_NE(raw.find("{\"status\":\"ok\"}"), std::string::npos);
+  EXPECT_NE(raw.find("\"phonon-test\""), std::string::npos);
+
+  const int cfd = connect_loopback(rs.port);
+  const std::string body =
+      nlohmann::json{
+          {"model", "phonon-test"},
+          {"input", "Hello."},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      }
+          .dump();
+  char hex_len[32];
+  std::snprintf(hex_len, sizeof(hex_len), "%zx", body.size());
+  const std::string expect_head =
+      "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+      "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+      "Expect: 100-continue\r\nConnection: close\r\n\r\n";
+  send_all_or_throw(cfd, expect_head);
+
+  std::string cont;
+  while (cont.find("\r\n\r\n") == std::string::npos) {
+    const ssize_t n = ::recv(cfd, buf.data(), buf.size(), 0);
+    ASSERT_GT(n, 0);
+    cont.append(buf.data(), static_cast<size_t>(n));
+  }
+  EXPECT_NE(cont.find("100 Continue"), std::string::npos);
+  send_all_or_throw(
+      cfd, std::string(hex_len) + "\r\n" + body + "\r\n0\r\n\r\n");
+  const ClientResponse cresp = read_http_response(cfd);
+  ::close(cfd);
+  EXPECT_EQ(cresp.status, 200);
+  EXPECT_EQ(cresp.body.size(), 10u);
+
+  EXPECT_EQ(http_get(rs.port, "/unknown").status, 404);
+  EXPECT_EQ(http_request(rs.port, "POST", "/health").status, 405);
+  EXPECT_TRUE(http_request(rs.port, "HEAD", "/health").body.empty());
+  EXPECT_EQ(http_get(rs.port, "/v1/audio/speech").status, 405);
+}
+
+TEST(AudioServerContractTest, WorkerProtocolErrorsMarkUnhealthy) {
+  for (const char* trigger : {"BAD_BASE64", "BAD_JSON", "CRASH_MID_REQUEST"}) {
+    auto rs = start_test_server();
+    const auto resp = http_post_json(
+        rs.port,
+        "/v1/audio/speech",
+        {
+            {"model", "phonon-test"},
+            {"input", trigger},
+            {"voice", "default"},
+            {"response_format", "pcm"},
+        });
+    EXPECT_EQ(resp.status, 500) << trigger;
+    EXPECT_EQ(http_get(rs.port, "/health").status, 503) << trigger;
+  }
+}
+
+TEST(
+    AudioStreamDisconnectTest,
+    TcpDisconnectTriggersPosixFifoCancelAndStaysHealthy) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() /
+      ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_pcm");
+  fs::create_directories(tmp_dir);
+  const fs::path marker = tmp_dir / "cancel.json";
+  fs::remove(marker);
+
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/2.0,
+      {"--marker=" + marker.string()});
+
+  const std::string body =
+      nlohmann::json{
+          {"model", "phonon-test"},
+          {"input", "WAIT_CANCEL"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      }
+          .dump();
+  const std::string raw_req =
+      "POST /v1/audio/speech HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" +
+      std::to_string(rs.port) +
+      "\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+
+  const int sock = connect_loopback(rs.port);
+  send_all_or_throw(sock, raw_req);
+
+  std::string received;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const size_t sep = received.find("\r\n\r\n");
+    if (sep != std::string::npos && received.size() - (sep + 4) >= 4) {
+      break;
+    }
+    const ssize_t n = ::recv(sock, buf.data(), buf.size(), 0);
+    ASSERT_GT(n, 0) << "stream closed before first PCM chunk";
+    received.append(buf.data(), static_cast<size_t>(n));
+  }
+  ::shutdown(sock, SHUT_RDWR);
+  ::close(sock);
+
+  nlohmann::json observed;
+  const bool got_marker = wait_until([&]() -> bool {
+    if (!fs::exists(marker)) {
+      return false;
+    }
+    std::ifstream ifs(marker);
+    std::string text(
+        (std::istreambuf_iterator<char>(ifs)),
+        std::istreambuf_iterator<char>());
+    const auto parsed = nlohmann::json::parse(text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.contains("cancel_id") ||
+        parsed.at("cancel_id").is_null()) {
+      return false;
+    }
+    observed = parsed;
+    return true;
+  });
+  ASSERT_TRUE(got_marker) << "worker did not receive cancel ID";
+  EXPECT_EQ(observed.at("cancel_id"), observed.at("request_id"));
+  EXPECT_GT(observed.at("request_id").get<uint64_t>(), 0u);
+
+  const auto health = http_get(rs.port, "/health");
+  EXPECT_EQ(health.status, 200);
+
+  const auto follow_up = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "After cancel."},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      });
+  EXPECT_EQ(follow_up.status, 200);
+  EXPECT_EQ(follow_up.body.size(), 10u);
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(
+    AudioStreamDisconnectTest,
+    BufferedWavDisconnectTriggersPosixFifoCancelAndStaysHealthy) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() /
+      ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_wav");
+  fs::create_directories(tmp_dir);
+  const fs::path marker = tmp_dir / "cancel.json";
+  fs::remove(marker);
+
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/2.0,
+      {"--marker=" + marker.string()});
+
+  const std::string body =
+      nlohmann::json{
+          {"model", "phonon-test"},
+          {"input", "WAIT_CANCEL"},
+          {"voice", "default"},
+          {"response_format", "wav"},
+      }
+          .dump();
+  const std::string raw_req =
+      "POST /v1/audio/speech HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" +
+      std::to_string(rs.port) +
+      "\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+
+  const int sock = connect_loopback(rs.port);
+  send_all_or_throw(sock, raw_req);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  ::shutdown(sock, SHUT_RDWR);
+  ::close(sock);
+
+  nlohmann::json observed;
+  const bool got_marker = wait_until([&]() -> bool {
+    if (!fs::exists(marker)) {
+      return false;
+    }
+    std::ifstream ifs(marker);
+    std::string text(
+        (std::istreambuf_iterator<char>(ifs)),
+        std::istreambuf_iterator<char>());
+    const auto parsed = nlohmann::json::parse(text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.contains("cancel_id") ||
+        parsed.at("cancel_id").is_null()) {
+      return false;
+    }
+    observed = parsed;
+    return true;
+  });
+  ASSERT_TRUE(got_marker) << "worker did not receive cancel ID for WAV";
+  EXPECT_EQ(observed.at("cancel_id"), observed.at("request_id"));
+
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+  const auto follow_up = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "After wav cancel."},
+          {"voice", "default"},
+          {"response_format", "wav"},
+      });
+  EXPECT_EQ(follow_up.status, 200);
+  EXPECT_EQ(follow_up.body.size(), 54u);
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(AudioStreamDisconnectTest, StalledClientDoesNotBlockOtherRequests) {
+  auto rs = start_test_server();
+  const int stalled =
+      open_pcm_stream(rs.port, "LARGE_AUDIO", /*recv_buffer_bytes=*/4096);
+
+  const auto other = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Hi."}, {"voice", "default"}});
+  EXPECT_EQ(other.status, 200);
+  ::close(stalled);
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+}
+
+TEST(AudioStreamDisconnectTest, WorkerWithoutCancelFinishesAfterDisconnect) {
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/0.1,
+      {"--no-cancel"});
+  ::close(open_pcm_stream(rs.port, "SLOW"));
+
+  const auto follow_up = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Hi."}, {"voice", "default"}});
+  EXPECT_EQ(follow_up.status, 200);
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+}
+
+TEST(AudioStreamDisconnectTest, StopDoesNotWaitForStalledClientOrStuckWorker) {
+  for (const char* input : {"LARGE_AUDIO", "IGNORE_CANCEL"}) {
+    auto rs = start_test_server(
+        /*supports_temperature=*/false,
+        /*allow_openai_voice_aliases=*/false,
+        /*max_input_chars=*/4096,
+        /*cancel_grace_s=*/0.2);
+    const int client =
+        open_pcm_stream(rs.port, input, /*recv_buffer_bytes=*/4096);
+
+    auto stopped = std::async(std::launch::async, [&]() { rs.server->stop(); });
+    EXPECT_EQ(
+        stopped.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << input;
+    ::close(client);
+  }
+}
+
+TEST(AudioStreamDisconnectTest, UnresponsiveWorkerTerminatedAfterCancelGrace) {
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/0.2);
+
+  const std::string body =
+      nlohmann::json{
+          {"model", "phonon-test"},
+          {"input", "IGNORE_CANCEL"},
+          {"voice", "default"},
+          {"response_format", "pcm"},
+      }
+          .dump();
+  const std::string raw_req =
+      "POST /v1/audio/speech HTTP/1.1\r\n"
+      "Host: 127.0.0.1:" +
+      std::to_string(rs.port) +
+      "\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+
+  const int sock = connect_loopback(rs.port);
+  send_all_or_throw(sock, raw_req);
+
+  std::string received;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const size_t sep = received.find("\r\n\r\n");
+    if (sep != std::string::npos && received.size() - (sep + 4) >= 4) {
+      break;
+    }
+    const ssize_t n = ::recv(sock, buf.data(), buf.size(), 0);
+    ASSERT_GT(n, 0);
+    received.append(buf.data(), static_cast<size_t>(n));
+  }
+  ::shutdown(sock, SHUT_RDWR);
+  ::close(sock);
+
+  ASSERT_TRUE(wait_until(
+      [&]() { return !rs.worker->healthy(); }, std::chrono::milliseconds(5000)))
+      << "unresponsive worker was not terminated";
+
+  const auto health = http_get(rs.port, "/health");
+  EXPECT_EQ(health.status, 503);
+}
+
+} // namespace
+} // namespace executorch::extension::audio::server
