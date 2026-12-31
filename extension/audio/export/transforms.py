@@ -11,6 +11,25 @@ import torch.nn.functional as F
 from torch import nn
 
 
+class ReplicatePad1d(nn.Module):
+    """Replicate padding that doesn't build gather indices."""
+
+    def __init__(self, padding: tuple[int, int]):
+        super().__init__()
+        self.left, self.right = padding
+        if self.left < 0 or self.right < 0:
+            raise ValueError("ReplicatePad1d expects nonnegative padding")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pieces = []
+        if self.left:
+            pieces.append(x[..., :1].expand(*x.shape[:-1], self.left))
+        pieces.append(x)
+        if self.right:
+            pieces.append(x[..., -1:].expand(*x.shape[:-1], self.right))
+        return torch.cat(pieces, dim=-1) if len(pieces) > 1 else x
+
+
 class LayerNormFromRMSNorm(nn.Module):
     """Use a linear mean and RMSNorm so WebGPU can resize the sequence dimension."""
 

@@ -35,9 +35,10 @@ required files.
 
 ## Model-specific options
 
-See [Phonon](../../../examples/models/phonon/README.md) and
-[Pocket TTS](../../../examples/models/pocket_tts/README.md) for their voice and
-language options.
+See [Phonon](../../../examples/models/phonon/README.md),
+[Pocket TTS](../../../examples/models/pocket_tts/README.md), and
+[Supertonic](../../../examples/models/supertonic/README.md#export-for-the-audio-runtime)
+for their voice and language options.
 
 ## Quantization
 

@@ -12,7 +12,6 @@ import torch
 from torch import nn
 from torch.export import Dim
 
-from ..loaders import checkpoint_loader
 from ..model.config import TTSConfig
 
 
@@ -319,6 +318,8 @@ def resolve_assets(asset_dir: str | Path) -> SupertonicAssets:
 def load_models(
     asset_dir: str | Path,
 ) -> tuple[TTSConfig, dict[str, nn.Module]]:
+    from ..loaders import checkpoint_loader
+
     assets = resolve_assets(asset_dir)
     config = TTSConfig.from_json(assets.config)
     models = {
