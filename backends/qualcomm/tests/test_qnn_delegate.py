@@ -1895,6 +1895,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.tensor([[0.1, 0.9, 0.2], [0.7, 0.1, 0.3]]),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_int64_sum(self):
+        module = Int64Sum()  # noqa: F405
+        sample_input = (torch.tensor([[[1.0, 1], [0, 1]]]), torch.arange(4).view(2, 2))
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
+
     def test_qnn_backend_interpolate_bicubic(self):
         modules = [
             ResizeBicubic([2, 2], None, False),  # noqa: F405

@@ -44,7 +44,7 @@ class MinDim(NodeVisitor):
         # we only support the value output for OpReduceMin. The index output will be handled
         # separately by OpArgmin.
         # Therefore, we update node.meta["val"] to only keep the value part.
-        if len(node.meta["val"]) == 2:
+        if isinstance(node.meta["val"], tuple):
             node.meta["val"] = node.meta["val"][0]
 
         output_tensor = self.get_tensor(node, node)
