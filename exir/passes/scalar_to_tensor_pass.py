@@ -6,6 +6,8 @@
 
 # pyre-strict
 
+from functools import reduce
+
 import torch
 from executorch.exir.pass_base import ExportPass, map_args, PassResult, ProxyValue
 
@@ -17,14 +19,15 @@ class ScalarToTensorPass(ExportPass):
 
     # pyre-ignore
     def call_operator(self, op, args, kwargs, meta):
+        tensors = [
+            a.to_tensor()
+            for a in (*args, *kwargs.values())
+            if isinstance(a, ProxyValue) and a.is_tensor()
+        ]
         # A float scalar next to a float64 tensor must not be rounded to float32
         # before the op promotes it back to float64.
-        has_float64_tensor = any(
-            isinstance(a, ProxyValue)
-            and a.is_tensor()
-            and a.to_tensor().dtype == torch.float64
-            for a in (*args, *kwargs.values())
-        )
+        has_float64_tensor = any(t.dtype == torch.float64 for t in tensors)
+        only_zero_dim_tensors = bool(tensors) and all(t.dim() == 0 for t in tensors)
 
         # pyre-ignore
         def try_coerce(value, arg):
@@ -43,7 +46,17 @@ class ScalarToTensorPass(ExportPass):
                         if isinstance(value, float) and has_float64_tensor
                         else None
                     )
-                    return torch.tensor(value, dtype=dtype)
+                    tensor = torch.tensor(value, dtype=dtype)
+                    if only_zero_dim_tensors:
+                        # Unlike a scalar, a zero-dim tensor has the same weight
+                        # in type promotion as the other zero-dim tensors.
+                        promoted = reduce(
+                            torch.promote_types, (t.dtype for t in tensors)
+                        )
+                        tensor = tensor.to(
+                            torch.result_type(torch.empty((), dtype=promoted), value)
+                        )
+                    return tensor
 
                 return value
 

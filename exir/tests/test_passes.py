@@ -703,6 +703,27 @@ class TestPasses(unittest.TestCase):
             torch.equal(edge.exported_program().module()(x), ScalarOps()(x))
         )
 
+    def test_scalar_to_tensor_pass_keeps_zero_dim_dtype(self) -> None:
+        class ScalarOps(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+                return x + 1, 5 - x, x * 1.5, x / 2, x > 1.5, x.reshape(1) + 1
+
+        for value, dtype in (
+            (255, torch.uint8),
+            (3, torch.int32),
+            (3, torch.int64),
+            (3, torch.float16),
+            (0.1, torch.float32),
+            (0.1, torch.float64),
+        ):
+            with self.subTest(dtype=dtype):
+                x = torch.tensor(value, dtype=dtype)
+                et = to_edge(export(ScalarOps(), (x,), strict=True)).to_executorch()
+                actual = _load_for_executorch_from_buffer(et.buffer).forward((x,))
+                for a, e in zip(actual, ScalarOps()(x)):
+                    self.assertEqual(a.dtype, e.dtype)
+                    self.assertTrue(torch.equal(a, e))
+
     def test_remove_mixed_types_symfloats(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
