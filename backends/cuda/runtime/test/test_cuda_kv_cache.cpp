@@ -4850,6 +4850,39 @@ TEST_F(CudaRuntimeColumnCacheTest, PairAdmissionHoldsNothingForAFixedSecond) {
   }
 }
 
+// Memory that is queued for the next device wait counts for the second cache's
+// growth, as it does for any allocation from the shared pool.
+TEST_F(CudaRuntimeColumnCacheTest, PairAdmissionWaitsForQueuedMemory) {
+  using ::executorch::extension::cuda::CudaAllocator;
+  constexpr int64_t kColumn = int64_t{64} << 20;
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  cu::OffGraphKVMetrics metrics;
+  metrics.allocated_bytes = 3 * kColumn;
+  metrics.physical_columns = 3;
+  metrics.declared_columns = 9;
+  metrics.live_sequences = 2;
+  CudaAllocator::release_cached_memory(device);
+  // Five of the second's columns, less the three the first frees.
+  const auto queued =
+      CudaAllocator::allocate_async(2 * kColumn, device, cudaStreamPerThread);
+  ASSERT_TRUE(queued.ok());
+  ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  DeviceMemoryHold held(/*budget=*/0);
+  CudaAllocator::deallocate_after_device_wait(queued.get(), device);
+  if (!held.held()) {
+    GTEST_SKIP() << "Cannot hold the device memory";
+  }
+  std::vector<int> limits;
+  const auto admitted = cu::admit_first_of_pair(
+      metrics,
+      metrics,
+      [&](int limit) { limits.push_back(limit); },
+      []() -> std::optional<int32_t> { return 2; });
+  EXPECT_EQ(admitted.value_or(-1), 2);
+  EXPECT_EQ(limits, std::vector<int>{5});
+}
+
 TEST_F(CudaRuntimeColumnCacheTest, OwnerReuseKeepsMappingAndBindings) {
   auto cache_ptr = make();
   auto* control = cache_ptr->as<cache::BatchControl>();

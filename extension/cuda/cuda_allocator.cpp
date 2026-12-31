@@ -61,12 +61,13 @@ RoundedAllocations& rounded_allocations() {
 // magnitude slower on an embedded board.
 //
 // A separate pool leaves the device default pool's policy unchanged. Delegates
-// using this allocator share both its retention threshold and its cache trims.
+// using this pool share both its retention threshold and its cache trims.
 constexpr uint64_t kMemPoolReleaseThreshold = UINT64_MAX;
 
 struct MemPoolState {
   std::mutex mutex;
   std::unordered_map<int, cudaMemPool_t> pools;
+  std::unordered_map<int, cudaMemPool_t> second_pools;
 };
 
 MemPoolState& mem_pool_state() {
@@ -97,11 +98,17 @@ int resolve_device(DeviceIndex index) {
 // The shared allocator pool on a device, creating it on first use.
 // Returns nullptr when the pool cannot be created, in which case the caller
 // falls back to the device default pool and only loses speed.
-cudaMemPool_t mem_pool_for(int device) {
+//
+// `second` is the pool for what the first one has no room for. Without it the
+// allocation fails, since the device default pool stays free for others, such
+// as allocate_stream_ordered(). The second pool gives freed memory back at the
+// next wait for the stream that freed it, since the CPU needs it too.
+cudaMemPool_t mem_pool_for(int device, bool second = false) {
   auto& state = mem_pool_state();
   const std::lock_guard<std::mutex> lock(state.mutex);
-  const auto it = state.pools.find(device);
-  if (it != state.pools.end()) {
+  auto& pools = second ? state.second_pools : state.pools;
+  const auto it = pools.find(device);
+  if (it != pools.end()) {
     return it->second;
   }
 
@@ -116,17 +123,20 @@ cudaMemPool_t mem_pool_for(int device) {
   if (err != cudaSuccess) {
     ET_LOG(
         Error,
-        "cudaMemPoolCreate failed for device %d: %s. Using the default pool.",
+        "cudaMemPoolCreate failed for device %d: %s.%s",
         device,
-        cudaGetErrorString(err));
+        cudaGetErrorString(err),
+        second ? "" : " Using the default pool.");
     (void)cudaGetLastError();
-    // Recorded so a permanent failure is not retried and re-logged on every
-    // allocation.
-    state.pools.emplace(device, nullptr);
+    if (!second) {
+      // Recorded so a permanent failure is not retried and re-logged on every
+      // allocation.
+      pools.emplace(device, nullptr);
+    }
     return nullptr;
   }
 
-  uint64_t threshold = kMemPoolReleaseThreshold;
+  uint64_t threshold = second ? 0 : kMemPoolReleaseThreshold;
   err = cudaMemPoolSetAttribute(
       pool, cudaMemPoolAttrReleaseThreshold, &threshold);
   if (err != cudaSuccess) {
@@ -176,8 +186,40 @@ cudaMemPool_t mem_pool_for(int device) {
     }
   }
 
-  state.pools.emplace(device, pool);
+  if (second) {
+    ET_LOG(
+        Info,
+        "The CUDA memory pool of device %d could not serve an allocation, so "
+        "there is a second pool now. Its allocations take longer.",
+        device);
+  }
+  pools.emplace(device, pool);
   return pool;
+}
+
+// Whether to try a second pool of the current device for `nbytes` that the pool
+// `first` cannot serve, on a GPU that shares its memory with the CPU. There the
+// CUDA 13.2 driver limits a pool, to a third of the memory on a Jetson AGX Thor
+// and to two thirds on an Orin, and does not tell: cudaMemPoolAttrMaxPoolSize
+// is 0. So a pool that has held more than a third has the larger limit and
+// needs no second pool. What it holds now can be less, when another thread
+// trims it. `available` is not checked: on a Thor it counts the file cache as
+// used.
+bool should_try_second_pool(int device, cudaMemPool_t first, size_t nbytes) {
+  int integrated = 0;
+  size_t available = 0;
+  size_t total = 0;
+  uint64_t held = 0;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) !=
+          cudaSuccess ||
+      integrated == 0 || cudaMemGetInfo(&available, &total) != cudaSuccess ||
+      cudaMemPoolGetAttribute(first, cudaMemPoolAttrReservedMemHigh, &held) !=
+          cudaSuccess) {
+    return false;
+  }
+  // The driver rounds its limit up, by less than 32 MiB.
+  const size_t third = total / 3 + 32 * 1024 * 1024;
+  return nbytes <= third && held <= third;
 }
 
 // Whether `device` supports the stream-ordered allocator. Devices without
@@ -279,8 +321,7 @@ bool device_wait_can_free_memory(int device) {
 // need not be the current one, can free memory, waits for it and calls
 // `allocate` once more. Not while `stream` captures, since a capture cannot
 // take the wait. A capture on another stream of the device is not visible
-// here, and the wait ends it and fails, so the allocation fails as it would
-// without the retry.
+// here, and the wait ends it and fails, so this returns the first error.
 template <typename Allocate>
 cudaError_t allocate_or_wait_and_retry(
     DeviceIndex index,
@@ -763,6 +804,16 @@ Result<void*> CudaAllocator::allocate_async(
   }
   err = allocate_or_wait_and_retry(
       static_cast<DeviceIndex>(target), stream, allocate_on_stream);
+  // Not while `stream` captures a CUDA graph: making a pool, or asking for its
+  // size, can end the capture.
+  if (err == cudaErrorMemoryAllocation && pool != nullptr &&
+      !stream_is_capturing(stream) &&
+      should_try_second_pool(device, pool, nbytes)) {
+    if (cudaMemPool_t second = mem_pool_for(device, /*second=*/true)) {
+      (void)cudaGetLastError();
+      err = cudaMallocFromPoolAsync(&ptr, nbytes, second, stream);
+    }
+  }
 #endif
   if (err != cudaSuccess) {
     ET_LOG(
@@ -990,9 +1041,9 @@ void CudaAllocator::release_cached_memory(DeviceIndex index) {
       }
       targets.emplace_back(it->first, it->second);
     } else {
-      // A caller asking for everything gets every pool this allocator created,
-      // not whichever device the calling thread happens to be current on, since
-      // the delegate that ran is often not on that device.
+      // A caller asking for everything gets the first pool of every device, not
+      // whichever device the calling thread happens to be current on, since the
+      // delegate that ran is often not on that device.
       targets.assign(state.pools.begin(), state.pools.end());
     }
   }

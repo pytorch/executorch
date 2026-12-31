@@ -251,7 +251,7 @@ waits for the device, frees that memory, and tries once more. That covers
 and a CUDA delegate's own allocations. There is no retry when the stream of the
 allocation captures a CUDA graph. A capture on another stream or thread is not
 visible to the allocator. The wait ends that capture and then fails, so the
-allocation fails too. Converting a torch input into the exported layout waits too,
+memory is not freed. Converting a torch input into the exported layout waits too,
 before torch allocates the copy. A torch allocation does not take this memory
 back, so call `empty_cache()` after dropping such results on a nearly full GPU
 before torch needs that memory. On a device without memory pools, these results
@@ -299,6 +299,18 @@ cuda.empty_cache()
 The pool also gives its unused memory back when the last CUDA delegate is
 destroyed, but not the memory of shared results dropped since the last wait
 through these bindings.
+
+On a Jetson AGX Thor, the CUDA driver limits a pool to a third of the memory,
+which the GPU shares with the CPU. What does not fit comes from a second pool
+with the same limit. One allocation from a pool, CUDA graph memory and the K/V
+cache in the `batched-sequence` layout cannot be larger than that. Leave room
+for both pools next to the weights and the K/V cache, also in the memory limit
+of a container, or count the memory of your results, drop some in time and call
+`empty_cache()`. Otherwise Linux can kill the process before an allocation
+fails. The second pool gives freed memory back at the next wait for the stream
+that freed it, so memory that is taken from this pool after a wait is mapped
+again, about 12 to 24 ms for each GiB, and longer when Linux must first free its
+file cache.
 
 For bfloat16 inputs, raw byte buffers use the shape declared by the exported
 method. NumPy and PEP 3118 do not define bfloat16, so the buffer protocol shows
