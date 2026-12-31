@@ -157,6 +157,43 @@ class _CortexMLoweringPass(ExportedProgramPassBase):
         return ExportedProgramPassResult(exported_program, modified)
 
 
+class _ConvertCortexMFullLikePass(ConvertFullLikeToFullPass):
+    """Materialize channels-last fills once, before their consumers are retraced."""
+
+    def call_operator(self, op, args, kwargs, meta):
+        if op != exir_ops.edge.aten.full_like.default or meta["val"].dim_order() != (
+            0,
+            2,
+            3,
+            1,
+        ):
+            return super().call_operator(op, args, kwargs, meta)
+
+        dtype = meta["val"].dtype
+        value = args[1]
+        output_qparams = meta.data.get("output_qparams")
+        if output_qparams:
+            qparams = output_qparams[0]
+            dtype = qparams.dtype
+            value = int(qparams.quantize_value(torch.tensor(float(value))).item())
+
+        reference = args[0]
+        if (
+            reference.data.dtype != dtype
+            or reference.data.dim_order() != meta["val"].dim_order()
+        ):
+            sizes = self.call_size_operator_all(reference, meta, edge_dialect=True)
+            reference = super().call_operator(
+                exir_ops.edge.dim_order_ops._empty_dim_order.default,
+                (sizes,),
+                {"dtype": dtype, "dim_order": [0, 2, 3, 1]},
+                meta.copy(),
+            )
+        return super().call_operator(
+            exir_ops.edge.aten.fill.Scalar, (reference, value), {}, meta
+        )
+
+
 class CortexMPassManager(ExportedProgramPassManager):
     legacy_pass_list: list[PassClass] = [
         # Run before folding so qparams attach to max_pool2d values, not tuple + getitem.
@@ -166,7 +203,7 @@ class CortexMPassManager(ExportedProgramPassManager):
         FoldAndAnnotateQParamsPass,
         ActivationFusionPass,
         QuantizedClampActivationPass,
-        ConvertFullLikeToFullPass,
+        _ConvertCortexMFullLikePass,
         ComputeQuantizedConstantOpsPass,
         DecomposeHardswishPass,
         FuseQuantizedElementwiseToLUTPass,
@@ -185,7 +222,7 @@ class CortexMPassManager(ExportedProgramPassManager):
         ReplaceScalarWithTensorArgPass,
         ActivationFusionPass,
         QuantizedClampActivationPass,
-        ConvertFullLikeToFullPass,
+        _ConvertCortexMFullLikePass,
         ComputeQuantizedConstantOpsPass,
         DecomposeHardswishPass,
         ConvertConv1dToConv2dPass,

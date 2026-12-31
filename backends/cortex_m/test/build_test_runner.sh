@@ -90,6 +90,7 @@ ops_list=(
     dim_order_ops::_to_dim_order_copy.out
     aten::view_copy.out
     aten::cat.out
+    aten::fill.Scalar_out
     aten::full.out
     aten::ge.Tensor_out
     aten::permute_copy.out
