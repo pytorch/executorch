@@ -21,6 +21,7 @@ Usage:
 
 import argparse
 import json
+import logging
 
 import coremltools as ct
 import torch
@@ -373,6 +374,10 @@ def _transform_eager_model(model, args, float_dtype):
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(levelname)s %(asctime)s %(filename)s:%(lineno)s] %(message)s",
+    )
     parser = argparse.ArgumentParser(
         description="Export static attention Llama model to CoreML"
     )
