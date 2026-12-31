@@ -1,8 +1,14 @@
 # ExecuTorch Audio Server
 
-OpenAI-compatible TTS HTTP server backed by a C++ JSONL `audio_worker`.
+OpenAI-compatible TTS HTTP server backed by a C++ JSONL `audio_worker`. It
+serves any text-input model in the
+[TTS model registry](../../runtime/tts/TtsModels.cpp), from a `.ptn` package on
+ggml or a `.pte` program on ExecuTorch.
 
 ## Architecture
+
+The diagram shows a `.ptn` package. For `.pte`, `PteModelDir` loads the program,
+and the session runs it on ExecuTorch instead of `ptn::Session`.
 
 ![ExecuTorch Audio Server Architecture](docs/architecture.png)
 
@@ -11,10 +17,14 @@ Source: [`docs/architecture.mmd`](docs/architecture.mmd) (`mmdc -i docs/architec
 ## Build
 
 ```sh
-# CMake
+# CMake (.ptn and .pte)
 cmake -S . -B cmake-out -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DEXECUTORCH_BUILD_NATIVE=ON -DEXECUTORCH_BUILD_NATIVE_GGML=ON \
-  -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
+  -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON \
+  -DEXECUTORCH_BUILD_XNNPACK=ON -DEXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON \
+  -DEXECUTORCH_BUILD_KERNELS_LLM=ON -DEXECUTORCH_BUILD_EXTENSION_MODULE=ON \
+  -DEXECUTORCH_BUILD_EXTENSION_DATA_LOADER=ON -DEXECUTORCH_BUILD_EXTENSION_FLAT_TENSOR=ON \
+  -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
 cmake --build cmake-out --target audio_worker
 
 # Buck
@@ -23,7 +33,10 @@ buck2 build //executorch/extension/audio/apps/server/cpp:audio_worker
 
 ## Run
 
-Export a [model](../../export/README.md), then start the server:
+Export a [model](../../export/README.md), then start the server. The command
+below exports a `.ptn`; add `--backend xnnpack` for a `.pte`. If the directory
+has both formats, the worker runs the `.pte`. CMake builds without XNNPACK
+support only `.ptn`.
 
 ```sh
 python -m executorch.extension.audio.export \

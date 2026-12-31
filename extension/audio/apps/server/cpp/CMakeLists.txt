@@ -18,6 +18,9 @@ target_link_libraries(
   audio_worker PRIVATE audio_worker_loop native_ggml_engine
                        ${_native_runner_gflags}
 )
+if(EXECUTORCH_BUILD_XNNPACK)
+  target_link_libraries(audio_worker PRIVATE extension_audio_pte)
+endif()
 install(TARGETS audio_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(EXECUTORCH_BUILD_TESTS)

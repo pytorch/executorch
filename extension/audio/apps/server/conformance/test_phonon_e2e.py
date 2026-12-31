@@ -51,43 +51,49 @@ def _f32_to_s16le_bytes(pcm: np.ndarray) -> bytes:
     return struct.pack(f"<{len(samples)}h", *samples)
 
 
-class PhononServerE2ETest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temp.cleanup)
-        tokens = sentencepiece.SentencePieceProcessor(str(fixture.TOKENIZER))
-        frames = torch.export.Dim("frames", min=1, max=fixture.MAX_PREFILL)
-        voice_embed = (
-            _VoiceEmbed(),
-            (torch.zeros(1, 2, fixture.DIM),),
-            ({1: frames},),
-        )
-        cls.model_dir = Path(cls.temp.name) / "phonon_eos"
-        cls.model_dir.mkdir()
-        short_start = VOICE_FRAMES + len(tokens.encode(SHORT_TEXT))
-        fixture.save_package(
-            cls.model_dir,
-            "phonon",
-            fixture.export_programs(short_start + 1, {"voice_embed": voice_embed}),
-            frame_rate=10.0,
-        )
-        save_file(
-            {"speaker_wavs": torch.zeros(1, fixture.DIM, VOICE_FRAMES)},
-            str(cls.model_dir / "default-voice.safetensors"),
-        )
+def _make_model(directory: Path, *, pte: bool, sample_rate: int) -> None:
+    tokens = sentencepiece.SentencePieceProcessor(str(fixture.TOKENIZER))
+    frames = torch.export.Dim("frames", min=1, max=fixture.MAX_PREFILL)
+    voice_embed = (
+        _VoiceEmbed(),
+        (torch.zeros(1, 2, fixture.DIM),),
+        ({1: frames},),
+    )
+    short_start = VOICE_FRAMES + len(tokens.encode(SHORT_TEXT))
+    save = fixture.save_pte_package if pte else fixture.save_package
+    save(
+        directory,
+        "phonon",
+        fixture.export_programs(short_start + 1, {"voice_embed": voice_embed}, pte=pte),
+        frame_rate=10.0,
+        sample_rate=sample_rate,
+    )
+    save_file(
+        {"speaker_wavs": torch.zeros(1, fixture.DIM, VOICE_FRAMES)},
+        str(directory / "default-voice.safetensors"),
+    )
 
-    def test_live_phonon_matches_et_audio_and_conformance(self) -> None:
-        expected_f32, status = fixture.synthesize(
-            self.model_dir, SHORT_TEXT, temperature=0
-        )
+
+class PhononServerE2ETest(unittest.TestCase):
+    def test_ptn_matches_et_audio(self) -> None:
+        self._check_live_server(pte=False, expected_sample_rate=24000)
+
+    def test_pte_matches_et_audio(self) -> None:
+        self._check_live_server(pte=True, expected_sample_rate=16000)
+
+    def _check_live_server(self, *, pte: bool, expected_sample_rate: int) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        model_dir = Path(temp.name)
+        _make_model(model_dir, pte=pte, sample_rate=expected_sample_rate)
+        expected_f32, status = fixture.synthesize(model_dir, SHORT_TEXT, temperature=0)
         self.assertEqual(status, "complete")
         expected_pcm = _f32_to_s16le_bytes(expected_f32)
 
         worker = spawn_audio_worker(
             [
                 os.environ["AUDIO_WORKER"],
-                f"--model_dir={self.model_dir}",
+                f"--model_dir={model_dir}",
                 "--threads=2",
             ]
         )
@@ -115,7 +121,7 @@ class PhononServerE2ETest(unittest.TestCase):
             wav_pcm, streamed_pcm, sample_rate = run_conformance_checks(
                 self, f"http://127.0.0.1:{port}", "phonon-e2e"
             )
-            self.assertEqual(sample_rate, 24000)
+            self.assertEqual(sample_rate, expected_sample_rate)
             self.assertEqual(wav_pcm, expected_pcm)
             self.assertEqual(streamed_pcm, expected_pcm)
         finally:
