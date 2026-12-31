@@ -54,6 +54,10 @@ void alias_etensor_to_attensor(at::Tensor& at, torch::executor::Tensor& et);
  */
 at::Tensor alias_attensor_to_etensor(const torch::executor::Tensor& et);
 
+/*
+ * @param[in] t at::Tensor whose memory the returned tensor will alias. Its
+ * strides must be a permutation of contiguous strides, such as channels last.
+ */
 TensorPtr alias_tensor_ptr_to_attensor(at::Tensor& t);
 
 } // namespace extension
