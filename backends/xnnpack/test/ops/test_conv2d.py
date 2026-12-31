@@ -1404,25 +1404,34 @@ class TestConv2d(unittest.TestCase):
 
     def test_dq_conv2d_shared_input(self) -> None:
         class SharedInput(torch.nn.Module):
-            def __init__(self, stride, pointwise_first):
+            def __init__(self, spatial, stride, pointwise_first):
                 super().__init__()
-                self.spatial = torch.nn.Conv2d(8, 8, 3)
-                self.pointwise = torch.nn.Conv2d(8, 8, 1, stride=stride)
-                self.pointwise_first = pointwise_first
+                layers = [
+                    spatial(8, 8, 3),
+                    torch.nn.Conv2d(8, 8, 1, stride=stride),
+                    torch.nn.Conv2d(8, 8, 1, stride=stride, dilation=2),
+                ]
+                self.layers = torch.nn.ModuleList(
+                    layers[::-1] if pointwise_first else layers
+                )
 
             def forward(self, x):
-                if self.pointwise_first:
-                    return self.pointwise(x), self.spatial(x)
-                return self.spatial(x), self.pointwise(x)
+                return tuple(layer(x) for layer in self.layers)
 
         config = get_symmetric_quantization_config(is_per_channel=True, is_dynamic=True)
         # These pixel values are representable at both image and pixel granularity.
         inputs = (
             torch.arange(256, dtype=torch.float32).repeat(8, 1).reshape(1, 8, 16, 16),
         )
-        for stride, pointwise_first in itertools.product((1, 2), (False, True)):
-            with self.subTest(stride=stride, pointwise_first=pointwise_first):
-                model = SharedInput(stride, pointwise_first).eval()
+        for spatial, stride, pointwise_first in itertools.product(
+            (torch.nn.Conv2d, torch.nn.ConvTranspose2d), (1, 2), (False, True)
+        ):
+            with self.subTest(
+                spatial=spatial.__name__, stride=stride, pointwise_first=pointwise_first
+            ):
+                model = SharedInput(spatial, stride, pointwise_first).eval()
+                # Tester's Quantize runs DuplicateDynamicQuantChainPass, which
+                # would give each convolution its own input and mask the bug.
                 prepared = prepare_pt2e(
                     torch.export.export(model, inputs).module(),
                     XNNPACKQuantizer().set_global(config),
@@ -1433,7 +1442,7 @@ class TestConv2d(unittest.TestCase):
                     torch.export.export(quantized, inputs),
                     partitioner=[XnnpackPartitioner()],
                 )
-                # Both convolutions must share a delegate to exercise this case.
+                # All three convolutions must share one delegate.
                 (graph,) = xnnpack_graphs(program.exported_program().graph_module)
                 method = (
                     Runtime.get()
@@ -1453,13 +1462,23 @@ class TestConv2d(unittest.TestCase):
                 self.assertEqual(len(converts), 2 if stride == 1 else 1)
                 self.assertEqual(len({n["input_id"] for n in converts}), 1)
                 self.assertEqual(len(graph["input_ids"]), 1)
-                conv_inputs = [
-                    n["xnode_union"]["input1_id"]
+                for convert in converts:
+                    value = graph["xvalues"][convert["output_id"]]["xvalue_union"]
+                    self.assertEqual(value["quant_params"]["num_nonbatch_dims"], 3)
+
+                convs = [
+                    n["xnode_union"]
                     for n in graph["xnodes"]
-                    if n["xnode_union_type"] == "XNNConv2d"
+                    if n["xnode_union_type"] in ("XNNConv2d", "XNNConvTranspose2d")
                 ]
-                self.assertEqual(len(conv_inputs), 2)
-                self.assertEqual(set(conv_inputs), {n["output_id"] for n in converts})
+                self.assertEqual(len(convs), 3)
+                self.assertEqual(
+                    {c["input1_id"] for c in convs}, {n["output_id"] for n in converts}
+                )
+                first, second = [
+                    c["input1_id"] for c in convs if c["kernel_height"] == 1
+                ]
+                self.assertEqual(first, second)
 
     def test_dq_conv2d_transpose(self) -> None:
         model = Conv2d(
