@@ -362,10 +362,6 @@ Tensor& dequantize_per_tensor_tensor_args_out(
     std::optional<ScalarType> out_dtype,
     Tensor& out) {
   ET_CHECK_MSG(
-      scale.scalar_type() == ScalarType::Double,
-      "Expected scale to be Double tensor received: %" PRId8,
-      static_cast<int8_t>(scale.scalar_type()));
-  ET_CHECK_MSG(
       zero_point.scalar_type() == ScalarType::Long,
       "Expected scale to be Long tensor received: %" PRId8,
       static_cast<int8_t>(zero_point.scalar_type()));
@@ -380,7 +376,7 @@ Tensor& dequantize_per_tensor_tensor_args_out(
 
   dequantize_per_tensor_out(
       input,
-      scale.const_data_ptr<double>()[0],
+      get_scale(scale, 0),
       zero_point.const_data_ptr<int64_t>()[0],
       quant_min,
       quant_max,

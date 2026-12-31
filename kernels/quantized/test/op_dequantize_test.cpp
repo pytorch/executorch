@@ -229,6 +229,32 @@ TEST(OpDequantizeOutTest, TensorArgOverload) {
   EXPECT_TENSOR_EQ(out, expected);
 }
 
+TEST(OpDequantizeOutTest, TensorArgOverloadFloatScale) {
+  et_pal_init();
+  TensorFactory<ScalarType::Byte> tf_byte;
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf_byte.full({3, 5}, 100);
+  Tensor scale = tf_float.make({1}, {0.25});
+  Tensor zero_point = tf_long.make({1}, {30});
+
+  Tensor out = tf_float.zeros({3, 5});
+  // (100 - 30) * 0.25
+  Tensor expected = tf_float.full({3, 5}, 17.5);
+  dequantize_per_tensor_tensor_args_out(
+      input,
+      scale,
+      zero_point,
+      0,
+      255,
+      ScalarType::Byte,
+      optional<ScalarType>(),
+      out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
 template <ScalarType DTYPE>
 void test_per_channel_dtype() {
   TensorFactory<DTYPE> tf;
