@@ -54,6 +54,33 @@ FP32 input tensors will be automatically converted to FP16 upon entering the
 Vulkan backend, and FP16 outputs will be automatically be converted to FP32 as
 they are returned.
 
+### `alias_buffer_mutations`
+
+This option is **off by default**. Set it when the model updates a registered
+buffer in place, for example a KV cache or a recurrent state written with
+`self.state.copy_(...)`:
+
+```python
+partitioner = VulkanPartitioner(
+    compile_options={"alias_buffer_mutations": True}
+)
+```
+
+With the option enabled, the updated value is written back into the buffer's
+own tensor inside the Vulkan graph, so the state carries over from one call to
+the next.
+
+With the option disabled, the updated buffer is serialized as an extra graph
+output. The delegate call does not pass an argument for that output, so the
+export succeeds but execution can fail at every call with an error like:
+
+```
+Vulkan graph declares 1 inputs and 2 outputs, but the delegate call supplied 2 arguments
+```
+
+If you see this error for a model with mutable buffers, re-export it with
+`alias_buffer_mutations` enabled.
+
 ### `skip_decode_activation_qparams`
 
 This option is **off by default**. To enable it for dynamically quantized int4
