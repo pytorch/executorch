@@ -7222,7 +7222,7 @@ TEST(GgmlEngineTest, RejectsZeroWidthInt4Weights) {
       {1, 0});
   auto host = GgmlEngineHost::create();
   auto context = make_int4_context(*host, program.finish("rows"), 2, {});
-  expect_compile_error(*context, "affine weights must be int4 [N, K]");
+  expect_compile_error(*context, "affine weights must be int4 or int8 [N, K]");
 }
 
 TEST(GgmlEngineTest, RejectsPackedWeightOutsideLinearOrEmbedding) {

@@ -83,8 +83,8 @@ class OutputValueKind(IntEnum):
 @dataclass
 class AffineGroup:
     # Affine group-wise quant along the last axis. See native_graph.fbs for the full
-    # dequant and storage contract (unsigned qdata, quant_min offset, out-of-line
-    # scales, packed byte length).
+    # dequant and storage contract (signed bytes for int8, otherwise unsigned qdata
+    # offset by quant_min, out-of-line scales, packed byte length).
     scale_data_key: str
     scale_dtype: ScalarType
     quant_min: int

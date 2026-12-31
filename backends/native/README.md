@@ -34,10 +34,10 @@ tokens; its state is stored value-major, `[B, H, V, K]`, and its reference in
 `custom_ops.py` defines it. With `snapshots` S > 1, its state is the S most
 recent states, newest first, `[B, S, H, V, K]`, for speculative decoding to
 roll back to. An engine that does not implement a `native::` op
-refuses the method at load. TorchAO int4 group-wise weights of `linear` and
-`embedding`, and block-quantized GGUF weights from
-`executorch.extension.llm.export.gguf`, are stored packed with their scheme in
-tensor metadata. Each method must lower wholly to one delegate; `to_native`
+refuses the method at load. TorchAO int4 and int8 group-wise weights of `linear`
+and `embedding`, and block-quantized GGUF weights from
+`executorch.extension.llm.export.gguf`, are stored with their scheme in tensor
+metadata. Each method must lower wholly to one delegate; `to_native`
 raises otherwise.
 
 Immutable constant keys are namespaced as `<method>/<key>`, even for a single
@@ -708,7 +708,7 @@ only that backend's GPUs. For GPU execution, enable the desired `GGML_*` backend
 configuring ExecuTorch, as above.
 GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
 For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
-quantized weights (int4 or GGUF) that linears and expert gathers read to F32
+quantized weights (int4, int8 or GGUF) that linears and expert gathers read to F32
 at load and runs those matmuls without activation quantization, at about 4-12x
 their packed weight memory by type: a tail it removes comes from activation quantization. The test
 drivers (`ptn_runner_main`, `sample_test_main`) take the same flag, and the
