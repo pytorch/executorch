@@ -25,3 +25,18 @@ def test_fp8_mismatch_reports_statistics(dtype):
     assert "Median: 2.0, 2.0" in message
     assert "Max: 3.0, 4.0" in message
     assert "Min: 1.0, 1.0" in message
+
+
+def test_reference_dequantize_out_dtype():
+    class Dequantize(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                x, 0.5, 0, -128, 127, torch.int8, out_dtype=torch.float16
+            )
+
+    inputs = (torch.tensor([-2, 3], dtype=torch.int8),)
+    program = torch.export.export(Dequantize(), inputs)
+    output, scale = BackendTester._calculate_reference_output(program, inputs)
+
+    assert scale == 0.5
+    torch.testing.assert_close(output, torch.tensor([-1.0, 1.5], dtype=torch.float16))

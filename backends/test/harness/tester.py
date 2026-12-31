@@ -582,10 +582,10 @@ class Tester:
 
             # Replace the dequant node with shim to intercept the quantization parameters.
             # It will be invoked when we evaluate the program to find the reference outputs.
-            def dequant_shim(*args):
+            def dequant_shim(*args, **kwargs):
                 nonlocal scale
                 scale = args[1]
-                result = original_target(*args)
+                result = original_target(*args, **kwargs)
                 return result
 
             dequant_node.target = dequant_shim
