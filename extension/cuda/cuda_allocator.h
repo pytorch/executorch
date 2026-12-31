@@ -71,9 +71,15 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
 
   /**
    * Allocate device memory asynchronously on the given CUDA stream, from this
-   * allocator's pool for the device. On a device without memory pools it falls
-   * back to cudaMalloc, which the caller's stream ordering still covers, and
-   * refuses while `stream` is capturing a CUDA graph.
+   * allocator's pool for the device. On a GPU that shares its memory with the
+   * CPU, a second pool serves what does not fit, but not while `stream` is
+   * capturing a CUDA graph. It also does not serve if `nbytes`, or the most
+   * that the first pool has held, is more than a third of the memory, the
+   * driver's limit for a pool on a Jetson AGX Thor. It gives freed memory back
+   * at the next wait for the stream that freed it. On a device without memory
+   * pools this call falls back to cudaMalloc, which the caller's stream
+   * ordering still covers, and refuses while `stream` is capturing a CUDA
+   * graph.
    */
   static executorch::runtime::Result<void*> allocate_async(
       size_t nbytes,
@@ -102,7 +108,7 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
    * unless their stream captures a CUDA graph. A caller that cannot wait for
    * the whole device itself uses this: such a wait ends a CUDA graph capture
    * on another stream or thread, and then fails, so the memory stays queued
-   * and the allocation fails.
+   * and the allocation cannot use it.
    *
    * Not declared on ROCm, where the allocator keeps no pool to hand the memory
    * out again early.
@@ -176,13 +182,13 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
       cudaStream_t stream);
 
   /**
-   * Return unused memory from this allocator's shared pools to the driver.
+   * Return unused memory from this allocator's shared pools to the driver. A
+   * second pool returns its own at the next wait for the stream that freed it.
    *
-   * All delegates using this allocator share its pools and retention threshold.
-   * Trimming may release any delegate's cached blocks, making its next
-   * allocation slower. Live allocations and the device default pool are
-   * unaffected. Unused graph memory is trimmed device-wide only on devices
-   * this allocator has a pool entry for.
+   * All delegates using this allocator share its pools. Trimming may release
+   * any delegate's cached blocks, making its next allocation slower. Live
+   * allocations and the device default pool are unaffected. Unused graph memory
+   * is trimmed device-wide only on devices this allocator has a pool entry for.
    *
    * Call after device work has finished. This function does not synchronize;
    * only frees already observed by the driver can be released. The CUDA
@@ -205,11 +211,14 @@ class EXECUTORCH_EXTENSION_CUDA_API CudaAllocator final
 #if !defined(EXECUTORCH_USE_HIP)
   /**
    * The shared memory pool this allocator uses on a device, or nullptr if it
-   * has not allocated there or the pool could not be created.
+   * has not allocated there or the pool could not be created. Never the second
+   * pool. allocate_async() reads cudaMemPoolAttrReservedMemHigh of the returned
+   * pool, so do not reset that.
    *
    * Exposed so a caller can observe this pool alone, which is not visible
-   * through the device default pool. The KV pool uses it to return unused
-   * memory to the driver before retrying a failed K/V allocation.
+   * through the device default pool, or allocate from it alone. The KV pool
+   * uses it to return unused memory to the driver before retrying a failed K/V
+   * allocation.
    *
    * Not declared on ROCm: the pool code is compiled out there, so there is
    * nothing to observe and the pool type needs no HIP alias.

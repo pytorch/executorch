@@ -1962,15 +1962,11 @@ class SharedPoolHold {
  public:
   SharedPoolHold(int64_t bytes, int device) : device_(device) {
     constexpr int64_t kChunk = int64_t{64} << 20;
-    using ::executorch::extension::cuda::CudaAllocator;
     // Nothing after the first allocation may throw.
     chunks_.reserve(static_cast<size_t>((bytes + kChunk - 1) / kChunk));
     for (int64_t left = bytes; left > 0; left -= kChunk) {
-      auto chunk = CudaAllocator::allocate_async(
-          static_cast<size_t>(std::min(left, kChunk)),
-          index(),
-          cudaStreamPerThread);
-      if (!chunk.ok()) {
+      void* chunk = allocate(static_cast<size_t>(std::min(left, kChunk)));
+      if (chunk == nullptr) {
         release();
         ET_LOG(
             Info,
@@ -1979,7 +1975,7 @@ class SharedPoolHold {
             static_cast<long long>(bytes));
         return;
       }
-      chunks_.push_back(chunk.get());
+      chunks_.push_back(chunk);
     }
     held_ = cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
     if (!held_) {
@@ -2011,6 +2007,35 @@ class SharedPoolHold {
   }
 
  private:
+  // Not from the allocator's second pool: a hold that does not fit must fail
+  // before it takes the memory that the CPU needs.
+  void* allocate(size_t bytes) const {
+    using ::executorch::extension::cuda::CudaAllocator;
+#if !defined(EXECUTORCH_USE_HIP)
+    if (cudaMemPool_t pool = CudaAllocator::pool_for_device(index())) {
+      void* chunk = nullptr;
+      cudaError_t error =
+          cudaMallocFromPoolAsync(&chunk, bytes, pool, cudaStreamPerThread);
+      if (error == cudaErrorMemoryAllocation &&
+          CudaAllocator::has_memory_after_device_wait(index())) {
+        (void)cudaGetLastError();
+        if (CudaAllocator::synchronize_device(index()) == cudaSuccess) {
+          error =
+              cudaMallocFromPoolAsync(&chunk, bytes, pool, cudaStreamPerThread);
+        }
+      }
+      if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+      }
+      return chunk;
+    }
+#endif
+    auto chunk =
+        CudaAllocator::allocate_async(bytes, index(), cudaStreamPerThread);
+    return chunk.ok() ? chunk.get() : nullptr;
+  }
+
   ::executorch::runtime::etensor::DeviceIndex index() const {
     return static_cast<::executorch::runtime::etensor::DeviceIndex>(device_);
   }
