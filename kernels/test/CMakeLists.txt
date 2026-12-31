@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -65,6 +66,9 @@ foreach(kernel ${_kernels})
       kernels/test/supported_features.yaml >
       ${_wrapper_dir}/supported_features.h
     WORKING_DIRECTORY "${EXECUTORCH_ROOT}"
+    DEPENDS
+      "${EXECUTORCH_ROOT}/kernels/test/supported_features.yaml"
+      "${EXECUTORCH_ROOT}/kernels/${_supported_features_kernel}/test/supported_features_def.yaml"
     COMMENT "Generating ${_wrapper_dir}/supported_features.cpp and header"
     VERBATIM
   )

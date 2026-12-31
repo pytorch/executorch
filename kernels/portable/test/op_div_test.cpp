@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -208,4 +209,23 @@ TEST_F(OpDivScalarModeOutKernelTest, EmptyInputWithZeroScalarDivisor) {
   EXPECT_TENSOR_EQ(out, tf.make({0}, {}));
   op_div_scalar_mode_out(self, 0, "floor", out);
   EXPECT_TENSOR_EQ(out, tf.make({0}, {}));
+}
+
+TEST_F(OpDivScalarOutKernelTest, ComplexDivisionRejectsMixedInputs) {
+  TensorFactory<ScalarType::ComplexFloat> tc;
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tc.make({1}, {{2, 4}});
+  auto b = tf.make({1}, {2});
+  auto out = tc.zeros({1});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, torch::executor::aten::div_outf(context_, a, b, out));
+}
+
+TEST_F(OpDivScalarOutKernelTest, ComplexDivisionRejectsRealOutput) {
+  TensorFactory<ScalarType::ComplexFloat> tc;
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tc.make({1}, {{2, 4}});
+  auto out = tf.zeros({1});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, torch::executor::aten::div_outf(context_, a, a, out));
 }

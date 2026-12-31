@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -45,6 +46,26 @@ class OpMinimumOutTest : public OperatorTest {
     EXPECT_TENSOR_EQ(out, tf.make(sizes, /*data=*/{1, 0, 4, 8}));
   }
 };
+
+TEST_F(OpMinimumOutTest, SameShapeDifferentLayouts) {
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.make({1, 2, 1, 2}, {4, 8, 8, 16});
+  auto b = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 4, 6, 8}));
+  auto out = tf.zeros({1, 2, 1, 2});
+  auto expected = tf.make({1, 2, 1, 2}, {2, 4, 6, 8});
+  EXPECT_TENSOR_EQ(op_minimum_out(a, b, out), expected);
+}
+
+TEST_F(OpMinimumOutTest, ChannelsLastWithWidthVector) {
+  TensorFactory<ScalarType::Float> tf;
+  auto a = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 9, 6, 3}));
+  auto b = tf.make({2}, {4, 2});
+  auto out = tf.zeros_channels_last({1, 2, 1, 2});
+  auto expected = tf.channels_last_like(tf.make({1, 2, 1, 2}, {2, 2, 4, 2}));
+  EXPECT_TENSOR_EQ(op_minimum_out(a, b, out), expected);
+  auto reversed = tf.zeros_channels_last({1, 2, 1, 2});
+  EXPECT_TENSOR_EQ(op_minimum_out(b, a, reversed), expected);
+}
 
 TEST_F(OpMinimumOutTest, ByteTensors) {
   test_minimum_out_same_size<ScalarType::Byte>();
