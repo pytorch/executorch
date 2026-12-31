@@ -74,7 +74,7 @@ This can also occur if the ExecuTorch portable library does not yet have an impl
 
 This error can occur for a few reasons, but the most common is a missing backend target. Ensure the appropriate backend target is linked. For XNNPACK, this is `xnnpack_backend`. If the backend is linked but is still not available, try linking with --whole-archive: `-Wl,--whole-archive libxnnpack_backend.a -Wl,--no-whole-archive libxnnpack_profiler.a`.
 
-It also happens when a model keeps tensors in a separate `.ptd` file and that file was not passed when loading, or the file passed is missing one of those tensors. With logging enabled, the log names the missing tensor. Weights that a delegate such as XNNPACK loads from the `.ptd` file are not checked this way, so a missing file can crash there instead.
+It also happens when a model keeps tensors in a separate `.ptd` file and that file was not passed when loading, or the file passed is missing one of those tensors. With logging enabled, the log names the missing tensor. For an XNNPACK weight, it shows a hash of the data, not the name in the model. Other delegates can return another error, or crash if they do not check for missing data.
 
 ### Duplicate Kernel Registration Abort
 

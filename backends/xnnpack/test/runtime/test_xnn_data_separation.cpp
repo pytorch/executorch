@@ -126,3 +126,9 @@ TEST_F(DataSeparationTest, TestE2E) {
   Error err = method->execute();
   ASSERT_EQ(err, Error::Ok);
 }
+
+TEST_F(DataSeparationTest, LoadWithoutDataFileIsNotFound) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  auto method = linear_program_->load_method("forward", &mmm.get());
+  EXPECT_EQ(method.error(), Error::NotFound);
+}
