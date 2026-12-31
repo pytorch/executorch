@@ -20,6 +20,7 @@ using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
 using executorch::ET_RUNTIME_NAMESPACE::extract_scalar_tensor;
 using executorch::runtime::Error;
+using executorch::runtime::kTensorDimensionLimit;
 using executorch::runtime::testing::TensorFactory;
 
 class TensorUtilTest : public ::testing::Test {
@@ -1000,4 +1001,120 @@ TEST_F(TensorUtilTest, SameShapesDifferentDimOrder) {
   EXPECT_FALSE(tensors_have_same_dim_order(a, b, c));
   EXPECT_FALSE(tensors_have_same_dim_order(a, c, b));
   EXPECT_FALSE(tensors_have_same_dim_order(c, b, a));
+}
+
+TEST_F(TensorUtilTest, CoordinateToIndexFollowsStrides) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  // A channels-last [2, 3, 4, 5] tensor has strides {60, 1, 15, 3}, while
+  // the default dim order gives {60, 20, 5, 1}.
+  Tensor channels_last = tf_float_.zeros_channels_last({2, 3, 4, 5});
+  Tensor contiguous = tf_float_.zeros({2, 3, 4, 5});
+  const size_t coordinate[kTensorDimensionLimit] = {1, 2, 1, 3};
+  EXPECT_EQ(coordinateToIndex(channels_last, coordinate), 86);
+  EXPECT_EQ(coordinateToIndex(contiguous, coordinate), 108);
+
+  size_t memo[kTensorDimensionLimit];
+  memoizeTrailingDims(channels_last, memo);
+  EXPECT_EQ(
+      std::vector<size_t>(memo, memo + 4), std::vector<size_t>({60, 1, 15, 3}));
+  EXPECT_EQ(
+      coordinateToIndexWithTrailingDimsMemo(channels_last, coordinate, memo),
+      86);
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(TensorUtilTest, CoordinateToIndexOfTensorWithoutStrides) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  float data[6] = {};
+  const size_t coordinate[kTensorDimensionLimit] = {1, 1};
+  size_t memo[kTensorDimensionLimit];
+  // Without strides or a dim order, the tensor is in the default dim order.
+  TensorImpl impl(ScalarType::Float, 2, sizes, data);
+  Tensor tensor(&impl);
+  EXPECT_EQ(coordinateToIndex(tensor, coordinate), 4);
+  memoizeTrailingDims(tensor, memo);
+  EXPECT_EQ(std::vector<size_t>(memo, memo + 2), std::vector<size_t>({3, 1}));
+  // Without strides, the dim order gives them, as Method derives them.
+  TensorImpl::DimOrderType dim_order[2] = {1, 0};
+  TensorImpl transposed_impl(ScalarType::Float, 2, sizes, data, dim_order);
+  Tensor transposed(&transposed_impl);
+  EXPECT_EQ(coordinateToIndex(transposed, coordinate), 3);
+  memoizeTrailingDims(transposed, memo);
+  EXPECT_EQ(std::vector<size_t>(memo, memo + 2), std::vector<size_t>({1, 2}));
+}
+#endif
+
+TEST_F(TensorUtilTest, IncrementCoordinateVisitsTheDefaultDimOrder) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  Tensor tensor = tf_float_.zeros({2, 1, 3});
+  size_t coordinate[kTensorDimensionLimit] = {};
+  size_t expected[kTensorDimensionLimit];
+  for (size_t index = 1; index < 6; ++index) {
+    // The last dim moves, or the first one when the last one goes back to
+    // zero. The dim of size 1 in between always goes back to zero.
+    EXPECT_EQ(
+        incrementCoordinate(tensor.sizes(), coordinate), index == 3 ? 0 : 2);
+    indexToCoordinate(tensor, index, expected);
+    EXPECT_EQ(
+        std::vector<size_t>(coordinate, coordinate + 3),
+        std::vector<size_t>(expected, expected + 3));
+  }
+  // After the last element, the coordinate is back at the first one.
+  EXPECT_EQ(incrementCoordinate(tensor.sizes(), coordinate), -1);
+  EXPECT_EQ(
+      std::vector<size_t>(coordinate, coordinate + 3),
+      std::vector<size_t>({0, 0, 0}));
+
+  // A 0-dim tensor has the one element.
+  Tensor scalar = tf_float_.zeros({});
+  EXPECT_EQ(incrementCoordinate(scalar.sizes(), coordinate), -1);
+}
+
+TEST_F(TensorUtilTest, OffsetStepsFollowCoordinateToIndex) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  // Following the offset by its steps gives what coordinateToIndex computes
+  // for every element, whatever the dim order.
+  const Tensor tensors[3] = {
+      tf_float_.zeros({2, 3, 4, 5}),
+      tf_float_.zeros_channels_last({2, 3, 4, 5}),
+      tf_float_.zeros_channels_last({2, 3, 1, 1})};
+  for (const Tensor& tensor : tensors) {
+    ssize_t steps[kTensorDimensionLimit];
+    memoizeOffsetSteps(tensor, steps);
+    size_t coordinate[kTensorDimensionLimit] = {};
+    ssize_t offset = 0;
+    for (ssize_t i = 0; i < tensor.numel(); ++i) {
+      EXPECT_EQ(
+          static_cast<size_t>(offset), coordinateToIndex(tensor, coordinate));
+      const ssize_t d = incrementCoordinate(tensor.sizes(), coordinate);
+      EXPECT_EQ(d < 0, i == tensor.numel() - 1);
+      if (d >= 0) {
+        offset += steps[d];
+      }
+    }
+  }
+
+  // A channels-last [2, 3, 4, 5] tensor has strides {60, 1, 15, 3}. Moving on
+  // in dim 1 takes the offset back by the 3 * 15 + 4 * 3 that dims 2 and 3
+  // had covered, and forward by 1.
+  ssize_t steps[kTensorDimensionLimit];
+  memoizeOffsetSteps(tensors[1], steps);
+  EXPECT_EQ(
+      std::vector<ssize_t>(steps, steps + 4),
+      std::vector<ssize_t>({1, -56, 3, 3}));
+}
+
+TEST_F(TensorUtilTest, OffsetStepsOfGivenStrides) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  Tensor tensor = tf_float_.zeros({2, 3});
+  ssize_t steps[kTensorDimensionLimit];
+  // The strides need not be those of the tensor: a stride of zero keeps the
+  // dim out of the offset, and a negative one walks the dim backwards, here
+  // from an offset of 2 down to 0 for each of the two rows.
+  const ssize_t strides[2] = {0, -1};
+  memoizeOffsetSteps(tensor.sizes(), strides, steps);
+  EXPECT_EQ(
+      std::vector<ssize_t>(steps, steps + 2), std::vector<ssize_t>({2, -1}));
 }

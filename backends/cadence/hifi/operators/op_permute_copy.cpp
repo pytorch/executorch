@@ -16,7 +16,6 @@ using executorch::runtime::IntArrayRef;
 using executorch::runtime::KernelRuntimeContext;
 using executorch::runtime::kTensorDimensionLimit;
 using executorch::runtime::resize_tensor;
-using executorch::runtime::tensors_have_same_dim_order;
 using torch::executor::check_permute_copy_args;
 using torch::executor::Error;
 using torch::executor::get_permute_copy_out_target_size;
@@ -54,9 +53,6 @@ Tensor& permute_copy_out(
   ET_KERNEL_CHECK(
       ctx, check_permute_copy_args(in, dims, out), InvalidArgument, out);
 
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
-
   Tensor::SizesType expected_out_size[kTensorDimensionLimit];
   size_t expected_out_dim = 0;
   get_permute_copy_out_target_size(
@@ -77,6 +73,10 @@ Tensor& permute_copy_out(
     optimized = true;
 
   if (in.dim() > kNnlibMaxDim)
+    optimized = false;
+
+  if (!executorch::runtime::tensor_data_is_in_default_dim_order(in) ||
+      !executorch::runtime::tensor_data_is_in_default_dim_order(out))
     optimized = false;
 
   if (optimized) {
@@ -140,13 +140,30 @@ Tensor& permute_copy_out(
   char* const out_data = static_cast<char*>(out.mutable_data_ptr());
   const size_t element_size = out.element_size();
 
+  const bool out_is_default =
+      executorch::runtime::tensor_data_is_in_default_dim_order(out);
+  size_t out_strides[kTensorDimensionLimit];
+  if (!out_is_default) {
+    executorch::runtime::memoizeTrailingDims(out, out_strides);
+  }
+
   for (size_t i = 0; i < out.numel(); ++i) {
     const size_t in_index =
         executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
             in, in_coord, trailing_dims_memo);
 
+    size_t out_index = i;
+    if (!out_is_default) {
+      // in_coord[dims[j]] is the coordinate of element i of out in dim j.
+      out_index = 0;
+      for (int j = 0; j < out.dim(); ++j) {
+        const size_t d = dims[j] >= 0 ? dims[j] : dims[j] + in.dim();
+        out_index += in_coord[d] * out_strides[j];
+      }
+    }
+
     std::memcpy(
-        out_data + i * element_size,
+        out_data + out_index * element_size,
         in_data + in_index * element_size,
         element_size);
 

@@ -693,3 +693,308 @@ TEST_F(OpScatterSrcOutTest, InvalidOneDimInputAndZeroDimIndex) {
 }
 
 GENERATE_SCALAR_OVERFLOW_TESTS(OpScatterValueOutTest)
+
+TEST_F(OpScatterSrcOutTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Channels last stores dim 1 innermost, so scatter along it as well as dim 3.
+  // Each index covers part of its dim, so the rest comes from self.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make(
+          {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0}),
+      tf_index.make({2, 1, 2, 3}, {1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0})};
+  const Tensor srcs[2] = {
+      tf_data.make(
+          {2, 2, 2, 2},
+          {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65}),
+      tf_data.make(
+          {2, 1, 2, 3}, {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {51, 1,  50, 3,  52, 53, 54, 55, 8,  9,  57, 56,
+                         59, 58, 14, 60, 16, 61, 18, 62, 63, 65, 22, 64}),
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  51, 2,  53, 4,  5,  50, 7,  52, 9,  54, 55,
+                         56, 57, 14, 15, 16, 61, 18, 19, 58, 59, 60, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 16; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool src_cl = layout & 4;
+      const bool out_cl = layout & 8;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_src_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          src_cl ? tf_data.channels_last_like(srcs[i]) : srcs[i],
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+TEST_F(OpScatterValueOutTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Channels last stores dim 1 innermost, so scatter along it as well as dim 3.
+  // Each index covers part of its dim, so the rest comes from self.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make(
+          {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0}),
+      tf_index.make({2, 1, 2, 3}, {1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {-1, 1,  -1, 3,  -1, -1, -1, -1, 8,  9,  -1, -1,
+                         -1, -1, 14, -1, 16, -1, 18, -1, -1, -1, 22, -1}),
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  -1, 2,  -1, 4,  5,  -1, 7,  -1, 9,  -1, -1,
+                         -1, -1, 14, 15, 16, -1, 18, 19, -1, -1, -1, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 8; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool out_cl = layout & 4;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_value_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          -1,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpScatterSrcOutTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  // A tensor without strides is read and written through its dim order:
+  // here a channels-last input into a default-dim-order output, both without
+  // strides, and a strided input into a channels-last output without strides.
+  TensorImpl::SizesType sizes[4] = {2, 2, 2, 3};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  Tensor input = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 2},
+      {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {51, 1,  50, 3,  52, 53, 54, 55, 8,  9,  57, 56,
+                     59, 58, 14, 60, 16, 61, 18, 62, 63, 65, 22, 64});
+
+  Tensor cl_input = tf_data.channels_last_like(input);
+  std::vector<float> in_data(
+      cl_input.const_data_ptr<float>(), cl_input.const_data_ptr<float>() + 24);
+  TensorImpl in_impl(
+      ScalarType::Float, 4, sizes, in_data.data(), channels_last);
+  std::vector<float> out_data(24);
+  TensorImpl out_impl(ScalarType::Float, 4, sizes, out_data.data());
+  Tensor in_without_strides(&in_impl);
+  Tensor out_without_strides(&out_impl);
+  op_scatter_src_out(in_without_strides, 3, index, src, out_without_strides);
+  EXPECT_EQ(
+      out_data,
+      std::vector<float>(
+          expected.const_data_ptr<float>(),
+          expected.const_data_ptr<float>() + 24));
+
+  std::vector<float> cl_out_data(24);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, sizes, cl_out_data.data(), channels_last);
+  Tensor cl_out_without_strides(&cl_out_impl);
+  op_scatter_src_out(input, 3, index, src, cl_out_without_strides);
+  Tensor cl_expected = tf_data.channels_last_like(expected);
+  EXPECT_EQ(
+      cl_out_data,
+      std::vector<float>(
+          cl_expected.const_data_ptr<float>(),
+          cl_expected.const_data_ptr<float>() + 24));
+}
+
+TEST_F(OpScatterValueOutTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  // The same two pairs of tensors without strides as for scatter.src above.
+  TensorImpl::SizesType sizes[4] = {2, 2, 2, 3};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  Tensor input = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {50, 1,  50, 3,  50, 50, 50, 50, 8,  9,  50, 50,
+                     50, 50, 14, 50, 16, 50, 18, 50, 50, 50, 22, 50});
+
+  Tensor cl_input = tf_data.channels_last_like(input);
+  std::vector<float> in_data(
+      cl_input.const_data_ptr<float>(), cl_input.const_data_ptr<float>() + 24);
+  TensorImpl in_impl(
+      ScalarType::Float, 4, sizes, in_data.data(), channels_last);
+  std::vector<float> out_data(24);
+  TensorImpl out_impl(ScalarType::Float, 4, sizes, out_data.data());
+  Tensor in_without_strides(&in_impl);
+  Tensor out_without_strides(&out_impl);
+  op_scatter_value_out(in_without_strides, 3, index, 50, out_without_strides);
+  EXPECT_EQ(
+      out_data,
+      std::vector<float>(
+          expected.const_data_ptr<float>(),
+          expected.const_data_ptr<float>() + 24));
+
+  std::vector<float> cl_out_data(24);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, sizes, cl_out_data.data(), channels_last);
+  Tensor cl_out_without_strides(&cl_out_impl);
+  op_scatter_value_out(input, 3, index, 50, cl_out_without_strides);
+  Tensor cl_expected = tf_data.channels_last_like(expected);
+  EXPECT_EQ(
+      cl_out_data,
+      std::vector<float>(
+          cl_expected.const_data_ptr<float>(),
+          cl_expected.const_data_ptr<float>() + 24));
+}
+#endif
+
+TEST_F(OpScatterSrcOutTest, ChannelsLastWithSmallerIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 3}, {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+                     62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73});
+  // Each index is smaller than self and src in dims other than the one it
+  // scatters along, so going through index skips over elements of both.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make({1, 2, 1, 2}, {2, 1, 0, 1}),
+      tf_index.make({2, 1, 2, 2}, {0, 0, 1, 0, 0, 0, 1, 1})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  51, 50, 3,  4,  5,  56, 57, 8,  9,  10, 11,
+                         12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {50, 51, 2,  3,  54, 5,  6,  7,  8,  53, 10, 11,
+                         62, 63, 14, 15, 16, 17, 18, 19, 20, 65, 66, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 16; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool src_cl = layout & 4;
+      const bool out_cl = layout & 8;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_src_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          src_cl ? tf_data.channels_last_like(src) : src,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+TEST_F(OpScatterValueOutTest, ChannelsLastWithSmallerIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Each index is smaller than self in dims other than the one it scatters
+  // along, so going through index skips over elements of self.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make({1, 2, 1, 2}, {2, 1, 0, 1}),
+      tf_index.make({2, 1, 2, 2}, {0, 0, 1, 0, 0, 0, 1, 1})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  7,  7,  3,  4,  5,  7,  7,  8,  9,  10, 11,
+                         12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {7, 7, 2,  3,  7,  5,  6,  7,  8,  7, 10, 11,
+                         7, 7, 14, 15, 16, 17, 18, 19, 20, 7, 7,  23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 8; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool out_cl = layout & 4;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_value_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          7,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+TEST_F(OpScatterSrcOutTest, ChannelsLastSelfWithDimsOfSizeOne) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  // A dim of size 1 does not move any element, so a channels-last
+  // [2, 3, 1, 1] self holds its elements where a contiguous out does, while a
+  // channels-last [2, 3, 1, 2] self does not.
+  const std::vector<int32_t> sizes[2] = {{2, 3, 1, 1}, {2, 3, 1, 2}};
+  const Tensor selfs[2] = {
+      tf_data.make(sizes[0], {0, 1, 2, 3, 4, 5}),
+      tf_data.make(sizes[1], {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11})};
+  const Tensor expected[2] = {
+      tf_data.make(sizes[0], {0, 1, 90, 3, 4, 5}),
+      tf_data.make(sizes[1], {0, 1, 2, 3, 90, 5, 6, 7, 8, 9, 10, 11})};
+  Tensor index = tf_index.make({1, 1, 1, 1}, {2});
+  Tensor src = tf_data.make({1, 1, 1, 1}, {90});
+
+  for (int i = 0; i < 2; ++i) {
+    for (const bool self_cl : {false, true}) {
+      for (const bool out_cl : {false, true}) {
+        Tensor out = out_cl ? tf_data.zeros_channels_last(sizes[i])
+                            : tf_data.zeros(sizes[i]);
+        op_scatter_src_out(
+            self_cl ? tf_data.channels_last_like(selfs[i]) : selfs[i],
+            1,
+            index,
+            src,
+            out);
+        EXPECT_TENSOR_EQ(
+            out,
+            out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+      }
+    }
+  }
+}

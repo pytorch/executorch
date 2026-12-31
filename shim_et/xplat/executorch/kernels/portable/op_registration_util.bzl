@@ -1187,12 +1187,14 @@ ATEN_OPS = (
         name = "op_scatter",
         deps = [
             ":scalar_utils",
+            "//executorch/kernels/portable/cpu/util:copy_ops_util",
             "//executorch/kernels/portable/cpu/util:index_util",
         ],
     ),
     op_target(
         name = "op_scatter_add",
         deps = [
+            "//executorch/kernels/portable/cpu/util:copy_ops_util",
             "//executorch/kernels/portable/cpu/util:index_util",
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",

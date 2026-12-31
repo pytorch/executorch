@@ -271,5 +271,27 @@ bool check_select_scatter_args(
   return true;
 }
 
+ssize_t memoize_index_walk_steps(
+    const Tensor& tensor,
+    const Tensor& index,
+    ssize_t skipped_dim,
+    ssize_t steps[kTensorDimensionLimit]) {
+  // A 0-dim tensor can go with a 1-dim index. A dim that tensor does not have
+  // keeps a stride of zero.
+  size_t strides[kTensorDimensionLimit] = {};
+  executorch::runtime::memoizeTrailingDims(tensor, strides);
+  ssize_t skipped_stride = 0;
+  if (skipped_dim >= 0) {
+    skipped_stride = static_cast<ssize_t>(strides[skipped_dim]);
+    strides[skipped_dim] = 0;
+  }
+  ssize_t signed_strides[kTensorDimensionLimit];
+  for (const auto d : c10::irange(index.dim())) {
+    signed_strides[d] = static_cast<ssize_t>(strides[d]);
+  }
+  memoizeOffsetSteps(index.sizes(), signed_strides, steps);
+  return skipped_stride;
+}
+
 } // namespace executor
 } // namespace torch

@@ -63,12 +63,6 @@ Tensor& permute_copy_out(
    * the checks only in operator level(As there are no checks in kernel).
    */
 #ifdef OP_ARG_CHECK
-  ET_KERNEL_CHECK(
-      ctx,
-      executorch::runtime::tensors_have_same_dim_order(in, out),
-      InvalidArgument,
-      out);
-
   Tensor::SizesType expected_out_size[kTensorDimensionLimit];
   size_t expected_out_dim = 0;
   torch::executor::get_permute_copy_out_target_size(
@@ -112,7 +106,9 @@ Tensor& permute_copy_out(
        (out.scalar_type() == ScalarType::UInt16) ||
        (out.scalar_type() == ScalarType::Byte) ||
        (out.scalar_type() == ScalarType::Float)) &&
-      (in.dim() <= 5)) {
+      (in.dim() <= 5) &&
+      executorch::runtime::tensor_data_is_in_default_dim_order(in) &&
+      executorch::runtime::tensor_data_is_in_default_dim_order(out)) {
     XT_KERNEL_CHECK(
         ctx,
         out,
@@ -140,8 +136,25 @@ Tensor& permute_copy_out(
       const CTYPE* const in_data = in.const_data_ptr<CTYPE>();
       CTYPE* const out_data = out.mutable_data_ptr<CTYPE>();
 
+      const bool out_is_default =
+          executorch::runtime::tensor_data_is_in_default_dim_order(out);
+      size_t out_strides[executorch::runtime::kTensorDimensionLimit];
+      if (!out_is_default) {
+        executorch::runtime::memoizeTrailingDims(out, out_strides);
+      }
+
       for (size_t i = 0; i < out.numel(); ++i) {
-        out_data[i] =
+        size_t out_ix = i;
+        if (!out_is_default) {
+          // in_coord[dims[j]] is the coordinate of element i of out in dim j.
+          out_ix = 0;
+          for (int j = 0; j < out.dim(); ++j) {
+            const size_t d = dims[j] >= 0 ? dims[j] : dims[j] + in.dim();
+            out_ix += in_coord[d] * out_strides[j];
+          }
+        }
+
+        out_data[out_ix] =
             in_data[executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
                 in, in_coord, trailing_dims_memo)];
         increment_coordinate_permuted(in, in_coord, dims);
