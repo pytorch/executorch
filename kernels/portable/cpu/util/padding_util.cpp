@@ -26,6 +26,7 @@ bool check_padding_args(
   ET_LOG_AND_RETURN_IF_FALSE(in.dim() == n + 1 || in.dim() == n + 2);
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
   for (const auto i : c10::irange(1, n + 1)) {
+    ET_LOG_AND_RETURN_IF_FALSE(in.size(in.dim() - i) > 0);
     ET_LOG_AND_RETURN_IF_FALSE(
         in.size(in.dim() - i) + padding[2 * i - 2] + padding[2 * i - 1] >= 0);
     if (reflection) {

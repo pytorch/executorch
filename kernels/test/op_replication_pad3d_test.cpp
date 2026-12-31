@@ -11,9 +11,9 @@
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
-#include <executorch/runtime/platform/runtime.h>
 
 #include <gtest/gtest.h>
+#include <numeric>
 
 using namespace ::testing;
 using executorch::aten::ArrayRef;
@@ -30,12 +30,20 @@ Tensor& op_replication_pad3d_out(
       context, input, padding, out);
 }
 
-class OpReplicationPad3DOutTest : public ::testing::Test {
+class OpReplicationPad3DOutTest : public OperatorTest {
  protected:
-  void SetUp() override {
-    // Since these tests cause ET_LOG to be called, the PAL must be initialized
-    // first.
-    torch::executor::runtime_init();
+  void test_empty_dim_dies(
+      const std::vector<int32_t>& in_sizes,
+      const std::vector<int32_t>& out_sizes) {
+    TensorFactory<ScalarType::Float> tf;
+    int64_t padding_data[6] = {1, 1, 1, 1, 1, 1};
+    ArrayRef<int64_t> padding = ArrayRef<int64_t>(padding_data, 6);
+    Tensor in = tf.zeros(in_sizes);
+    Tensor out = tf.zeros(out_sizes);
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        torch::executor::aten::replication_pad3d_outf(
+            context_, in, padding, out));
   }
 };
 
@@ -112,4 +120,31 @@ TEST_F(OpReplicationPad3DOutTest, SmokeTestNegBackPad) {
   );
   op_replication_pad3d_out(self, padding, out);
   EXPECT_TENSOR_CLOSE(out, out_expected);
+}
+
+TEST_F(OpReplicationPad3DOutTest, ChannelsLast) {
+  TensorFactory<ScalarType::Float> tf;
+  int64_t padding_data[6] = {1, 2, 2, 1, 1, 0};
+  ArrayRef<int64_t> padding = ArrayRef<int64_t>(padding_data, 6);
+  std::vector<float> data(32);
+  std::iota(data.begin(), data.end(), 0.0f);
+  Tensor in = tf.make({2, 2, 2, 2, 2}, data);
+  Tensor expected = tf.zeros({2, 2, 3, 5, 5});
+  op_replication_pad3d_out(in, padding, expected);
+
+  Tensor out = tf.zeros_channels_last({2, 2, 3, 5, 5});
+  op_replication_pad3d_out(tf.channels_last_like(in), padding, out);
+  EXPECT_TENSOR_EQ(out, tf.channels_last_like(expected));
+}
+
+TEST_F(OpReplicationPad3DOutTest, EmptyWidthDies) {
+  test_empty_dim_dies({1, 2, 2, 2, 0}, {1, 2, 4, 4, 2});
+}
+
+TEST_F(OpReplicationPad3DOutTest, EmptyHeightDies) {
+  test_empty_dim_dies({1, 2, 2, 0, 3}, {1, 2, 4, 2, 5});
+}
+
+TEST_F(OpReplicationPad3DOutTest, EmptyDepthDies) {
+  test_empty_dim_dies({1, 2, 0, 2, 3}, {1, 2, 2, 4, 5});
 }

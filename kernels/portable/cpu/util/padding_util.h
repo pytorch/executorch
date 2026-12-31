@@ -38,6 +38,16 @@ inline int64_t reflection_ix(int64_t j, int64_t size, int64_t pad) {
                                    : 2 * size + pad - j - 2;
 }
 
+// Data offset of the i-th slice of t over the dimensions before dim.
+inline size_t leading_dims_offset(const Tensor& t, size_t i, int64_t dim) {
+  size_t offset = 0;
+  for (int64_t d = dim - 1; d >= 0; --d) {
+    offset += (i % t.size(d)) * t.strides()[d];
+    i /= t.size(d);
+  }
+  return offset;
+}
+
 template <typename CTYPE, typename PaddingIx>
 void pad1d(
     const PaddingIx& padding_ix,
@@ -78,21 +88,26 @@ void pad2d(
   const auto in_width = in.size(dim + 1);
   const auto out_height = out.size(dim);
   const auto out_width = out.size(dim + 1);
+  const auto in_h_stride = in.strides()[dim];
+  const auto in_w_stride = in.strides()[dim + 1];
+  const auto out_h_stride = out.strides()[dim];
+  const auto out_w_stride = out.strides()[dim + 1];
   const auto pad_left = padding[0];
   const auto pad_top = padding[2];
 
   for (const auto i : c10::irange(outer)) {
-    size_t out_i_base = i * out_height * out_width;
-    size_t in_i_base = i * in_height * in_width;
+    size_t out_i_base = leading_dims_offset(out, i, dim);
+    size_t in_i_base = leading_dims_offset(in, i, dim);
     for (const auto h : c10::irange(out_height)) {
-      size_t out_h_base = out_i_base + h * out_width;
+      size_t out_h_base = out_i_base + h * out_h_stride;
       int64_t in_h_idx = padding_ix(h, in_height, pad_top);
       ET_CHECK(in_h_idx >= 0 && in_h_idx < in_height);
-      size_t in_h_base = in_i_base + in_h_idx * in_width;
+      size_t in_h_base = in_i_base + in_h_idx * in_h_stride;
       for (const auto w : c10::irange(out_width)) {
         int64_t in_w_idx = padding_ix(w, in_width, pad_left);
         ET_CHECK(in_w_idx >= 0 && in_w_idx < in_width);
-        out_data[out_h_base + w] = in_data[in_h_base + in_w_idx];
+        out_data[out_h_base + w * out_w_stride] =
+            in_data[in_h_base + in_w_idx * in_w_stride];
       }
     }
   }
@@ -115,27 +130,34 @@ void pad3d(
   const auto out_depth = out.size(dim);
   const auto out_height = out.size(dim + 1);
   const auto out_width = out.size(dim + 2);
+  const auto in_d_stride = in.strides()[dim];
+  const auto in_h_stride = in.strides()[dim + 1];
+  const auto in_w_stride = in.strides()[dim + 2];
+  const auto out_d_stride = out.strides()[dim];
+  const auto out_h_stride = out.strides()[dim + 1];
+  const auto out_w_stride = out.strides()[dim + 2];
   const auto pad_left = padding[0];
   const auto pad_top = padding[2];
   const auto pad_front = padding[4];
 
   for (const auto i : c10::irange(outer)) {
-    size_t out_i_base = i * out_depth * out_height * out_width;
-    size_t in_i_base = i * in_depth * in_height * in_width;
+    size_t out_i_base = leading_dims_offset(out, i, dim);
+    size_t in_i_base = leading_dims_offset(in, i, dim);
     for (const auto d : c10::irange(out_depth)) {
-      size_t out_d_base = out_i_base + d * out_height * out_width;
+      size_t out_d_base = out_i_base + d * out_d_stride;
       int64_t in_d_base_padding = padding_ix(d, in_depth, pad_front);
       ET_CHECK(in_d_base_padding >= 0 && in_d_base_padding < in_depth);
-      size_t in_d_base = in_i_base + in_d_base_padding * in_height * in_width;
+      size_t in_d_base = in_i_base + in_d_base_padding * in_d_stride;
       for (const auto h : c10::irange(out_height)) {
-        size_t out_h_base = out_d_base + h * out_width;
+        size_t out_h_base = out_d_base + h * out_h_stride;
         int64_t in_h_base_padding = padding_ix(h, in_height, pad_top);
         ET_CHECK(in_h_base_padding >= 0 && in_h_base_padding < in_height);
-        size_t in_h_base = in_d_base + in_h_base_padding * in_width;
+        size_t in_h_base = in_d_base + in_h_base_padding * in_h_stride;
         for (const auto w : c10::irange(out_width)) {
           int64_t in_w_base_padding = padding_ix(w, in_width, pad_left);
           ET_CHECK(in_w_base_padding >= 0 && in_w_base_padding < in_width);
-          out_data[out_h_base + w] = in_data[in_h_base + in_w_base_padding];
+          out_data[out_h_base + w * out_w_stride] =
+              in_data[in_h_base + in_w_base_padding * in_w_stride];
         }
       }
     }
