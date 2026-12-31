@@ -514,6 +514,27 @@ TEST_F(RegisterPrimOpsTest, TestETCopyIndexMismatchShape) {
           context_, Span<EValue*>(stack)));
 }
 
+TEST_F(RegisterPrimOpsTest, TestETCopyIndexChannelsLast) {
+  testing::TensorFactory<ScalarType::Int> tf;
+
+  Tensor copy_to = tf.zeros({2, 1, 2, 2, 3});
+  // The logical values are 1 to 12 in order.
+  Tensor to_copy = tf.channels_last_like(
+      tf.make({1, 2, 2, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
+
+  EValue values[3] = {
+      EValue(copy_to), EValue(to_copy), EValue(static_cast<int64_t>(1))};
+  EValue* stack[3] = {&values[0], &values[1], &values[2]};
+
+  getOpsFn("executorch_prim::et_copy_index.tensor")(
+      context_, Span<EValue*>(stack));
+
+  EXPECT_TENSOR_EQ(
+      copy_to,
+      tf.make({2, 1, 2, 2, 3}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0,  0,
+                                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
+}
+
 TEST_F(RegisterPrimOpsTest, TestBooleanOps) {
   EValue values[3];
   double a = 3;
