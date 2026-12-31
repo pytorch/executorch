@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -143,7 +144,12 @@ class RemoveToCopyPass(ExportPass):
             if node.target not in (torch.ops.aten._to_copy.default,):
                 continue
 
-            orig_tensor = node.args[0].meta["val"]
+            source = node.args[0]
+            # Keep separate graph outputs for the source and its copy.
+            if any(user.op == "output" and user in source.users for user in node.users):
+                continue
+
+            orig_tensor = source.meta["val"]
 
             if (
                 orig_tensor.dtype == node.meta["val"].dtype
