@@ -148,6 +148,12 @@ GgmlKvPool::GgmlKvPool(
       types_(std::move(types)),
       initial_rows_(std::clamp(initial_rows, 1, capacity)),
       capacity_(capacity) {
+  if (!ring_rows_.empty() &&
+      std::all_of(ring_rows_.begin(), ring_rows_.end(), [](int r) {
+        return r > 0;
+      })) {
+    initial_rows_ = capacity_;
+  }
   if (types_.size() != geometry_.layers.size()) {
     throw std::invalid_argument("ggml cache: one storage type per layer");
   }
@@ -524,8 +530,25 @@ GgmlCellCache::GgmlCellCache(
           layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
-          std::vector<int>(geometry.layers.size(), 0)),
+          this->ring_rows()),
       block_queries_(geometry.dflash_block_size.has_value()) {
+  const auto& rings = this->ring_rows();
+  size_t ringed = 0;
+  int sample_rows = 0;
+  for (int r : rings) {
+    if (r > 0) {
+      ++ringed;
+      sample_rows = r;
+    }
+  }
+  if (ringed > 0) {
+    ET_LOG(
+        Info,
+        "ggml cache: %zu of %zu cell-cache layers use ring buffers (%d rows)",
+        ringed,
+        rings.size(),
+        sample_rows);
+  }
   if (block_queries_) {
     mask_query_rows_only();
   }

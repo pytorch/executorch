@@ -24,9 +24,30 @@ CellCache::CellCache(const CacheGeometry& geometry, const CacheConfig& cfg)
   assert(valid(geometry, cfg));
   // One window per layer. Layers agreeing on a window share a step.
   windows_.reserve(geometry.layers.size());
-  for (const LayerGeometry& layer : geometry.layers) {
-    windows_.push_back(
-        layer.policy.kind == LayerPolicy::Kind::Ring ? layer.policy.window : 0);
+  ring_rows_.assign(geometry.layers.size(), 0);
+  const bool allow_ring = cfg.max_seqs.value_or(0) == 1;
+  int min_slack = cfg.capacity;
+  bool any_ring = false;
+  for (size_t i = 0; i < geometry.layers.size(); ++i) {
+    const LayerGeometry& layer = geometry.layers[i];
+    const int window =
+        layer.policy.kind == LayerPolicy::Kind::Ring ? layer.policy.window : 0;
+    windows_.push_back(window);
+    if (allow_ring && window > 0) {
+      const int slack_req = std::max(window, cfg.max_write.value_or(window));
+      const int ring_size = static_cast<int>(std::min<int64_t>(
+          static_cast<int64_t>(window) + slack_req, cfg.capacity));
+      if (ring_size < cfg.capacity) {
+        ring_rows_[i] = ring_size;
+        window_ring_size_[window] = ring_size;
+        min_slack = std::min(min_slack, ring_size - window);
+        any_ring = true;
+      }
+    }
+  }
+  if (any_ring) {
+    single_seq_ring_ = true;
+    min_ring_slack_ = min_slack;
   }
 }
 
@@ -87,10 +108,13 @@ bool CellCache::live(int32_t seq_id) const {
 }
 
 std::optional<int> CellCache::max_seqs() const {
-  return kMaxSeqs;
+  return single_seq_ring_ ? 1 : kMaxSeqs;
 }
 
 std::optional<int32_t> CellCache::seq_new() {
+  if (single_seq_ring_ && reserved_ != 0) {
+    return std::nullopt;
+  }
   for (int32_t seq_id = 0; seq_id < kMaxSeqs; ++seq_id) {
     if (!live(seq_id)) {
       reserved_ |= bit(seq_id);
@@ -103,7 +127,7 @@ std::optional<int32_t> CellCache::seq_new() {
 std::optional<int32_t> CellCache::seq_clone(
     int32_t src,
     std::optional<int> upto) {
-  if (!valid_seq(src) || info_[src].count == 0) {
+  if (single_seq_ring_ || !valid_seq(src) || info_[src].count == 0) {
     return std::nullopt;
   }
   const std::optional<int32_t> dst = seq_new();
@@ -134,6 +158,9 @@ bool CellCache::seq_rm(int32_t seq_id) {
 bool CellCache::rewind(int32_t seq_id, int position) {
   if (!valid_seq(seq_id) || !live(seq_id) || position < 0 ||
       position > pos(seq_id)) {
+    return false;
+  }
+  if (single_seq_ring_ && pos(seq_id) - position > min_ring_slack_) {
     return false;
   }
   drop_from(seq_id, position);
@@ -195,6 +222,9 @@ CellCache::place_step(int layer, const int32_t* positions, int length) {
   }
   if (!declared_ || length != static_cast<int>(step_seq_ids_.size())) {
     return nullptr; // no declaration, or a token count disagreeing with it
+  }
+  if (single_seq_ring_ && length > min_ring_slack_ + 1) {
+    return nullptr; // step would overwrite its own sliding window
   }
   if (!continues(positions, length)) {
     return nullptr; // a position a sequence already holds
@@ -314,6 +344,57 @@ const CellStep& CellCache::step_for(int window) {
   auto it = steps_.find(window);
   if (it != steps_.end()) {
     return it->second;
+  }
+  if (window > 0) {
+    auto ring_it = window_ring_size_.find(window);
+    if (ring_it != window_ring_size_.end()) {
+      const int ring_size = ring_it->second;
+      CellStep step;
+      step.length = static_cast<int>(cells_.size());
+      step.read_len = ring_size;
+      step.cells.resize(step.length);
+      for (int i = 0; i < step.length; ++i) {
+        step.cells[i] = step_pos_[i] % ring_size;
+      }
+      if (dflash_block_size_) {
+        const int queries = std::max(1, *dflash_block_size_);
+        for (int row = step.length - queries; row < step.length; ++row) {
+          step.query_rows.push_back(row);
+        }
+      }
+      const int32_t max_pos = step_pos_.back();
+      const auto fill_ring_row = [&](int i, uint8_t* row) {
+        const int32_t tok_pos = step_pos_[i];
+        const int32_t oldest = std::max<int32_t>(0, tok_pos - window + 1);
+        const int32_t newest = dflash_block_size_
+            ? static_cast<int32_t>(std::min<int64_t>(
+                  max_pos, static_cast<int64_t>(tok_pos) + window - 1))
+            : tok_pos;
+        for (int32_t kp = oldest; kp <= newest; ++kp) {
+          row[kp % ring_size] = 1;
+        }
+      };
+      if (dflash_block_size_ && query_rows_only_) {
+        step.query_rows_only = true;
+        step.mask_bits.assign(
+            step.query_rows.size() * static_cast<size_t>(ring_size), 0);
+        for (size_t q = 0; q < step.query_rows.size(); ++q) {
+          fill_ring_row(
+              step.query_rows[q],
+              step.mask_bits.data() + q * static_cast<size_t>(ring_size));
+        }
+      } else {
+        step.mask_bits.assign(
+            static_cast<size_t>(step.length) * static_cast<size_t>(ring_size),
+            0);
+        for (int i = 0; i < step.length; ++i) {
+          fill_ring_row(
+              i, step.mask_bits.data() +
+                  static_cast<size_t>(i) * static_cast<size_t>(ring_size));
+        }
+      }
+      return steps_.emplace(window, std::move(step)).first->second;
+    }
   }
   CellStep step;
   step.length = static_cast<int>(cells_.size());

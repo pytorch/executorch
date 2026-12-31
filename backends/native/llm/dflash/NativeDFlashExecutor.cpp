@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <utility>
@@ -320,6 +321,27 @@ struct NativeDFlashExecutor::State {
     const int sessions = config.draft_sessions > 0 ? config.draft_sessions
                                                    : config.target.max_sessions;
     const std::string cache_backend_id = config.target.cache_backend_id;
+    const std::optional<int> base_initial =
+        config.target.offgraph_initial_capacity;
+    std::optional<executorch::extension::llm::cache::KVStorage>
+        draft_kv_storage;
+    for (const auto storage : config.target.layer_storage) {
+      if (storage != executorch::extension::llm::cache::KVStorage::FP32) {
+        draft_kv_storage = storage;
+        break;
+      }
+    }
+    if (draft_kv_storage || base_initial) {
+      std::fprintf(
+          stderr,
+          "dflash: draft KV config: storage=%s (full-attn only) initial_capacity=%d\n",
+          draft_kv_storage
+              ? executorch::extension::llm::cache::kv_storage_traits(
+                    *draft_kv_storage)
+                    ->name
+              : "default",
+          base_initial.value_or(-1));
+    }
     auto created = NativeExecutor::create(std::move(config.target));
     if (!created.ok()) {
       throw std::runtime_error(
@@ -366,6 +388,8 @@ struct NativeDFlashExecutor::State {
            .execution_policy = policy,
            .import_base = base->import_base(),
            .shared_constants = std::move(pairing.candidates),
+           .kv_storage = draft_kv_storage,
+           .initial_capacity = base_initial,
            .context_on_host = base->taps_on_host(),
            .before_draft_call_for_testing =
                std::move(config.before_draft_call_for_testing)});
