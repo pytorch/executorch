@@ -5847,6 +5847,32 @@ for _entry in _BINARY_OP_TESTS:
     globals()[_cls.__name__] = _cls
 
 
+@register_test
+class FloorDivideEdgeTest(OpTestCase):
+    """Float quotients where floor(a / b) differs from eager."""
+
+    name = "floor_divide_edge"
+    rtol = 0
+    atol = 0
+
+    def __init__(self, dtype: torch.dtype = torch.float32):
+        self.dtype = dtype
+        self.name = f"floor_divide_edge_{str(dtype).replace('torch.', '')}"
+
+    @classmethod
+    def get_test_configs(cls) -> List["FloorDivideEdgeTest"]:
+        return [cls(d) for d in (torch.float32, torch.float16, torch.bfloat16)]
+
+    def create_model(self) -> nn.Module:
+        return BinaryOpModel(torch.floor_divide)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        # 1.0 // 0.1 is 9 in eager, while floor(1.0 / 0.1) is 10.
+        a = torch.arange(-40, 41, dtype=torch.float32) / 10
+        b = torch.tensor([0.1, -0.1, 0.3]).repeat_interleave(27)
+        return (a.to(self.dtype), b.to(self.dtype))
+
+
 class BitwiseAndScalarModel(nn.Module):
     def __init__(self, scalar):
         super().__init__()

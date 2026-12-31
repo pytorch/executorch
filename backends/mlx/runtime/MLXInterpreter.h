@@ -2071,9 +2071,30 @@ inline void exec_floor_divide(
     auto signs_differ = not_equal(a_neg, b_neg, s);
     auto adjust = logical_and(has_rem, signs_differ, s);
     st.set_tensor(n.out, subtract(quot, astype(adjust, a.dtype(), s), s));
-  } else {
-    st.set_tensor(n.out, floor_divide(a, b, s));
+    return;
   }
+
+  const auto dtype = promote_types(a.dtype(), b.dtype());
+  // Eager floors (a - fmod(a, b)) / b, rounded to the nearest integer, in
+  // float32 for half types. floor(a / b) can be one more: 1.0 // 0.1 is 9.
+  const bool promote = dtype == float16 || dtype == bfloat16;
+  const auto compute = promote ? float32 : dtype;
+  const auto x = astype(a, compute, s);
+  const auto y = astype(b, compute, s);
+  const auto zero = array(0, compute);
+  // remainder takes the sign of y, which folds in eager's sign correction.
+  const auto div = divide(subtract(x, remainder(x, y, s), s), y, s);
+  const auto low = floor(div, s);
+  auto q = where(
+      greater(subtract(div, low, s), array(0.5, compute), s),
+      add(low, array(1, compute), s),
+      low,
+      s);
+  const auto true_div = divide(x, y, s);
+  // A zero quotient takes the sign of a / b, and b == 0 gives a / b.
+  q = where(equal(q, zero, s), multiply(true_div, zero, s), q, s);
+  q = where(equal(y, zero, s), true_div, q, s);
+  st.set_tensor(n.out, promote ? astype(q, dtype, s) : q);
 }
 
 inline void
