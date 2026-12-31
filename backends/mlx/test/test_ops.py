@@ -91,6 +91,8 @@ class AddTest(OpTestCase):
             self.name = "add_scalar"
         else:
             self.name = "add"
+        if 0 in shape:
+            self.name += "_" + "x".join(str(s) for s in shape)
 
     @classmethod
     def get_test_configs(cls) -> List["AddTest"]:
@@ -98,6 +100,8 @@ class AddTest(OpTestCase):
             cls(),  # tensor + tensor
             cls(scalar=2.5),  # tensor + scalar
             cls(alpha=2.0),  # tensor + alpha * tensor
+            # Empty output
+            cls(shape=(0, 5), scalar=1.0),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8927,6 +8931,14 @@ class TopKTest(OpTestCase):
             # Dynamic k
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k"),
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k", largest=False),
+            # Empty outputs
+            cls(shape=(3, 5), k=0, dim=-1, output="values"),
+            cls(shape=(3, 5), k=0, dim=-1, output="indices"),
+            cls(shape=(3, 5), k=0, dim=-1, output="both"),
+            cls(shape=(3, 5), k=0, dim=-1, output="values", largest=False),
+            cls(shape=(3, 5), k=0, dim=-1, output="both", largest=False),
+            cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k_empty"),
+            cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k_empty", largest=False),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8934,21 +8946,51 @@ class TopKTest(OpTestCase):
             return TopKValuesModel(self.k, self.dim, self.largest)
         elif self.output == "indices":
             return TopKIndicesModel(self.k, self.dim, self.largest)
-        elif self.output == "dynamic_k":
+        elif self.output in ("dynamic_k", "dynamic_k_empty"):
             return TopKDynamicKModel(self.dim, self.largest)
         else:
             return TopKBothModel(self.k, self.dim, self.largest)
 
     def get_dynamic_shapes(self) -> Optional[Dict[str, any]]:
-        if self.output == "dynamic_k":
-            k_dim = Dim("k", min=1, max=self.shape[self.dim])
+        if self.output in ("dynamic_k", "dynamic_k_empty"):
+            min_k = 0 if self.output == "dynamic_k_empty" else 1
+            k_dim = Dim("k", min=min_k, max=self.shape[self.dim])
             return {"x": None, "k_source": {0: k_dim}}
         return None
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        if self.output == "dynamic_k":
+        if self.output in ("dynamic_k", "dynamic_k_empty"):
             return (torch.randn(self.shape), torch.randn(self.k))
         return (torch.randn(self.shape),)
+
+    def create_test_inputs(self) -> Tuple[torch.Tensor, ...]:
+        if self.output == "dynamic_k_empty":
+            return (torch.randn(self.shape), torch.randn(0))
+        return self.create_inputs()
+
+
+class MixedEmptyOutputModel(nn.Module):
+    """Empty output followed by a non-empty output."""
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return x[:, 2:2] * 2, x + 1
+
+
+@register_test
+class MixedEmptyOutputTest(OpTestCase):
+    name = "mixed_empty_output"
+    rtol = 1e-5
+    atol = 1e-5
+
+    @classmethod
+    def get_test_configs(cls) -> List["MixedEmptyOutputTest"]:
+        return [cls()]
+
+    def create_model(self) -> nn.Module:
+        return MixedEmptyOutputModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(3, 5),)
 
 
 class NVFP4QuantizedLinearModel(nn.Module):
