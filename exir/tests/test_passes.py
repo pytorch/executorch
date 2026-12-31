@@ -1640,6 +1640,31 @@ class TestPasses(unittest.TestCase):
             )
         )
 
+    def test_symbolic_scalar_keeps_64_bit_values(self) -> None:
+        class ScaleByFirst(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x * x[0].item()
+
+        for values, dtype, scalar_dtype in (
+            ([2**40, 3], torch.int64, torch.int64),
+            ([0.1, 3], torch.float64, torch.float64),
+            ([5, 3], torch.int32, torch.int32),
+            ([0.1, 3], torch.float32, torch.float32),
+        ):
+            with self.subTest(dtype=dtype):
+                x = torch.tensor(values, dtype=dtype)
+                edge = to_edge(export(ScaleByFirst(), (x,), strict=True))
+                (scalar,) = (
+                    node
+                    for node in edge.exported_program().graph.nodes
+                    if "scalar_tensor" in str(node.target)
+                )
+                self.assertEqual(scalar.meta["val"].dtype, scalar_dtype)
+                et = edge.to_executorch()
+                (actual,) = _load_for_executorch_from_buffer(et.buffer).forward((x,))
+                self.assertEqual(actual.dtype, dtype)
+                self.assertTrue(torch.equal(actual, ScaleByFirst()(x)))
+
     def test_remove_assert_pass(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:

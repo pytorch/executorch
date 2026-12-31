@@ -36,12 +36,24 @@ class SymToTensorPass(ExportPass):
                     return True
             return False
 
+        tensor_dtypes = {
+            a.to_tensor().dtype
+            for a in (*args, *kwargs.values())
+            if isinstance(a, ProxyValue) and a.is_tensor()
+        }
+
+        # Use 64 bits only next to a 64-bit tensor. The op computes in 64 bits
+        # there, and other programs do not get 64-bit types.
         def corresponding_dtype(
             symbol: Union[SymInt, SymFloat, SymBool]
         ) -> torch.dtype:
             if isinstance(symbol, SymInt):
+                if tensor_dtypes & {torch.int64, torch.float64}:
+                    return torch.int64
                 return torch.int32
             elif isinstance(symbol, SymFloat):
+                if torch.float64 in tensor_dtypes:
+                    return torch.float64
                 return torch.float32
             elif isinstance(symbol, SymBool):
                 return torch.bool
