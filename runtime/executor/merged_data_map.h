@@ -35,15 +35,24 @@ class MergedDataMap final : public NamedDataMap {
         "Input data map is null.");
 
     // Check for duplicate keys.
-    for (uint32_t k = 0; k < first->get_num_keys().get(); k++) {
-      const auto key = first->get_key(k).get();
-      const auto error = second->get_tensor_layout(key).error();
+    Result<uint32_t> first_num_keys = first->get_num_keys();
+    if (!first_num_keys.ok()) {
+      return first_num_keys.error();
+    }
+    for (uint32_t k = 0; k < first_num_keys.get(); k++) {
+      Result<const char*> key = first->get_key(k);
+      if (!key.ok()) {
+        return key.error();
+      }
+      const auto error = second->get_tensor_layout(key.get()).error();
       // TODO(lfq): add API to check if key exists.
-      ET_CHECK_OR_RETURN_ERROR(
-          error == Error::NotFound || error == Error::NotImplemented,
-          InvalidArgument,
-          "Duplicate key %s.",
-          key);
+      if (error == Error::Ok) {
+        ET_LOG(Error, "Duplicate key %s.", key.get());
+        return Error::InvalidArgument;
+      }
+      if (error != Error::NotFound && error != Error::NotImplemented) {
+        return error;
+      }
     }
     return MergedDataMap(first, second);
   }
@@ -106,25 +115,40 @@ class MergedDataMap final : public NamedDataMap {
    * @returns The number of keys in the map.
    */
   ET_NODISCARD Result<uint32_t> get_num_keys() const override {
-    return first_->get_num_keys().get() + second_->get_num_keys().get();
+    Result<uint32_t> first_num_keys = first_->get_num_keys();
+    if (!first_num_keys.ok()) {
+      return first_num_keys.error();
+    }
+    Result<uint32_t> second_num_keys = second_->get_num_keys();
+    if (!second_num_keys.ok()) {
+      return second_num_keys.error();
+    }
+    return first_num_keys.get() + second_num_keys.get();
   }
 
   /**
    * @returns The key at the specified index, error if index out of bounds.
    */
   ET_NODISCARD Result<const char*> get_key(uint32_t index) const override {
-    uint32_t total_num_keys = get_num_keys().get();
+    Result<uint32_t> total_num_keys = get_num_keys();
+    if (!total_num_keys.ok()) {
+      return total_num_keys.error();
+    }
     ET_CHECK_OR_RETURN_ERROR(
-        index < total_num_keys,
+        index < total_num_keys.get(),
         InvalidArgument,
         "Index %" PRIu32 " out of range of size %" PRIu32,
         index,
-        total_num_keys);
+        total_num_keys.get());
 
-    if (index < first_->get_num_keys().get()) {
+    Result<uint32_t> first_num_keys = first_->get_num_keys();
+    if (!first_num_keys.ok()) {
+      return first_num_keys.error();
+    }
+    if (index < first_num_keys.get()) {
       return first_->get_key(index);
     } else {
-      return second_->get_key(index - first_->get_num_keys().get());
+      return second_->get_key(index - first_num_keys.get());
     }
   }
 
