@@ -29,7 +29,6 @@ struct Config {
 };
 
 struct Limits {
-  // Extra frames after the first EOS threshold crossing.
   int frames_after_eos = 0;
   int64_t max_frames = 0;
 };
@@ -37,7 +36,6 @@ struct Limits {
 enum class Stop {
   kEndOfSpeech,
   kCallback,
-  // Frame budget or KV cache exhausted.
   kLimit,
 };
 
@@ -53,7 +51,6 @@ class FlowLm {
   int64_t prefill(std::span<const float> embeds, int64_t pos);
   int64_t prefill_text(std::span<const int64_t> tokens, int64_t pos);
 
-  // Starts from the audio BOS embedding at pos.
   Stop generate(
       int64_t pos,
       const Limits& limits,

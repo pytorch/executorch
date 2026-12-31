@@ -20,11 +20,9 @@ namespace executorch::extension::audio {
 
 struct AudioContract {
   std::string model;
-  // Positive sample rate in Hz.
   int64_t sample_rate = 0;
 };
 
-// Throws std::runtime_error unless exactly one regular file has `extension`.
 std::filesystem::path find_package(
     const std::filesystem::path& dir,
     std::string_view extension);
@@ -36,14 +34,12 @@ struct AudioModelFiles {
   std::filesystem::path dir;
   Format format;
 
-  // Only regular files qualify as assets.
   std::optional<std::filesystem::path> asset(std::string_view name) const;
 };
 
 struct AudioModelDir : AudioModelFiles {
   ptn::Model model;
 
-  // Requires exactly one .ptn with model and sample_rate metadata.
   static AudioModelDir load(const std::string& dir);
 };
 

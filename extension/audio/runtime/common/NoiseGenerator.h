@@ -13,7 +13,6 @@
 
 namespace executorch::extension::audio {
 
-// Generates zero-mean Gaussian samples.
 class NoiseGenerator {
  public:
   explicit NoiseGenerator(uint64_t seed) : state_(seed) {}

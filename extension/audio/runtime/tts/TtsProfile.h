@@ -27,33 +27,25 @@ struct TtsStageMetrics {
 };
 
 struct TtsMetrics {
-  // From entering synthesis to the first nonempty PCM callback, before the
-  // consumer runs. This is audio availability, not speaker playback latency.
   std::optional<double> time_to_first_audio_ms;
-  // Synthesis wall time, including consumer callbacks but not model/session
-  // creation, output close, or reporting. Lazy preparation is included.
+  // Includes time spent in callbacks.
   double total_latency_ms = 0;
   double callback_latency_ms = 0;
   double audio_duration_ms = 0;
-  // total_latency_ms / audio_duration_ms; absent without audio.
   std::optional<double> real_time_factor;
   uint64_t audio_samples = 0;
   uint64_t audio_chunks = 0;
-  // A failed request may still have delivered partial audio.
   bool failed = false;
-  // Inclusive timings: nested stages overlap and must not be summed.
+  // Nested stages overlap, so their times must not be summed.
   std::vector<TtsStageMetrics> stages;
 };
 
 class TtsSession;
 
-// One request at a time, on the synthesis thread. Reuse resets all metrics;
-// neither the model nor its caches are reset. Uses only the C++ standard
-// library.
+// One request at a time, on the synthesis thread.
 class TtsProfile {
  public:
   using TimePoint = std::chrono::steady_clock::time_point;
-  // Injectable for deterministic tests; must be monotonic and non-throwing.
   using Clock = std::function<TimePoint()>;
 
   explicit TtsProfile(
@@ -62,14 +54,11 @@ class TtsProfile {
   TtsProfile(const TtsProfile&) = delete;
   TtsProfile& operator=(const TtsProfile&) = delete;
 
-  // Read after synthesize_profiled returns or throws.
   const TtsMetrics& metrics() const {
     return metrics_;
   }
 
-  // Optional model/component instrumentation. A null profile costs no clock
-  // reads. The scope must end within the request and on its synthesis thread;
-  // the profile must outlive it.
+  // Must end within the request, on the synthesis thread.
   class Scope {
    public:
     Scope(TtsProfile* profile, std::string_view name);

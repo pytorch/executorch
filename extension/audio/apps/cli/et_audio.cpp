@@ -115,7 +115,6 @@ struct Synthesizer {
   std::unique_ptr<audio::TtsModel> model;
   std::unique_ptr<audio::TtsSession> session;
   int64_t sample_rate;
-  // When the model was created, before its session.
   std::chrono::steady_clock::time_point loaded;
 };
 

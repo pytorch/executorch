@@ -14,7 +14,6 @@
 
 namespace executorch::extension::audio {
 
-// Accepts F32, F16 and BF16.
 std::vector<float> to_floats(const ptn::OwnedTensor& tensor);
 
 } // namespace executorch::extension::audio

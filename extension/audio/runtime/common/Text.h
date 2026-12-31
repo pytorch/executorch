@@ -18,7 +18,6 @@
 
 namespace executorch::extension::audio {
 
-// Advances i by one byte when a UTF-8 continuation is missing or malformed.
 uint32_t next_code_point(const std::string& text, size_t& i);
 
 // split_words and strip use Python's whitespace rules.
@@ -30,11 +29,9 @@ std::string strip(const std::string& text);
 
 bool is_ascii_alnum(char c);
 
-// Loads tokenizer.model from the model directory.
 std::unique_ptr<tokenizers::SPTokenizer> load_sentencepiece(
     const AudioModelFiles& model_dir);
 
-// Omits BOS and EOS tokens.
 std::vector<int64_t> encode(
     const tokenizers::SPTokenizer& tokenizer,
     const std::string& text);

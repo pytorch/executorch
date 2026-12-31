@@ -20,7 +20,6 @@ namespace executorch::extension::audio::mimi {
 struct Config {
   int64_t latent_dim, frame_samples;
   double frame_rate;
-  // State tensors follow the latent input and PCM output in matching order.
   std::vector<std::vector<int64_t>> state_sizes = {};
 
   static Config load(ProgramRef model);
@@ -33,7 +32,7 @@ class Decoder {
 
   void reset();
 
-  // The returned mono PCM frame is valid until the next decode.
+  // Valid until the next decode.
   std::span<const float> decode(
       std::span<const float> latent,
       TtsProfile* profile = nullptr);

@@ -17,7 +17,7 @@
 
 namespace executorch::extension::audio {
 
-// Metadata reads load constant methods lazily. Serialize access per instance.
+// Not thread-safe: metadata reads load constant methods lazily.
 class PteProgram final : public Program {
  public:
   explicit PteProgram(

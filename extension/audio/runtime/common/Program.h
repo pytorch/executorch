@@ -33,9 +33,8 @@ struct TensorSpec {
   std::vector<int64_t> lower_bounds = {};
 };
 
-// An empty vector means static. nullopt means the runtime omits lower bounds.
+// As in TensorSpec, but nullopt lower_bounds means the runtime omits them.
 struct TensorShape {
-  // Absent for non-tensor slots and unsupported element types.
   std::optional<ptn::ScalarType> dtype;
   std::vector<int64_t> sizes;
   std::optional<std::vector<int64_t>> lower_bounds;
@@ -49,8 +48,6 @@ class Program {
  public:
   virtual ~Program() = default;
 
-  // Missing keys return nullopt. Wrong types throw std::runtime_error.
-  // metadata_double also accepts integers.
   virtual std::optional<int64_t> metadata_int(std::string_view key) const = 0;
   virtual std::optional<double> metadata_double(std::string_view key) const = 0;
 

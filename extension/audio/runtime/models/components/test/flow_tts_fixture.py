@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""PCM rows are [frames since reset, cache position, embeds[0, -1, 0] + noise[0, 0]]."""
-
 import os
 import shutil
 import subprocess
@@ -146,9 +144,7 @@ def save_pte_package(
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
 
 
-def _run(
-    directory, text, phonemes=None, temperature=None, *, profile=True, flags=()
-):
+def _run(directory, text, phonemes=None, temperature=None, *, profile=True, flags=()):
     output = Path(directory) / "output.f32"
     command = [
         os.environ["ET_AUDIO"],

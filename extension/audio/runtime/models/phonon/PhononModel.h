@@ -19,13 +19,11 @@
 
 namespace executorch::extension::audio::phonon {
 
-// Requires tokenizer.model and default-voice.safetensors.
 std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program);
 
-// Returns {normalized text, extra frames after EOS}. Capitalization and the
-// final punctuation check are ASCII-only to avoid locale-dependent results.
+// Returns {text, extra frames after EOS}.
 std::pair<std::string, int> prepare_text(const std::string& text);
 
 // A word is never split, even if it exceeds max_tokens.

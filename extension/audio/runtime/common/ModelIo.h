@@ -26,7 +26,6 @@ void run(
 
 void require(bool condition, const std::string& message);
 
-// Metadata bounds are inclusive.
 int64_t require_int(ProgramRef model, const std::string& key);
 int64_t
 require_int(ProgramRef model, const std::string& key, int64_t min, int64_t max);
@@ -38,7 +37,6 @@ double require_double(
     double max);
 void require_method(ProgramRef model, std::string_view method);
 
-// Both signature checks compare lower bounds only when reported.
 void require_signature(
     ProgramRef model,
     std::string_view method,

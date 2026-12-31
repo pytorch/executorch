@@ -20,17 +20,13 @@
 
 namespace executorch::extension::audio::pocket_tts {
 
-// Requires tokenizer.model and an audio_prompt tensor in
-// default-voice.safetensors for .ptn or alba.safetensors for .pte.
 std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program);
 
-// Throws std::invalid_argument if the text is empty or only whitespace.
 std::string prepare_text(const std::string& text);
 
-// Each run of sentence_ends tokens ends a sentence. A single sentence
-// can exceed max_tokens and stays intact.
+// A sentence longer than max_tokens stays whole.
 std::vector<std::string> split_sentences(
     std::span<const int64_t> tokens,
     std::span<const int64_t> sentence_ends,

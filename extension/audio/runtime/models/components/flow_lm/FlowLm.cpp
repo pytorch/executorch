@@ -151,7 +151,6 @@ Stop FlowLm::generate(
   return Stop::kLimit;
 }
 
-// Caches every row and runs the output heads on the last.
 float FlowLm::step(const float* embeds, int64_t seq, int64_t pos) {
   std::vector<int64_t> positions(seq);
   std::iota(positions.begin(), positions.end(), pos);

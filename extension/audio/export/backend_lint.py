@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Lintrunner check for backend decisions in audio model code."""
-
 from __future__ import annotations
 
 import argparse
@@ -109,7 +107,6 @@ def _node_error(node: ast.AST, role: str) -> str | None:
 
 
 def violations(path: Path, source: str) -> dict[int, str]:
-    """Check a Python source path relative to the audio export directory."""
     if (
         path.as_posix() in _PIPELINE
         or path.name.startswith("test_")

@@ -46,7 +46,7 @@ class TtsProfileTest : public ::testing::Test {
 TEST_F(
     TtsProfileTest,
     TimesAudioAvailabilityBeforeConsumerAndIncludesTailWork) {
-  elapsed_ms = 1000; // Work before the request is excluded.
+  elapsed_ms = 1000;
   session.run = [&](const TtsInput& received, const AudioCallback& callback) {
     EXPECT_EQ(std::get<std::string>(received.text), "Hello");
     EXPECT_EQ(received.profile, &profile);

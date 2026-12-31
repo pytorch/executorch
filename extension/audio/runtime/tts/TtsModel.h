@@ -27,21 +27,18 @@ struct TtsInput {
   using PhonemeChunks = std::vector<std::string>;
 
   std::variant<std::string, PhonemeChunks> text;
-  // Finite and nonnegative. Omit to use the model's default.
   std::optional<float> temperature;
   uint64_t seed = 0;
   std::optional<std::string> voice;
   std::optional<std::string> language;
   std::optional<float> speed;
-  // Set by synthesize_profiled for optional model/component timing scopes.
-  // Valid only for this synchronous synthesis call; do not retain it.
+  // Set by synthesize_profiled. Don't retain it after the call.
   TtsProfile* profile = nullptr;
 };
 
 enum class TtsStatus {
   kComplete,
   kStopped,
-  // A model limit cut synthesis short.
   kTruncated,
 };
 
@@ -56,10 +53,8 @@ struct TtsCapabilities {
 
 void check_input(const TtsInput& input, const TtsCapabilities& capabilities);
 
-// Mono PCM at the contract's sample rate, in model-dependent chunks.
-// The span expires on return. Returning false ends synthesis with kStopped.
-// Models call it synchronously on the synthesis thread, only while synthesize
-// runs, and must not retain the callback.
+// Mono PCM at the contract's sample rate; the span expires on return. Return
+// false to stop. Models call this on the synthesis thread and must not keep it.
 using AudioCallback = std::function<bool(std::span<const float> pcm)>;
 
 // One active synthesis per session.
@@ -71,10 +66,6 @@ class TtsSession {
       const TtsInput& input,
       const AudioCallback& on_audio) = 0;
 
-  // Profiles any implementation without model-specific timing code. Callbacks
-  // must be synchronous, on the calling thread. Preserves status and
-  // exceptions; on failure the profile contains partial metrics with
-  // failed=true.
   TtsStatus synthesize_profiled(
       const TtsInput& input,
       const AudioCallback& on_audio,
@@ -93,7 +84,6 @@ class TtsModel {
       RunnerRef runner) const = 0;
 };
 
-// Throws std::runtime_error for an unregistered model.
 std::unique_ptr<TtsModel> create_tts_model(
     const AudioModelFiles& files,
     ProgramRef program);

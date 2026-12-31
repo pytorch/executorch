@@ -21,7 +21,6 @@ namespace executorch::extension::audio {
 struct PteModelDir : AudioModelFiles {
   std::shared_ptr<Program> program;
 
-  // True if `dir` contains at least one regular .pte file.
   static bool exists(const std::string& dir) {
     namespace fs = std::filesystem;
     std::error_code error;
@@ -34,7 +33,6 @@ struct PteModelDir : AudioModelFiles {
     return false;
   }
 
-  // Requires one .pte with a nonempty model string and positive sample_rate.
   static PteModelDir load(const std::string& dir);
 };
 
