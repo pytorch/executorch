@@ -2330,6 +2330,22 @@ class TestInplaceOpsIntermediateOutput(unittest.TestCase):
             )
             return inspector
 
+    def test_channels_last_outputs(self):
+        model = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.ReLU())
+        model = model.to(memory_format=torch.channels_last)
+        x = torch.randn(1, 3, 5, 5).to(memory_format=torch.channels_last)
+
+        inspector = self._run_model_and_get_inspector(model, (x,))
+        torch.testing.assert_close(
+            inspector.event_blocks[-1].run_output[0], model(x), check_stride=False
+        )
+
+        inspector._etrecord.update_representative_inputs((x,))
+        gaps = inspector.calculate_numeric_gap("MSE")["gap"]
+        self.assertEqual(len(gaps), 2)
+        for gap in gaps:
+            self.assertLess(gap[0], 1e-10)
+
     def test_index_put_without_reinplace_pass(self):
         """
         Test that the model works correctly without the reinplace pass as a
