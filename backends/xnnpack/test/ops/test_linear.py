@@ -32,6 +32,7 @@ from executorch.backends.xnnpack.test.tester import Quantize, Tester
 from executorch.backends.xnnpack.test.tester.tester import (
     Partition,
     ToEdgeTransformAndLower,
+    xnnpack_graphs,
     xnnpack_node_types,
 )
 
@@ -1503,3 +1504,129 @@ class TestLinear(unittest.TestCase):
                     tester.to_executorch()
                     tester.serialize()
                     tester.run_method_and_compare_outputs()
+
+    def test_shared_qs8_linear_weight_scales(self):
+        def qdq(x: torch.Tensor, scale: float) -> torch.Tensor:
+            q = torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, scale, 0, -128, 127, torch.int8
+            )
+            return torch.ops.quantized_decomposed.dequantize_per_tensor(
+                q, scale, 0, -128, 127, torch.int8
+            )
+
+        class SharedWeightScales(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight",
+                    torch.randint(-127, 127, (8, 8), dtype=torch.int8),
+                )
+
+            def forward(self, x):
+                x_dq = qdq(x, 2**-4)
+                w1 = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                    self.weight, 2**-9, 0, -128, 127, torch.int8
+                )
+                w2 = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                    self.weight, 2**-8, 0, -128, 127, torch.int8
+                )
+                w3 = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                    self.weight, 2**-9, 0, -128, 127, torch.int8
+                )
+                return (
+                    qdq(torch.nn.functional.linear(x_dq, w1), 2**-4),
+                    qdq(torch.nn.functional.linear(x_dq, w2), 2**-4),
+                    qdq(torch.nn.functional.linear(x_dq, w3), 2**-4),
+                )
+
+        torch.manual_seed(0)
+        model = SharedWeightScales().eval()
+        inputs = (torch.randn(4, 8),)
+        tester = (
+            Tester(model, inputs)
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner()])
+            )
+            .check_xnnpack_node_count({"XNNFullyConnected": 3})
+        )
+
+        (graph,) = xnnpack_graphs(tester.get_artifact().exported_program().graph_module)
+        filter_ids = [
+            n["xnode_union"]["filter_id"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNFullyConnected"
+        ]
+        self.assertEqual(filter_ids[0], filter_ids[2])
+        self.assertNotEqual(filter_ids[0], filter_ids[1])
+
+        tester.to_executorch().serialize().run_method_and_compare_outputs(
+            inputs=inputs, atol=2**-4, rtol=0
+        )
+
+    def test_shared_qs8_linear_weight_per_channel_scales(self):
+        def qdq(x: torch.Tensor, scale: float) -> torch.Tensor:
+            q = torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, scale, 0, -128, 127, torch.int8
+            )
+            return torch.ops.quantized_decomposed.dequantize_per_tensor(
+                q, scale, 0, -128, 127, torch.int8
+            )
+
+        class SharedWeightScales(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight",
+                    torch.randint(-127, 127, (8, 8), dtype=torch.int8),
+                )
+                scale1 = torch.linspace(2**-9, 2**-8, 8, dtype=torch.float32)
+                self.register_buffer("scale1", scale1)
+                self.register_buffer(
+                    "scale2",
+                    torch.linspace(2**-8, 2**-7, 8, dtype=torch.float32),
+                )
+                self.register_buffer("scale3", scale1.clone())
+                self.register_buffer("zp", torch.zeros(8, dtype=torch.int64))
+
+            def forward(self, x):
+                x_dq = qdq(x, 2**-4)
+                w1 = torch.ops.quantized_decomposed.dequantize_per_channel(
+                    self.weight, self.scale1, self.zp, 0, -128, 127, torch.int8
+                )
+                w2 = torch.ops.quantized_decomposed.dequantize_per_channel(
+                    self.weight, self.scale2, self.zp, 0, -128, 127, torch.int8
+                )
+                w3 = torch.ops.quantized_decomposed.dequantize_per_channel(
+                    self.weight, self.scale3, self.zp, 0, -128, 127, torch.int8
+                )
+                return (
+                    qdq(torch.nn.functional.linear(x_dq, w1), 2**-4),
+                    qdq(torch.nn.functional.linear(x_dq, w2), 2**-4),
+                    qdq(torch.nn.functional.linear(x_dq, w3), 2**-4),
+                )
+
+        torch.manual_seed(0)
+        model = SharedWeightScales().eval()
+        inputs = (torch.randn(4, 8),)
+        tester = (
+            Tester(model, inputs)
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner()])
+            )
+            .check_xnnpack_node_count({"XNNFullyConnected": 3})
+        )
+
+        (graph,) = xnnpack_graphs(tester.get_artifact().exported_program().graph_module)
+        filter_ids = [
+            n["xnode_union"]["filter_id"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNFullyConnected"
+        ]
+        self.assertEqual(filter_ids[0], filter_ids[2])
+        self.assertNotEqual(filter_ids[0], filter_ids[1])
+
+        tester.to_executorch().serialize().run_method_and_compare_outputs(
+            inputs=inputs, atol=2**-4, rtol=0
+        )

@@ -418,6 +418,120 @@ class TestConv2d(unittest.TestCase):
                     .run_method_and_compare_outputs(inputs=inputs, atol=0.01, rtol=0.01)
                 )
 
+    def test_shared_qs8_conv2d_filter_layout(self):
+        def qdq(x: torch.Tensor, scale: float) -> torch.Tensor:
+            q = torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, scale, 0, -128, 127, torch.int8
+            )
+            return torch.ops.quantized_decomposed.dequantize_per_tensor(
+                q, scale, 0, -128, 127, torch.int8
+            )
+
+        class SharedFilter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight",
+                    torch.randint(-127, 127, (4, 3, 3, 3), dtype=torch.int8),
+                )
+
+            def forward(self, x):
+                x_dq = qdq(x, 2**-4)
+                w_dq = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                    self.weight, 2**-7, 0, -128, 127, torch.int8
+                )
+                conv = qdq(torch.nn.functional.conv2d(x_dq, w_dq), 2**-4)
+                view = qdq(w_dq.view(1, 4, 3, 9), 2**-7)
+                return qdq(conv + view, 2**-4)
+
+        torch.manual_seed(0)
+        model = SharedFilter().eval()
+        inputs = (torch.randn(1, 3, 5, 11),)
+        tester = (
+            Tester(model, inputs)
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner()])
+            )
+            .check_xnnpack_node_count(
+                {"XNNConv2d": 1, "XNNAdd": 1, "XNNStaticReshape": 1}
+            )
+        )
+
+        (graph,) = xnnpack_graphs(tester.get_artifact().exported_program().graph_module)
+
+        (conv,) = [
+            n["xnode_union"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNConv2d"
+        ]
+        (view,) = [
+            n["xnode_union"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNStaticReshape"
+        ]
+
+        self.assertNotEqual(conv["filter_id"], view["input_id"])
+
+        tester.to_executorch().serialize().run_method_and_compare_outputs(
+            inputs=inputs, atol=2**-4, rtol=0
+        )
+
+    def test_shared_qs8_conv2d_and_conv_transpose2d(self):
+        def qdq(x: torch.Tensor, scale: float) -> torch.Tensor:
+            q = torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, scale, 0, -128, 127, torch.int8
+            )
+            return torch.ops.quantized_decomposed.dequantize_per_tensor(
+                q, scale, 0, -128, 127, torch.int8
+            )
+
+        class SharedFilter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight",
+                    torch.randint(-127, 127, (4, 4, 3, 3), dtype=torch.int8),
+                )
+
+            def forward(self, x):
+                x_dq = qdq(x, 2**-4)
+                w_dq = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                    self.weight, 2**-8, 0, -128, 127, torch.int8
+                )
+                y_conv = qdq(torch.nn.functional.conv2d(x_dq, w_dq), 2**-4)
+                y_tconv = qdq(torch.nn.functional.conv_transpose2d(x_dq, w_dq), 2**-4)
+                return (y_conv, y_tconv)
+
+        torch.manual_seed(0)
+        model = SharedFilter().eval()
+        inputs = (torch.randn(1, 4, 5, 5),)
+        tester = (
+            Tester(model, inputs)
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner()])
+            )
+            .check_xnnpack_node_count({"XNNConv2d": 1, "XNNConvTranspose2d": 1})
+        )
+
+        (graph,) = xnnpack_graphs(tester.get_artifact().exported_program().graph_module)
+        (conv,) = [
+            n["xnode_union"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNConv2d"
+        ]
+        (tconv,) = [
+            n["xnode_union"]
+            for n in graph["xnodes"]
+            if n["xnode_union_type"] == "XNNConvTranspose2d"
+        ]
+        self.assertNotEqual(conv["filter_id"], tconv["filter_id"])
+
+        tester.to_executorch().serialize().run_method_and_compare_outputs(
+            inputs=inputs, atol=2**-4, rtol=0
+        )
+
     def test_bf16_conv2d_fallback(self):
         for transpose, enable_bf16 in ((False, False), (True, True)):
             with self.subTest(transpose=transpose, enable_bf16=enable_bf16):

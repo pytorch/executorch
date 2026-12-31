@@ -80,7 +80,34 @@ def get_tensor_value(xvalue: XValue) -> XNNTensorValue:
         return q_tensor.tensor_value
 
 
-ConstantIds = Dict[Tuple[torch.fx.Node, XNNDatatype, bool, bool, int], int]
+ConstantIds = Dict[
+    Tuple[
+        torch.fx.Node,
+        XNNDatatype,
+        bool,
+        bool,
+        int,
+        Optional[Tuple[object, object, int, int]],
+    ],
+    int,
+]
+
+
+def _to_hashable(val):
+    if torch.is_tensor(val):
+        return (
+            val.shape,
+            val.dtype,
+            val.detach()
+            .cpu()
+            .contiguous()
+            .reshape(-1)
+            .view(torch.uint8)
+            .numpy()
+            .tobytes(),
+        )
+    else:
+        return val
 
 
 class NodeVisitor:
@@ -431,18 +458,30 @@ class NodeVisitor:
         # for the requested encoding before reading or serializing its data.
         dtype = None
         constant_key = None
+        const_node = tensor if quant_params is None else quant_params.q_input
         if (
-            quant_params is None
-            and tensor.op in ("placeholder", "get_attr")
-            and is_param_node(self.exported_program, tensor)
+            (quant_params is None or quant_params.dtype != torch.int32)
+            and const_node.op in ("placeholder", "get_attr")
+            and is_param_node(self.exported_program, const_node)
         ):
-            dtype = self.get_serialized_dtype(None, tensor, force_fp32)
+            dtype = self.get_serialized_dtype(quant_params, tensor, force_fp32)
+            quant_key = (
+                None
+                if quant_params is None
+                else (
+                    _to_hashable(quant_params.scale),
+                    _to_hashable(quant_params.zp),
+                    quant_params.axis,
+                    quant_params.group_size,
+                )
+            )
             constant_key = (
-                tensor,
+                const_node,
                 dtype,
                 convert_to_nhwc,
                 swap_in_out_for_weights,
                 groups,
+                quant_key,
             )
             if constant_key in self._constant_ids:
                 vals_to_ids[tensor] = self._constant_ids[constant_key]
@@ -534,7 +573,7 @@ class NodeVisitor:
         vals_to_ids[tensor] = id_out
         if constant_key is not None:
             self._constant_ids[constant_key] = id_out
-        if quant_params is not None:
+        elif quant_params is not None:
             vals_to_ids[quant_params.q_input] = id_out
 
     @staticmethod
