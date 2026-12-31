@@ -52,6 +52,16 @@ Keep the model and runner alive for the session's lifetime.
 
 See the [TTS interface](tts/TtsModel.h) and [example caller](../apps/cli/et_audio.cpp).
 
+### Building the CLI with CMake
+
+Enable `EXECUTORCH_BUILD_NATIVE`, `EXECUTORCH_BUILD_NATIVE_GGML` and
+`EXECUTORCH_BUILD_NATIVE_TTS_RUNNER` to build `et_audio` for `.ptn`. For
+`.pte`, also enable XNNPACK, the Module and Tensor extensions, and the
+optimized and LLM kernels. The `ggml-cpu` job in `.ci/scripts/test-native.sh`
+shows the full configuration and runs both models' session tests.
+
+`EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`.
+
 ## Compatibility
 
 The C++ API supports source compatibility. Rebuild callers when updating

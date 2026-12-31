@@ -30,8 +30,11 @@ std::filesystem::path find_package(
     std::string_view extension);
 
 struct AudioModelFiles {
+  enum class Format { kPtn, kPte };
+
   AudioContract contract;
   std::filesystem::path dir;
+  Format format;
 
   // Only regular files qualify as assets.
   std::optional<std::filesystem::path> asset(std::string_view name) const;

@@ -38,7 +38,7 @@ PteModelDir PteModelDir::load(const std::string& dir) {
           "sample_rate",
           1,
           std::numeric_limits<int64_t>::max())};
-  return {{std::move(contract), dir}, std::move(program)};
+  return {{std::move(contract), dir, Format::kPte}, std::move(program)};
 }
 
 } // namespace executorch::extension::audio

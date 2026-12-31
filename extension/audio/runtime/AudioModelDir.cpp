@@ -77,7 +77,7 @@ AudioModelDir AudioModelDir::load(const std::string& dir) {
         "Package metadata sample_rate must be positive, got " +
         std::to_string(contract.sample_rate));
   }
-  return {{std::move(contract), dir}, std::move(model)};
+  return {{std::move(contract), dir, Format::kPtn}, std::move(model)};
 }
 
 } // namespace executorch::extension::audio

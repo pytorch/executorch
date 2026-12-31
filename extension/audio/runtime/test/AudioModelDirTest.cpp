@@ -145,6 +145,7 @@ TEST_F(AudioModelDirTest, DetectsOnlyRegularPteFiles) {
   EXPECT_TRUE(PteModelDir::exists(dir_.string()));
 }
 
+#ifdef TTS_WITH_PTE
 TEST_F(AudioModelDirTest, ReportsPteLoadError) {
   const auto path = dir_ / "bad.pte";
   touch(path, std::vector<uint8_t>(128, 0));
@@ -157,6 +158,7 @@ TEST_F(AudioModelDirTest, ReportsPteLoadError) {
     EXPECT_NE(message.find("Error::InvalidProgram"), std::string::npos) << message;
   }
 }
+#endif
 
 TEST_F(AudioModelDirTest, RequiresExactlyOnePackage) {
   const auto load_error = [this] {

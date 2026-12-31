@@ -29,6 +29,7 @@ fbcode_target(
     _kind = runtime.cxx_test,
     name = "audio_model_dir_test",
     srcs = ["test/AudioModelDirTest.cpp"],
+    preprocessor_flags = ["-DTTS_WITH_PTE"],
     deps = [
         ":audio_model_dir",
         ":pte_model_dir",

@@ -21,7 +21,8 @@ namespace executorch::extension::audio {
 namespace {
 
 TEST(TtsModelTest, RejectsAnUnknownModel) {
-  const AudioModelFiles files{{"unknown", 24000}, {}};
+  const AudioModelFiles files{
+      {"unknown", 24000}, {}, AudioModelFiles::Format::kPtn};
   const auto model = ptn::Model::load_bytes(
       ptn::testing::make_zip(
           {{ptn::kProgramEntry, ptn::testing::make_empty_program()}}));

@@ -9,6 +9,7 @@
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 
 #include <executorch/extension/audio/runtime/models/phonon/PhononModel.h>
+#include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsModel.h>
 
 #include <array>
 #include <stdexcept>
@@ -25,6 +26,7 @@ struct ModelEntry {
 
 constexpr std::array kModels{
     ModelEntry{"phonon", &phonon::create_model},
+    ModelEntry{"pocket_tts", &pocket_tts::create_model},
 };
 
 } // namespace

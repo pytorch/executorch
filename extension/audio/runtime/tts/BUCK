@@ -20,7 +20,10 @@ fbcode_target(
     name = "tts_models",
     srcs = ["TtsModels.cpp"],
     exported_deps = [":tts_model"],
-    deps = ["//executorch/extension/audio/runtime/models/phonon:phonon"],
+    deps = [
+        "//executorch/extension/audio/runtime/models/phonon:phonon",
+        "//executorch/extension/audio/runtime/models/pocket_tts:pocket_tts",
+    ],
     visibility = ["PUBLIC"],
 )
 

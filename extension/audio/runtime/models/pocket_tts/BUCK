@@ -1,0 +1,41 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "pocket_tts",
+    srcs = ["PocketTtsModel.cpp"],
+    exported_headers = ["PocketTtsModel.h"],
+    exported_deps = ["//executorch/extension/audio/runtime/tts:tts_model"],
+    deps = [
+        "//executorch/extension/audio/runtime/common:common",
+        "//executorch/extension/audio/runtime/models/components/flow_lm:flow_lm",
+        "//executorch/extension/audio/runtime/models/components/mimi:mimi",
+    ],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "pocket_tts_model_test",
+    srcs = ["test/PocketTtsModelTest.cpp"],
+    deps = [":pocket_tts"],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_pocket_tts_session",
+    srcs = ["test/test_pocket_tts_session.py"],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+        "ET_AUDIO": "$(location //executorch/extension/audio/apps/cli:et_audio)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/sentencepiece:sentencepiece",
+    ],
+)
