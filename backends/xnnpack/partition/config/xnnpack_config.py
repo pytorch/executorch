@@ -12,6 +12,7 @@ from typing import List, Optional
 import torch
 from executorch.backends.xnnpack.utils.quant_utils import (
     is_dequant,
+    is_dynamic_qdq,
     is_qparam,
     is_quant,
     tag_as_implicit_q_dq,
@@ -40,6 +41,18 @@ def _input_and_output_values(node: torch.fx.Node) -> List[object]:
     node_val = node.meta.get("val")
     values.extend(node_val if isinstance(node_val, (list, tuple)) else [node_val])
     return values
+
+
+def _has_supported_quant_dtype(node: torch.fx.Node) -> bool:
+    """
+    Folding a quantize or dequantize node declares its quantized values as int8,
+    whatever their dtype is.
+    """
+    if not (is_quant(node) or is_dequant(node)):
+        return True
+    quantized = node if is_quant(node) else node.all_input_nodes[0]
+    # XNNPACK quantizes dynamic inputs itself, so their dtype is not used.
+    return quantized.meta["val"].dtype == torch.int8 or is_dynamic_qdq(node)
 
 
 class XNNPartitionerConfig(PartitionerConfig):
@@ -189,7 +202,17 @@ class XNNPartitionerConfig(PartitionerConfig):
             why(node, reason="invalid dtype")
             return False
 
-        return self._check_tensor_ranks(node)
+        if not self._check_tensor_ranks(node):
+            return False
+
+        # Checked here and not in get_partition, as to_edge_transform_and_lower
+        # decomposes only the ops that fail the constraints.
+        for n in self.get_node_and_deps(node, ep):
+            if n is not node and not _has_supported_quant_dtype(n):
+                why(node, reason=f"XNNPACK does not support the dtype of {n}")
+                return False
+
+        return True
 
     def _check_tensor_ranks(self, node: torch.fx.Node) -> bool:
         for val in _input_and_output_values(node):

@@ -292,14 +292,6 @@ class QuantParams:
                 ), "Weight scale must be 2D for per_channel_group [de]quant node, got {scale.ndim}D"
                 axis = 0  # axis is ignored for groupwise quantization
 
-        check_or_raise(
-            bool(
-                quant_node_args[-1] != torch.uint8
-                or quant_node_args[-1] != torch.quint8
-            ),
-            "XNNPACK does not support unsigned quantization",
-        )
-
         if _groupwise:
             _ = quant_node_args[-1]  # output dtype - not used
             group_size = cast(int, quant_node_args[-2])
@@ -311,6 +303,11 @@ class QuantParams:
             dtype = cast(torch.dtype, quant_node_args[-1])
             qmax = cast(int, quant_node_args[-2])
             qmin = cast(int, quant_node_args[-3])
+
+        check_or_raise(
+            dtype not in (torch.uint8, torch.quint8),
+            "XNNPACK does not support unsigned quantization",
+        )
 
         is_output = any(
             user_node.op == "output" for user_node in quant_node.users.keys()
