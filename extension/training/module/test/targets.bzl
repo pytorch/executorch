@@ -44,10 +44,14 @@ def define_common_targets(is_fbcode = False):
                 "state_dict_util_test.cpp",
             ],
             deps = [
+                "//executorch/extension/data_loader:buffer_data_loader",
                 "//executorch/extension/data_loader:file_data_loader",
                 "//executorch/extension/flat_tensor:flat_tensor_data_map",
+                "//executorch/extension/flat_tensor/serialize:serialize_cpp",
+                "//executorch/extension/tensor:tensor",
                 "//executorch/extension/training/module:state_dict_util",
                 "//executorch/runtime/core/exec_aten:lib",
+                "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
             ],
             env = modules_env,
         )
