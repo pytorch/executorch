@@ -172,6 +172,8 @@ int main() {
 
 The LLM Runner framework provides Python bindings for easy integration with Python applications. The Python API mirrors the C++ interface while providing Pythonic convenience features like torch tensor support and Hugging Face compatibility.
 
+If another thread uses a runner, see [Threads at exit](../../pybindings/README.md#threads-at-exit).
+
 ### Installation
 
 Build the Python bindings as part of the ExecuTorch build:

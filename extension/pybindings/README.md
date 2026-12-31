@@ -405,3 +405,10 @@ writing to it then.
 On Linux with Python before 3.13.8, a daemon thread never writes through Python,
 because at exit Python can stop such a thread in the middle of that write, which
 crashes the process. The bindings' thread writes its lines instead.
+
+## Threads at exit
+If another thread still uses these bindings or the LLM runner when Python exits,
+the process can crash or hang. This can be a daemon thread, or an ordinary thread
+after a Ctrl-C has ended Python's wait for it. Freeing a torch tensor, or a NumPy
+view of one, counts as use too. So every such thread has to finish before the main
+thread ends, also after an error or Ctrl-C.
