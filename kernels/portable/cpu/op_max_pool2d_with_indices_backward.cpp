@@ -46,6 +46,11 @@ bool check_max_pool2d_backward_args(
           indices),
       "Invalid max_pool_2d arguments");
 
+  ET_LOG_AND_RETURN_IF_FALSE(
+      tensor_is_default_or_channels_last_dim_order(indices));
+  ET_LOG_AND_RETURN_IF_FALSE(
+      tensor_is_default_or_channels_last_dim_order(grad_input));
+
   size_t output_ndim = 0;
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   executorch::aten::SizesType output_sizes[kTensorDimensionLimit];
@@ -71,8 +76,21 @@ bool check_max_pool2d_backward_args(
 
   ET_LOG_AND_RETURN_IF_FALSE(
       tensor_has_expected_size(grad_output, {output_sizes, output_ndim}));
+  ET_LOG_AND_RETURN_IF_FALSE(
+      tensor_has_expected_size(indices, {output_sizes, output_ndim}));
 
   return true;
+}
+
+// Offset of the first element of plane `c`, counting the planes over the batch
+// and the channels.
+int64_t plane_offset(const Tensor& tensor, int64_t c, bool has_batch) {
+  const auto strides = tensor.strides();
+  if (!has_batch) {
+    return c * strides[0];
+  }
+  const int64_t channels = tensor.size(1);
+  return c / channels * strides[0] + c % channels * strides[1];
 }
 
 template <typename CTYPE, bool is_3d>
@@ -102,21 +120,24 @@ void max_pool_backward_impl(
     channels = ndim == 3 ? grad_output.size(0)
                          : grad_output.size(0) * grad_output.size(1);
   }
-  int64_t input_depth = is_3d ? grad_input.size(-3) : 1;
-
-  int64_t input_height = grad_input.size(ndim - 2);
-  int64_t input_width = grad_input.size(ndim - 1);
   int64_t output_depth = is_3d ? grad_output.size(ndim - 3) : 1;
   int64_t output_height = grad_output.size(ndim - 2);
   int64_t output_width = grad_output.size(ndim - 1);
 
+  // In the default and in the channels_last dim order, the elements of a plane
+  // are in row-major order, one stride of the last dim apart.
+  const bool has_batch = ndim == (is_3d ? 5 : 4);
+  const int64_t grad_input_stride = grad_input.strides()[ndim - 1];
+  const int64_t grad_output_stride = grad_output.strides()[ndim - 1];
+  const int64_t indices_stride = indices.strides()[ndim - 1];
+
   for (int64_t c = 0; c < channels; ++c) {
     CTYPE* grad_input_ptr =
-        grad_input_data + c * input_depth * input_height * input_width;
+        grad_input_data + plane_offset(grad_input, c, has_batch);
     const CTYPE* grad_output_ptr =
-        grad_output_data + c * output_depth * output_height * output_width;
+        grad_output_data + plane_offset(grad_output, c, has_batch);
     const int64_t* indices_ptr =
-        indices_data + c * output_depth * output_height * output_width;
+        indices_data + plane_offset(indices, c, has_batch);
 
     for (int64_t od = 0; od < output_depth; od++) {
       for (int64_t oh = 0; oh < output_height; oh++) {
@@ -124,10 +145,11 @@ void max_pool_backward_impl(
           // retrieve position of max
           int64_t index =
               od * output_height * output_width + oh * output_width + ow;
-          int64_t maxindex = indices_ptr[index];
+          int64_t maxindex = indices_ptr[index * indices_stride];
           if (maxindex != -1) {
             // update gradient
-            grad_input_ptr[maxindex] += grad_output_ptr[index];
+            grad_input_ptr[maxindex * grad_input_stride] +=
+                grad_output_ptr[index * grad_output_stride];
           }
         }
       }

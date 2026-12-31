@@ -294,3 +294,65 @@ TEST_F(OpMaxPool2DWithIndicesBackwardOutTest, DirtyGradInputBufferIsZeroed) {
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
 #undef TEST_ENTRY
 }
+
+TEST_F(OpMaxPool2DWithIndicesBackwardOutTest, ChannelsLast) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Long>
+      tfLong;
+
+  const executorch::aten::Tensor grad_output =
+      tf.make({2, 2, 1, 2}, {1, 2, 3, 4, 5, 6, 7, 8});
+  const executorch::aten::Tensor indices =
+      tfLong.make({2, 2, 1, 2}, {0, 7, 5, 2, 4, 3, 1, 6});
+  const executorch::aten::Tensor input = tf.zeros({2, 2, 2, 4});
+  const executorch::aten::Tensor expected =
+      tf.make({2, 2, 2, 4}, {1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 4, 0, 0, 3, 0, 0,
+                             0, 0, 0, 6, 5, 0, 0, 0, 0, 7, 0, 0, 0, 0, 8, 0});
+  const int64_t two[2] = {2, 2};
+  const int64_t zero[2] = {0, 0};
+  const int64_t one[2] = {1, 1};
+
+  // exir plans grad_input in the dim order of input. The other two tensors may
+  // be in either dim order.
+  for (const bool channels_last : {false, true}) {
+    executorch::aten::Tensor grad_input = tf.zeros_channels_last({2, 2, 2, 4});
+    op_max_pool2d_with_indices_backward_out(
+        channels_last ? tf.channels_last_like(grad_output) : grad_output,
+        tf.channels_last_like(input),
+        {two, 2},
+        {two, 2},
+        {zero, 2},
+        {one, 2},
+        /*ceil_mode=*/false,
+        channels_last ? tfLong.channels_last_like(indices) : indices,
+        grad_input);
+    EXPECT_TENSOR_EQ(grad_input, tf.channels_last_like(expected));
+  }
+}
+
+TEST_F(OpMaxPool2DWithIndicesBackwardOutTest, MismatchedIndicesShapeDies) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Long>
+      tfLong;
+
+  const int64_t two[2] = {2, 2};
+  const int64_t zero[2] = {0, 0};
+  const int64_t one[2] = {1, 1};
+  executorch::aten::Tensor grad_input = tf.zeros({1, 1, 4, 4});
+
+  // Same number of elements as grad_output, but another shape.
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_max_pool2d_with_indices_backward_out(
+          tf.ones({1, 1, 2, 2}),
+          tf.zeros({1, 1, 4, 4}),
+          {two, 2},
+          {two, 2},
+          {zero, 2},
+          {one, 2},
+          /*ceil_mode=*/false,
+          tfLong.zeros({1, 2, 2}),
+          grad_input));
+}
