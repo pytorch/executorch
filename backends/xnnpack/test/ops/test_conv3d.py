@@ -95,6 +95,7 @@ class TestConv3d(unittest.TestCase):
                 self.assertEqual(weight["dims"], [6, 48])
                 key = hashlib.sha256(
                     bytes(model.conv.weight.untyped_storage())
+                    + f"linear:{dtype}:6:48".encode()
                 ).hexdigest()
                 self.assertEqual(
                     graph["constant_data"][weight["constant_buffer_idx"]]["named_key"],
@@ -139,23 +140,26 @@ class TestConv3d(unittest.TestCase):
                 edge = self.lower(ep)
                 (graph,) = xnnpack_graphs(edge.exported_program().graph_module)
                 self.assert_no_unused_constants(graph)
-                key = hashlib.sha256(bytes(model.w.untyped_storage())).hexdigest()
+                data = bytes(model.w.untyped_storage())
+                keys = {hashlib.sha256(data + b"linear:torch.float32:6:48").hexdigest()}
+                if use_5d:
+                    keys.add(hashlib.sha256(data).hexdigest())
                 weights = [
                     v["xvalue_union"]["dims"]
                     for v in graph["xvalues"]
                     if graph["constant_data"][
                         v["xvalue_union"]["constant_buffer_idx"]
                     ].get("named_key")
-                    == key
+                    in keys
                 ]
                 self.assertCountEqual(
                     weights, [[6, 48], [6, 2, 2, 3, 4]] if use_5d else [[6, 48]]
                 )
                 et = edge.to_executorch()
                 self.assertEqual(
-                    set(edge._named_data_store.external_data["vision"]), {key}
+                    set(edge._named_data_store.external_data["vision"]), keys
                 )
-                self.assertNotIn(key, edge._named_data_store.pte_data)
+                self.assertTrue(keys.isdisjoint(edge._named_data_store.pte_data))
                 self.assertEqual(set(ep.state_dict), {"w"})
                 self.assertEqual(ep.state_dict["w"].shape, (6, 2, 2, 3, 4))
                 runtime = _load_for_executorch_from_buffer(

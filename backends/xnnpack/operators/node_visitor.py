@@ -45,6 +45,7 @@ from executorch.backends.xnnpack.utils.xnnpack_constants import (
     XNN_INVALID_VALUE_ID,
 )
 from executorch.exir._serialize._named_data_store import NamedDataStore
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
 
 XNN_TYPE_MAP = {
@@ -689,10 +690,24 @@ class NodeVisitor:
             size > 0,
             f"Serializing constant data node {tensor} but tensor value has no bytes",
         )
-        sha256_hash = hashlib.sha256(bytes(array))
-        named_key = sha256_hash.hexdigest()
+        layout = b""
+        if (
+            quant_params is None
+            and const_val.dim() == 2
+            and any(
+                user.target == exir_ops.edge.aten.linear.default
+                and user.args[1] is tensor
+                for user in tensor.users
+            )
+        ):
+            # Swapping input and output sizes can leave XNNPACK's packing seed
+            # unchanged. Include the layout in the data as well as the name:
+            # the named data store deduplicates bytes and the cache keys by pointer.
+            rows, cols = const_val.shape
+            layout = f"linear:{const_val.dtype}:{rows}:{cols}".encode()
+        data = b"".join((array, layout))
+        named_key = hashlib.sha256(data).hexdigest()
 
-        size = const_val.untyped_storage().nbytes()
         xnn_graph.constant_data.append(
             ConstantDataOffset(offset=UINT64_MAX, size=size, named_key=named_key)
         )
@@ -707,7 +722,7 @@ class NodeVisitor:
             )
         self._named_data_store.add_named_data(
             named_key,
-            bytes(array),
+            data,
             alignment=CONSTANT_TENSOR_ALIGNMENT,
             external_tag=external_tag,
         )
