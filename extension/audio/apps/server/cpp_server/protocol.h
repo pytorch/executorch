@@ -41,13 +41,15 @@ inline constexpr std::array<std::string_view, 4> kUnsupportedFormats = {
     "flac",
 };
 
-inline constexpr std::array<std::string_view, 11> kOpenAiVoiceAliases = {
+inline constexpr std::array<std::string_view, 13> kOpenAiVoiceAliases = {
     "alloy",
     "ash",
     "ballad",
+    "cedar",
     "coral",
     "echo",
     "fable",
+    "marin",
     "nova",
     "onyx",
     "sage",
@@ -60,6 +62,7 @@ struct WorkerCapabilities {
   std::string model;
   int sample_rate = 0;
   std::vector<std::string> voices;
+  std::vector<std::string> languages;
   std::string input_kind;
   bool supports_temperature = false;
   bool supports_speed = false;
@@ -76,6 +79,7 @@ struct SpeechRequest {
   std::string model;
   std::string input;
   std::string voice;
+  std::optional<std::string> language;
   std::optional<std::string> response_format = std::string("wav");
   std::optional<std::string> stream_format = std::string("audio");
   std::optional<double> speed;
@@ -85,7 +89,9 @@ struct SpeechRequest {
 };
 
 struct ValidatedSpeechRequest {
-  std::string voice;
+  std::optional<std::string> voice;
+  std::optional<std::string> language;
+  std::optional<double> speed;
   std::string response_format;
   std::optional<double> temperature;
   uint64_t seed = 0;
@@ -125,7 +131,18 @@ inline void append_u32_le(std::vector<uint8_t>& out, uint32_t v) {
   out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
 }
 
-inline std::string resolve_voice(
+inline std::string join_strings(const std::vector<std::string>& values) {
+  std::string joined;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) {
+      joined += ", ";
+    }
+    joined += values[i];
+  }
+  return joined;
+}
+
+inline std::optional<std::string> resolve_voice(
     std::string_view requested,
     const std::vector<std::string>& supported_voices,
     bool allow_openai_voice_aliases) {
@@ -133,20 +150,41 @@ inline std::string resolve_voice(
     return std::string(requested);
   }
   if (allow_openai_voice_aliases &&
-      contains_sv(kOpenAiVoiceAliases, requested) &&
-      contains_str(supported_voices, "default")) {
-    return "default";
-  }
-  std::string joined;
-  for (size_t i = 0; i < supported_voices.size(); ++i) {
-    if (i > 0) {
-      joined += ", ";
+      contains_sv(kOpenAiVoiceAliases, requested)) {
+    requested = "default";
+    if (contains_str(supported_voices, requested)) {
+      return std::string(requested);
     }
-    joined += supported_voices[i];
+  }
+  if (requested == "default") {
+    return std::nullopt;
+  }
+  if (!supported_voices.empty()) {
+    throw make_invalid_value(
+        "Unknown voice '" + std::string(requested) + "'; supported voices: [" +
+        join_strings(supported_voices) + "].");
   }
   throw make_invalid_value(
-      "Unknown voice '" + std::string(requested) + "'; supported voices: [" +
-      joined + "].");
+      "Unknown voice '" + std::string(requested) +
+      "'; this model has no voice choice (use 'default').");
+}
+
+inline std::optional<std::string> resolve_language(
+    const std::optional<std::string>& requested,
+    const std::vector<std::string>& supported_languages) {
+  if (!requested.has_value()) {
+    return std::nullopt;
+  }
+  if (supported_languages.empty()) {
+    throw make_unsupported_parameter(
+        "language is not supported by this model.");
+  }
+  if (!contains_str(supported_languages, *requested)) {
+    throw make_invalid_value(
+        "Unknown language '" + *requested + "'; supported languages: [" +
+        join_strings(supported_languages) + "].");
+  }
+  return requested;
 }
 
 inline std::string validate_formats(const SpeechRequest& req) {
@@ -236,10 +274,11 @@ inline SpeechRequest parse_speech_request(const nlohmann::json& body) {
     throw make_validation_error("body", "Input should be a valid dictionary");
   }
 
-  static constexpr std::array<std::string_view, 11> kAllowedFields = {
+  static constexpr std::array<std::string_view, 12> kAllowedFields = {
       "model",
       "input",
       "voice",
+      "language",
       "response_format",
       "stream_format",
       "speed",
@@ -280,6 +319,7 @@ inline SpeechRequest parse_speech_request(const nlohmann::json& body) {
   req.model = require_string("model", 0);
   req.input = require_string("input", 1);
   req.voice = require_string("voice", 1);
+  req.language = detail::parse_optional_string(body, "language", std::nullopt);
   req.response_format = detail::parse_optional_string(
       body, "response_format", std::string("wav"));
   req.stream_format = detail::parse_optional_string(
@@ -310,15 +350,20 @@ inline ValidatedSpeechRequest validate_speech_request(
         "input_too_long");
   }
 
-  std::string voice = detail::resolve_voice(
+  std::optional<std::string> voice = detail::resolve_voice(
       req.voice, capabilities.voices, allow_openai_voice_aliases);
+  std::optional<std::string> language =
+      detail::resolve_language(req.language, capabilities.languages);
   std::string fmt = detail::validate_formats(req);
 
+  std::optional<double> speed;
   if (req.speed.has_value()) {
-    if (!std::isfinite(*req.speed) || *req.speed <= 0.0) {
-      throw make_invalid_value("speed must be a finite positive number.");
+    if (!(*req.speed >= 0.25 && *req.speed <= 4.0)) {
+      throw make_invalid_value("speed must be between 0.25 and 4.0.");
     }
-    if (*req.speed != 1.0 && !capabilities.supports_speed) {
+    if (capabilities.supports_speed) {
+      speed = *req.speed;
+    } else if (*req.speed != 1.0) {
       throw make_unsupported_parameter(
           "speed != 1.0 is not supported by this model.");
     }
@@ -350,6 +395,8 @@ inline ValidatedSpeechRequest validate_speech_request(
 
   return ValidatedSpeechRequest{
       .voice = std::move(voice),
+      .language = std::move(language),
+      .speed = speed,
       .response_format = std::move(fmt),
       .temperature = req.temperature,
       .seed = seed,
@@ -412,6 +459,8 @@ inline nlohmann::json build_model_list_json(
                {"task", caps.task},
                {"sample_rate", caps.sample_rate},
                {"voices", caps.voices},
+               {"languages", caps.languages},
+               {"supports_speed", caps.supports_speed},
            },
        })},
   };

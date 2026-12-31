@@ -378,21 +378,28 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
     throw WorkerError("worker did not report ready: " + msg.dump());
   }
 
-  std::vector<std::string> voices;
-  if (!msg.contains("voices")) {
-    voices.push_back("default");
-  } else {
-    const auto& raw = msg.at("voices");
-    if (!raw.is_array()) {
-      throw WorkerError("invalid worker voices list: " + raw.dump());
+  auto parse_string_list = [&](const char* key) -> std::vector<std::string> {
+    std::vector<std::string> result;
+    const auto it = msg.find(key);
+    if (it == msg.end()) {
+      return result;
     }
-    for (const auto& item : raw) {
+    if (!it->is_array()) {
+      throw WorkerError(
+          std::string("invalid worker ") + key + " list: " + it->dump());
+    }
+    for (const auto& item : *it) {
       if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
-        throw WorkerError("invalid worker voices list: " + raw.dump());
+        throw WorkerError(
+            std::string("invalid worker ") + key + " list: " + it->dump());
       }
-      voices.push_back(item.get<std::string>());
+      result.push_back(item.get<std::string>());
     }
-  }
+    return result;
+  };
+
+  std::vector<std::string> voices = parse_string_list("voices");
+  std::vector<std::string> languages = parse_string_list("languages");
 
   if (!msg.contains("sample_rate")) {
     throw WorkerError("invalid worker sample_rate: null");
@@ -435,6 +442,7 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
       .model = get_str("model", ""),
       .sample_rate = static_cast<int>(sr),
       .voices = std::move(voices),
+      .languages = std::move(languages),
       .input_kind = get_str("input_kind", "text"),
       .supports_temperature = get_bool("supports_temperature", false),
       .supports_speed = get_bool("supports_speed", false),
@@ -743,7 +751,12 @@ SynthesisResult AudioWorkerClient::synthesize(
   const nlohmann::json payload{
       {"op", "synthesize"},
       {"request_id", request_id},
-      {"voice", req.voice},
+      {"voice",
+       req.voice ? nlohmann::json(*req.voice) : nlohmann::json(nullptr)},
+      {"language",
+       req.language ? nlohmann::json(*req.language) : nlohmann::json(nullptr)},
+      {"speed",
+       req.speed ? nlohmann::json(*req.speed) : nlohmann::json(nullptr)},
       {"temperature",
        req.temperature ? nlohmann::json(*req.temperature)
                        : nlohmann::json(nullptr)},
@@ -826,6 +839,7 @@ void AudioWorkerClient::close() {
   close_fd(stdout_fd_);
 }
 
+// cppcheck-suppress unusedFunction
 std::unique_ptr<AudioWorkerClient> spawn_audio_worker(
     const std::vector<std::string>& cmd,
     double cancel_grace_s,

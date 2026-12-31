@@ -133,7 +133,8 @@ TEST(AudioWorkerLoopTest, ReadyHandshakeAndMultiChunkS16leOutput) {
   EXPECT_EQ(ready.at("task"), "tts");
   EXPECT_EQ(ready.at("model"), "phonon");
   EXPECT_EQ(ready.at("sample_rate"), 24000);
-  EXPECT_EQ(ready.at("voices"), nlohmann::json::array({"default"}));
+  EXPECT_EQ(ready.at("voices"), nlohmann::json::array());
+  EXPECT_EQ(ready.at("languages"), nlohmann::json::array());
   EXPECT_EQ(ready.at("input_kind"), "text");
   EXPECT_TRUE(ready.at("supports_temperature").get<bool>());
   EXPECT_FALSE(ready.at("supports_speed").get<bool>());
@@ -165,9 +166,128 @@ TEST(AudioWorkerLoopTest, ReadyHandshakeAndMultiChunkS16leOutput) {
   EXPECT_TRUE(done.at("rtf").is_number());
 
   EXPECT_EQ(std::get<std::string>(session.last_input.text), "Hello.");
+  EXPECT_FALSE(session.last_input.voice.has_value());
+  EXPECT_FALSE(session.last_input.language.has_value());
+  EXPECT_FALSE(session.last_input.speed.has_value());
   ASSERT_TRUE(session.last_input.temperature.has_value());
   EXPECT_FLOAT_EQ(*session.last_input.temperature, 0.25f);
   EXPECT_EQ(session.last_input.seed, 42u);
+}
+
+TEST(AudioWorkerLoopTest, ReportsAndForwardsVoicesLanguagesAndSpeed) {
+  const AudioContract contract{"multi", 24000};
+  const TtsCapabilities caps{
+      .input = TtsCapabilities::Input::kText,
+      .temperature = false,
+      .speed = true,
+      .voices = {"alba", "marius"},
+      .languages = {"en", "fr"},
+  };
+  std::vector<TtsInput> seen;
+  FakeTtsSession session([&](const TtsInput& input, const AudioCallback&) {
+    seen.push_back(input);
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":1,"voice":"default","text":"One."})"
+      "\n"
+      R"({"op":"synthesize","request_id":2,"voice":"marius","language":"fr","speed":1.25,"text":"Two."})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 3u);
+  const auto& ready = frames[0];
+  EXPECT_EQ(ready.at("voices"), nlohmann::json::array({"alba", "marius"}));
+  EXPECT_EQ(ready.at("languages"), nlohmann::json::array({"en", "fr"}));
+  EXPECT_TRUE(ready.at("supports_speed").get<bool>());
+
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_FALSE(seen[0].voice.has_value());
+  EXPECT_FALSE(seen[0].language.has_value());
+  EXPECT_FALSE(seen[0].speed.has_value());
+
+  ASSERT_TRUE(seen[1].voice.has_value());
+  EXPECT_EQ(*seen[1].voice, "marius");
+  ASSERT_TRUE(seen[1].language.has_value());
+  EXPECT_EQ(*seen[1].language, "fr");
+  ASSERT_TRUE(seen[1].speed.has_value());
+  EXPECT_FLOAT_EQ(*seen[1].speed, 1.25f);
+}
+
+TEST(AudioWorkerLoopTest, DefaultVoiceMatchesLiteralEntryWhenPresent) {
+  const AudioContract contract{"multi", 24000};
+  const TtsCapabilities caps{
+      .input = TtsCapabilities::Input::kText,
+      .voices = {"alba", "default"},
+  };
+  FakeTtsSession session([](const TtsInput&, const AudioCallback&) {
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":1,"voice":"default","text":"Hi."})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  ASSERT_EQ(session.call_count, 1);
+  ASSERT_TRUE(session.last_input.voice.has_value());
+  EXPECT_EQ(*session.last_input.voice, "default");
+}
+
+TEST(AudioWorkerLoopTest, RejectsInvalidVoicesLanguagesAndSpeedAndStaysAlive) {
+  const AudioContract contract{"multi", 24000};
+  const TtsCapabilities caps{
+      .input = TtsCapabilities::Input::kText,
+      .speed = true,
+      .voices = {"alba", "marius"},
+      .languages = {"en", "fr"},
+  };
+  FakeTtsSession session([](const TtsInput& input, const AudioCallback&) {
+    if (input.speed.has_value() && *input.speed > 4.0f) {
+      throw std::invalid_argument("Speed outside [0.5, 4.0]");
+    }
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":1,"text":"hi","voice":""})"
+      "\n"
+      R"({"op":"synthesize","request_id":2,"text":"hi","voice":"javert"})"
+      "\n"
+      R"({"op":"synthesize","request_id":3,"text":"hi","language":123})"
+      "\n"
+      R"({"op":"synthesize","request_id":4,"text":"hi","language":""})"
+      "\n"
+      R"({"op":"synthesize","request_id":5,"text":"hi","language":"de"})"
+      "\n"
+      R"({"op":"synthesize","request_id":6,"text":"hi","speed":true})"
+      "\n"
+      R"({"op":"synthesize","request_id":7,"text":"hi","speed":0})"
+      "\n"
+      R"({"op":"synthesize","request_id":8,"text":"hi","speed":1e300})"
+      "\n"
+      R"({"op":"synthesize","request_id":9,"text":"hi","speed":5.0})"
+      "\n"
+      R"({"op":"synthesize","request_id":10,"text":"hi","speed":1.0})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 11u);
+  for (size_t i = 1; i <= 9; ++i) {
+    EXPECT_EQ(frames[i].at("request_id"), i);
+    EXPECT_EQ(frames[i].at("code"), "invalid_argument") << frames[i].dump();
+  }
+  EXPECT_EQ(frames[10].at("request_id"), 10);
+  EXPECT_TRUE(frames[10].at("done").get<bool>());
 }
 
 TEST(AudioWorkerLoopTest, ReportsTruncatedAndZeroSampleNullMetrics) {
@@ -257,13 +377,17 @@ TEST(AudioWorkerLoopTest, RejectsInvalidArguments) {
       R"({"op":"synthesize","request_id":5,"phoneme_chunks":["a"]})"
       "\n"
       R"({"op":"synthesize","request_id":6,"text":"hi","seed":true})"
+      "\n"
+      R"({"op":"synthesize","request_id":7,"text":"hi","language":"en"})"
+      "\n"
+      R"({"op":"synthesize","request_id":8,"text":"hi","speed":1.0})"
       "\n");
   std::ostringstream out;
   run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
 
   EXPECT_EQ(session.call_count, 0);
   const auto frames = parse_lines(out.str());
-  ASSERT_EQ(frames.size(), 9u);
+  ASSERT_EQ(frames.size(), 11u);
   for (size_t i = 1; i < frames.size(); ++i) {
     EXPECT_EQ(frames[i].at("code"), "invalid_argument") << frames[i].dump();
     EXPECT_TRUE(frames[i].contains("error"));
@@ -276,6 +400,8 @@ TEST(AudioWorkerLoopTest, RejectsInvalidArguments) {
   EXPECT_EQ(frames[6].at("request_id"), 4);
   EXPECT_EQ(frames[7].at("request_id"), 5);
   EXPECT_EQ(frames[8].at("request_id"), 6);
+  EXPECT_EQ(frames[9].at("request_id"), 7);
+  EXPECT_EQ(frames[10].at("request_id"), 8);
 }
 
 #if EXECUTORCH_AUDIO_WORKER_POSIX_CONTROL

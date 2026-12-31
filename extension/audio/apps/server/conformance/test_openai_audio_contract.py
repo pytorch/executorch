@@ -32,8 +32,14 @@ def run_conformance_checks(
     test_case.assertEqual(models["object"], "list")
     matching = [m for m in models["data"] if m["id"] == model_id]
     test_case.assertEqual(len(matching), 1)
-    sample_rate = matching[0]["sample_rate"]
+    card = matching[0]
+    sample_rate = card["sample_rate"]
     test_case.assertGreater(sample_rate, 0)
+    voices = card["voices"]
+    languages = card["languages"]
+    test_case.assertIsInstance(voices, list)
+    test_case.assertIsInstance(languages, list)
+    test_case.assertIsInstance(card["supports_speed"], bool)
 
     def post_speech(
         payload: dict, content_type: str = "application/json"
@@ -81,6 +87,51 @@ def run_conformance_checks(
         test_case.assertEqual(resp.headers.get("X-Sample-Rate"), str(sample_rate))
         streamed_pcm = resp.read()
     test_case.assertEqual(streamed_pcm, wav_pcm)
+
+    if voices:
+        with post_speech(
+            {
+                "model": model_id,
+                "input": "Hi there.",
+                "voice": voices[0],
+                "response_format": "pcm",
+                "temperature": 0.0,
+                "seed": 0,
+            }
+        ) as resp:
+            test_case.assertEqual(resp.status, 200)
+            test_case.assertEqual(resp.read(), streamed_pcm)
+
+    with test_case.assertRaises(urllib.error.HTTPError) as ctx:
+        post_speech(
+            {
+                "model": model_id,
+                "input": "Hi there.",
+                "voice": "default",
+                "language": "xx-invalid",
+            }
+        )
+    test_case.assertEqual(ctx.exception.code, 400)
+    err = json.loads(ctx.exception.read())["error"]
+    test_case.assertEqual(
+        err["code"],
+        "invalid_value" if languages else "unsupported_parameter",
+    )
+
+    for speed in (0.24, 4.01):
+        with test_case.assertRaises(urllib.error.HTTPError) as ctx:
+            post_speech(
+                {
+                    "model": model_id,
+                    "input": "Hi there.",
+                    "voice": "default",
+                    "speed": speed,
+                }
+            )
+        test_case.assertEqual(ctx.exception.code, 400)
+        err = json.loads(ctx.exception.read())["error"]
+        test_case.assertEqual(err["code"], "invalid_value")
+        test_case.assertEqual(err["message"], "speed must be between 0.25 and 4.0.")
 
     with test_case.assertRaises(urllib.error.HTTPError) as ctx:
         post_speech(

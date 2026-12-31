@@ -259,6 +259,8 @@ def build_app(  # noqa: C901
                     task=caps.task,
                     sample_rate=caps.sample_rate,
                     voices=list(caps.voices),
+                    languages=list(caps.languages),
+                    supports_speed=caps.supports_speed,
                 )
             ]
         )

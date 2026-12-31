@@ -77,14 +77,18 @@ def _decode_json_line(line: str) -> dict[str, Any]:
     return msg
 
 
+def _parse_string_list(msg: dict[str, Any], key: str) -> tuple[str, ...]:
+    raw = msg.get(key, [])
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v for v in raw):
+        raise WorkerError(f"invalid worker {key} list: {raw!r}")
+    return tuple(raw)
+
+
 def _parse_capabilities(msg: dict[str, Any]) -> WorkerCapabilities:
     if not msg.get("ready"):
         raise WorkerError(f"worker did not report ready: {msg}")
-    voices_raw = msg.get("voices", ["default"])
-    if not isinstance(voices_raw, list) or not all(
-        isinstance(v, str) and v for v in voices_raw
-    ):
-        raise WorkerError(f"invalid worker voices list: {voices_raw!r}")
+    voices = _parse_string_list(msg, "voices")
+    languages = _parse_string_list(msg, "languages")
     sample_rate = msg.get("sample_rate")
     if (
         not isinstance(sample_rate, int)
@@ -96,7 +100,8 @@ def _parse_capabilities(msg: dict[str, Any]) -> WorkerCapabilities:
         task=str(msg.get("task", "tts")),
         model=str(msg.get("model", "")),
         sample_rate=sample_rate,
-        voices=tuple(voices_raw),
+        voices=voices,
+        languages=languages,
         input_kind=str(msg.get("input_kind", "text")),
         supports_temperature=bool(msg.get("supports_temperature", False)),
         supports_speed=bool(msg.get("supports_speed", False)),
@@ -314,6 +319,8 @@ class AudioWorkerClient:
                 "op": "synthesize",
                 "request_id": request_id,
                 "voice": req.voice,
+                "language": req.language,
+                "speed": req.speed,
                 "temperature": req.temperature,
                 "seed": req.seed,
                 "text": req.text,

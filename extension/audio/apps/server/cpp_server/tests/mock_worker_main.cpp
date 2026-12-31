@@ -115,6 +115,25 @@ void emit(const nlohmann::json& obj) {
   std::cout << obj.dump() << '\n' << std::flush;
 }
 
+std::vector<std::string> parse_csv(std::string_view raw) {
+  std::vector<std::string> items;
+  size_t start = 0;
+  while (start < raw.size()) {
+    const size_t comma = raw.find(',', start);
+    const std::string_view part = comma == std::string_view::npos
+        ? raw.substr(start)
+        : raw.substr(start, comma - start);
+    if (!part.empty()) {
+      items.emplace_back(part);
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return items;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -122,8 +141,12 @@ int main(int argc, char** argv) {
   std::string input_kind = "text";
   bool supports_temperature = false;
   bool supports_cancel = true;
+  bool supports_speed = false;
   int sample_rate = 24000;
   std::string marker_path;
+  std::string record_request_path;
+  std::vector<std::string> voices;
+  std::vector<std::string> languages;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -139,13 +162,21 @@ int main(int argc, char** argv) {
       return false;
     };
     std::string sr_str;
+    std::string csv;
     if (arg == "--supports-temperature") {
       supports_temperature = true;
     } else if (arg == "--no-cancel") {
       supports_cancel = false;
+    } else if (arg == "--supports-speed") {
+      supports_speed = true;
     } else if (parse_kv("--task", task)) {
     } else if (parse_kv("--input-kind", input_kind)) {
     } else if (parse_kv("--marker", marker_path)) {
+    } else if (parse_kv("--record-request", record_request_path)) {
+    } else if (parse_kv("--voices", csv)) {
+      voices = parse_csv(csv);
+    } else if (parse_kv("--languages", csv)) {
+      languages = parse_csv(csv);
     } else if (parse_kv("--sample-rate", sr_str)) {
       sample_rate = std::atoi(sr_str.c_str());
     }
@@ -162,10 +193,11 @@ int main(int argc, char** argv) {
       {"task", task},
       {"model", "mock-tts"},
       {"sample_rate", sample_rate},
-      {"voices", nlohmann::json::array({"default"})},
+      {"voices", voices},
+      {"languages", languages},
       {"input_kind", input_kind},
       {"supports_temperature", supports_temperature},
-      {"supports_speed", false},
+      {"supports_speed", supports_speed},
       {"supports_cancel", supports_cancel && control_fd >= 0},
       {"max_sessions", 1},
   });
@@ -176,6 +208,11 @@ int main(int argc, char** argv) {
       continue;
     }
     const nlohmann::json req = nlohmann::json::parse(line);
+    if (!record_request_path.empty()) {
+      std::ofstream rf(record_request_path, std::ios::trunc);
+      rf << req.dump();
+      rf.flush();
+    }
     const uint64_t req_id = req.at("request_id").get<uint64_t>();
     const std::string text = req.value("text", "");
 

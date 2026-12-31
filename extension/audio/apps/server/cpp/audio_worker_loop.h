@@ -468,16 +468,34 @@ inline TtsInput parse_synthesize_input(
     throw std::invalid_argument("op must be \"synthesize\"");
   }
 
+  TtsInput input;
   if (req.contains("voice") && !req.at("voice").is_null()) {
     if (!req.at("voice").is_string()) {
       throw std::invalid_argument("voice must be a string");
     }
-    if (req.at("voice").get_ref<const std::string&>() != "default") {
-      throw std::invalid_argument("Unsupported voice");
+    const auto& voice = req.at("voice").get_ref<const std::string&>();
+    if (voice != "default" ||
+        std::ranges::find(capabilities.voices, voice) !=
+            capabilities.voices.end()) {
+      input.voice = voice;
     }
   }
 
-  TtsInput input;
+  if (req.contains("language") && !req.at("language").is_null()) {
+    if (!req.at("language").is_string()) {
+      throw std::invalid_argument("language must be a string");
+    }
+    input.language = req.at("language").get<std::string>();
+  }
+
+  if (req.contains("speed") && !req.at("speed").is_null()) {
+    const auto& speed_val = req.at("speed");
+    if (speed_val.is_boolean() || !speed_val.is_number()) {
+      throw std::invalid_argument("speed must be a number");
+    }
+    input.speed = static_cast<float>(speed_val.get<double>());
+  }
+
   if (req.contains("temperature") && !req.at("temperature").is_null()) {
     const auto& temp_val = req.at("temperature");
     if (temp_val.is_boolean() || !temp_val.is_number()) {
@@ -557,13 +575,14 @@ inline nlohmann::json audio_worker_ready_message(
       {"task", "tts"},
       {"model", contract.model},
       {"sample_rate", contract.sample_rate},
-      {"voices", nlohmann::json::array({"default"})},
+      {"voices", capabilities.voices},
+      {"languages", capabilities.languages},
       {"input_kind",
        capabilities.input == TtsCapabilities::Input::kPhonemeChunks
            ? "phoneme_chunks"
            : "text"},
       {"supports_temperature", capabilities.temperature},
-      {"supports_speed", false},
+      {"supports_speed", capabilities.speed},
       {"supports_cancel", supports_cancel},
       {"max_sessions", 1},
   };

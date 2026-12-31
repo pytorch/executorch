@@ -26,9 +26,11 @@ OPENAI_VOICE_ALIASES: frozenset[str] = frozenset(
         "alloy",
         "ash",
         "ballad",
+        "cedar",
         "coral",
         "echo",
         "fable",
+        "marin",
         "nova",
         "onyx",
         "sage",
@@ -44,6 +46,7 @@ class WorkerCapabilities:
     model: str
     sample_rate: int
     voices: tuple[str, ...]
+    languages: tuple[str, ...]
     input_kind: str
     supports_temperature: bool
     supports_speed: bool
@@ -57,6 +60,7 @@ class SpeechRequest(BaseModel):
     model: str = Field(strict=True)
     input: str = Field(min_length=1, strict=True)
     voice: str = Field(min_length=1, strict=True)
+    language: str | None = Field(default=None, strict=True)
     response_format: str | None = Field(default="wav", strict=True)
     stream_format: str | None = Field(default="audio", strict=True)
     speed: float | None = Field(default=None, strict=True)
@@ -69,7 +73,9 @@ class SpeechRequest(BaseModel):
 
 @dataclass(frozen=True)
 class ValidatedSpeechRequest:
-    voice: str
+    voice: str | None
+    language: str | None
+    speed: float | None
     response_format: str
     temperature: float | None
     seed: int
@@ -84,6 +90,8 @@ class AudioModelCard(BaseModel):
     task: str = "tts"
     sample_rate: int
     voices: list[str]
+    languages: list[str]
+    supports_speed: bool
 
 
 class ModelList(BaseModel):
@@ -105,17 +113,39 @@ def _resolve_voice(
     requested: str,
     supported_voices: tuple[str, ...],
     allow_openai_voice_aliases: bool,
-) -> str:
+) -> str | None:
     if requested in supported_voices:
         return requested
-    if (
-        allow_openai_voice_aliases
-        and requested in OPENAI_VOICE_ALIASES
-        and "default" in supported_voices
-    ):
-        return "default"
-    supported = ", ".join(supported_voices)
-    raise InvalidValue(f"Unknown voice {requested!r}; supported voices: [{supported}].")
+    if allow_openai_voice_aliases and requested in OPENAI_VOICE_ALIASES:
+        requested = "default"
+        if requested in supported_voices:
+            return requested
+    if requested == "default":
+        return None
+    if supported_voices:
+        supported = ", ".join(supported_voices)
+        raise InvalidValue(
+            f"Unknown voice {requested!r}; supported voices: [{supported}]."
+        )
+    raise InvalidValue(
+        f"Unknown voice {requested!r}; this model has no voice choice (use 'default')."
+    )
+
+
+def _resolve_language(
+    requested: str | None,
+    supported_languages: tuple[str, ...],
+) -> str | None:
+    if requested is None:
+        return None
+    if not supported_languages:
+        raise UnsupportedParameter("language is not supported by this model.")
+    if requested not in supported_languages:
+        supported = ", ".join(supported_languages)
+        raise InvalidValue(
+            f"Unknown language {requested!r}; supported languages: [{supported}]."
+        )
+    return requested
 
 
 def _validate_formats(req: SpeechRequest) -> str:
@@ -152,12 +182,16 @@ def validate_speech_request(
         )
 
     voice = _resolve_voice(req.voice, capabilities.voices, allow_openai_voice_aliases)
+    language = _resolve_language(req.language, capabilities.languages)
     fmt = _validate_formats(req)
 
+    speed: float | None = None
     if req.speed is not None:
-        if not math.isfinite(req.speed) or req.speed <= 0.0:
-            raise InvalidValue("speed must be a finite positive number.")
-        if req.speed != 1.0 and not capabilities.supports_speed:
+        if not 0.25 <= req.speed <= 4.0:
+            raise InvalidValue("speed must be between 0.25 and 4.0.")
+        if capabilities.supports_speed:
+            speed = req.speed
+        elif req.speed != 1.0:
             raise UnsupportedParameter("speed != 1.0 is not supported by this model.")
 
     if req.instructions is not None:
@@ -175,6 +209,8 @@ def validate_speech_request(
 
     return ValidatedSpeechRequest(
         voice=voice,
+        language=language,
+        speed=speed,
         response_format=fmt,
         temperature=req.temperature,
         seed=seed,

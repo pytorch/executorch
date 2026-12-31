@@ -82,7 +82,9 @@ class AbandonedStreamTest(unittest.TestCase):
             return worker.synthesize_stream(
                 ValidatedSpeechRequest(
                     voice="default",
+                    language=None,
                     response_format="pcm",
+                    speed=None,
                     temperature=None,
                     seed=0,
                     text=text,
@@ -123,8 +125,10 @@ class AudioServerContractTest(unittest.TestCase):
         supports_temperature: bool = True,
         allow_openai_voice_aliases: bool = False,
         max_input_chars: int = 4096,
+        extra_worker_args: tuple[str, ...] = (),
     ) -> tuple[TestClient, object]:
         extra = ["--supports-temperature"] if supports_temperature else []
+        extra.extend(extra_worker_args)
         worker = spawn_audio_worker(_mock_worker_cmd(*extra))
         self.addCleanup(worker.close)
         app = build_app(
@@ -151,7 +155,9 @@ class AudioServerContractTest(unittest.TestCase):
         self.assertEqual(card["id"], "phonon-test")
         self.assertEqual(card["task"], "tts")
         self.assertEqual(card["sample_rate"], 24000)
-        self.assertEqual(card["voices"], ["default"])
+        self.assertEqual(card["voices"], [])
+        self.assertEqual(card["languages"], [])
+        self.assertFalse(card["supports_speed"])
 
         worker.close()
         down = client.get("/health")
@@ -264,6 +270,12 @@ class AudioServerContractTest(unittest.TestCase):
                 "voice": "default",
                 "unknown_field": 1,
             },
+            {
+                "model": "phonon-test",
+                "input": "hi",
+                "voice": "default",
+                "language": 123,
+            },
         ]
         for payload in bad_422:
             with self.subTest(payload=payload):
@@ -294,6 +306,7 @@ class AudioServerContractTest(unittest.TestCase):
             {"response_format": "flac"},
             {"stream_format": "sse"},
             {"speed": 1.25},
+            {"language": "en"},
             {"instructions": "speak softly"},
             {"temperature": 0.5},
         ]
@@ -357,6 +370,154 @@ class AudioServerContractTest(unittest.TestCase):
         self.addCleanup(worker.close)
         with self.assertRaisesRegex(RuntimeError, "phoneme_chunks"):
             build_app(worker, model_id="kokoro-test")
+
+    def test_voices_languages_and_speed_reporting_and_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = Path(tmp) / "req.json"
+            client, _ = self._make_client(
+                allow_openai_voice_aliases=True,
+                extra_worker_args=(
+                    "--voices=alba,marius",
+                    "--languages=en,fr",
+                    "--supports-speed",
+                    f"--record-request={recorded}",
+                ),
+            )
+
+            card = client.get("/v1/models").json()["data"][0]
+            self.assertEqual(card["voices"], ["alba", "marius"])
+            self.assertEqual(card["languages"], ["en", "fr"])
+            self.assertTrue(card["supports_speed"])
+
+            resp = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Hello.",
+                    "voice": "default",
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            req = json.loads(recorded.read_text())
+            self.assertIsNone(req["voice"])
+            self.assertIsNone(req["language"])
+            self.assertIsNone(req["speed"])
+
+            resp = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Normal speed.",
+                    "voice": "alba",
+                    "speed": 1.0,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            req = json.loads(recorded.read_text())
+            self.assertEqual(req["voice"], "alba")
+            self.assertEqual(req["speed"], 1.0)
+
+            resp = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Bonjour.",
+                    "voice": "marius",
+                    "language": "fr",
+                    "speed": 1.25,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            req = json.loads(recorded.read_text())
+            self.assertEqual(req["voice"], "marius")
+            self.assertEqual(req["language"], "fr")
+            self.assertEqual(req["speed"], 1.25)
+
+            resp = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Alias.",
+                    "voice": "alloy",
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIsNone(json.loads(recorded.read_text())["voice"])
+
+            bad_voice = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Unknown.",
+                    "voice": "javert",
+                },
+            )
+            self.assertEqual(bad_voice.status_code, 400)
+            self.assertEqual(bad_voice.json()["error"]["code"], "invalid_value")
+
+            bad_lang = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Hallo.",
+                    "voice": "alba",
+                    "language": "de",
+                },
+            )
+            self.assertEqual(bad_lang.status_code, 400)
+            self.assertEqual(bad_lang.json()["error"]["code"], "invalid_value")
+
+            for speed in (0.25, 4.0):
+                resp = client.post(
+                    "/v1/audio/speech",
+                    json={
+                        "model": "phonon-test",
+                        "input": "Slowest and fastest.",
+                        "voice": "alba",
+                        "speed": speed,
+                    },
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(json.loads(recorded.read_text())["speed"], speed)
+            self.assertEqual(client.get("/health").status_code, 200)
+
+    def test_openai_alias_matches_literal_default_voice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = Path(tmp) / "req.json"
+            client, _ = self._make_client(
+                allow_openai_voice_aliases=True,
+                extra_worker_args=(
+                    "--voices=alba,default",
+                    f"--record-request={recorded}",
+                ),
+            )
+            resp = client.post(
+                "/v1/audio/speech",
+                json={"model": "phonon-test", "input": "Alias.", "voice": "alloy"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(json.loads(recorded.read_text())["voice"], "default")
+
+    def test_no_choice_model_passes_null_voice_and_omits_default_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = Path(tmp) / "req.json"
+            client, _ = self._make_client(
+                extra_worker_args=(f"--record-request={recorded}",),
+            )
+            resp = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Hello.",
+                    "voice": "default",
+                    "speed": 1.0,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            req = json.loads(recorded.read_text())
+            self.assertIsNone(req["voice"])
+            self.assertIsNone(req["language"])
+            self.assertIsNone(req["speed"])
 
 
 @unittest.skipIf(os.name != "posix", "POSIX control FIFO required")

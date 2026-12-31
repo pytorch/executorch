@@ -35,13 +35,21 @@ def _read_cancel_id(control_fd: int, timeout_s: float) -> int | None:
     return int.from_bytes(frame, "little", signed=False)
 
 
+def _parse_csv(raw: str) -> list[str]:
+    return [item for item in raw.split(",") if item]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-kind", default="text")
     parser.add_argument("--supports-temperature", action="store_true")
     parser.add_argument("--no-cancel", action="store_true")
+    parser.add_argument("--supports-speed", action="store_true")
+    parser.add_argument("--voices", default="")
+    parser.add_argument("--languages", default="")
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--marker", default="")
+    parser.add_argument("--record-request", default="")
     args = parser.parse_args()
 
     control_fd_raw = os.environ.get("EXECUTORCH_AUDIO_WORKER_CONTROL_FD")
@@ -49,16 +57,18 @@ def main() -> None:
     if args.no_cancel:
         control_fd = None
     marker = Path(args.marker) if args.marker else None
+    record_request = Path(args.record_request) if args.record_request else None
 
     ready = {
         "ready": True,
         "task": "tts",
         "model": "mock-tts",
         "sample_rate": args.sample_rate,
-        "voices": ["default"],
+        "voices": _parse_csv(args.voices),
+        "languages": _parse_csv(args.languages),
         "input_kind": args.input_kind,
         "supports_temperature": args.supports_temperature,
-        "supports_speed": False,
+        "supports_speed": args.supports_speed,
         "supports_cancel": control_fd is not None,
         "max_sessions": 1,
     }
@@ -69,6 +79,8 @@ def main() -> None:
         if not line:
             continue
         req = json.loads(line)
+        if record_request is not None:
+            record_request.write_text(json.dumps(req))
         req_id = req["request_id"]
         text = req.get("text", "")
 

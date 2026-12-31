@@ -65,7 +65,10 @@ curl -s http://127.0.0.1:8000/v1/audio/speech -H "Content-Type: application/json
 
 ## Endpoints and Fields
 
-- `GET /health`, `GET /v1/models`, `POST /v1/audio/speech`
-- Request fields: `model`, `input`, `voice` (`default`, or OpenAI aliases with `--allow-openai-voice-aliases`), `response_format` (`wav` or `pcm`), `stream_format` (`audio`), `speed` (`1.0`), `temperature`, `seed`
+- `GET /health`, `GET /v1/models` (reports `sample_rate`, `voices`, `languages`, and `supports_speed`), `POST /v1/audio/speech`
+- `model`, `input`, `response_format` (`wav` or `pcm`), `stream_format` (`audio`), `temperature`, `seed`
+- `voice`: a name from `/v1/models`, or `default` for the model's default voice (`--allow-openai-voice-aliases` maps OpenAI voice names to `default`)
+- `language`: a BCP 47 tag from `/v1/models`; omit for the model's default
+- `speed`: `0.25` to `4.0`, or only `1.0` when `supports_speed` is false
 
 WAV responses report `complete` or `truncated` in the `X-ExecuTorch-TTS-Status` header. Streamed PCM sends its headers first, so the server only logs a warning when a model limit cuts it short.

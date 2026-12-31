@@ -429,7 +429,9 @@ TEST(AudioServerContractTest, HealthAndModels) {
   EXPECT_TRUE(card.at("created").is_number_integer());
   EXPECT_EQ(card.at("task"), "tts");
   EXPECT_EQ(card.at("sample_rate"), 24000);
-  EXPECT_EQ(card.at("voices"), nlohmann::json::array({"default"}));
+  EXPECT_EQ(card.at("voices"), nlohmann::json::array());
+  EXPECT_EQ(card.at("languages"), nlohmann::json::array());
+  EXPECT_FALSE(card.at("supports_speed").get<bool>());
 
   rs.worker->close();
   const auto down = http_get(rs.port, "/health");
@@ -588,6 +590,10 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
        {"input", "hi"},
        {"voice", "default"},
        {"unknown_field", 1}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"language", 123}},
       {{"model", 123}, {"input", "hi"}, {"voice", "default"}},
       {{"model", "phonon-test"}, {"input", "hi"}},
       nlohmann::json::array({1, 2, 3}),
@@ -613,6 +619,7 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
           {"input", "hi"},
           {"voice", "default"},
           {"speed", 1.0},
+          {"language", nullptr},
           {"response_format", nullptr},
           {"stream_format", nullptr},
           {"instructions", nullptr},
@@ -645,6 +652,7 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
       {{"response_format", "flac"}},
       {{"stream_format", "sse"}},
       {{"speed", 1.25}},
+      {{"language", "en"}},
       {{"instructions", "speak softly"}},
       {{"temperature", 0.5}},
   };
@@ -704,6 +712,177 @@ TEST(AudioServerContractTest, VoiceAliasesOptInAndNegativeTemperature) {
       });
   EXPECT_EQ(neg_temp.status, 400);
   EXPECT_EQ(neg_temp.json().at("error").at("code"), "invalid_value");
+}
+
+TEST(AudioServerContractTest, VoicesLanguagesAndSpeedReportingAndForwarding) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() /
+      ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_caps");
+  fs::create_directories(tmp_dir);
+  const fs::path recorded = tmp_dir / "req.json";
+
+  auto read_recorded = [&]() {
+    std::ifstream ifs(recorded);
+    return nlohmann::json::parse(ifs);
+  };
+
+  auto rs = start_test_server(
+      /*supports_temperature=*/true,
+      /*allow_openai_voice_aliases=*/true,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/5.0,
+      {"--voices=alba,marius",
+       "--languages=en,fr",
+       "--supports-speed",
+       "--record-request=" + recorded.string()});
+
+  const auto card = http_get(rs.port, "/v1/models").json().at("data").at(0);
+  EXPECT_EQ(card.at("voices"), nlohmann::json::array({"alba", "marius"}));
+  EXPECT_EQ(card.at("languages"), nlohmann::json::array({"en", "fr"}));
+  EXPECT_TRUE(card.at("supports_speed").get<bool>());
+
+  const auto def_resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Hello."}, {"voice", "default"}});
+  ASSERT_EQ(def_resp.status, 200);
+  const auto def_req = read_recorded();
+  EXPECT_TRUE(def_req.at("voice").is_null());
+  EXPECT_TRUE(def_req.at("language").is_null());
+  EXPECT_TRUE(def_req.at("speed").is_null());
+
+  const auto unit_speed_resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Normal speed."},
+          {"voice", "alba"},
+          {"speed", 1.0},
+      });
+  ASSERT_EQ(unit_speed_resp.status, 200);
+  const auto unit_speed_req = read_recorded();
+  EXPECT_EQ(unit_speed_req.at("voice"), "alba");
+  EXPECT_DOUBLE_EQ(unit_speed_req.at("speed").get<double>(), 1.0);
+
+  const auto explicit_resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Bonjour."},
+          {"voice", "marius"},
+          {"language", "fr"},
+          {"speed", 1.25},
+      });
+  ASSERT_EQ(explicit_resp.status, 200);
+  const auto explicit_req = read_recorded();
+  EXPECT_EQ(explicit_req.at("voice"), "marius");
+  EXPECT_EQ(explicit_req.at("language"), "fr");
+  EXPECT_DOUBLE_EQ(explicit_req.at("speed").get<double>(), 1.25);
+
+  const auto alias_resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Alias."}, {"voice", "alloy"}});
+  ASSERT_EQ(alias_resp.status, 200);
+  EXPECT_TRUE(read_recorded().at("voice").is_null());
+
+  const auto bad_voice = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Unknown."}, {"voice", "javert"}});
+  EXPECT_EQ(bad_voice.status, 400);
+  EXPECT_EQ(bad_voice.json().at("error").at("code"), "invalid_value");
+
+  const auto bad_lang = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Hallo."},
+          {"voice", "alba"},
+          {"language", "de"},
+      });
+  EXPECT_EQ(bad_lang.status, 400);
+  EXPECT_EQ(bad_lang.json().at("error").at("code"), "invalid_value");
+
+  for (const double speed : {0.25, 4.0}) {
+    const auto resp = http_post_json(
+        rs.port,
+        "/v1/audio/speech",
+        {
+            {"model", "phonon-test"},
+            {"input", "Slowest and fastest."},
+            {"voice", "alba"},
+            {"speed", speed},
+        });
+    ASSERT_EQ(resp.status, 200);
+    EXPECT_EQ(read_recorded().at("speed").get<double>(), speed);
+  }
+  EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(AudioServerContractTest, OpenAiAliasMatchesLiteralDefaultVoice) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() /
+      ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_litdef");
+  fs::create_directories(tmp_dir);
+  const fs::path recorded = tmp_dir / "req.json";
+
+  auto rs = start_test_server(
+      /*supports_temperature=*/true,
+      /*allow_openai_voice_aliases=*/true,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/5.0,
+      {"--voices=alba,default", "--record-request=" + recorded.string()});
+
+  const auto resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Alias."}, {"voice", "alloy"}});
+  ASSERT_EQ(resp.status, 200);
+  std::ifstream ifs(recorded);
+  EXPECT_EQ(nlohmann::json::parse(ifs).at("voice"), "default");
+
+  fs::remove_all(tmp_dir);
+}
+
+TEST(
+    AudioServerContractTest,
+    NoChoiceModelForwardsNullVoiceAndOmitsDefaultSpeed) {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() /
+      ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_nochoice");
+  fs::create_directories(tmp_dir);
+  const fs::path recorded = tmp_dir / "req.json";
+
+  auto rs = start_test_server(
+      /*supports_temperature=*/true,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/5.0,
+      {"--record-request=" + recorded.string()});
+
+  const auto resp = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {
+          {"model", "phonon-test"},
+          {"input", "Hello."},
+          {"voice", "default"},
+          {"speed", 1.0},
+      });
+  ASSERT_EQ(resp.status, 200);
+  std::ifstream ifs(recorded);
+  const auto req = nlohmann::json::parse(ifs);
+  EXPECT_TRUE(req.at("voice").is_null());
+  EXPECT_TRUE(req.at("language").is_null());
+  EXPECT_TRUE(req.at("speed").is_null());
+
+  fs::remove_all(tmp_dir);
 }
 
 TEST(AudioServerContractTest, PhonemeChunksAndNonTtsFailStartupPreflight) {
