@@ -603,6 +603,29 @@ TEST_F(OpDivScalarOutTest, OptimizedSanityCheck) {
   EXPECT_TENSOR_CLOSE(out, tf.make(sizes, {0.65, 1.05, 2.3, 4.1}));
 }
 
+TEST_F(OpDivOutTest, SingleElementDivisorRoundsOnce) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor out = tf.zeros({3});
+
+  // 100 * (1 / 3) is one rounding step off, and 1 / 1e-39 is infinite.
+  op_div_out(tf.make({3}, {100, 7, 1}), tf.make({}, {3}), out);
+  EXPECT_TENSOR_EQ(out, tf.make({3}, {100.0f / 3, 7.0f / 3, 1.0f / 3}));
+
+  op_div_out(tf.make({3}, {1e-39, 3e-39, 0}), tf.make({1}, {1e-39}), out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({3}, {1, 3, 0}));
+}
+
+TEST_F(OpDivScalarOutTest, RoundsOnce) {
+  TensorFactory<ScalarType::Double> tf;
+  Tensor out = tf.zeros({3});
+
+  op_div_scalar_out(tf.make({3}, {100, 7, 1}), Scalar(3), out);
+  EXPECT_TENSOR_EQ(out, tf.make({3}, {100.0 / 3, 7.0 / 3, 1.0 / 3}));
+
+  op_div_scalar_out(tf.make({3}, {1e-310, 3e-310, 0}), Scalar(1e-310), out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({3}, {1, 3, 0}));
+}
+
 //
 // Complex Type Tests
 //
