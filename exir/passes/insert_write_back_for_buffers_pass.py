@@ -266,6 +266,18 @@ def _insertion_point(
     return latest
 
 
+def _storage_node(node: torch.fx.Node) -> torch.fx.Node:
+    """The node whose storage holds node's value, looking through in-place ops."""
+    while True:
+        if _is_inplace_node(node):
+            # In-place ops always have self as the first arg.
+            node = node.args[0]  # pyre-ignore
+        elif shared := _storage_sharing_inputs(node):
+            node = shared[0]
+        else:
+            return node
+
+
 def _insert_copy(
     gm: torch.fx.GraphModule,
     mutated_outputs: List[Optional[str]],
@@ -338,6 +350,18 @@ def _insert_copy(
                     break
                 mutated_aliases |= mutated_alias
                 return_aliases |= return_alias
+
+        # A buffer that an earlier copy_ overwrites is cloned before the first
+        # copy_, so that a later one writes back its old value.
+        overwritten: Set[torch.fx.Node] = set()
+        for i, (position, mutated_node, return_node) in enumerate(copies):
+            if _storage_node(return_node) in overwritten:
+                with gm.graph.inserting_before(output_node):
+                    clone = gm.graph.call_function(
+                        torch.ops.aten.clone.default, (return_node,)
+                    )
+                copies[i] = (position, mutated_node, clone)
+            overwritten.add(mutated_node)
 
         for position, mutated_node, return_node in copies:
             if independent:
