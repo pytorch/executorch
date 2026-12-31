@@ -10,6 +10,7 @@
 
 #include <executorch/extension/audio/runtime/models/phonon/PhononModel.h>
 #include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsModel.h>
+#include <executorch/extension/audio/runtime/models/qwen3_tts/Qwen3TtsModel.h>
 #include <executorch/extension/audio/runtime/models/supertonic/SupertonicModel.h>
 
 #include <array>
@@ -28,6 +29,7 @@ struct ModelEntry {
 constexpr std::array kModels{
     ModelEntry{"phonon", &phonon::create_model},
     ModelEntry{"pocket_tts", &pocket_tts::create_model},
+    ModelEntry{"qwen3_tts", &qwen3_tts::create_model},
     ModelEntry{"supertonic", &supertonic::create_model},
 };
 

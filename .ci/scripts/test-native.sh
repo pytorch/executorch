@@ -208,6 +208,7 @@ if [[ "${component}" == ggml* ]]; then
         extension/audio/apps/server/python/tests/test_audio_server.py \
         extension/audio/runtime/models/phonon/test/test_phonon_session.py \
         extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py \
+        extension/audio/runtime/models/qwen3_tts/test/test_qwen3_tts_session.py \
         extension/audio/runtime/models/supertonic/test/test_supertonic_session.py \
         extension/audio/runtime/tts/testing/test/test_compare_tts.py
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"

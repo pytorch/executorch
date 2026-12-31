@@ -38,6 +38,7 @@ runtime.cxx_library(
     deps = [
         "//executorch/extension/audio/runtime/models/phonon:phonon",
         "//executorch/extension/audio/runtime/models/pocket_tts:pocket_tts",
+        "//executorch/extension/audio/runtime/models/qwen3_tts:qwen3_tts",
         "//executorch/extension/audio/runtime/models/supertonic:supertonic",
     ],
     visibility = ["PUBLIC"],

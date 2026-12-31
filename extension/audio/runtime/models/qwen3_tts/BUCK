@@ -1,0 +1,43 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "qwen3_tts",
+    srcs = ["Qwen3TtsModel.cpp"],
+    exported_headers = ["Qwen3TtsModel.h"],
+    exported_deps = ["//executorch/extension/audio/runtime/tts:tts_model"],
+    deps = [
+        "//executorch/extension/audio/runtime/common:common",
+        "//executorch/extension/audio/runtime/tts:voices",
+        "//pytorch/tokenizers:hf_tokenizer",
+        "//pytorch/tokenizers:regex_lookahead",
+    ],
+    external_deps = ["nlohmann_json"],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "qwen3_tts_model_test",
+    srcs = ["test/Qwen3TtsModelTest.cpp"],
+    deps = [":qwen3_tts"],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_qwen3_tts_session",
+    srcs = ["test/test_qwen3_tts_session.py"],
+    env = {
+        "ET_AUDIO": "$(location //executorch/extension/audio/apps/cli:et_audio)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir:lib",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
