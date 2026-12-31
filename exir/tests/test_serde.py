@@ -471,6 +471,43 @@ class TestSerde(unittest.TestCase):
         self.assertIs(type(custom), dict)
         self.assertEqual(custom, {"pads": [1, 1], "keys": {"0": "a"}})
 
+    def test_load_materializes_only_used_pool_projections(self) -> None:
+        class Pool(nn.Module):
+            def __init__(self, use_indices: bool) -> None:
+                super().__init__()
+                self.use_indices = use_indices
+
+            def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                values, indices = torch.ops.aten.max_pool2d_with_indices.default(
+                    x, [2, 2]
+                )
+                return x, values + indices if self.use_indices else values
+
+        x = torch.randn(1, 1, 4, 4)
+        for use_indices in (False, True):
+            with self.subTest(use_indices=use_indices):
+                model = Pool(use_indices)
+                program = to_edge(export(model, (x,), strict=True)).exported_program()
+                buffer = io.BytesIO()
+                exir.save(program, buffer)
+                buffer.seek(0)
+                loaded = exir.load(buffer)
+
+                projections = loaded.graph.find_nodes(
+                    op="call_function", target=operator.getitem
+                )
+                self.assertCountEqual(
+                    [node.args[1] for node in projections],
+                    [0, 1] if use_indices else [0],
+                )
+                pool = projections[0].args[0]
+                assert isinstance(pool, torch.fx.Node)
+                self.assertEqual(len(pool.meta["val"]), 2)
+                self.assertEqual(loaded.graph_signature, program.graph_signature)
+                result = loaded.module()(x)
+                self.assertIs(result[0], x)
+                torch.testing.assert_close(result, model(x))
+
     def test_meta_custom_multiple_outputs(self) -> None:
         class Model(nn.Module):
             def forward(self, x):
