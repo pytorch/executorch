@@ -7,7 +7,6 @@
 import hashlib
 import io
 import os
-import shutil
 import tempfile
 import weakref
 from typing import List, Optional, Union
@@ -110,8 +109,11 @@ class FileBackedData:
     def write_to_file(self, outfile: io.BufferedIOBase) -> None:
         with open(self._path, "rb") as f:
             self._checked_stat(os.fstat(f.fileno()))
-            shutil.copyfileobj(f, outfile, length=self._COPY_CHUNK_SIZE)
-            self._checked_stat(os.fstat(f.fileno()))
+            for _ in range(0, len(self), self._COPY_CHUNK_SIZE):
+                chunk = f.read(self._COPY_CHUNK_SIZE)
+                # After the read, so no bytes of a changed file are written.
+                self._checked_stat(os.fstat(f.fileno()))
+                outfile.write(chunk)
 
     def close(self) -> None:
         if self._finalizer is not None:
