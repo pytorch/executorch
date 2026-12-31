@@ -12,12 +12,15 @@
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
 namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
 
 template <typename CTYPE_IN, typename CTYPE_OUT>
 void compute_var_mean(
@@ -44,8 +47,8 @@ void compute_var_mean(
   } else if (in.numel() > 0) {
     // Fast path: contiguous tensor, single innermost dim reduction, same dtype.
     bool used_fast_path = false;
-    if (dim_list.has_value() && dim_list.value().size() == 1 &&
-        in.scalar_type() == var_out.scalar_type()) {
+    if (std::is_same_v<CTYPE_IN, CTYPE_OUT> && dim_list.has_value() &&
+        dim_list.value().size() == 1) {
       const int64_t d = dim_list.value()[0] < 0 ? dim_list.value()[0] + in.dim()
                                                 : dim_list.value()[0];
       if (d >= 0 && d < in.dim() && d == in.dim() - 1 &&
@@ -112,6 +115,11 @@ std::tuple<Tensor&, Tensor&> var_mean_correction_out(
     bool keepdim,
     Tensor& out0,
     Tensor& out1) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&var_mean_correction_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out0_dtypes = kSelectedDtypes.arg_dtypes<5>(out0);
+
   (void)ctx;
 
   std::tuple<Tensor&, Tensor&> ret_val(out0, out1);
@@ -150,11 +158,14 @@ std::tuple<Tensor&, Tensor&> var_mean_correction_out(
   const size_t num = get_reduced_dim_product(in, dim_list);
   const double denom = num - correction_val;
 
-  ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_FLOATHBF16_TYPES(out0.scalar_type(), ctx, name, CTYPE_OUT, [&] {
-      compute_var_mean<CTYPE_IN, CTYPE_OUT>(
-          ctx, in, out0, out1, dim_list, num, denom);
-    });
+  dispatch(kFloatHBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(
+        kFloatHBF16DtypeGroup, out0_dtypes, ctx, name, [&](auto out0_dtype) {
+          using CTYPE_OUT = typename decltype(out0_dtype)::type;
+          compute_var_mean<CTYPE_IN, CTYPE_OUT>(
+              ctx, in, out0, out1, dim_list, num, denom);
+        });
   });
 
   return ret_val;

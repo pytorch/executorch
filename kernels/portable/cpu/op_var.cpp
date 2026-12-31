@@ -12,6 +12,7 @@
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -19,6 +20,8 @@ namespace torch {
 namespace executor {
 namespace native {
 namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
 
 template <typename CTYPE_IN, typename CTYPE_OUT>
 void compute_variance(
@@ -71,6 +74,11 @@ Tensor& var_out(
     bool unbiased,
     bool keepdim,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&var_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<5>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -98,8 +106,10 @@ Tensor& var_out(
 
   static constexpr auto name = "var.out";
 
-  ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_FLOATHBF16_TYPES(out.scalar_type(), ctx, name, CTYPE_OUT, [&] {
+  dispatch(kFloatHBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(kFloatHBF16DtypeGroup, out_dtypes, ctx, name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       compute_variance<CTYPE_IN, CTYPE_OUT>(ctx, in, out, dim_list, num, denom);
     });
   });
@@ -114,6 +124,11 @@ Tensor& var_correction_out(
     const optional<Scalar>& correction,
     bool keepdim,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&var_correction_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<5>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -138,8 +153,10 @@ Tensor& var_correction_out(
   const size_t num = get_reduced_dim_product(in, dim_list);
   const double denom = num - correction_val;
 
-  ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_FLOATHBF16_TYPES(out.scalar_type(), ctx, name, CTYPE_OUT, [&] {
+  dispatch(kFloatHBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(kFloatHBF16DtypeGroup, out_dtypes, ctx, name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       compute_variance<CTYPE_IN, CTYPE_OUT>(ctx, in, out, dim_list, num, denom);
     });
   });

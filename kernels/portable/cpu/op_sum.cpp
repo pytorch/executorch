@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -22,6 +23,13 @@ namespace native {
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
 
+namespace {
+
+using ::executorch::runtime::kComplexHDtypeGroup;
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+
+} // namespace
+
 Tensor& sum_dim_out(
     KernelRuntimeContext& ctx,
     const Tensor& in,
@@ -29,6 +37,11 @@ Tensor& sum_dim_out(
     bool keepdim,
     optional<ScalarType> dtype,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&sum_dim_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<5>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -64,23 +77,25 @@ Tensor& sum_dim_out(
       static constexpr const char op_name[] = "sum.IntList_out";
       // For half-precision inputs, accumulate in float to avoid saturation.
       // Matches ATen's acc_type behavior. See also op_grid_sampler_2d.cpp.
-      ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
-        using ACC = std::conditional_t<
-            std::is_same_v<CTYPE, executorch::aten::Half> ||
-                std::is_same_v<CTYPE, executorch::aten::BFloat16>,
-            float,
-            CTYPE>;
-        const CTYPE* in_data = in.const_data_ptr<CTYPE>();
-        CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-        for (int64_t i = 0; i < outer_size; i++) {
-          const CTYPE* row = in_data + i * reduce_size;
-          ACC acc = 0;
-          for (int64_t j = 0; j < reduce_size; j++) {
-            acc += row[j];
-          }
-          out_data[i] = static_cast<CTYPE>(acc);
-        }
-      });
+      dispatch(
+          kRealHBBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+            using CTYPE = typename decltype(in_dtype)::type;
+            using ACC = std::conditional_t<
+                std::is_same_v<CTYPE, executorch::aten::Half> ||
+                    std::is_same_v<CTYPE, executorch::aten::BFloat16>,
+                float,
+                CTYPE>;
+            const CTYPE* in_data = in.const_data_ptr<CTYPE>();
+            CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+            for (int64_t i = 0; i < outer_size; i++) {
+              const CTYPE* row = in_data + i * reduce_size;
+              ACC acc = 0;
+              for (int64_t j = 0; j < reduce_size; j++) {
+                acc += row[j];
+              }
+              out_data[i] = static_cast<CTYPE>(acc);
+            }
+          });
       return out;
     }
   }
@@ -96,7 +111,8 @@ Tensor& sum_dim_out(
     ET_KERNEL_CHECK(
         ctx, in.scalar_type() == out.scalar_type(), InvalidArgument, out);
 
-    ET_SWITCH_COMPLEXH_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
+    dispatch(kComplexHDtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+      using CTYPE = typename decltype(in_dtype)::type;
       CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
       const bool success = parallel_for_each_reduce_over_dim_list_output_index(
           in, dim_list, out, [&](const auto begin, const auto end) {
@@ -114,33 +130,45 @@ Tensor& sum_dim_out(
       ET_KERNEL_CHECK_MSG(ctx, success, Internal, , "parallel_for failed");
     });
   } else {
-    ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE_IN, [&] {
-      ET_SWITCH_REALHBBF16_TYPES(
-          out.scalar_type(), ctx, op_name, CTYPE_OUT, [&] {
-            using ACC = std::conditional_t<
-                std::is_same_v<CTYPE_OUT, executorch::aten::Half> ||
-                    std::is_same_v<CTYPE_OUT, executorch::aten::BFloat16>,
-                float,
-                CTYPE_OUT>;
-            CTYPE_OUT* out_data = out.mutable_data_ptr<CTYPE_OUT>();
-            const bool success =
-                parallel_for_each_reduce_over_dim_list_output_index(
-                    in, dim_list, out, [&](const auto begin, const auto end) {
-                      for (const auto out_ix : c10::irange(begin, end)) {
-                        ACC sum = 0;
-                        if (plan.has_value()) {
-                          sum = plan->execute<CTYPE_IN, ACC>(
-                              [](CTYPE_IN v) { return static_cast<ACC>(v); },
-                              [](ACC outv, ACC acc) { return acc + outv; },
-                              out_ix);
-                        }
-                        out_data[out_ix] = static_cast<CTYPE_OUT>(sum);
-                      }
-                    });
-            ET_KERNEL_CHECK_MSG(
-                ctx, success, Internal, , "parallel_for failed");
-          });
-    });
+    dispatch(
+        kRealHBBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+          using CTYPE_IN = typename decltype(in_dtype)::type;
+          dispatch(
+              kRealHBBF16DtypeGroup,
+              out_dtypes,
+              ctx,
+              op_name,
+              [&](auto out_dtype) {
+                using CTYPE_OUT = typename decltype(out_dtype)::type;
+                using ACC = std::conditional_t<
+                    std::is_same_v<CTYPE_OUT, executorch::aten::Half> ||
+                        std::is_same_v<CTYPE_OUT, executorch::aten::BFloat16>,
+                    float,
+                    CTYPE_OUT>;
+                CTYPE_OUT* out_data = out.mutable_data_ptr<CTYPE_OUT>();
+                const bool success =
+                    parallel_for_each_reduce_over_dim_list_output_index(
+                        in,
+                        dim_list,
+                        out,
+                        [&](const auto begin, const auto end) {
+                          for (const auto out_ix : c10::irange(begin, end)) {
+                            ACC sum = 0;
+                            if (plan.has_value()) {
+                              sum = plan->execute<CTYPE_IN, ACC>(
+                                  [](CTYPE_IN v) {
+                                    return static_cast<ACC>(v);
+                                  },
+                                  [](ACC outv, ACC acc) { return acc + outv; },
+                                  out_ix);
+                            }
+                            out_data[out_ix] = static_cast<CTYPE_OUT>(sum);
+                          }
+                        });
+                ET_KERNEL_CHECK_MSG(
+                    ctx, success, Internal, , "parallel_for failed");
+              });
+        });
   }
 
   return out;

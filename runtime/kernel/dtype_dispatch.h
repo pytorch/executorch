@@ -158,6 +158,21 @@ ET_INTERNAL_DISPATCH_SWITCH_INLINE bool dispatch_switch(
         return true;
       }
       break;
+    case ScalarType::UInt16:
+      if (dispatch_case<ScalarType::UInt16, Group, Source>(fn)) {
+        return true;
+      }
+      break;
+    case ScalarType::UInt32:
+      if (dispatch_case<ScalarType::UInt32, Group, Source>(fn)) {
+        return true;
+      }
+      break;
+    case ScalarType::UInt64:
+      if (dispatch_case<ScalarType::UInt64, Group, Source>(fn)) {
+        return true;
+      }
+      break;
     default:
       break;
   }
@@ -169,8 +184,8 @@ ET_INTERNAL_DISPATCH_SWITCH_INLINE bool dispatch_switch(
 } // namespace internal
 
 /// The dtypes dispatch_dtype has a case for.
-constexpr DtypeMask kDispatchableDtypes =
-    kRealHBBF16DtypeGroup.kMask | kComplexHDtypeGroup.kMask;
+constexpr DtypeMask kDispatchableDtypes = kRealHBBF16DtypeGroup.kMask |
+    kComplexHDtypeGroup.kMask | kUIntDtypeGroup.kMask;
 
 /// Calls fn(DtypeTag<t>{}) if t is in Kept, and returns whether it did. Unlike
 /// dispatch_dtype it fails no context, for callers that report a missing dtype

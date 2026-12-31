@@ -274,6 +274,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -284,6 +285,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:index_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -291,6 +293,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:reduce_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -308,6 +311,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -315,6 +319,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -542,6 +547,7 @@ ATEN_OPS = (
         name = "op_cummin",
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -551,6 +557,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:kernel_ops_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -867,6 +874,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:activation_ops_util",
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -953,6 +961,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -985,6 +994,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:kernel_ops_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -992,6 +1002,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1126,6 +1137,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1327,11 +1339,15 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:activation_ops_util",
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_sort",
-        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
+        deps = [
+            "//executorch/kernels/portable/cpu/util:sort_util",
+            "//executorch/runtime/kernel:dtype_selection",
+        ],
     ),
     op_target(
         name = "op_split_copy",
@@ -1381,6 +1397,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1411,6 +1428,7 @@ ATEN_OPS = (
         name = "op_topk",
         deps = [
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ]
     ),
     op_target(
@@ -1479,6 +1497,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1488,6 +1507,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
