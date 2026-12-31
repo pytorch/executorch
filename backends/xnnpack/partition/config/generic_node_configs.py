@@ -100,22 +100,24 @@ def _folded_qdq_params_match(
     node: torch.fx.Node, ep: ExportedProgram, *, require_static_per_tensor: bool = False
 ) -> bool:
     # Only a single-user dq -> op -> q is folded into a quantized op.
-    dequant_node = get_input_node(node, 0)
-    if not is_dequant(dequant_node) or len(node.users) != 1:
+    dequant_nodes = node.all_input_nodes
+    if not all(is_dequant(n) for n in dequant_nodes) or len(node.users) != 1:
         return True
     quant_node = next(iter(node.users))
     if not is_quant(quant_node):
         return True
 
     if require_static_per_tensor and (
-        format_target_name(dequant_node.target.__name__)
-        != "dequantize_per_tensor.default"
+        any(
+            format_target_name(n.target.__name__) != "dequantize_per_tensor.default"
+            for n in dequant_nodes
+        )
         or format_target_name(quant_node.target.__name__)
         != "quantize_per_tensor.default"
     ):
         return False
 
-    return _q_dq_params_match(dequant_node, quant_node, ep)
+    return all(_q_dq_params_match(n, quant_node, ep) for n in dequant_nodes)
 
 
 def _q_dq_params_match(
@@ -148,6 +150,25 @@ class GenericNodePartitionerConfig(XNNPartitionerConfig):
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
         return self.check_common_constraints(node, ep)
+
+    def _can_copy_quantized_values(
+        self, node: torch.fx.Node, ep: ExportedProgram
+    ) -> bool:
+        """
+        XNNPACK runs the ops that call this on the quantized values without
+        requantizing them, so it rejects inputs and an output with different
+        qparams.
+        """
+        if (
+            ConfigPrecisionType.STATIC_QUANT in self.enabled_precision_types
+            and not _folded_qdq_params_match(node, ep, require_static_per_tensor=True)
+        ):
+            why(
+                node,
+                reason="input and output must have the same static per-tensor qparams",
+            )
+            return False
+        return True
 
     def get_node_and_deps(
         self, node: torch.fx.Node, ep: ExportedProgram
@@ -359,7 +380,7 @@ class CatConfig(GenericNodePartitionerConfig):
             )
             return False
 
-        return True
+        return self._can_copy_quantized_values(node, ep)
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
@@ -471,6 +492,11 @@ class SoftmaxConfig(GenericNodePartitionerConfig):
 class PermuteConfig(GenericNodePartitionerConfig):
     target_name = "permute_copy.default"
 
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        return self.check_common_constraints(
+            node, ep
+        ) and self._can_copy_quantized_values(node, ep)
+
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
 
@@ -568,7 +594,7 @@ class MaxPool2dConfig(GenericNodePartitionerConfig):
             )
             return False
 
-        return True
+        return self._can_copy_quantized_values(node, ep)
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
@@ -686,7 +712,7 @@ class ViewCopyConfig(GenericNodePartitionerConfig):
             )
             return False
 
-        return True
+        return self._can_copy_quantized_values(node, ep)
 
 
 class SqueezeDimsConfig(GenericNodePartitionerConfig):
@@ -796,8 +822,9 @@ class ToDimOrderCopyConfig(GenericNodePartitionerConfig):
                     reason=f"dtype conversion from {input_dtype} to {output_dtype} cannot also change the dim order",
                 )
                 return False
+            return True
 
-        return True
+        return self._can_copy_quantized_values(node, ep)
 
     def get_node_and_deps(
         self, node: torch.fx.Node, ep: ExportedProgram

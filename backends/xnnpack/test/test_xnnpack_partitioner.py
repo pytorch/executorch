@@ -467,3 +467,57 @@ class TestXnnpackPartitioner(unittest.TestCase):
             names = _saved_cache_entry_names(path)
         # A weight packed with its bias is saved under both names joined.
         self.assertTrue(any(".fp32" in name for name in names), names)
+
+    def test_quantized_copy_ops_need_matching_qparams(self):
+        def fake_quantize(x, scale, zero_point):
+            qparams = (scale, zero_point, -128, 127, torch.int8)
+            q = torch.ops.quantized_decomposed.quantize_per_tensor.default(x, *qparams)
+            return torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                q, *qparams
+            )
+
+        class QuantizedOp(torch.nn.Module):
+            def __init__(self, op, input_qparams, output_qparams):
+                super().__init__()
+                self.op = op
+                self.input_qparams = input_qparams
+                self.output_qparams = output_qparams
+
+            def forward(self, *args):
+                args = [
+                    fake_quantize(x, *qparams)
+                    for x, qparams in zip(args, self.input_qparams)
+                ]
+                return fake_quantize(self.op(*args), *self.output_qparams)
+
+        a, b = (0.03, 5), (0.05, -7)
+        ops = {
+            "permute_copy": (lambda x: x.permute(0, 2, 3, 1), [a], b),
+            "view_copy": (lambda x: x.reshape(2, -1), [a], b),
+            "max_pool2d": (lambda x: F.max_pool2d(x, 2), [a], b),
+            "_to_dim_order_copy": (
+                lambda x: x.to(memory_format=torch.channels_last),
+                [a],
+                b,
+            ),
+            # Only the second input differs from the output.
+            "cat": (lambda x, y: torch.cat([x, y], 1), [a, b], a),
+        }
+        for name, (op, input_qparams, output_qparams) in ops.items():
+            inputs = tuple(torch.randn(2, 4, 6, 6) for _ in input_qparams)
+            matching = [output_qparams] * len(input_qparams)
+            for qparams, is_delegated in ((matching, True), (input_qparams, False)):
+                with self.subTest(op=name, is_delegated=is_delegated):
+                    model = QuantizedOp(op, qparams, output_qparams)
+                    program = to_edge_transform_and_lower(
+                        export(model, inputs), partitioner=[XnnpackPartitioner()]
+                    )
+                    self.assertEqual(
+                        any(name in op for op in _ops_outside_delegates(program)),
+                        not is_delegated,
+                    )
+                    # XNNPACK rejects unsupported qparams when the method loads.
+                    output = _load_for_executorch_from_buffer(
+                        program.to_executorch().buffer
+                    ).forward(inputs)[0]
+                    torch.testing.assert_close(output, model(*inputs))
