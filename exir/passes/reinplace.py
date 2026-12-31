@@ -445,7 +445,6 @@ def reinplace_pass(  # noqa: C901
                 mutable_nodes,
             ):
                 node.meta["_share_alloc_with_arg_idx"] = first_tensor_idx
-                continue
             seen_nodes.update(node.all_input_nodes)
             continue
 
