@@ -880,8 +880,8 @@ if(EXECUTORCH_BUILD_COREAI)
   list(APPEND _executorch_backends coreaidelegate)
 endif()
 
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/mlx)
 if(EXECUTORCH_BUILD_MLX)
-  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/mlx)
   list(APPEND _executorch_backends mlxdelegate)
 endif()
 

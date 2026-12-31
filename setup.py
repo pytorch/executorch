@@ -2935,6 +2935,7 @@ class CustomBuild(build):
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_COREML"):
                 cmake_build_args += ["--target", "executorchcoreml"]
 
+            cmake_build_args += ["--target", "mlx_generate_code"]
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_MLX"):
                 cmake_build_args += ["--target", "mlxdelegate"]
 
@@ -2984,6 +2985,24 @@ class CustomBuild(build):
         self.spawn(["cmake", "--build", cmake_cache_dir, *cmake_build_args])
         # Share the cmake-out location with _BaseExtension.
         self.cmake_cache_dir = cmake_cache_dir
+        # Generate MLX Python serialization files even when EXECUTORCH_BUILD_MLX is OFF
+        # (e.g. Linux wheels) so exporting MLX programs works cross-platform.
+        if not minimal_build and not cmake_cache.is_enabled("EXECUTORCH_BUILD_MLX"):
+            flatc_name = "flatc.exe" if _is_windows() else "flatc"
+            flatc_path = os.path.join(
+                cmake_cache_dir, "third-party", "flatc_ep", "bin", flatc_name
+            )
+            mlx_generate_script = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "backends",
+                "mlx",
+                "serialization",
+                "generate.py",
+            )
+            generate_cmd = [sys.executable, mlx_generate_script]
+            if os.path.isfile(flatc_path):
+                generate_cmd += ["--flatc", flatc_path]
+            self.spawn(generate_cmd)
         # Finally, run the underlying subcommands like build_py, build_ext.
         build.run(self)
 

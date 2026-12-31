@@ -82,3 +82,31 @@ class TestSerializationStringDedup(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestMLXSerializationCodegen(unittest.TestCase):
+    def test_generate_python_files_skip_flatc(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        ser_dir = Path(__file__).resolve().parent.parent / "serialization"
+        generate_py = ser_dir / "generate.py"
+        generated_paths = [
+            ser_dir / "mlx_graph_schema.py",
+            ser_dir / "_generated_serializers.py",
+            ser_dir.parent / "_generated_inspector.py",
+            ser_dir.parent / "runtime" / "MLXLoader.h",
+            ser_dir.parent / "runtime" / "MLXLoader.cpp",
+        ]
+        existed_before = {p: p.exists() for p in generated_paths}
+        try:
+            subprocess.run(
+                [sys.executable, str(generate_py), "--skip-flatc"],
+                check=True,
+            )
+            self.assertTrue((ser_dir / "mlx_graph_schema.py").is_file())
+            self.assertTrue((ser_dir / "_generated_serializers.py").is_file())
+        finally:
+            for p, existed in existed_before.items():
+                if not existed and p.exists():
+                    p.unlink()
