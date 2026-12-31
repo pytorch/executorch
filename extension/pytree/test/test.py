@@ -95,6 +95,18 @@ class TestPytree(unittest.TestCase):
         spec_str_to = pytree_from.to_str()
         self.assertEqual(SPEC, spec_str_to)
 
+    def test_from_str(self):
+        tree = {-(2**31): 1, -1: 2, 2**31 - 1: 3}
+        leaves, spec = tree_flatten(tree)
+        decoded = TreeSpec.from_str(spec.to_str())
+        self.assertEqual(decoded.tree_unflatten(leaves), tree)
+        with self.assertRaisesRegex(ValueError, "trailing data"):
+            TreeSpec.from_str("T0()junk")
+        with self.assertRaises(ValueError):
+            TreeSpec.from_str("T2#1#1($;$)")
+        with self.assertRaises(IndexError):
+            TreeSpec.from_str("D1#1(2147483648:$)")
+
     def test_extract_nested_list(self):
         nested_struct = (1, 2, [3, 4])
         (_, pytree) = tree_flatten(nested_struct)
@@ -291,6 +303,8 @@ class TestPytree(unittest.TestCase):
         children, spec = tree_flatten(point)
         point2 = tree_unflatten(children, spec)
         self.assertEqual(str(point), str(point2))
+        with self.assertRaisesRegex(ValueError, "custom pytree nodes"):
+            TreeSpec.from_str(spec.to_str())
 
     def test_broadcast_to_and_flatten(self):
         cases = [

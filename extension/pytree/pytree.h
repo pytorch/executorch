@@ -8,11 +8,11 @@
 
 #pragma once
 
-#include <ctype.h>
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -339,6 +339,7 @@ struct Config final {
   static constexpr char kDictKeyValueSep = ':';
   static constexpr char kChildrenSep = ',';
   static constexpr char kChildrenDataSep = '#';
+  static constexpr size_t kMaxDepth = 64;
 };
 
 template <typename Aux>
@@ -464,223 +465,150 @@ struct arr {
   size_t n_;
 };
 
-inline size_t read_number(const StrTreeSpec& spec, size_t& read_idx) {
-  size_t num = 0;
-  if (!isdigit(spec.at(read_idx))) {
-    throw std::runtime_error(
-        std::string("expected a digit while decoding pytree, not ") +
-        spec[read_idx]);
+inline size_t read_number(const StrTreeSpec& spec, size_t& pos) {
+  const char first = spec.at(pos);
+  if (first < '0' || first > '9') {
+    throw std::invalid_argument(
+        "expected a number at pytree offset " + std::to_string(pos));
   }
-  while (isdigit(spec.at(read_idx))) {
-    num = 10 * num + (spec[read_idx] - '0');
-    read_idx++;
-  }
-  return num;
+  size_t value = 0;
+  do {
+    const size_t digit = spec[pos++] - '0';
+    if (value > (std::numeric_limits<size_t>::max() - digit) / 10) {
+      throw std::out_of_range("pytree number out of range");
+    }
+    value = value * 10 + digit;
+  } while (pos < spec.size() && spec[pos] >= '0' && spec[pos] <= '9');
+  return value;
 }
 
-inline arr<size_t> read_node_layout(const StrTreeSpec& spec, size_t& read_idx) {
-  const size_t child_num = read_number(spec, read_idx);
-  arr<size_t> ret(child_num);
-
-  size_t child_idx = 0;
-  while (spec.at(read_idx) == Config::kChildrenDataSep) {
-    ++read_idx;
-    ret.at(child_idx++) = read_number(spec, read_idx);
+inline void expect_char(const StrTreeSpec& spec, size_t& pos, char expected) {
+  if (spec.at(pos) != expected) {
+    throw std::invalid_argument(
+        "expected '" + std::string(1, expected) + "' at pytree offset " +
+        std::to_string(pos));
   }
-  return ret;
+  ++pos;
 }
 
-// spec_data comes from pre_parse, which guarantees 1)
-// spec_data.size() == spec.size() and 2) contents of spec_data are
-// in-bounds indices for spec, so we omit bounds checks for spec_data.
+inline arr<size_t> read_node_layout(const StrTreeSpec& spec, size_t& pos) {
+  const size_t size = read_number(spec, pos);
+  // Each child needs at least '#' and one digit in the layout.
+  if (size > (spec.size() - pos) / 2) {
+    throw std::out_of_range("invalid pytree child count");
+  }
+  arr<size_t> layout(size);
+  for (auto& count : layout) {
+    expect_char(spec, pos, Config::kChildrenDataSep);
+    count = read_number(spec, pos);
+  }
+  return layout;
+}
+
+inline Key read_key(const StrTreeSpec& spec, size_t& pos) {
+  if (spec.at(pos) != Config::kDictStrKeyQuote) {
+    const bool negative = spec[pos] == '-';
+    if (negative) {
+      ++pos;
+    }
+    const size_t value = read_number(spec, pos);
+    constexpr size_t max_key = std::numeric_limits<KeyInt>::max();
+    if (negative && value == max_key + 1) {
+      return std::numeric_limits<KeyInt>::min();
+    }
+    if (value > max_key) {
+      throw std::out_of_range("pytree integer key out of range");
+    }
+    const auto key = static_cast<KeyInt>(value);
+    return negative ? -key : key;
+  }
+  const auto start = ++pos;
+  const auto end = spec.find(Config::kDictStrKeyQuote, start);
+  if (end == std::string::npos) {
+    throw std::out_of_range("unterminated pytree key");
+  }
+  pos = end + 1;
+  return spec.substr(start, end - start);
+}
+
 template <typename Aux>
-TreeSpec<Aux> from_str_internal(
-    const StrTreeSpec& spec,
-    size_t read_idx,
-    const arr<size_t>& spec_data) {
-  const auto kind_char = spec.at(read_idx);
-  switch (kind_char) {
-    case Config::kTuple:
-    case Config::kNamedTuple:
-    case Config::kList: {
-      Kind kind = Kind::List;
-      std::string custom_type;
-      if (Config::kNamedTuple == kind_char) {
-        kind = Kind::NamedTuple;
-      } else if (Config::kTuple == kind_char) {
-        kind = Kind::Tuple;
-      } else if (Config::kCustom == kind_char) {
-        kind = Kind::Custom;
-        read_idx++;
-        assert(spec.at(read_idx) == '(');
-        auto type_str_end = spec_data[read_idx];
-        read_idx++;
-        custom_type = spec.substr(read_idx, type_str_end - read_idx);
-        assert(false);
-      }
-      read_idx++;
-      auto layout = read_node_layout(spec, read_idx);
-      const auto size = layout.size();
-      auto c = std::make_unique<TreeSpecContainer<Aux>>(kind, size);
-
-      if (Kind::Custom == kind) {
-        c->custom_type = std::move(custom_type);
-      }
-
-      size_t child_idx = 0;
-      size_t leaves_offset = 0;
-
-      if (size > 0) {
-        while (spec.at(read_idx) != Config::kNodeDataEnd) {
-          // NOLINTNEXTLINE
-          auto next_delim_idx = spec_data[read_idx];
-          read_idx++;
-          if (child_idx >= size) {
-            throw std::out_of_range(
-                "bounds check failed writing to pytree item at index " +
-                std::to_string(child_idx));
-          }
-          c->items[child_idx] =
-              from_str_internal<Aux>(spec, read_idx, spec_data);
-          read_idx = next_delim_idx;
-          leaves_offset += layout[child_idx++];
-        }
-      } else {
-        read_idx++;
-      }
-      c->leaves_num = leaves_offset;
-      return TreeSpec<Aux>(std::move(c));
-    }
-
-    case Config::kDict: {
-      read_idx++;
-      auto layout = read_node_layout(spec, read_idx);
-      const auto size = layout.size();
-      auto c = std::make_unique<TreeSpecContainer<Aux>>(Kind::Dict, size);
-
-      size_t child_idx = 0;
-      size_t leaves_offset = 0;
-
-      if (size > 0) {
-        while (spec.at(read_idx) != Config::kNodeDataEnd) {
-          // NOLINTNEXTLINE
-          auto next_delim_idx = spec_data[read_idx];
-          read_idx++;
-          if (child_idx >= size) {
-            throw std::out_of_range(
-                "bounds check failed decoding pytree dict at index " +
-                std::to_string(child_idx));
-          }
-          if (spec.at(read_idx) == Config::kDictStrKeyQuote) {
-            auto key_delim_idx = spec_data[read_idx];
-            read_idx++;
-            const size_t key_len = key_delim_idx - read_idx;
-            // NOLINTNEXTLINE
-            c->keys[child_idx] = spec.substr(read_idx, key_len);
-            read_idx = key_delim_idx + 2;
-          } else {
-            size_t key = read_number(spec, read_idx);
-            c->keys[child_idx] = KeyInt(key);
-            read_idx += 1;
-          }
-
-          c->items[child_idx] =
-              from_str_internal<Aux>(spec, read_idx, spec_data);
-          read_idx = next_delim_idx;
-          leaves_offset += layout.at(child_idx++);
-        }
-      } else {
-        read_idx++;
-      }
-      c->leaves_num = leaves_offset;
-      return TreeSpec<Aux>(std::move(c));
-    }
-
+TreeSpec<Aux>
+from_str_internal(const StrTreeSpec& spec, size_t& pos, size_t depth) {
+  Kind kind;
+  switch (spec.at(pos++)) {
     case Config::kLeaf:
-      return new TreeSpecContainer<Aux>(nullptr);
+      return TreeSpec<Aux>(nullptr);
+    case Config::kTuple:
+      kind = Kind::Tuple;
+      break;
+    case Config::kNamedTuple:
+      kind = Kind::NamedTuple;
+      break;
+    case Config::kList:
+      kind = Kind::List;
+      break;
+    case Config::kDict:
+      kind = Kind::Dict;
+      break;
+    case Config::kCustom:
+      throw std::invalid_argument("cannot deserialize custom pytree nodes");
+    default:
+      throw std::invalid_argument(
+          "expected a node at pytree offset " + std::to_string(pos - 1));
   }
-  return new TreeSpecContainer<Aux>(Kind::None);
-}
-
-template <typename T>
-struct stack final {
-  constexpr static const size_t SIZE = 8;
-
-  size_t size_ = 0;
-  T data[SIZE];
-
-  void push(T&& item) {
-    pytree_check(size_ < SIZE);
-    data[size_++] = std::move(item);
-  }
-
-  T pop() {
-    pytree_check(size_ > 0);
-    return data[--size_];
-  }
-
-  T& top() {
-    pytree_check(size_ > 0);
-    return data[size_ - 1];
+  if (depth >= Config::kMaxDepth) {
+    throw std::invalid_argument("pytree nesting limit exceeded");
   }
 
-  size_t size() {
-    return size_;
-  }
-};
-
-// We guarantee indicies in the result are in bounds.
-inline arr<size_t> pre_parse(const StrTreeSpec& spec) {
-  // Invariant: indices in stack are in bounds.
-  stack<std::pair<size_t, size_t>> stack;
-  size_t i = 0;
-  const size_t size = spec.size();
-  arr<size_t> ret(size);
-  while (i < size) {
-    const auto c = spec[i];
-    switch (c) {
-      case Config::kNodeDataBegin: {
-        stack.push({i, i});
-        break;
-      }
-      case Config::kNodeDataEnd: {
-        auto& item = stack.top();
-        size_t last_sep_idx = item.second;
-        ret[last_sep_idx] = i;
-        stack.pop();
-        break;
-      }
-      case Config::kDictStrKeyQuote: {
-        size_t idx = i;
-        i++;
-        while (spec.at(i) != Config::kDictStrKeyQuote) {
-          i++;
-        }
-        if (i >= size) {
-          throw std::out_of_range(
-              "bounds check failed while parsing dictionary key at index " +
-              std::to_string(i));
-        }
-        ret.at(idx) = i;
-        ret.at(i) = idx;
-        break;
-      }
-      case Config::kChildrenSep: {
-        auto& item = stack.top();
-        size_t last_sep_idx = item.second;
-        ret[last_sep_idx] = i;
-        item.second = i;
-        break;
-      }
+  const auto layout = read_node_layout(spec, pos);
+  expect_char(spec, pos, Config::kNodeDataBegin);
+  TreeSpec<Aux> node(kind, layout.size());
+  for (size_t i = 0; i < layout.size(); ++i) {
+    if (i != 0) {
+      expect_char(spec, pos, Config::kChildrenSep);
     }
-    i++;
+    if (kind == Kind::Dict) {
+      node.key(i) = read_key(spec, pos);
+      expect_char(spec, pos, Config::kDictKeyValueSep);
+    }
+    const auto child_start = pos;
+    node[i] = from_str_internal<Aux>(spec, pos, depth + 1);
+    const auto actual = node[i].leaves_num();
+    // clone() uses each child's leaf count to locate the next sibling.
+    if (actual != layout[i]) {
+      throw std::invalid_argument(
+          "incorrect pytree leaf count at offsets [" +
+          std::to_string(child_start) + ", " + std::to_string(pos) +
+          "), declared " + std::to_string(layout[i]) + ", actual " +
+          std::to_string(actual));
+    }
+    node.handle->leaves_num += actual;
   }
-  return ret;
+  if (spec.at(pos) == Config::kChildrenSep) {
+    throw std::out_of_range("too many pytree children");
+  }
+  expect_char(spec, pos, Config::kNodeDataEnd);
+  return node;
 }
 
+/**
+ * Decode one complete native TreeSpec, checking each child's leaf count.
+ * Leaves, tuples, named tuples, lists and dictionaries are supported up to
+ * 64 nested containers. Dictionary keys are strings or signed 32-bit integers.
+ *
+ * @throws std::invalid_argument for invalid syntax, trailing data, incorrect
+ *     leaf counts, custom nodes or excessive nesting.
+ * @throws std::out_of_range for truncated input, numeric overflow or a child
+ *     count outside the bounds of the layout.
+ */
 template <typename Aux = Empty>
 TreeSpec<Aux> from_str(const StrTreeSpec& spec) {
-  return from_str_internal<Aux>(spec, 0u, pre_parse(spec));
+  size_t pos = 0;
+  auto result = from_str_internal<Aux>(spec, pos, 0);
+  if (pos != spec.size()) {
+    throw std::invalid_argument("trailing data in pytree");
+  }
+  return result;
 }
 
 template <typename Aux>
