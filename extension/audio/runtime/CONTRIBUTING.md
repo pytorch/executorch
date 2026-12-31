@@ -29,6 +29,13 @@ caller's `RunnerRef` to each component that runs a method.
 Register `create_model` in the [TTS model table](tts/TtsModels.cpp) and add
 the model's build target to [`tts_models`](tts/BUCK).
 
+### Optional stage timings
+
+Use [`TtsProfile::Scope`](tts/TtsProfile.h) with `input.profile` and a stage
+name. Include backend synchronization and output readback. End the scope
+before calling the audio callback. Repeated calls with the same name share
+one timing record.
+
 ## TTS session tests
 
 Unit-test host logic such as text preparation and chunking independently of

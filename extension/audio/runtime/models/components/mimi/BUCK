@@ -11,6 +11,7 @@ fbcode_target(
     exported_deps = [
         "//executorch/backends/native/runtime/api:api",
         "//executorch/extension/audio/runtime/common:common",
+        "//executorch/extension/audio/runtime/tts:tts_model",
     ],
     visibility = ["//executorch/extension/audio/runtime/..."],
 )

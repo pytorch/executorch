@@ -176,7 +176,7 @@ class PhononSession final : public TtsSession {
       const int64_t pos = flow_lm_.prefill_text(chunk.tokens, voice_end);
       const flow_lm::Stop stop = flow_lm_.generate(
           pos, chunk.limits, noise, stddev, [&](std::span<const float> latent) {
-            return on_audio(mimi_.decode(latent));
+            return on_audio(mimi_.decode(latent, input.profile));
           });
       if (stop == flow_lm::Stop::kCallback) {
         return TtsStatus::kStopped;

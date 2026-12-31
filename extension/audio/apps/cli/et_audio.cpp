@@ -15,7 +15,9 @@
 #include <gflags/gflags.h>
 
 #include <cerrno>
+#include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -41,6 +43,47 @@ DEFINE_double(
     "default");
 DEFINE_uint64(seed, 0, "Seed for synthesis");
 DEFINE_int32(threads, 4, "Number of CPU threads");
+DEFINE_bool(
+    profile,
+    true,
+    "Report request latency and optional model stage timings");
+
+namespace {
+
+void print_profile(
+    const executorch::extension::audio::TtsMetrics& metrics,
+    double model_load_ms,
+    double session_create_ms) {
+  std::cerr << std::fixed << std::setprecision(3)
+            << "Profile: model_load_ms=" << model_load_ms
+            << " session_create_ms=" << session_create_ms
+            << " total_latency_ms=" << metrics.total_latency_ms
+            << " callback_latency_ms=" << metrics.callback_latency_ms
+            << " audio_duration_ms=" << metrics.audio_duration_ms
+            << " audio_samples=" << metrics.audio_samples
+            << " audio_chunks=" << metrics.audio_chunks << " ttfa_ms=";
+  if (metrics.time_to_first_audio_ms) {
+    std::cerr << *metrics.time_to_first_audio_ms;
+  } else {
+    std::cerr << "n/a";
+  }
+  std::cerr << " rtf=";
+  if (metrics.real_time_factor) {
+    std::cerr << std::setprecision(6) << *metrics.real_time_factor
+              << std::setprecision(3);
+  } else {
+    std::cerr << "n/a";
+  }
+  std::cerr << '\n';
+  for (const auto& stage : metrics.stages) {
+    std::cerr << "Profile stage " << stage.name << ": calls=" << stage.calls
+              << " total_ms=" << stage.total_ms << " mean_ms="
+              << stage.total_ms / static_cast<double>(stage.calls)
+              << " max_ms=" << stage.max_ms << '\n';
+  }
+}
+
+} // namespace
 
 namespace audio = executorch::extension::audio;
 
@@ -55,6 +98,8 @@ struct Synthesizer {
   std::unique_ptr<audio::TtsModel> model;
   std::unique_ptr<audio::TtsSession> session;
   int64_t sample_rate;
+  // When the model was created, before its session.
+  std::chrono::steady_clock::time_point loaded;
 };
 
 Synthesizer open_synthesizer(const std::string& dir) {
@@ -67,6 +112,7 @@ Synthesizer open_synthesizer(const std::string& dir) {
     audio::PteModelDir& pte_dir = *synthesizer.pte_dir;
     synthesizer.model =
         audio::create_tts_model(pte_dir, audio::ProgramRef(*pte_dir.program));
+    synthesizer.loaded = std::chrono::steady_clock::now();
     synthesizer.session =
         synthesizer.model->create_session(audio::RunnerRef(*pte_dir.program));
     synthesizer.sample_rate = pte_dir.contract.sample_rate;
@@ -75,6 +121,7 @@ Synthesizer open_synthesizer(const std::string& dir) {
 #endif
   const auto model_dir = audio::AudioModelDir::load(dir);
   synthesizer.model = audio::create_tts_model(model_dir, model_dir.model);
+  synthesizer.loaded = std::chrono::steady_clock::now();
   synthesizer.host =
       ptn::GgmlEngineHost::create({.cpu_threads = FLAGS_threads});
   synthesizer.runner = std::make_unique<ptn::Session>(
@@ -108,22 +155,39 @@ int main(int argc, char** argv) {
         }
       }
     }
+    using Clock = std::chrono::steady_clock;
+    const auto load_start = FLAGS_profile ? Clock::now() : Clock::time_point{};
     const Synthesizer synthesizer = open_synthesizer(FLAGS_model_dir);
+    const auto session_end = FLAGS_profile ? Clock::now() : Clock::time_point{};
+    std::optional<audio::TtsProfile> profile;
+    if (FLAGS_profile) {
+      profile.emplace(synthesizer.sample_rate);
+    }
     std::ofstream output(FLAGS_output, std::ios::binary);
     if (!output) {
       throw std::system_error(
           errno, std::generic_category(), "Cannot open " + FLAGS_output);
     }
     output.exceptions(std::ios::failbit | std::ios::badbit);
-    const audio::TtsStatus status =
-        synthesizer.session->synthesize(input, [&](std::span<const float> pcm) {
-          output.write(
-              // cppcheck-suppress invalidPointerCast ; write raw PCM bytes
-              reinterpret_cast<const char*>(pcm.data()),
-              pcm.size_bytes());
-          return true;
-        });
+    const audio::AudioCallback on_audio = [&](std::span<const float> pcm) {
+      // cppcheck-suppress invalidPointerCast ; write raw PCM bytes
+      output.write(reinterpret_cast<const char*>(pcm.data()), pcm.size_bytes());
+      return true;
+    };
+    const audio::TtsStatus status = profile
+        ? synthesizer.session->synthesize_profiled(input, on_audio, *profile)
+        : synthesizer.session->synthesize(input, on_audio);
     output.close();
+    if (profile) {
+      print_profile(
+          profile->metrics(),
+          std::chrono::duration<double, std::milli>(
+              synthesizer.loaded - load_start)
+              .count(),
+          std::chrono::duration<double, std::milli>(
+              session_end - synthesizer.loaded)
+              .count());
+    }
     std::cerr << "Wrote mono float32 PCM at " << synthesizer.sample_rate
               << " Hz: "
               << (status == audio::TtsStatus::kTruncated

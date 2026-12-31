@@ -30,6 +30,7 @@ add_library(
   models/pocket_tts/PocketTtsModel.cpp
   tts/TtsModel.cpp
   tts/TtsModels.cpp
+  tts/TtsProfile.cpp
 )
 target_compile_features(extension_audio_runtime PUBLIC cxx_std_20)
 target_compile_options(
@@ -72,6 +73,7 @@ if(EXECUTORCH_BUILD_TESTS)
     models/phonon/test/PhononModelTest.cpp
     models/pocket_tts/test/PocketTtsModelTest.cpp
     tts/test/TtsModelTest.cpp
+    tts/test/TtsProfileTest.cpp
   )
   target_link_libraries(
     extension_audio_runtime_test PRIVATE extension_audio_runtime native_package

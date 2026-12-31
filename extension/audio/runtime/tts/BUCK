@@ -6,8 +6,14 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.cxx_library,
     name = "tts_model",
-    srcs = ["TtsModel.cpp"],
-    exported_headers = ["TtsModel.h"],
+    srcs = [
+        "TtsModel.cpp",
+        "TtsProfile.cpp",
+    ],
+    exported_headers = [
+        "TtsModel.h",
+        "TtsProfile.h",
+    ],
     exported_deps = [
         "//executorch/extension/audio/runtime:audio_model_dir",
         "//executorch/extension/audio/runtime/common:program",
@@ -25,6 +31,13 @@ fbcode_target(
         "//executorch/extension/audio/runtime/models/pocket_tts:pocket_tts",
     ],
     visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "tts_profile_test",
+    srcs = ["test/TtsProfileTest.cpp"],
+    deps = [":tts_model"],
 )
 
 fbcode_target(

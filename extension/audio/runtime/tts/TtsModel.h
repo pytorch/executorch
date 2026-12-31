@@ -19,6 +19,7 @@
 
 #include <executorch/extension/audio/runtime/AudioModelDir.h>
 #include <executorch/extension/audio/runtime/common/Program.h>
+#include <executorch/extension/audio/runtime/tts/TtsProfile.h>
 
 namespace executorch::extension::audio {
 
@@ -29,6 +30,9 @@ struct TtsInput {
   // Finite and nonnegative. Omit to use the model's default.
   std::optional<float> temperature;
   uint64_t seed = 0;
+  // Set by synthesize_profiled for optional model/component timing scopes.
+  // Valid only for this synchronous synthesis call; do not retain it.
+  TtsProfile* profile = nullptr;
 };
 
 enum class TtsStatus {
@@ -49,6 +53,8 @@ void check_input(const TtsInput& input, const TtsCapabilities& capabilities);
 
 // Mono PCM at the contract's sample rate, in model-dependent chunks.
 // The span expires on return. Returning false ends synthesis with kStopped.
+// Models call it synchronously on the synthesis thread, only while synthesize
+// runs, and must not retain the callback.
 using AudioCallback = std::function<bool(std::span<const float> pcm)>;
 
 // One active synthesis per session.
@@ -59,6 +65,15 @@ class TtsSession {
   virtual TtsStatus synthesize(
       const TtsInput& input,
       const AudioCallback& on_audio) = 0;
+
+  // Profiles any implementation without model-specific timing code. Callbacks
+  // must be synchronous, on the calling thread. Preserves status and
+  // exceptions; on failure the profile contains partial metrics with
+  // failed=true.
+  TtsStatus synthesize_profiled(
+      const TtsInput& input,
+      const AudioCallback& on_audio,
+      TtsProfile& profile);
 };
 
 class TtsModel {

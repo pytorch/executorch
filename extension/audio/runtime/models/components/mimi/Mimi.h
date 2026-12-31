@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <executorch/extension/audio/runtime/common/Program.h>
+#include <executorch/extension/audio/runtime/tts/TtsProfile.h>
 
 namespace executorch::extension::audio::mimi {
 
@@ -33,7 +34,9 @@ class Decoder {
   void reset();
 
   // The returned mono PCM frame is valid until the next decode.
-  std::span<const float> decode(std::span<const float> latent);
+  std::span<const float> decode(
+      std::span<const float> latent,
+      TtsProfile* profile = nullptr);
 
  private:
   RunnerRef session_;

@@ -13,6 +13,35 @@
 
 namespace executorch::extension::audio {
 
+TtsStatus TtsSession::synthesize_profiled(
+    const TtsInput& input,
+    const AudioCallback& on_audio,
+    TtsProfile& profile) {
+  profile.begin();
+  try {
+    TtsInput profiled_input = input;
+    profiled_input.profile = &profile;
+    const TtsStatus status =
+        synthesize(profiled_input, [&](std::span<const float> pcm) {
+          const auto arrival = profile.clock_();
+          profile.audio(pcm.size(), arrival);
+          try {
+            const bool keep_going = on_audio(pcm);
+            profile.callback(arrival);
+            return keep_going;
+          } catch (...) {
+            profile.callback(arrival);
+            throw;
+          }
+        });
+    profile.finish(false);
+    return status;
+  } catch (...) {
+    profile.finish(true);
+    throw;
+  }
+}
+
 // cppcheck-suppress unusedFunction
 void check_input(const TtsInput& input, const TtsCapabilities& capabilities) {
   const bool text = std::holds_alternative<std::string>(input.text);

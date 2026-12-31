@@ -17,6 +17,7 @@ from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, to_edge
 from executorch.exir.native import to_native
 
 DIM, LATENT_DIM, FRAME_SAMPLES = 4, 2, 3
+SAMPLE_RATE = 24000
 MAX_PREFILL, MAX_CONTEXT = 16, 512
 AUDIO_BOS_ID = 65536
 BOS = 0.5
@@ -89,7 +90,7 @@ def save_package(directory, model, programs, frame_rate, temperature=0.5, **meta
         programs,
         metadata={
             "model": model,
-            "sample_rate": 24000,
+            "sample_rate": SAMPLE_RATE,
             "mimi_state_in_program": 1,
             "dim": DIM,
             "latent_dim": LATENT_DIM,
@@ -123,7 +124,7 @@ def save_pte_package(
     program = to_edge(
         programs,
         constant_methods={
-            "sample_rate": 24000,
+            "sample_rate": SAMPLE_RATE,
             "mimi_state_in_program": 0,
             "dim": DIM,
             "latent_dim": LATENT_DIM,
@@ -145,7 +146,7 @@ def save_pte_package(
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
 
 
-def synthesize(directory, text=None, phonemes=None, temperature=None):
+def _run(directory, text, phonemes=None, temperature=None, *, profile=True):
     output = Path(directory) / "output.f32"
     command = [
         os.environ["ET_AUDIO"],
@@ -155,11 +156,61 @@ def synthesize(directory, text=None, phonemes=None, temperature=None):
     command += ["--phonemes_stdin"] if phonemes is not None else [f"--text={text}"]
     if temperature is not None:
         command.append(f"--temperature={temperature}")
+    if not profile:
+        command.append("--profile=false")
     result = subprocess.run(
         command, input=phonemes, text=True, capture_output=True, check=True
     )
-    status = "truncated" if "truncated" in result.stderr else "complete"
-    return np.fromfile(output, dtype=np.float32).reshape(-1, FRAME_SAMPLES), status
+    return (
+        np.fromfile(output, dtype=np.float32).reshape(-1, FRAME_SAMPLES),
+        result.stderr,
+    )
+
+
+def synthesize(directory, text=None, phonemes=None, temperature=None):
+    pcm, report = _run(directory, text, phonemes, temperature)
+    return pcm, "truncated" if "truncated" in report else "complete"
+
+
+def assert_mimi_profile(test, directory, text, expected):
+    pcm, report = _run(directory, text, temperature=0)
+    unprofiled, stderr = _run(directory, text, temperature=0, profile=False)
+    np.testing.assert_array_equal(pcm, expected)
+    np.testing.assert_array_equal(pcm, unprofiled)
+    test.assertNotIn("Profile", stderr)
+
+    def fields(prefix):
+        lines = [
+            line.removeprefix(prefix)
+            for line in report.splitlines()
+            if line.startswith(prefix)
+        ]
+        test.assertEqual(len(lines), 1, report)
+        return dict(field.split("=") for field in lines[0].split())
+
+    metrics = fields("Profile: ")
+    test.assertEqual(int(metrics["audio_samples"]), pcm.size)
+    test.assertEqual(int(metrics["audio_chunks"]), len(pcm))
+    duration = 1000 * pcm.size / SAMPLE_RATE
+    test.assertAlmostEqual(float(metrics["audio_duration_ms"]), duration, places=3)
+    total = float(metrics["total_latency_ms"])
+    for key in ("ttfa_ms", "callback_latency_ms"):
+        test.assertGreaterEqual(float(metrics[key]), 0)
+        test.assertLessEqual(float(metrics[key]), total)
+    test.assertGreaterEqual(float(metrics["model_load_ms"]), 0)
+    test.assertGreaterEqual(float(metrics["session_create_ms"]), 0)
+    test.assertAlmostEqual(float(metrics["rtf"]) * duration, total, delta=0.002)
+
+    stage = fields("Profile stage mimi.decode: ")
+    test.assertEqual(int(stage["calls"]), len(pcm))
+    decode = float(stage["total_ms"])
+    mean = float(stage["mean_ms"])
+    maximum = float(stage["max_ms"])
+    test.assertGreaterEqual(mean, 0)
+    test.assertAlmostEqual(mean, decode / len(pcm), delta=0.001)
+    test.assertLessEqual(mean, maximum)
+    test.assertLessEqual(maximum, decode)
+    test.assertLessEqual(decode, total)
 
 
 def frames(count_start, position_start, n):

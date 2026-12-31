@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -208,3 +209,37 @@ class PocketTtsSessionTest(unittest.TestCase):
                     with self.assertRaises(subprocess.CalledProcessError) as error:
                         fixture.synthesize(eos, text, phonemes=phonemes)
                     self.assertIn(message, error.exception.stderr)
+
+    def test_profiling_preserves_pcm_and_times_mimi(self):
+        expected = self.eos_frames(SHORT, 5)
+        for package in (self.eos, self.eos_pte):
+            with self.subTest(package=package.name):
+                fixture.assert_mimi_profile(self, package, SHORT, expected)
+
+    def test_invalid_sample_rate_fails_before_truncating_output_in_both_modes(self):
+        directory = Path(self.temp.name) / "invalid-rate"
+        directory.mkdir()
+        fixture.save_package(
+            directory,
+            "pocket_tts",
+            fixture.export_programs(self.eos_position),
+            frame_rate=10.0,
+            sample_rate=0,
+        )
+        output = directory / "existing.f32"
+        output.write_bytes(b"existing audio")
+        for enabled in ("false", "true"):
+            result = subprocess.run(
+                [
+                    os.environ["ET_AUDIO"],
+                    f"--model_dir={directory}",
+                    f"--output={output}",
+                    f"--text={SHORT}",
+                    f"--profile={enabled}",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("sample_rate must be positive, got 0", result.stderr)
+            self.assertEqual(output.read_bytes(), b"existing audio")

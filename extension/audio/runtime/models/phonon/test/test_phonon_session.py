@@ -166,6 +166,12 @@ class PhononSessionTest(unittest.TestCase):
                 )
                 self.assertEqual(status, "complete")
 
+    def test_profiling_preserves_pcm_and_times_mimi(self):
+        expected = fixture.frames(0, self.short_start, 6)
+        for package in (self.eos, self.eos_pte):
+            with self.subTest(package=package.name):
+                fixture.assert_mimi_profile(self, package, SHORT, expected)
+
     def test_loads_external_weights(self):
         self.assertTrue(any(p.suffix == ".ptd" for p in self.external_pte.iterdir()))
         pcm, _ = fixture.synthesize(self.external_pte, SHORT, temperature=0)

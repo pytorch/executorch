@@ -85,7 +85,10 @@ void Decoder::reset() {
   }
 }
 
-std::span<const float> Decoder::decode(std::span<const float> latent) {
+std::span<const float> Decoder::decode(
+    std::span<const float> latent,
+    TtsProfile* profile) {
+  TtsProfile::Scope scope(profile, "mimi.decode");
   if (static_cast<int64_t>(latent.size()) != config_.latent_dim) {
     throw std::invalid_argument("mimi_decode takes latent_dim values");
   }

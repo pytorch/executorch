@@ -62,6 +62,15 @@ shows the full configuration and runs both models' session tests.
 
 `EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`.
 
+## TTS profiling
+
+`et_audio` reports timings to stderr unless you pass `--profile=false`.
+`ttfa_ms` measures time to the first nonempty audio chunk. `rtf` divides
+synthesis time, including callbacks, by the duration of the audio delivered.
+
+In C++, pass a [`TtsProfile`](tts/TtsProfile.h) to
+[`TtsSession::synthesize_profiled`](tts/TtsModel.h).
+
 ## Compatibility
 
 The C++ API supports source compatibility. Rebuild callers when updating
