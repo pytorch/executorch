@@ -164,6 +164,7 @@ PORTABLE_KERNELS_SRCS = [
     "kernels/portable/cpu/op_max.cpp",
     "kernels/portable/cpu/op_max_pool2d_with_indices.cpp",
     "kernels/portable/cpu/op_max_pool2d_with_indices_backward.cpp",
+    "kernels/portable/cpu/op_max_pool3d_with_indices.cpp",
     "kernels/portable/cpu/op_maximum.cpp",
     "kernels/portable/cpu/op_mean.cpp",
     "kernels/portable/cpu/op_min.cpp",

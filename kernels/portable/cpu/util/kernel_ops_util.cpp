@@ -786,6 +786,77 @@ void get_max_pool2d_with_indices_out_target_size(
       in, 2, kernel_size, stride, padding, dilation, out_sizes, ceil_mode);
 }
 
+bool check_max_pool3d_with_indices_args(
+    const Tensor& in,
+    IntArrayRef kernel_size,
+    IntArrayRef stride,
+    IntArrayRef padding,
+    IntArrayRef dilation,
+    bool ceil_mode,
+    const Tensor& out,
+    const Tensor& indices) {
+  const auto rank = in.dim();
+  ET_CHECK_OR_RETURN_FALSE(
+      rank == 4 || rank == 5,
+      "Expected 4D or 5D input tensor, got %" ET_PRI_TENSOR_DIM "D",
+      rank);
+  ET_CHECK_OR_RETURN_FALSE(
+      out.dim() == rank && indices.dim() == rank,
+      "Expected out and indices to match input rank %" ET_PRI_TENSOR_DIM,
+      rank);
+  ET_CHECK_OR_RETURN_FALSE(
+      in.size(rank - 4) > 0, "Expected non-zero channel dimension");
+  ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
+  ET_CHECK_OR_RETURN_FALSE(
+      indices.scalar_type() == ScalarType::Long,
+      "Expected indices tensor to have dtype Long");
+  ET_LOG_AND_RETURN_IF_FALSE(kernel_size_is_valid(kernel_size, 3));
+  ET_LOG_AND_RETURN_IF_FALSE(stride_is_valid(stride, 3, true));
+  ET_LOG_AND_RETURN_IF_FALSE(padding_is_valid(padding, kernel_size, 3, true));
+  ET_LOG_AND_RETURN_IF_FALSE(dilation_is_valid(dilation, 3));
+
+  constexpr auto limit = std::numeric_limits<int32_t>::max();
+  for (const auto i : c10::irange(3)) {
+    const int64_t in_size = in.size(rank - 3 + i);
+    const auto k = val_at(kernel_size, i);
+    const auto s = val_at(stride, i, k);
+    const auto d = val_at(dilation, i);
+    ET_CHECK_OR_RETURN_FALSE(
+        in_size > 0,
+        "Expected positive spatial size on axis %d, got %" PRId64,
+        i,
+        in_size);
+    ET_CHECK_OR_RETURN_FALSE(
+        k <= limit && s <= limit && d <= limit,
+        "Pooling parameters exceed INT32_MAX on axis %d",
+        i);
+    // Reject negative numerators before division truncates toward zero.
+    ET_CHECK_OR_RETURN_FALSE(
+        in_size + 2 * val_at(padding, i) + (ceil_mode ? s - 1 : 0) >
+            d * (k - 1),
+        "Kernel window exceeds padded input size on axis %d",
+        i);
+  }
+  return true;
+}
+
+void get_max_pool3d_with_indices_out_target_size(
+    const Tensor& in,
+    IntArrayRef kernel_size,
+    IntArrayRef stride,
+    IntArrayRef padding,
+    IntArrayRef dilation,
+    bool ceil_mode,
+    executorch::aten::SizesType* out_sizes,
+    size_t* out_ndim) {
+  *out_ndim = in.dim();
+  for (const auto i : c10::irange(in.dim() - 3)) {
+    out_sizes[i] = in.size(i);
+  }
+  calculate_kernel_output_sizes(
+      in, 3, kernel_size, stride, padding, dilation, out_sizes, ceil_mode);
+}
+
 bool check_masked_fill_args(
     const Tensor& in,
     const Tensor& mask,
