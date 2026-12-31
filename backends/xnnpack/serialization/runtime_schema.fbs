@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright 2026 Arm Limited and/or its affiliates.
 
 namespace fb_xnnpack;
 
@@ -104,6 +105,7 @@ table XNNTensorValue {
   // does this value need to be quantized dynamically at runtime?
   // if we are quantizing at runtime, this field points to a target dtype
   dq_datatype:XNNDatatype = xnn_datatype_invalid;
+  has_static_shape:bool = false;
 }
 
 table XNNQuantizedTensorValue {
@@ -165,6 +167,7 @@ union XNodeUnion {
   XNNDepthToSpace2d,
   XNNStaticMean: _XNNStaticReduce,
   XNNStaticMax: _XNNStaticReduce,
+  XNNStaticSum: _XNNStaticReduce,
 }
 
 union XValueUnion {

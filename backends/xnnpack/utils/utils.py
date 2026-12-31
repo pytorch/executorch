@@ -78,17 +78,17 @@ def is_dtype_cast(node: torch.fx.Node) -> bool:
     )
 
 
-def normalize_mean_dims(mean_dims: Sequence[int] | int | None, rank: int) -> List[int]:
-    """Return mean dims as non-negative indices for the given rank."""
+def normalize_reduction_dims(dims: Sequence[int] | int | None, rank: int) -> List[int]:
+    """Return reduction dims as non-negative indices for the given rank."""
     if rank <= 0:
         raise ValueError(f"Expected rank > 0, got {rank}")
-    if isinstance(mean_dims, int):
-        mean_dims = [mean_dims]
-    # None and an empty list both average over every dim.
-    if not mean_dims:
+    if isinstance(dims, int):
+        dims = [dims]
+    # None and an empty list both reduce over every dim.
+    if not dims:
         return list(range(rank))
     normalized_dims = []
-    for dim in mean_dims:
+    for dim in dims:
         if dim < -rank or dim >= rank:
             raise ValueError(f"Dimension out of range: {dim} for rank {rank}")
         normalized_dims.append(dim % rank)
@@ -101,6 +101,8 @@ def is_global_avg_pool_mean(node: torch.fx.Node) -> bool:
     keepdim=True, which lowers to Global Average Pooling on an NHWC input.
     XNNPACK has no bf16 Global Average Pooling, so this is False for bf16.
     """
+    if node.target != exir_ops.edge.aten.mean.dim:
+        return False
     if not (len(node.args) >= 3 and bool(node.args[2])):
         return False
     if node.meta["val"].dtype == torch.bfloat16:
@@ -109,7 +111,7 @@ def is_global_avg_pool_mean(node: torch.fx.Node) -> bool:
     # itself keeps this valid inside ChannelsLastTaggedReshapePass, which can
     # replace the mean's input with a node that has no "val" yet.
     rank = node.meta["val"].dim()
-    return rank == 4 and sorted(normalize_mean_dims(node.args[1], rank)) == [2, 3]
+    return rank == 4 and sorted(normalize_reduction_dims(node.args[1], rank)) == [2, 3]
 
 
 def normalize_pool2d_args(

@@ -1,4 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright 2026 Arm Limited and/or its affiliates.
 
 namespace fb_xnnpack;
 
@@ -100,6 +101,8 @@ table XNNTensorValue {
   // pointer to the variable that will be initialized with the Value ID upon successful return. If a
   // valid @a external_id was provided, the variable will be initialized with the @a external_id value.
   id_out:uint;
+  dq_datatype:XNNDatatype = xnn_datatype_invalid (deprecated);
+  has_static_shape:bool = false;
 }
 
 table XNNQuantizedTensorValue {
@@ -161,6 +164,7 @@ union XNodeUnion {
   XNNDepthToSpace2d,
   XNNStaticMean: _XNNStaticReduce,
   XNNStaticMax: _XNNStaticReduce,
+  XNNStaticSum: _XNNStaticReduce,
 }
 
 union XValueUnion {

@@ -21,30 +21,21 @@ from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     XNNGlobalAvgPooling2d,
     XNNGraph,
     XNNStaticMean,
+    XNNStaticSum,
     XNode,
 )
 from executorch.backends.xnnpack.utils.utils import (
     get_input_node,
     is_global_avg_pool_mean,
-    normalize_mean_dims,
+    normalize_reduction_dims,
 )
 from executorch.backends.xnnpack.utils.xnnpack_constants import XNN_FLAG_KEEP_DIMS
 
 
-@register_node_visitor
-class MeanDim(NodeVisitor):
-    """
-    A mean.dim that is not bf16, over the innermost dimensions of a 4D tensor
-    with keepdim=True (dims normalizing to [2, 3]), is lowered to Global
-    Average Pooling on an NHWC input. Any other mean.dim is lowered to a
-    static mean reduction on the NCHW input, which the runtime computes in
-    fp32 for bf16.
-    """
+class StaticReduceDim(NodeVisitor):
+    """Serialize tensor reductions with static axes in the input's logical layout."""
 
-    target = "aten.mean.dim"
-
-    def __init__(self, *args) -> None:
-        super().__init__(*args)
+    reduction_type: type[XNNStaticMean] | type[XNNStaticSum]
 
     def define_node(
         self,
@@ -55,7 +46,7 @@ class MeanDim(NodeVisitor):
     ) -> None:
         check_or_raise(
             node.kwargs.get("dtype") is None,
-            "XNNPACK does not support mean.dim with dtype",
+            f"XNNPACK does not support {self.target} with dtype",
         )
 
         global_avg_pool = is_global_avg_pool_mean(node)
@@ -76,12 +67,14 @@ class MeanDim(NodeVisitor):
                     ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False
                 ),
                 "Internal layout error: ChannelsLastTaggedReshapePass gave an NHWC "
-                "input to a mean.dim that reduces over NCHW dims",
+                f"input to {self.target} that reduces over NCHW dims",
             )
             input_rank = len(get_tensor_value(xnn_graph.xvalues[input_id]).dims)
             keepdim = len(node.args) >= 3 and bool(node.args[2])
-            xnode_union = XNNStaticMean(
-                reduction_axes=sorted(normalize_mean_dims(node.args[1], input_rank)),
+            xnode_union = self.reduction_type(
+                reduction_axes=sorted(
+                    normalize_reduction_dims(node.args[1], input_rank)
+                ),
                 input_id=input_id,
                 output_id=output_id,
                 flags=XNN_FLAG_KEEP_DIMS if keepdim else 0,
@@ -89,3 +82,15 @@ class MeanDim(NodeVisitor):
 
         ser_node = XNode(xnode_union=xnode_union, debug_handle=debug_handle)
         xnn_graph.xnodes.append(ser_node)
+
+
+@register_node_visitor
+class MeanDim(StaticReduceDim):
+    target = "aten.mean.dim"
+    reduction_type = XNNStaticMean
+
+
+@register_node_visitor
+class SumDim(StaticReduceDim):
+    target = "aten.sum.dim_IntList"
+    reduction_type = XNNStaticSum

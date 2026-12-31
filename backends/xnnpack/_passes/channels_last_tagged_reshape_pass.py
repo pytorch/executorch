@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -85,6 +86,7 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
     memory_sensitive_ops_nchw = {
         exir_ops.edge.aten.squeeze_copy.dim,
         exir_ops.edge.aten.squeeze_copy.dims,
+        exir_ops.edge.aten.sum.dim_IntList,
         exir_ops.edge.aten.unsqueeze_copy.default,
         exir_ops.edge.aten.linear.default,
         # XNNPACK softmax normalizes over the innermost dim, which is C in NHWC.
