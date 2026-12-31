@@ -26,6 +26,50 @@ from torch.export import export
 
 
 class SizeAnalysisToolTest(unittest.TestCase):
+    def test_lifted_tensor_data(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("persistent", torch.ones(1024))
+                self.register_buffer(
+                    "nonpersistent", torch.ones(1024) * 2, persistent=False
+                )
+                self.constant = torch.ones(1024) * 3
+
+            def forward(self, x):
+                return x + self.persistent + self.nonpersistent + self.constant
+
+        runtime = to_edge(
+            export(Model(), (torch.ones(1024),), strict=True)
+        ).to_executorch()
+        program = runtime.exported_program()
+        signature = program.graph_signature
+        expected_names = {
+            name
+            for mapping in (
+                signature.inputs_to_buffers,
+                signature.inputs_to_lifted_tensor_constants,
+            )
+            for name in mapping
+        }
+        self.assertEqual(
+            set(signature.inputs_to_buffers.values()), {"persistent", "nonpersistent"}
+        )
+        self.assertEqual(set(signature.non_persistent_buffers), {"nonpersistent"})
+        self.assertEqual(
+            set(signature.inputs_to_lifted_tensor_constants.values()), {"constant"}
+        )
+
+        result = generate_model_size_information(program, flatbuffer=runtime.buffer)
+        self.assertEqual(result["overview"]["total_tensor_data_size"], 12288)
+        self.assertEqual(
+            {tensor["name"] for tensor in result["tensor_data"]}, expected_names
+        )
+        for tensor in result["tensor_data"]:
+            self.assertEqual(tensor["numel"], 1024)
+            self.assertEqual(tensor["dtype"], "float32")
+            self.assertEqual(tensor["num_bytes"], 4096)
+
     def test_generate_model_size_analysis(self):
         class MyModel(torch.nn.Module):
             def __init__(self):
