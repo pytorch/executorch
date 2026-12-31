@@ -204,6 +204,7 @@ if [[ "${component}" == ggml* ]]; then
       COMPARE_PTE="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_pte" \
       TOKENIZER_RESOURCES="${PWD}/extension/llm/tokenizers/test/resources" \
       python -m unittest \
+        extension/audio/apps/server/conformance/test_asr_e2e.py \
         extension/audio/apps/server/conformance/test_tts_e2e.py \
         extension/audio/apps/server/frontend/tests/test_whisper_log_mel_parity.py \
         extension/audio/apps/server/python/tests/test_audio_server.py \

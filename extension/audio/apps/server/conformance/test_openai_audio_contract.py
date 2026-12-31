@@ -41,8 +41,8 @@ def run_conformance_checks(
     languages = card["languages"]
     test_case.assertIsInstance(voices, list)
     test_case.assertIsInstance(languages, list)
-    test_case.assertIsInstance(card["supports_speed"], bool)
-    test_case.assertIsInstance(card["normalizes_text"], bool)
+    for key in ("supports_temperature", "supports_speed", "normalizes_text"):
+        test_case.assertIsInstance(card[key], bool)
 
     def post_speech(
         payload: dict, content_type: str = "application/json"

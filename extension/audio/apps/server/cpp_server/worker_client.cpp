@@ -57,15 +57,15 @@ void close_fd(int& fd) {
   }
 }
 
+bool set_nonblock(int fd) {
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
 #if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 bool set_cloexec(int fd) {
   const int flags = ::fcntl(fd, F_GETFD, 0);
   return flags >= 0 && ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
-}
-
-bool set_nonblock(int fd) {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 bool create_cloexec_pipe(int fds[2]) {
@@ -83,9 +83,30 @@ bool create_cloexec_pipe(int fds[2]) {
 }
 #endif
 
-bool write_all_fd(int fd, std::string_view data) {
+enum class WriteStatus { kOk, kStoppedClean, kStoppedStalled, kError };
+
+WriteStatus write_all_fd(
+    int fd,
+    std::string_view data,
+    const std::function<bool()>& stop_requested,
+    double stop_grace_s) {
   size_t offset = 0;
+  std::optional<std::chrono::steady_clock::time_point> stop_deadline;
   while (offset < data.size()) {
+    if (stop_requested()) {
+      if (offset == 0) {
+        return WriteStatus::kStoppedClean;
+      }
+      if (!stop_deadline.has_value()) {
+        const auto grace =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::duration<double>(std::max(0.0, stop_grace_s)));
+        stop_deadline = std::chrono::steady_clock::now() + grace;
+      }
+      if (std::chrono::steady_clock::now() >= *stop_deadline) {
+        return WriteStatus::kStoppedStalled;
+      }
+    }
     const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
     if (n > 0) {
       offset += static_cast<size_t>(n);
@@ -94,9 +115,20 @@ bool write_all_fd(int fd, std::string_view data) {
     if (n < 0 && errno == EINTR) {
       continue;
     }
-    return false;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      pollfd pfd{fd, POLLOUT, 0};
+      const int pr = ::poll(&pfd, 1, 50);
+      if (pr < 0 && errno != EINTR) {
+        return WriteStatus::kError;
+      }
+      if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return WriteStatus::kError;
+      }
+      continue;
+    }
+    return WriteStatus::kError;
   }
-  return true;
+  return WriteStatus::kOk;
 }
 
 #if EXECUTORCH_AUDIO_SERVER_CAN_FORK
@@ -350,81 +382,6 @@ SynthesisStats SynthesisStats::from_message(const nlohmann::json& msg) {
   return stats;
 }
 
-std::optional<std::vector<uint8_t>> base64_decode_strict(
-    std::string_view encoded) {
-  static constexpr std::array<int8_t, 256> kTable = []() {
-    std::array<int8_t, 256> t{};
-    t.fill(-1);
-    const char* alpha =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (int i = 0; i < 64; ++i) {
-      t[static_cast<unsigned char>(alpha[i])] = static_cast<int8_t>(i);
-    }
-    return t;
-  }();
-
-  if (encoded.empty()) {
-    return std::vector<uint8_t>{};
-  }
-  if (encoded.size() % 4 != 0) {
-    return std::nullopt;
-  }
-
-  std::vector<uint8_t> out;
-  out.reserve((encoded.size() / 4) * 3);
-  for (size_t i = 0; i < encoded.size(); i += 4) {
-    const bool last_group = (i + 4 == encoded.size());
-    const unsigned char c0 = static_cast<unsigned char>(encoded[i]);
-    const unsigned char c1 = static_cast<unsigned char>(encoded[i + 1]);
-    const unsigned char c2 = static_cast<unsigned char>(encoded[i + 2]);
-    const unsigned char c3 = static_cast<unsigned char>(encoded[i + 3]);
-
-    const int8_t v0 = kTable[c0];
-    const int8_t v1 = kTable[c1];
-    if (v0 < 0 || v1 < 0) {
-      return std::nullopt;
-    }
-
-    if (c2 == '=') {
-      if (!last_group || c3 != '=') {
-        return std::nullopt;
-      }
-      const uint32_t v =
-          (static_cast<uint32_t>(v0) << 18) | (static_cast<uint32_t>(v1) << 12);
-      out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
-      break;
-    }
-
-    const int8_t v2 = kTable[c2];
-    if (v2 < 0) {
-      return std::nullopt;
-    }
-
-    if (c3 == '=') {
-      if (!last_group) {
-        return std::nullopt;
-      }
-      const uint32_t v = (static_cast<uint32_t>(v0) << 18) |
-          (static_cast<uint32_t>(v1) << 12) | (static_cast<uint32_t>(v2) << 6);
-      out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
-      out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
-      break;
-    }
-
-    const int8_t v3 = kTable[c3];
-    if (v3 < 0) {
-      return std::nullopt;
-    }
-    const uint32_t triple = (static_cast<uint32_t>(v0) << 18) |
-        (static_cast<uint32_t>(v1) << 12) | (static_cast<uint32_t>(v2) << 6) |
-        static_cast<uint32_t>(v3);
-    out.push_back(static_cast<uint8_t>((triple >> 16) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((triple >> 8) & 0xFFu));
-    out.push_back(static_cast<uint8_t>(triple & 0xFFu));
-  }
-  return out;
-}
-
 WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
   if (!msg.contains("ready") || !msg.at("ready").is_boolean() ||
       !msg.at("ready").get<bool>()) {
@@ -514,6 +471,15 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
     return it->get<int>();
   };
 
+  auto get_i64 = [&](const char* key, int64_t fallback) -> int64_t {
+    const auto it = msg.find(key);
+    if (it == msg.end() || it->is_null() || it->is_boolean() ||
+        !(it->is_number_integer() || it->is_number_unsigned())) {
+      return fallback;
+    }
+    return it->get<int64_t>();
+  };
+
   return WorkerCapabilities{
       .task = get_str("task", "tts"),
       .model = get_str("model", ""),
@@ -526,7 +492,11 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
       .supports_speed = get_bool("supports_speed", false),
       .normalizes_text = get_bool("normalizes_text", false),
       .supports_cancel = get_bool("supports_cancel", false),
-      .max_sessions = get_int("max_sessions", 1),
+      .mel_bins = get_i64("mel_bins", 0),
+      .min_frames = get_i64("min_frames", 0),
+      .max_frames = get_i64("max_frames", 0),
+      .hop_length = get_int("hop_length", kDefaultAsrHopLength),
+      .detects_language = get_bool("detects_language", false),
   };
 }
 
@@ -582,6 +552,9 @@ AudioWorkerClient::AudioWorkerClient(
       cancel_grace_s_(cancel_grace_s),
       read_buf_(std::move(initial_read_buf)) {
   ignore_sigpipe_once();
+  if (stdin_fd_ >= 0) {
+    (void)set_nonblock(stdin_fd_);
+  }
 }
 
 AudioWorkerClient::~AudioWorkerClient() {
@@ -753,21 +726,31 @@ AudioWorkerClient::LineStatus AudioWorkerClient::read_line(
   }
 }
 
-void AudioWorkerClient::cancel_and_drain(uint64_t request_id) {
-  const bool bounded = capabilities_.supports_cancel;
+static bool is_set(const std::atomic<bool>* stop_flag) noexcept {
+  return stop_flag != nullptr && stop_flag->load(std::memory_order_acquire);
+}
+
+void AudioWorkerClient::cancel_and_drain(
+    uint64_t request_id,
+    const std::atomic<bool>* stop_flag) {
+  bool bounded = capabilities_.supports_cancel;
   bool settled = false;
   if (!bounded || cancel_request(request_id)) {
     const auto grace = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double>(std::max(0.0, cancel_grace_s_)));
-    const auto deadline = std::chrono::steady_clock::now() + grace;
+    auto deadline = std::chrono::steady_clock::now() + grace;
     bool dummy_pollin = false;
     while (true) {
       const auto now = std::chrono::steady_clock::now();
+      if (!bounded && (closed_ || is_set(stop_flag))) {
+        bounded = true;
+        deadline = now + grace;
+      }
       const bool has_buffered_line = read_buf_.find('\n') != std::string::npos;
       if (bounded && now >= deadline && !has_buffered_line) {
         break;
       }
-      int rem_ms = -1;
+      int rem_ms = 100;
       if (has_buffered_line) {
         rem_ms = 0;
       } else if (bounded) {
@@ -781,7 +764,10 @@ void AudioWorkerClient::cancel_and_drain(uint64_t request_id) {
       std::string line;
       const LineStatus st = read_line(line, -1, dummy_pollin, rem_ms);
       if (st == LineStatus::kTimeout) {
-        break;
+        if (bounded) {
+          break;
+        }
+        continue;
       }
       if (st != LineStatus::kLine) {
         record_fatal(WorkerError("worker exited while cancelling request"));
@@ -816,15 +802,29 @@ void AudioWorkerClient::cancel_and_drain(uint64_t request_id) {
   }
 }
 
-SynthesisResult AudioWorkerClient::synthesize(
-    const ValidatedSpeechRequest& req,
-    const ChunkCallback& on_chunk,
-    int client_fd) {
-  bool watch_client_pollin = true;
+static WorkerError parse_error_frame(const nlohmann::json& msg) {
+  const auto& err_val = msg.at("error");
+  const std::string err_msg =
+      err_val.is_string() ? err_val.get<std::string>() : err_val.dump();
+  std::optional<std::string> err_code;
+  if (msg.contains("code") && msg.at("code").is_string()) {
+    err_code = msg.at("code").get<std::string>();
+  }
+  return WorkerError(err_msg, std::move(err_code));
+}
+
+bool AudioWorkerClient::acquire_request_lock(
+    std::unique_lock<std::timed_mutex>& out_lock,
+    int client_fd,
+    bool& watch_client_pollin,
+    const std::atomic<bool>* stop_flag) {
   while (!request_mutex_.try_lock_for(std::chrono::milliseconds(20))) {
+    if (is_set(stop_flag)) {
+      return false;
+    }
     if (client_fd >= 0 &&
         check_client_disconnect(client_fd, watch_client_pollin)) {
-      return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
+      return false;
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (closed_) {
@@ -834,7 +834,22 @@ SynthesisResult AudioWorkerClient::synthesize(
       throw *terminal_error_;
     }
   }
-  std::unique_lock<std::timed_mutex> req_lock(request_mutex_, std::adopt_lock);
+  out_lock =
+      std::unique_lock<std::timed_mutex>(request_mutex_, std::adopt_lock);
+  return !is_set(stop_flag);
+}
+
+SynthesisResult AudioWorkerClient::synthesize(
+    const ValidatedSpeechRequest& req,
+    const ChunkCallback& on_chunk,
+    int client_fd,
+    const std::atomic<bool>* stop_flag) {
+  bool watch_client_pollin = true;
+  std::unique_lock<std::timed_mutex> req_lock;
+  if (!acquire_request_lock(
+          req_lock, client_fd, watch_client_pollin, stop_flag)) {
+    return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
+  }
 
   const uint64_t request_id = allocate_request_id();
   if (stdin_fd_ < 0 || stdout_fd_ < 0) {
@@ -858,7 +873,19 @@ SynthesisResult AudioWorkerClient::synthesize(
       {"text", req.text},
   };
   const std::string request_line = payload.dump() + "\n";
-  if (!write_all_fd(stdin_fd_, request_line)) {
+  const WriteStatus ws = write_all_fd(
+      stdin_fd_,
+      request_line,
+      [&] { return closed_ || is_set(stop_flag); },
+      cancel_grace_s_);
+  if (ws == WriteStatus::kStoppedClean) {
+    return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
+  }
+  if (ws == WriteStatus::kStoppedStalled) {
+    record_fatal(WorkerError("server stopped while writing request to worker"));
+    return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
+  }
+  if (ws != WriteStatus::kOk) {
     throw record_fatal(WorkerError("failed to write request to worker"));
   }
 
@@ -871,7 +898,7 @@ SynthesisResult AudioWorkerClient::synthesize(
       continue;
     }
     if (st == LineStatus::kDisconnected) {
-      cancel_and_drain(request_id);
+      cancel_and_drain(request_id, stop_flag);
       return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
     }
     if (st == LineStatus::kEof) {
@@ -901,7 +928,7 @@ SynthesisResult AudioWorkerClient::synthesize(
             WorkerError("invalid base64 audio chunk from worker"));
       }
       if (!on_chunk(*pcm)) {
-        cancel_and_drain(request_id);
+        cancel_and_drain(request_id, stop_flag);
         return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
       }
     } else if (
@@ -910,18 +937,107 @@ SynthesisResult AudioWorkerClient::synthesize(
       return SynthesisResult{
           StreamOutcome::kCompleted, SynthesisStats::from_message(msg)};
     } else if (msg.contains("error")) {
-      const auto& err_val = msg.at("error");
-      const std::string err_msg =
-          err_val.is_string() ? err_val.get<std::string>() : err_val.dump();
-      std::optional<std::string> err_code;
-      if (msg.contains("code") && msg.at("code").is_string()) {
-        err_code = msg.at("code").get<std::string>();
-      }
-      throw WorkerError(err_msg, std::move(err_code));
+      throw parse_error_frame(msg);
     } else {
       throw record_fatal(WorkerError("unexpected worker frame: " + msg.dump()));
     }
   }
+}
+
+TranscriptionResult AudioWorkerClient::transcribe(
+    const ValidatedTranscriptionRequest& req,
+    int client_fd,
+    const std::atomic<bool>* stop_flag) {
+  bool watch_client_pollin = true;
+  std::unique_lock<std::timed_mutex> req_lock;
+  if (!acquire_request_lock(
+          req_lock, client_fd, watch_client_pollin, stop_flag)) {
+    return TranscriptionResult{StreamOutcome::kDisconnected, {}, "complete"};
+  }
+
+  const uint64_t request_id = allocate_request_id();
+  if (stdin_fd_ < 0 || stdout_fd_ < 0) {
+    throw record_fatal(WorkerError("worker stdio pipes are closed"));
+  }
+
+  const nlohmann::json payload{
+      {"op", "transcribe"},
+      {"request_id", request_id},
+      {"wav_b64", base64_encode(req.wav_bytes)},
+      {"language",
+       req.language ? nlohmann::json(*req.language) : nlohmann::json(nullptr)},
+  };
+  const auto stopping = [&] { return closed_ || is_set(stop_flag); };
+  const WriteStatus ws =
+      write_all_fd(stdin_fd_, payload.dump() + "\n", stopping, cancel_grace_s_);
+  if (ws == WriteStatus::kStoppedClean) {
+    return TranscriptionResult{StreamOutcome::kDisconnected, {}, "complete"};
+  }
+  if (ws == WriteStatus::kStoppedStalled) {
+    record_fatal(WorkerError("server stopped while writing request to worker"));
+    return TranscriptionResult{StreamOutcome::kDisconnected, {}, "complete"};
+  }
+  if (ws != WriteStatus::kOk) {
+    throw record_fatal(WorkerError("failed to write request to worker"));
+  }
+
+  bool client_disconnected = false;
+  std::string line;
+  while (true) {
+    if (stopping()) {
+      cancel_and_drain(request_id, stop_flag);
+      return TranscriptionResult{StreamOutcome::kDisconnected, {}, "complete"};
+    }
+    bool dummy_pollin = false;
+    const LineStatus st = client_disconnected
+        ? read_line(line, -1, dummy_pollin, 100)
+        : read_line(line, client_fd, watch_client_pollin, 100);
+    if (st == LineStatus::kTimeout) {
+      continue;
+    }
+    if (st == LineStatus::kDisconnected) {
+      client_disconnected = true;
+      (void)cancel_request(request_id);
+      continue;
+    }
+    if (st == LineStatus::kEof) {
+      throw record_fatal(WorkerError("worker exited mid-request"));
+    }
+    if (st != LineStatus::kLine) {
+      throw record_fatal(WorkerError("worker stdout closed mid-request"));
+    }
+    break;
+  }
+
+  nlohmann::json msg;
+  try {
+    msg = decode_json_line(line);
+  } catch (const WorkerError& err) {
+    throw record_fatal(err);
+  }
+  if (client_disconnected) {
+    if ((msg.contains("done") && msg.at("done").is_boolean() &&
+         msg.at("done").get<bool>()) ||
+        msg.contains("error")) {
+      return TranscriptionResult{StreamOutcome::kDisconnected, {}, "complete"};
+    }
+    throw record_fatal(WorkerError("unexpected worker frame: " + msg.dump()));
+  }
+  if (msg.contains("done") && msg.at("done").is_boolean() &&
+      msg.at("done").get<bool>() && msg.contains("text") &&
+      msg.at("text").is_string()) {
+    TranscriptionResult res;
+    res.outcome = StreamOutcome::kCompleted;
+    res.text = msg.at("text").get<std::string>();
+    if (msg.contains("status") && msg.at("status").is_string()) {
+      res.status = msg.at("status").get<std::string>();
+    }
+    return res;
+  }
+  if (msg.contains("error")) {
+    throw parse_error_frame(msg);
+  }
+  throw record_fatal(WorkerError("unexpected worker frame: " + msg.dump()));
 }
 
 void AudioWorkerClient::close() {

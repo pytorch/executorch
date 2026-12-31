@@ -19,6 +19,9 @@ runtime.cxx_library(
         "worker_client.h",
     ],
     header_namespace = "executorch/extension/audio/apps/server/cpp_server",
+    exported_deps = [
+        "//executorch/extension/audio/apps/server/cpp:base64",
+    ],
     exported_external_deps = ["nlohmann_json"],
     visibility = ["PUBLIC"],
 )

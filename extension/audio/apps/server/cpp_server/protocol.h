@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
@@ -58,6 +60,12 @@ inline constexpr std::array<std::string_view, 13> kOpenAiVoiceAliases = {
     "verse",
 };
 
+inline constexpr int kDefaultAsrHopLength = 160;
+inline constexpr size_t kMaxWavBytesPerSample = 8u; // stereo 32-bit float
+inline constexpr size_t kWavHeaderOverheadBytes = 65536u;
+inline constexpr size_t kMultipartOverheadBytes = 65536u;
+inline constexpr size_t kMaxAsrHttpBodyBytes = 16u * 1024u * 1024u;
+
 struct WorkerCapabilities {
   std::string task;
   std::string model;
@@ -70,7 +78,26 @@ struct WorkerCapabilities {
   bool supports_speed = false;
   bool normalizes_text = false;
   bool supports_cancel = false;
-  int max_sessions = 1;
+  int64_t mel_bins = 0;
+  int64_t min_frames = 0;
+  int64_t max_frames = 0;
+  int hop_length = kDefaultAsrHopLength;
+  bool detects_language = false;
+};
+
+struct TranscriptionRequest {
+  std::string model;
+  std::vector<uint8_t> file;
+  std::string response_format = "json";
+  std::optional<std::string> language;
+  std::optional<std::string> temperature;
+  std::optional<std::string> stream;
+};
+
+struct ValidatedTranscriptionRequest {
+  std::vector<uint8_t> wav_bytes;
+  std::optional<std::string> language;
+  std::string response_format;
 };
 
 struct SeedInput {
@@ -472,6 +499,240 @@ inline std::vector<uint8_t> build_wav(
   return out;
 }
 
+inline TranscriptionRequest parse_multipart_transcription_request(
+    std::string_view content_type,
+    std::string_view body) {
+  auto lower = [](std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+  };
+  auto trim = [](std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+      s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+      s.remove_suffix(1);
+    }
+    return s;
+  };
+  auto find_param = [&](std::string_view hdr,
+                        std::string_view key) -> std::optional<std::string> {
+    for (size_t pos = hdr.find(';'); pos != std::string_view::npos;) {
+      size_t end = ++pos;
+      for (bool q = false; end < hdr.size() && (q || hdr[end] != ';'); ++end) {
+        if (hdr[end] == '\\' && q && end + 1 < hdr.size()) {
+          ++end;
+        } else if (hdr[end] == '"') {
+          q = !q;
+        }
+      }
+      const std::string_view seg = trim(hdr.substr(pos, end - pos));
+      const size_t eq = seg.find('=');
+      if (eq != std::string_view::npos &&
+          lower(trim(seg.substr(0, eq))) == key) {
+        std::string_view v = trim(seg.substr(eq + 1));
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+          std::string out;
+          for (size_t i = 1; i + 1 < v.size(); ++i) {
+            if (v[i] == '\\' && i + 2 < v.size()) {
+              ++i;
+            }
+            out.push_back(v[i]);
+          }
+          return out;
+        }
+        return std::string(v);
+      }
+      pos = end < hdr.size() ? end : std::string_view::npos;
+    }
+    return std::nullopt;
+  };
+
+  if (lower(trim(content_type.substr(0, content_type.find(';')))) !=
+      "multipart/form-data") {
+    throw make_invalid_value("Content-Type must be multipart/form-data.");
+  }
+  const auto boundary = find_param(content_type, "boundary");
+  if (!boundary || boundary->empty()) {
+    throw make_invalid_value("Missing multipart boundary.");
+  }
+  const std::string delim = "--" + *boundary;
+  const std::string next_delim = "\r\n" + delim;
+  size_t pos = 0;
+  if (!body.starts_with(delim)) {
+    pos = body.find(next_delim);
+    if (pos == std::string_view::npos) {
+      throw make_invalid_value("Malformed multipart body.");
+    }
+    pos += 2;
+  }
+
+  TranscriptionRequest req;
+  std::vector<std::string> seen;
+  while (pos != std::string_view::npos) {
+    pos += delim.size();
+    if (body.substr(pos, 2) == "--") {
+      break;
+    }
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
+      ++pos;
+    }
+    if (body.substr(pos, 2) != "\r\n") {
+      throw make_invalid_value("Malformed multipart delimiter.");
+    }
+    pos += 2;
+    const size_t next_part = body.find(next_delim, pos);
+    const size_t hdr_end = body.find("\r\n\r\n", pos);
+    if (hdr_end == std::string_view::npos ||
+        (next_part != std::string_view::npos && hdr_end > next_part)) {
+      throw make_invalid_value("Malformed multipart part headers.");
+    }
+    std::optional<std::string> name;
+    for (size_t h = pos; h < hdr_end;) {
+      const size_t nl = std::min(body.find("\r\n", h), hdr_end);
+      const std::string_view line = body.substr(h, nl - h);
+      const size_t col = line.find(':');
+      if (col != std::string_view::npos &&
+          lower(trim(line.substr(0, col))) == "content-disposition") {
+        name = find_param(line.substr(col + 1), "name");
+      }
+      h = nl + 2;
+    }
+    if (!name || name->empty()) {
+      throw make_invalid_value("Multipart part missing form field name.");
+    }
+    if (detail::contains_str(seen, *name)) {
+      throw make_invalid_value("Duplicate form field '" + *name + "'.");
+    }
+    seen.push_back(*name);
+
+    const size_t data_start = hdr_end + 4;
+    std::string_view part;
+    if (body.substr(data_start, delim.size()) == delim) {
+      part = {};
+      pos = data_start;
+    } else {
+      const size_t data_end = body.find(next_delim, data_start);
+      if (data_end == std::string_view::npos) {
+        throw make_invalid_value("Unterminated multipart part.");
+      }
+      part = body.substr(data_start, data_end - data_start);
+      pos = data_end + 2;
+    }
+    if (*name == "model") {
+      req.model.assign(part);
+    } else if (*name == "file") {
+      // cppcheck-suppress invalidPointerCast ; raw binary upload bytes
+      req.file.assign(
+          reinterpret_cast<const uint8_t*>(part.data()),
+          reinterpret_cast<const uint8_t*>(part.data()) + part.size());
+    } else if (*name == "response_format") {
+      req.response_format.assign(part);
+    } else if (*name == "language") {
+      if (!part.empty()) {
+        req.language = std::string(part);
+      }
+    } else if (*name == "temperature") {
+      req.temperature = std::string(part);
+    } else if (*name == "stream") {
+      req.stream = std::string(part);
+    } else {
+      throw make_unsupported_parameter(
+          "Field '" + *name +
+          "' is not supported by /v1/audio/transcriptions.");
+    }
+  }
+  if (req.model.empty() || req.file.empty()) {
+    throw make_invalid_value(
+        "Form fields 'model' and non-empty 'file' are required.");
+  }
+  return req;
+}
+
+inline std::optional<size_t> max_wav_bytes_for_model(
+    const WorkerCapabilities& caps) {
+  if (caps.max_frames <= 0) {
+    return std::nullopt;
+  }
+  const int64_t hop =
+      caps.hop_length > 0 ? caps.hop_length : kDefaultAsrHopLength;
+  const size_t bytes_per_frame =
+      static_cast<size_t>(hop) * kMaxWavBytesPerSample;
+  if (static_cast<size_t>(caps.max_frames) >
+      (std::numeric_limits<size_t>::max() - kWavHeaderOverheadBytes) /
+          bytes_per_frame) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(caps.max_frames) * bytes_per_frame +
+      kWavHeaderOverheadBytes;
+}
+
+inline ValidatedTranscriptionRequest validate_transcription_request(
+    TranscriptionRequest req,
+    std::string_view served_model_id,
+    const WorkerCapabilities& caps) {
+  if (req.model != served_model_id) {
+    throw make_model_not_found(req.model, served_model_id);
+  }
+  if (req.stream.has_value()) {
+    const std::string& v = *req.stream;
+    if (v != "false" && v != "False" && v != "0") {
+      throw make_unsupported_parameter(
+          "stream='" + v +
+          "' is not supported; only non-streaming requests are supported.");
+    }
+  }
+  if (req.temperature.has_value()) {
+    const std::string& raw = *req.temperature;
+    char* end = nullptr;
+    const double t = std::strtod(raw.c_str(), &end);
+    if (raw.empty() ||
+        raw.find_first_not_of("+-.0123456789eE") != std::string::npos ||
+        *end != '\0' || !std::isfinite(t)) {
+      throw make_invalid_value("temperature must be a finite number.");
+    }
+    if (t != 0.0) {
+      throw make_unsupported_parameter(
+          "Non-zero temperature is not supported by /v1/audio/transcriptions.");
+    }
+  }
+  static constexpr std::array<std::string_view, 4> kUnsupportedAsrFormats = {
+      "verbose_json",
+      "srt",
+      "vtt",
+      "diarized_json",
+  };
+  if (detail::contains_sv(kUnsupportedAsrFormats, req.response_format)) {
+    throw make_unsupported_parameter(
+        "response_format='" + req.response_format +
+        "' is not supported; use 'json' or 'text'.");
+  }
+  if (req.response_format != "json" && req.response_format != "text") {
+    throw make_invalid_value(
+        "Unknown response_format '" + req.response_format +
+        "'; expected 'json' or 'text'.");
+  }
+  if (const auto max_wav_bytes = max_wav_bytes_for_model(caps);
+      max_wav_bytes && req.file.size() > *max_wav_bytes) {
+    throw make_invalid_value(
+        "Audio file size (" + std::to_string(req.file.size()) +
+            " bytes) exceeds maximum (" + std::to_string(*max_wav_bytes) +
+            " bytes) for model max_frames (" + std::to_string(caps.max_frames) +
+            ").",
+        "input_too_long");
+  }
+  std::optional<std::string> language =
+      detail::resolve_language(req.language, caps.languages);
+  return ValidatedTranscriptionRequest{
+      .wav_bytes = std::move(req.file),
+      .language = std::move(language),
+      .response_format = std::move(req.response_format),
+  };
+}
+
 inline nlohmann::json build_model_list_json(
     std::string_view model_id,
     const WorkerCapabilities& caps) {
@@ -479,23 +740,30 @@ inline nlohmann::json build_model_list_json(
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count();
+  nlohmann::json card{
+      {"id", model_id},
+      {"object", "model"},
+      {"created", created},
+      {"owned_by", "executorch"},
+      {"task", caps.task},
+      {"sample_rate", caps.sample_rate},
+      {"languages", caps.languages},
+  };
+  if (caps.task == "asr") {
+    card["mel_bins"] = caps.mel_bins;
+    card["min_frames"] = caps.min_frames;
+    card["max_frames"] = caps.max_frames;
+    card["hop_length"] = caps.hop_length;
+    card["detects_language"] = caps.detects_language;
+  } else {
+    card["voices"] = caps.voices;
+    card["supports_temperature"] = caps.supports_temperature;
+    card["supports_speed"] = caps.supports_speed;
+    card["normalizes_text"] = caps.normalizes_text;
+  }
   return nlohmann::json{
       {"object", "list"},
-      {"data",
-       nlohmann::json::array({
-           nlohmann::json{
-               {"id", model_id},
-               {"object", "model"},
-               {"created", created},
-               {"owned_by", "executorch"},
-               {"task", caps.task},
-               {"sample_rate", caps.sample_rate},
-               {"voices", caps.voices},
-               {"languages", caps.languages},
-               {"supports_speed", caps.supports_speed},
-               {"normalizes_text", caps.normalizes_text},
-           },
-       })},
+      {"data", nlohmann::json::array({std::move(card)})},
   };
 }
 

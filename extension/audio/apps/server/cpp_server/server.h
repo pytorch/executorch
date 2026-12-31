@@ -13,6 +13,7 @@
 #include <executorch/extension/audio/apps/server/cpp_server/protocol.h>
 #include <executorch/extension/audio/apps/server/cpp_server/worker_client.h>
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 
@@ -28,7 +29,7 @@ struct AudioServerConfig {
 
 void check_worker_preflight(const AudioWorkerClient& worker);
 
-ApiError map_worker_error(const WorkerError& error);
+ApiError map_worker_error(const WorkerError& error, bool is_asr = false);
 
 class AudioServer {
  public:
@@ -50,10 +51,13 @@ class AudioServer {
   }
 
  private:
-  void handle_request(const HttpRequest& req, HttpResponseWriter& writer);
+  void handle_request(HttpRequest& req, HttpResponseWriter& writer);
   void handle_health(HttpResponseWriter& writer);
   void handle_list_models(HttpResponseWriter& writer);
   void handle_audio_speech(const HttpRequest& req, HttpResponseWriter& writer);
+  void handle_audio_transcriptions(
+      HttpRequest& req,
+      HttpResponseWriter& writer);
   void synthesize_wav(
       const ValidatedSpeechRequest& validated,
       HttpResponseWriter& writer);
@@ -63,6 +67,7 @@ class AudioServer {
 
   AudioWorkerClient& worker_;
   AudioServerConfig config_;
+  std::atomic<bool> stopping_{false};
   HttpServer http_;
 };
 

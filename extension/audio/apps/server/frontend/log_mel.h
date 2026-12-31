@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace executorch::extension::audio::server {
@@ -48,6 +49,10 @@ LogMelConfig load_mel_config(
     int64_t max_frames,
     std::optional<int64_t> expected_sample_rate = std::nullopt,
     std::optional<int64_t> expected_n_mels = std::nullopt);
+
+struct InputTooLongError : std::invalid_argument {
+  using std::invalid_argument::invalid_argument;
+};
 
 struct LogMelSpectrogram {
   int n_mels = 0;

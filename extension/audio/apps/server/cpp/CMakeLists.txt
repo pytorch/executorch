@@ -9,7 +9,7 @@ find_package(Threads REQUIRED)
 add_library(audio_worker_loop INTERFACE)
 target_compile_features(audio_worker_loop INTERFACE cxx_std_20)
 target_link_libraries(
-  audio_worker_loop INTERFACE extension_audio_runtime
+  audio_worker_loop INTERFACE audio_server_frontend extension_audio_runtime
                               nlohmann_json::nlohmann_json Threads::Threads
 )
 

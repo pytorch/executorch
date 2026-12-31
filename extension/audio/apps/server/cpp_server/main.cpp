@@ -100,7 +100,7 @@ struct CliOptions {
 void print_usage(const char* argv0) {
   std::cerr
       << "Usage: " << argv0 << " --model-dir PATH [options]\n\n"
-      << "ExecuTorch OpenAI-compatible C++ TTS server\n\n"
+      << "ExecuTorch OpenAI-compatible C++ TTS and ASR server\n\n"
       << "Options:\n"
       << "  --model-dir PATH               Path to model directory (required)\n"
       << "  --worker-bin PATH              Path to audio_worker (default: next to this binary)\n"

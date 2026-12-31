@@ -96,6 +96,7 @@ class AudioModelCard(BaseModel):
     sample_rate: int
     voices: list[str]
     languages: list[str]
+    supports_temperature: bool
     supports_speed: bool
     normalizes_text: bool
 

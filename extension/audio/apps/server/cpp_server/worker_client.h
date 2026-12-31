@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <executorch/extension/audio/apps/server/cpp/base64.h>
 #include <executorch/extension/audio/apps/server/cpp_server/protocol.h>
 #include <nlohmann/json.hpp>
 
@@ -76,8 +77,14 @@ struct SynthesisResult {
   std::optional<SynthesisStats> stats;
 };
 
-std::optional<std::vector<uint8_t>> base64_decode_strict(
-    std::string_view encoded);
+struct TranscriptionResult {
+  StreamOutcome outcome = StreamOutcome::kCompleted;
+  std::string text;
+  std::string status = "complete";
+};
+
+using executorch::extension::audio::base64_decode_strict;
+using executorch::extension::audio::base64_encode;
 
 WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg);
 
@@ -126,7 +133,15 @@ class AudioWorkerClient {
   SynthesisResult synthesize(
       const ValidatedSpeechRequest& req,
       const ChunkCallback& on_chunk,
-      int client_fd = -1);
+      int client_fd = -1,
+      const std::atomic<bool>* stop_flag = nullptr);
+
+  // Serializes concurrent calls. If client_fd disconnects, still waits for the
+  // decode to finish.
+  TranscriptionResult transcribe(
+      const ValidatedTranscriptionRequest& req,
+      int client_fd = -1,
+      const std::atomic<bool>* stop_flag = nullptr);
 
   void close();
 
@@ -139,6 +154,11 @@ class AudioWorkerClient {
     kIoError,
   };
 
+  bool acquire_request_lock(
+      std::unique_lock<std::timed_mutex>& out_lock,
+      int client_fd,
+      bool& watch_client_pollin,
+      const std::atomic<bool>* stop_flag);
   uint64_t allocate_request_id();
   WorkerError record_fatal(WorkerError error);
   LineStatus read_line(
@@ -146,7 +166,9 @@ class AudioWorkerClient {
       int client_fd,
       bool& watch_client_pollin,
       int timeout_ms);
-  void cancel_and_drain(uint64_t request_id);
+  void cancel_and_drain(
+      uint64_t request_id,
+      const std::atomic<bool>* stop_flag);
 
   std::unique_ptr<AudioWorkerTransport> transport_;
   int stdin_fd_ = -1;

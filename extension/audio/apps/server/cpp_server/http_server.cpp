@@ -21,6 +21,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +33,6 @@ namespace executorch::extension::audio::server {
 namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
-constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr int kKeepAliveIdleTimeoutMs = 5000;
 constexpr int kRequestBodyTimeoutMs = 30000;
 
@@ -211,6 +211,7 @@ enum class ReadReqResult {
   kBodyTimeout,
   kHeadersTooLarge,
   kPayloadTooLarge,
+  kServiceUnavailable,
 };
 
 bool parse_content_length(std::string_view raw, size_t& out) {
@@ -233,8 +234,20 @@ bool parse_content_length(std::string_view raw, size_t& out) {
   return true;
 }
 
-ReadReqResult recv_body(int client_fd, int stop_fd, std::string& rx_buf) {
-  switch (recv_more(client_fd, stop_fd, rx_buf, kRequestBodyTimeoutMs)) {
+ReadReqResult recv_body(
+    int client_fd,
+    int stop_fd,
+    std::string& rx_buf,
+    std::chrono::steady_clock::time_point deadline) {
+  const auto remaining_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now())
+          .count();
+  if (remaining_ms <= 0) {
+    return ReadReqResult::kBodyTimeout;
+  }
+  switch (
+      recv_more(client_fd, stop_fd, rx_buf, static_cast<int>(remaining_ms))) {
     case RecvResult::kOk:
       return ReadReqResult::kOk;
     case RecvResult::kTimeout:
@@ -248,7 +261,10 @@ ReadReqResult read_chunked_body(
     int client_fd,
     int stop_fd,
     std::string& rx_buf,
-    std::string& out_body) {
+    std::string& out_body,
+    size_t max_body_bytes) {
+  const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(kRequestBodyTimeoutMs);
   out_body.clear();
   while (true) {
     size_t line_end = rx_buf.find("\r\n");
@@ -256,7 +272,8 @@ ReadReqResult read_chunked_body(
       if (rx_buf.size() > 4096) {
         return ReadReqResult::kBadRequest;
       }
-      const ReadReqResult result = recv_body(client_fd, stop_fd, rx_buf);
+      const ReadReqResult result =
+          recv_body(client_fd, stop_fd, rx_buf, deadline);
       if (result != ReadReqResult::kOk) {
         return result;
       }
@@ -285,7 +302,7 @@ ReadReqResult read_chunked_body(
       } else {
         return ReadReqResult::kBadRequest;
       }
-      if (chunk_size > (kMaxBodyBytes - nibble) / 16) {
+      if (chunk_size > (max_body_bytes - nibble) / 16) {
         return ReadReqResult::kPayloadTooLarge;
       }
       chunk_size = chunk_size * 16 + nibble;
@@ -306,19 +323,21 @@ ReadReqResult read_chunked_body(
         if (rx_buf.size() > kMaxHeaderBytes) {
           return ReadReqResult::kHeadersTooLarge;
         }
-        const ReadReqResult result = recv_body(client_fd, stop_fd, rx_buf);
+        const ReadReqResult result =
+            recv_body(client_fd, stop_fd, rx_buf, deadline);
         if (result != ReadReqResult::kOk) {
           return result;
         }
       }
     }
 
-    if (out_body.size() + chunk_size > kMaxBodyBytes) {
+    if (out_body.size() + chunk_size > max_body_bytes) {
       return ReadReqResult::kPayloadTooLarge;
     }
     const size_t needed = chunk_size + 2;
     while (rx_buf.size() < needed) {
-      const ReadReqResult result = recv_body(client_fd, stop_fd, rx_buf);
+      const ReadReqResult result =
+          recv_body(client_fd, stop_fd, rx_buf, deadline);
       if (result != ReadReqResult::kOk) {
         return result;
       }
@@ -335,8 +354,13 @@ ReadReqResult read_http_request(
     int client_fd,
     int stop_fd,
     std::string& rx_buf,
-    HttpRequest& req) {
+    HttpRequest& req,
+    size_t max_body_bytes,
+    std::atomic<size_t>& active_body_requests,
+    size_t max_concurrent_body_requests,
+    bool& acquired_body_slot) {
   req = HttpRequest{};
+  acquired_body_slot = false;
 
   size_t header_end = rx_buf.find("\r\n\r\n");
   while (header_end == std::string::npos) {
@@ -406,6 +430,29 @@ ReadReqResult read_http_request(
 
   rx_buf.erase(0, header_end + 4);
 
+  const auto te_it = req.headers.find("transfer-encoding");
+  const auto cl_it = req.headers.find("content-length");
+  const bool is_chunked =
+      te_it != req.headers.end() && header_has_token(te_it->second, "chunked");
+  size_t content_length = 0;
+  if (!is_chunked && cl_it != req.headers.end()) {
+    if (!parse_content_length(cl_it->second, content_length)) {
+      return ReadReqResult::kBadRequest;
+    }
+    if (content_length > max_body_bytes) {
+      return ReadReqResult::kPayloadTooLarge;
+    }
+  }
+  const bool has_body = is_chunked || content_length > 0;
+  if (has_body && max_concurrent_body_requests > 0) {
+    if (active_body_requests.fetch_add(1, std::memory_order_acq_rel) >=
+        max_concurrent_body_requests) {
+      active_body_requests.fetch_sub(1, std::memory_order_acq_rel);
+      return ReadReqResult::kServiceUnavailable;
+    }
+    acquired_body_slot = true;
+  }
+
   const auto expect_it = req.headers.find("expect");
   if (expect_it != req.headers.end() &&
       to_lower_ascii(expect_it->second) == "100-continue") {
@@ -415,31 +462,27 @@ ReadReqResult read_http_request(
     }
   }
 
-  const auto te_it = req.headers.find("transfer-encoding");
-  const auto cl_it = req.headers.find("content-length");
-  if (te_it != req.headers.end() &&
-      header_has_token(te_it->second, "chunked")) {
+  if (is_chunked) {
     const ReadReqResult body_res =
-        read_chunked_body(client_fd, stop_fd, rx_buf, req.body);
+        read_chunked_body(client_fd, stop_fd, rx_buf, req.body, max_body_bytes);
     if (body_res != ReadReqResult::kOk) {
       return body_res;
     }
-  } else if (cl_it != req.headers.end()) {
-    size_t content_length = 0;
-    if (!parse_content_length(cl_it->second, content_length)) {
-      return ReadReqResult::kBadRequest;
-    }
-    if (content_length > kMaxBodyBytes) {
-      return ReadReqResult::kPayloadTooLarge;
-    }
+  } else if (content_length > 0) {
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(kRequestBodyTimeoutMs);
     while (rx_buf.size() < content_length) {
-      const ReadReqResult result = recv_body(client_fd, stop_fd, rx_buf);
+      const ReadReqResult result =
+          recv_body(client_fd, stop_fd, rx_buf, deadline);
       if (result != ReadReqResult::kOk) {
         return result;
       }
     }
     req.body.assign(rx_buf, 0, content_length);
     rx_buf.erase(0, content_length);
+  }
+  if (rx_buf.empty() && rx_buf.capacity() > 65536u) {
+    std::string().swap(rx_buf);
   }
 
   const auto conn_it = req.headers.find("connection");
@@ -809,8 +852,26 @@ void HttpServer::handle_connection(ConnectionEntry& entry) {
   std::string rx_buf;
   while (!stopping_.load(std::memory_order_acquire)) {
     HttpRequest req;
-    const ReadReqResult rr =
-        read_http_request(client_fd, stop_pipe_[0], rx_buf, req);
+    bool acquired_slot = false;
+    struct SlotRelease {
+      std::atomic<size_t>& active;
+      bool& acquired;
+      ~SlotRelease() {
+        if (acquired) {
+          active.fetch_sub(1, std::memory_order_acq_rel);
+        }
+      }
+    } slot_release{active_body_requests_, acquired_slot};
+
+    const ReadReqResult rr = read_http_request(
+        client_fd,
+        stop_pipe_[0],
+        rx_buf,
+        req,
+        max_body_bytes_,
+        active_body_requests_,
+        max_concurrent_body_requests_,
+        acquired_slot);
     if (rr == ReadReqResult::kClosed) {
       break;
     }
@@ -830,9 +891,80 @@ void HttpServer::handle_connection(ConnectionEntry& entry) {
           431, nlohmann::json{{"detail", "Request Header Fields Too Large"}});
       break;
     }
+    auto drain_after_early_response = [&]() {
+      if (acquired_slot) {
+        active_body_requests_.fetch_sub(1, std::memory_order_acq_rel);
+        acquired_slot = false;
+      }
+      std::string().swap(req.body);
+      std::string().swap(rx_buf);
+      // Closing with unread bytes sends a TCP RST, which can hide the 413/503
+      // from the client.
+      ::shutdown(client_fd, SHUT_WR);
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      std::array<char, 65536> discard{};
+      while (true) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          break;
+        }
+        const int rem = std::max(
+            1,
+            static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now)
+                    .count()));
+        pollfd pfds[2] = {
+            {client_fd, POLLIN, 0},
+            {stop_pipe_[0], POLLIN, 0},
+        };
+        const nfds_t nfds = stop_pipe_[0] >= 0 ? 2 : 1;
+        const int pr = ::poll(pfds, nfds, rem);
+        if (pr < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          break;
+        }
+        if (pr == 0 || (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP)))) {
+          break;
+        }
+        const ssize_t n = ::recv(client_fd, discard.data(), discard.size(), 0);
+        if (n <= 0) {
+          break;
+        }
+      }
+    };
     if (rr == ReadReqResult::kPayloadTooLarge) {
       HttpResponseWriter writer(client_fd, false);
-      writer.send_json(413, nlohmann::json{{"detail", "Content Too Large"}});
+      writer.send_json(
+          413,
+          nlohmann::json{
+              {"error",
+               {
+                   {"message",
+                    "Request body exceeds maximum size of " +
+                        std::to_string(max_body_bytes_) + " bytes."},
+                   {"type", "invalid_request_error"},
+                   {"code", "payload_too_large"},
+               }}});
+      drain_after_early_response();
+      break;
+    }
+    if (rr == ReadReqResult::kServiceUnavailable) {
+      HttpResponseWriter writer(client_fd, false);
+      writer.send_json(
+          503,
+          nlohmann::json{
+              {"error",
+               {
+                   {"message",
+                    "Too many concurrent requests in progress; retry later."},
+                   {"type", "server_error"},
+                   {"code", "server_overloaded"},
+               }}});
+      drain_after_early_response();
       break;
     }
 

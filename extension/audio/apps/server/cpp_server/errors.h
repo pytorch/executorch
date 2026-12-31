@@ -110,4 +110,14 @@ inline ApiError make_synthesis_error(
       std::move(code));
 }
 
+inline ApiError make_transcription_error(
+    std::string_view detail,
+    std::optional<std::string> code = std::nullopt) {
+  return ApiError(
+      500,
+      "Transcription failed: " + std::string(detail),
+      "server_error",
+      std::move(code));
+}
+
 } // namespace executorch::extension::audio::server

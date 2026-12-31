@@ -11,6 +11,17 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.python_library,
+    name = "servers",
+    srcs = ["servers.py"],
+    base_module = "executorch.extension.audio.apps.server.conformance",
+    deps = [
+        "//executorch/extension/audio/apps/server/python:lib",
+        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)
+
+fbcode_target(
     _kind = runtime.python_test,
     name = "test_tts_e2e",
     srcs = ["test_tts_e2e.py"],
@@ -23,12 +34,31 @@ fbcode_target(
     target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
     deps = [
         ":contract_lib",
+        ":servers",
         "//caffe2:torch",
-        "//executorch/extension/audio/apps/server/python:lib",
         "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
         "fbsource//third-party/pypi/numpy:numpy",
         "fbsource//third-party/pypi/safetensors:safetensors",
         "fbsource//third-party/pypi/sentencepiece:sentencepiece",
-        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_asr_e2e",
+    srcs = ["test_asr_e2e.py"],
+    env = {
+        "AUDIO_SERVER_CPP": "$(location //executorch/extension/audio/apps/server/cpp_server:audio_server)",
+        "AUDIO_WORKER": "$(location //executorch/extension/audio/apps/server/cpp:audio_worker)",
+        "ET_AUDIO": "$(location //executorch/extension/audio/apps/cli:et_audio)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        ":servers",
+        "//caffe2:torch",
+        "//executorch/extension/audio/export:export_audio_lib",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/tokenizers:tokenizers",
+        "fbsource//third-party/pypi/transformers:transformers",
     ],
 )

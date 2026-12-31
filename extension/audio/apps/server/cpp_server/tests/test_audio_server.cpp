@@ -343,18 +343,6 @@ RunningServer start_test_server(
 }
 #endif
 
-// cppcheck-suppress syntaxError ; GoogleTest macro
-TEST(ProtocolUnitTest, Base64StrictValidation) {
-  EXPECT_EQ(base64_decode_strict(""), std::vector<uint8_t>{});
-  EXPECT_EQ(base64_decode_strict("AAAA"), (std::vector<uint8_t>{0, 0, 0}));
-  EXPECT_EQ(base64_decode_strict("AQ=="), std::vector<uint8_t>{1});
-  EXPECT_EQ(base64_decode_strict("AQI="), (std::vector<uint8_t>{1, 2}));
-  EXPECT_FALSE(base64_decode_strict("A").has_value());
-  EXPECT_FALSE(base64_decode_strict("!!!=").has_value());
-  EXPECT_FALSE(base64_decode_strict("AA=A").has_value());
-  EXPECT_FALSE(base64_decode_strict("A===AAAA").has_value());
-}
-
 TEST(ProtocolUnitTest, BuildWavHeaderAndPayload) {
   const std::vector<uint8_t> pcm = {0x00, 0x00, 0xFF, 0x7F};
   const std::vector<uint8_t> wav = build_wav(16000, pcm);
@@ -441,6 +429,7 @@ TEST(AudioServerContractTest, HealthAndModels) {
   EXPECT_EQ(card.at("sample_rate"), 24000);
   EXPECT_EQ(card.at("voices"), nlohmann::json::array());
   EXPECT_EQ(card.at("languages"), nlohmann::json::array());
+  EXPECT_TRUE(card.at("supports_temperature").get<bool>());
   EXPECT_FALSE(card.at("supports_speed").get<bool>());
   EXPECT_FALSE(card.at("normalizes_text").get<bool>());
 
@@ -582,6 +571,12 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
       /*supports_temperature=*/false,
       /*allow_openai_voice_aliases=*/false,
       /*max_input_chars=*/16);
+  EXPECT_FALSE(http_get(rs.port, "/v1/models")
+                   .json()
+                   .at("data")
+                   .at(0)
+                   .at("supports_temperature")
+                   .get<bool>());
 
   const std::vector<nlohmann::json> bad_422 = {
       {{"model", "phonon-test"}, {"input", ""}, {"voice", "default"}},
@@ -931,16 +926,16 @@ TEST(AudioServerContractTest, PhonemeChunksAndNonTtsFailStartupPreflight) {
   }
   phoneme_worker->close();
 
-  auto asr_worker = spawn_audio_worker(mock_worker_cmd({"--task=asr"}));
+  auto bad_worker = spawn_audio_worker(mock_worker_cmd({"--task=embeddings"}));
   try {
-    AudioServerConfig cfg{.model_id = "whisper-test", .port = 0};
-    AudioServer server(*asr_worker, cfg);
-    FAIL() << "Expected preflight RuntimeError for task=asr";
+    AudioServerConfig cfg{.model_id = "embed-test", .port = 0};
+    AudioServer server(*bad_worker, cfg);
+    FAIL() << "Expected preflight RuntimeError for task=embeddings";
   } catch (const std::runtime_error& err) {
-    EXPECT_NE(std::string(err.what()).find("asr"), std::string::npos)
+    EXPECT_NE(std::string(err.what()).find("embeddings"), std::string::npos)
         << err.what();
   }
-  asr_worker->close();
+  bad_worker->close();
 }
 
 TEST(AudioServerContractTest, KeepAliveExpectContinueChunkedRequestAndRouting) {
@@ -1234,6 +1229,22 @@ TEST(AudioStreamDisconnectTest, StopDoesNotWaitForStalledClientOrStuckWorker) {
   }
 }
 
+TEST(AudioStreamDisconnectTest, StopTerminatesBusyWorkerWithoutCancel) {
+  auto rs = start_test_server(
+      /*supports_temperature=*/false,
+      /*allow_openai_voice_aliases=*/false,
+      /*max_input_chars=*/4096,
+      /*cancel_grace_s=*/0.2,
+      {"--no-cancel"});
+  const int sock = open_pcm_stream(rs.port, "IGNORE_CANCEL");
+
+  const auto start = std::chrono::steady_clock::now();
+  rs.server->stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+  EXPECT_FALSE(rs.worker->healthy());
+  ::close(sock);
+}
+
 TEST(AudioStreamDisconnectTest, CloseDoesNotWaitForStuckWorker) {
   for (const auto& extra_args :
        std::vector<std::vector<std::string>>{{}, {"--no-cancel"}}) {
@@ -1506,9 +1517,12 @@ TEST(
     InProcessThreadWorkerTest,
     StopUnblocksInFlightThreadWorkerAndKeepsItHealthy) {
   auto worker = start_fake_thread_worker(
-      [](const TtsInput&, const AudioCallback& on_audio) {
+      [](const TtsInput& in, const AudioCallback& on_audio) {
         const std::array<float, 2> chunk{0.25f, -0.25f};
         (void)on_audio(chunk);
+        if (std::get<std::string>(in.text) != "WAIT") {
+          return TtsStatus::kComplete;
+        }
         const auto end =
             std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (std::chrono::steady_clock::now() < end) {
@@ -1529,8 +1543,588 @@ TEST(
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
   EXPECT_TRUE(worker->healthy());
   ::close(client);
+
+  AudioServer restarted(
+      *worker, {.model_id = "ios-tts", .host = "127.0.0.1", .port = 0});
+  restarted.start_background();
+  const auto after_restart = http_post_json(
+      restarted.bound_port(),
+      "/v1/audio/speech",
+      {{"model", "ios-tts"}, {"input", "ok"}, {"voice", "alba"}});
+  EXPECT_EQ(after_restart.status, 200);
+  restarted.stop();
+  worker->close();
+}
+
+struct InProcessFakeAsrSession final : AsrSession {
+  using Fn = std::function<AsrResult(const AsrInput&)>;
+  explicit InProcessFakeAsrSession(Fn f) : fn(std::move(f)) {}
+  AsrResult transcribe(const AsrInput& in) override {
+    return fn(in);
+  }
+  Fn fn;
+};
+
+std::string make_small_pcm_wav_16k(size_t num_samples) {
+  std::vector<uint8_t> pcm(num_samples * 2, 0);
+  const auto wav = build_wav(16000, pcm);
+  return std::string(wav.begin(), wav.end());
+}
+
+TEST(InProcessThreadWorkerTest, AsrTranscribeRestartAndStopDuringDecode) {
+  auto block_decode = std::make_shared<std::atomic<bool>>(false);
+  auto started = std::make_shared<std::promise<void>>();
+  auto started_fut = started->get_future();
+  auto release = std::make_shared<std::promise<void>>();
+  auto release_fut = release->get_future().share();
+  auto exited = std::make_shared<std::atomic<bool>>(false);
+
+  auto worker = start_in_process_audio_worker(
+      [=](std::istream& in, std::ostream& out, int control_read_fd) {
+        AudioCancellationController controller(control_read_fd);
+        LogMelConfig mel_cfg;
+        mel_cfg.pad_to_samples = 16 * 160;
+        mel_cfg.max_samples = 16 * 160;
+        const LogMelExtractor extractor(mel_cfg);
+        InProcessFakeAsrSession session([=](const AsrInput&) {
+          if (block_decode->load(std::memory_order_acquire)) {
+            started->set_value();
+            release_fut.wait();
+          }
+          return AsrResult{
+              .text = "ios transcript",
+              .token_ids = {},
+              .status = AsrStatus::kComplete};
+        });
+        run_asr_worker_stdio_loop(
+            {"inproc-asr", 16000},
+            {.mel_bins = 80, .min_frames = 16, .max_frames = 16},
+            extractor,
+            session,
+            in,
+            out,
+            &controller);
+        exited->store(true, std::memory_order_release);
+      },
+      /*cancel_grace_s=*/0.2);
+
+  const std::string wav = make_small_pcm_wav_16k(1600);
+  auto send_asr = [&](int port) {
+    const std::string body =
+        "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+        "ios-asr\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+        "\r\n\r\n" +
+        wav + "\r\n--B--\r\n";
+    const int fd = connect_loopback(port);
+    send_all_or_throw(
+        fd,
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+            std::to_string(port) +
+            "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+            "Content-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
+            body);
+    auto res = read_http_response(fd);
+    ::close(fd);
+    return res;
+  };
+
+  AudioServer server1(
+      *worker, {.model_id = "ios-asr", .host = "127.0.0.1", .port = 0});
+  server1.start_background();
+  const auto r1 = send_asr(server1.bound_port());
+  ASSERT_EQ(r1.status, 200);
+  EXPECT_EQ(r1.json().at("text"), "ios transcript");
+  server1.stop();
+
+  AudioServer server2(
+      *worker, {.model_id = "ios-asr", .host = "127.0.0.1", .port = 0});
+  server2.start_background();
+  const auto r2 = send_asr(server2.bound_port());
+  ASSERT_EQ(r2.status, 200);
+  EXPECT_EQ(r2.json().at("text"), "ios transcript");
+
+  block_decode->store(true, std::memory_order_release);
+  const std::string body =
+      "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+      "ios-asr\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+      "\r\n\r\n" +
+      wav + "\r\n--B--\r\n";
+  const int blocked_fd = connect_loopback(server2.bound_port());
+  send_all_or_throw(
+      blocked_fd,
+      "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+          std::to_string(server2.bound_port()) +
+          "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+          "Content-Length: " +
+          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  ASSERT_EQ(
+      started_fut.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto t0 = std::chrono::steady_clock::now();
+  server2.stop();
+  EXPECT_LT(
+      std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(2000));
+  EXPECT_FALSE(worker->healthy());
+  ::close(blocked_fd);
+  worker->close();
+  release->set_value();
+  ASSERT_TRUE(
+      wait_until([&]() { return exited->load(std::memory_order_acquire); }));
+}
+
+TEST(InProcessThreadWorkerTest, CloseDoesNotWaitForDecode) {
+  auto started = std::make_shared<std::promise<void>>();
+  auto started_fut = started->get_future();
+  auto release = std::make_shared<std::promise<void>>();
+  auto release_fut = release->get_future().share();
+  auto exited = std::make_shared<std::atomic<bool>>(false);
+  auto worker = start_in_process_audio_worker(
+      [=](std::istream& in, std::ostream& out, int control_read_fd) {
+        AudioCancellationController controller(control_read_fd);
+        LogMelConfig mel_cfg;
+        mel_cfg.pad_to_samples = 16 * 160;
+        mel_cfg.max_samples = 16 * 160;
+        const LogMelExtractor extractor(mel_cfg);
+        InProcessFakeAsrSession session([=](const AsrInput&) {
+          started->set_value();
+          release_fut.wait();
+          return AsrResult{};
+        });
+        run_asr_worker_stdio_loop(
+            {"inproc-asr", 16000},
+            {.mel_bins = 80, .min_frames = 16, .max_frames = 16},
+            extractor,
+            session,
+            in,
+            out,
+            &controller);
+        exited->store(true, std::memory_order_release);
+      },
+      /*cancel_grace_s=*/0.2);
+  const std::string wav = make_small_pcm_wav_16k(1600);
+  auto request = std::async(std::launch::async, [&] {
+    return worker->transcribe({.wav_bytes = {wav.begin(), wav.end()}});
+  });
+  ASSERT_EQ(
+      started_fut.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+  const auto start = std::chrono::steady_clock::now();
+  worker->close();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_EQ(request.get().outcome, StreamOutcome::kDisconnected);
+  release->set_value();
+  ASSERT_TRUE(
+      wait_until([&]() { return exited->load(std::memory_order_acquire); }));
+}
+
+TEST(InProcessThreadWorkerTest, StopUnblocksStalledLargePipeWrite) {
+  auto writing = std::make_shared<std::promise<void>>();
+  auto writing_fut = writing->get_future();
+  auto release = std::make_shared<std::promise<void>>();
+  auto release_fut = release->get_future().share();
+  auto exited = std::make_shared<std::atomic<bool>>(false);
+
+  auto worker = start_in_process_audio_worker(
+      [=](std::istream& in, std::ostream& out, int) {
+        out << nlohmann::json{
+                   {"ready", true},
+                   {"task", "asr"},
+                   {"model", "stall-asr"},
+                   {"sample_rate", 16000},
+                   {"mel_bins", 80},
+                   {"min_frames", 16},
+                   {"max_frames", 3000},
+                   {"hop_length", 160},
+                   {"supports_cancel", true},
+               }
+                   .dump()
+            << "\n"
+            << std::flush;
+        (void)in.get();
+        writing->set_value();
+        release_fut.wait();
+        exited->store(true, std::memory_order_release);
+      },
+      /*cancel_grace_s=*/0.2);
+
+  AudioServer server(
+      *worker, {.model_id = "stall-asr", .host = "127.0.0.1", .port = 0});
+  server.start_background();
+  const std::string body =
+      "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+      "stall-asr\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+      "\r\n\r\n" +
+      std::string(512 * 1024, 'Z') + "\r\n--B--\r\n";
+  const int fd = connect_loopback(server.bound_port());
+  send_all_or_throw(
+      fd,
+      "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+          std::to_string(server.bound_port()) +
+          "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+          "Content-Length: " +
+          std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  ASSERT_EQ(
+      writing_fut.wait_for(std::chrono::seconds(10)),
+      std::future_status::ready);
+  const auto t0 = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(
+      std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(1500));
+  EXPECT_FALSE(worker->healthy());
+  ::close(fd);
+  worker->close();
+  release->set_value();
+  ASSERT_TRUE(
+      wait_until([&]() { return exited->load(std::memory_order_acquire); }));
 }
 #endif
+
+ClientResponse
+send_raw_asr(int port, std::string_view ct, const std::string& body) {
+  const int fd = connect_loopback(port);
+  const std::string req =
+      "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+      std::to_string(port) + "\r\nContent-Type: " + std::string(ct) +
+      "\r\nContent-Length: " + std::to_string(body.size()) +
+      "\r\nConnection: close\r\n\r\n" + body;
+  send_all_or_throw(fd, req);
+  auto res = read_http_response(fd);
+  ::close(fd);
+  return res;
+}
+
+ClientResponse post_asr(
+    int port,
+    std::string_view ct,
+    std::string_view b,
+    std::initializer_list<std::pair<std::string_view, std::string_view>> f) {
+  std::string body;
+  for (const auto& [k, v] : f) {
+    body += "--" + std::string(b) +
+        "\r\nContent-Disposition: form-data; name=\"" + std::string(k) +
+        "\"\r\n\r\n" + std::string(v) + "\r\n";
+  }
+  body += "--" + std::string(b) + "--\r\n";
+  return send_raw_asr(port, ct, body);
+}
+
+TEST(AudioServerContractTest, AsrModelsAndEndpointContract) {
+  auto tts = start_test_server();
+  EXPECT_EQ(
+      post_asr(
+          tts.port,
+          "multipart/form-data; boundary=B",
+          "B",
+          {{"model", "phonon-test"}, {"file", "WAV"}})
+          .status,
+      400);
+
+  auto rs = start_test_server(
+      false,
+      false,
+      4096,
+      5.0,
+      {"--task=asr",
+       "--sample-rate=16000",
+       "--max-frames=16",
+       "--detects-language",
+       "--languages=en,fr"});
+
+  const auto models = http_get(rs.port, "/v1/models");
+  ASSERT_EQ(models.status, 200);
+  const auto card = models.json().at("data").at(0);
+  EXPECT_EQ(card.at("task"), "asr");
+  EXPECT_EQ(card.at("mel_bins"), 80);
+  EXPECT_EQ(card.at("max_frames"), 16);
+  EXPECT_EQ(card.at("hop_length"), 160);
+  EXPECT_TRUE(card.at("detects_language").get<bool>());
+  EXPECT_EQ(card.at("languages"), nlohmann::json({"en", "fr"}));
+
+  EXPECT_EQ(
+      http_post_json(
+          rs.port,
+          "/v1/audio/speech",
+          {{"model", "phonon-test"}, {"input", "hi"}, {"voice", "default"}})
+          .status,
+      400);
+
+  const auto ok_json = post_asr(
+      rs.port,
+      "multipart/form-data; boundary=\"Q-1\"",
+      "Q-1",
+      {{"model", "phonon-test"},
+       {"file", "WAVDATA"},
+       {"language", "fr"},
+       {"temperature", "0"},
+       {"stream", "false"}});
+  ASSERT_EQ(ok_json.status, 200);
+  EXPECT_EQ(ok_json.json().at("text"), "ok:fr:12");
+
+  const auto ok_text = post_asr(
+      rs.port,
+      "multipart/form-data; boundary=B",
+      "B",
+      {{"model", "phonon-test"},
+       {"file", "WAVDATA"},
+       {"response_format", "text"}});
+  ASSERT_EQ(ok_text.status, 200);
+  EXPECT_EQ(
+      std::string(ok_text.body.begin(), ok_text.body.end()), "ok:auto:12");
+
+  EXPECT_EQ(
+      post_asr(
+          rs.port,
+          "multipart/form-data; boundary=B",
+          "B",
+          {{"model", "other"}, {"file", "x"}})
+          .status,
+      404);
+  for (const auto& extra :
+       std::vector<std::pair<std::string_view, std::string_view>>{
+           {"prompt", "ctx"},
+           {"temperature", "0.4"},
+           {"stream", "true"},
+           {"timestamp_granularities[]", "word"},
+           {"response_format", "srt"},
+           {"language", "de"}}) {
+    EXPECT_EQ(
+        post_asr(
+            rs.port,
+            "multipart/form-data; boundary=B",
+            "B",
+            {{"model", "phonon-test"}, {"file", "x"}, extra})
+            .status,
+        400)
+        << extra.first;
+  }
+  const std::string over_wav(16 * 160 * 8 + 70000, 'A');
+  EXPECT_EQ(
+      post_asr(
+          rs.port,
+          "multipart/form-data; boundary=B",
+          "B",
+          {{"model", "phonon-test"}, {"file", over_wav}})
+          .status,
+      400);
+  {
+    const int fd = connect_loopback(rs.port);
+    const std::string big_body(256 * 1024, 'X');
+    const std::string req =
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+        std::to_string(rs.port) +
+        "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+        "Content-Length: " +
+        std::to_string(big_body.size()) + "\r\nConnection: close\r\n\r\n" +
+        big_body;
+    size_t sent = 0;
+    while (sent < req.size()) {
+      const size_t step = std::min<size_t>(32 * 1024, req.size() - sent);
+      const ssize_t n = ::send(fd, req.data() + sent, step, 0);
+      if (n <= 0) {
+        break;
+      }
+      sent += static_cast<size_t>(n);
+      if (sent < req.size()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+      }
+    }
+    EXPECT_EQ(sent, req.size());
+    const auto resp_413 = read_http_response(fd);
+    EXPECT_EQ(resp_413.status, 413);
+    const auto err_413 = resp_413.json().at("error");
+    const size_t expected_cap =
+        *max_wav_bytes_for_model(rs.worker->capabilities()) +
+        kMultipartOverheadBytes;
+    EXPECT_EQ(err_413.at("type"), "invalid_request_error");
+    EXPECT_EQ(err_413.at("code"), "payload_too_large");
+    EXPECT_NE(
+        err_413.at("message").get<std::string>().find(
+            std::to_string(expected_cap) + " bytes"),
+        std::string::npos);
+    ::close(fd);
+  }
+  const auto bad_sr = post_asr(
+      rs.port,
+      "multipart/form-data; boundary=B",
+      "B",
+      {{"model", "phonon-test"}, {"file", "BAD_SR"}});
+  EXPECT_EQ(bad_sr.status, 400);
+  EXPECT_NE(
+      std::string(bad_sr.body.begin(), bad_sr.body.end()).find("44100"),
+      std::string::npos);
+  EXPECT_EQ(
+      post_asr(
+          rs.port,
+          "multipart/form-data; boundary=B",
+          "B",
+          {{"model", "phonon-test"}, {"file", "RUNTIME"}})
+          .status,
+      500);
+}
+
+TEST(AudioServerContractTest, AsrMultipartParserEdgeCases) {
+  auto rs = start_test_server(
+      false,
+      false,
+      4096,
+      5.0,
+      {"--task=asr", "--sample-rate=16000", "--max-frames=16"});
+
+  const std::string curl_body =
+      "\r\n--B  \r\n"
+      "Content-Disposition: form-data; name=\"model\"\r\n\r\nphonon-test\r\n"
+      "--B\r\n"
+      "Content-Disposition: form-data; name=\"language\"\r\n\r\n"
+      "--B\r\n"
+      "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+      "Content-Type: audio/wav\r\n\r\nTRUNC\r\n--B--\r\n";
+  const auto trunc =
+      send_raw_asr(rs.port, "multipart/form-data; boundary=B", curl_body);
+  ASSERT_EQ(trunc.status, 200);
+  EXPECT_EQ(trunc.json().at("text"), "cut");
+  EXPECT_EQ(trunc.headers.at("x-executorch-asr-status"), "truncated");
+
+  const std::string bad_hdr =
+      "--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\nno-blank-line"
+      "\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+      "phonon-test\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+      "\r\n\r\nWAV\r\n--B--\r\n";
+  EXPECT_EQ(
+      send_raw_asr(rs.port, "multipart/form-data; boundary=B", bad_hdr).status,
+      400);
+  EXPECT_EQ(
+      send_raw_asr(rs.port, "multipart/form-data; boundary=B", "--B\r\n")
+          .status,
+      400);
+}
+
+TEST(AudioServerContractTest, AsrDisconnectOverloadCrashAndBoundedShutdown) {
+  {
+    auto rs = start_test_server(
+        false,
+        false,
+        4096,
+        0.1,
+        {"--task=asr", "--sample-rate=16000", "--max-frames=3000"});
+    const std::string slow_body =
+        "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+        "phonon-test\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+        "\r\n\r\nSLOW\r\n--B--\r\n";
+    const int sock = connect_loopback(rs.port);
+    send_all_or_throw(
+        sock,
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+            std::to_string(rs.port) +
+            "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+            "Content-Length: " +
+            std::to_string(slow_body.size()) + "\r\nConnection: close\r\n\r\n" +
+            slow_body);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ::shutdown(sock, SHUT_RDWR);
+    ::close(sock);
+
+    const auto next = post_asr(
+        rs.port,
+        "multipart/form-data; boundary=B",
+        "B",
+        {{"model", "phonon-test"}, {"file", "WAVDATA"}});
+    ASSERT_EQ(next.status, 200);
+    EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+
+    std::vector<int> held;
+    ASSERT_TRUE(wait_until([&]() {
+      const int fd = connect_loopback(rs.port);
+      send_all_or_throw(
+          fd,
+          "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+              std::to_string(rs.port) +
+              "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+              "Content-Length: 1000\r\nExpect: 100-continue\r\n"
+              "Connection: close\r\n\r\n");
+      std::string reply(25, '\0');
+      (void)::recv(fd, reply.data(), reply.size(), MSG_WAITALL);
+      if (reply == "HTTP/1.1 100 Continue\r\n\r\n") {
+        held.push_back(fd);
+      } else {
+        ::close(fd);
+      }
+      return held.size() == 4;
+    }));
+    EXPECT_EQ(http_get(rs.port, "/health").status, 200);
+    {
+      const int fifth = connect_loopback(rs.port);
+      const std::string body_503(1024 * 1024, 'Y');
+      const std::string req =
+          "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+          std::to_string(rs.port) +
+          "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+          "Content-Length: " +
+          std::to_string(body_503.size()) + "\r\nConnection: close\r\n\r\n" +
+          body_503;
+      size_t sent = 0;
+      while (sent < req.size()) {
+        const ssize_t n =
+            ::send(fifth, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) {
+          break;
+        }
+        sent += static_cast<size_t>(n);
+      }
+      EXPECT_EQ(read_http_response(fifth).status, 503);
+      ::close(fifth);
+    }
+    for (int fd : held) {
+      ::close(fd);
+    }
+
+    EXPECT_TRUE(wait_until([&]() {
+      return post_asr(
+                 rs.port,
+                 "multipart/form-data; boundary=B",
+                 "B",
+                 {{"model", "phonon-test"}, {"file", "CRASH"}})
+                 .status == 500;
+    }));
+    EXPECT_EQ(http_get(rs.port, "/health").status, 503);
+  }
+
+  {
+    auto rs = start_test_server(
+        false,
+        false,
+        4096,
+        0.2,
+        {"--task=asr", "--sample-rate=16000", "--max-frames=16"});
+    const std::string hang_body =
+        "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+        "phonon-test\r\n--B\r\nContent-Disposition: form-data; name=\"file\""
+        "\r\n\r\nHANG\r\n--B--\r\n";
+    std::vector<int> socks;
+    for (int i = 0; i < 2; ++i) {
+      const int fd = connect_loopback(rs.port);
+      send_all_or_throw(
+          fd,
+          "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:" +
+              std::to_string(rs.port) +
+              "\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+              "Content-Length: " +
+              std::to_string(hang_body.size()) +
+              "\r\nConnection: close\r\n\r\n" + hang_body);
+      socks.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    const auto t0 = std::chrono::steady_clock::now();
+    rs.server->stop();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 3000);
+    for (int fd : socks) {
+      ::close(fd);
+    }
+  }
+}
 
 } // namespace
 } // namespace executorch::extension::audio::server

@@ -260,6 +260,7 @@ def build_app(  # noqa: C901
                     sample_rate=caps.sample_rate,
                     voices=list(caps.voices),
                     languages=list(caps.languages),
+                    supports_temperature=caps.supports_temperature,
                     supports_speed=caps.supports_speed,
                     normalizes_text=caps.normalizes_text,
                 )

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <sstream>
@@ -500,6 +501,203 @@ TEST(AudioWorkerLoopTest, PosixFifoCancelStopsActiveRequestAndStaysAlive) {
   EXPECT_TRUE(frames[4].at("done").get<bool>());
   EXPECT_EQ(frames[4].at("status"), "complete");
   EXPECT_FALSE(frames[4].at("cancelled").get<bool>());
+}
+#endif
+
+TEST(AudioWorkerLoopTest, GenericJsonlLoopDispatchesCustomTask) {
+  std::istringstream in(
+      "  \n"
+      "not-json\n"
+      "[]\n"
+      R"({"op":"boom"})"
+      "\n"
+      R"({"op":"transcribe","request_id":9})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_jsonl_loop(
+      nlohmann::json{{"ready", true}, {"task", "asr"}},
+      [](const nlohmann::json& req, std::ostream& response_out) {
+        if (req.value("op", "") == "boom") {
+          throw std::runtime_error("handler failure");
+        }
+        audio_worker_emit(
+            response_out,
+            nlohmann::json{
+                {"request_id", req.at("request_id")},
+                {"done", true},
+                {"text", "hello"},
+            });
+      },
+      in,
+      out);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 5u);
+  EXPECT_EQ(frames[0].at("task"), "asr");
+  EXPECT_EQ(frames[1].at("code"), "invalid_argument");
+  EXPECT_EQ(frames[2].at("code"), "invalid_argument");
+  EXPECT_EQ(frames[3].at("code"), "runtime_error");
+  EXPECT_EQ(frames[4].at("request_id"), 9);
+  EXPECT_EQ(frames[4].at("text"), "hello");
+}
+
+class FakeAsrSession : public AsrSession {
+ public:
+  AsrResult transcribe(const AsrInput& input) override {
+    last_language = input.language;
+    last_mel_size = input.mel.size();
+    return AsrResult{
+        .text = "transcribed:" + input.language.value_or("auto"),
+        .token_ids = {1, 2},
+        .status = AsrStatus::kComplete,
+    };
+  }
+  std::optional<std::string> last_language;
+  size_t last_mel_size = 0;
+};
+
+std::vector<uint8_t> make_test_wav_f32(size_t samples, uint32_t sr) {
+  const uint32_t bytes = static_cast<uint32_t>(samples * 4);
+  std::vector<uint8_t> out(44 + bytes, 0);
+  auto p16 = [&](size_t o, uint16_t v) { std::memcpy(&out[o], &v, 2); };
+  auto p32 = [&](size_t o, uint32_t v) { std::memcpy(&out[o], &v, 4); };
+  std::memcpy(&out[0], "RIFF", 4);
+  p32(4, 36 + bytes);
+  std::memcpy(&out[8], "WAVEfmt ", 8);
+  p32(16, 16);
+  p16(20, 3);
+  p16(22, 1);
+  p32(24, sr);
+  p32(28, sr * 4);
+  p16(32, 4);
+  p16(34, 32);
+  std::memcpy(&out[36], "data", 4);
+  p32(40, bytes);
+  return out;
+}
+
+TEST(AudioWorkerLoopTest, Base64EncodeAndStrictDecode) {
+  const std::vector<uint8_t> empty;
+  const std::vector<uint8_t> one{1};
+  const std::vector<uint8_t> two{1, 2};
+  const std::vector<uint8_t> three{0, 0, 0};
+  EXPECT_EQ(base64_encode(empty), "");
+  EXPECT_EQ(base64_encode(one), "AQ==");
+  EXPECT_EQ(base64_encode(two), "AQI=");
+  EXPECT_EQ(base64_encode(three), "AAAA");
+  EXPECT_EQ(base64_decode_strict(""), std::optional{empty});
+  EXPECT_EQ(base64_decode_strict("AAAA"), std::optional{three});
+  EXPECT_EQ(base64_decode_strict("AQ=="), std::optional{one});
+  EXPECT_EQ(base64_decode_strict("AQI="), std::optional{two});
+  EXPECT_FALSE(base64_decode_strict("A").has_value());
+  EXPECT_FALSE(base64_decode_strict("!!!=").has_value());
+  EXPECT_FALSE(base64_decode_strict("AA=A").has_value());
+  EXPECT_FALSE(base64_decode_strict("A===AAAA").has_value());
+}
+
+TEST(AudioWorkerLoopTest, AsrStdioLoopTranscribesWavAndReportsErrors) {
+  const AudioContract contract{"whisper", 16000};
+  const AsrCapabilities caps{
+      .mel_bins = 80,
+      .min_frames = 32,
+      .max_frames = 32,
+      .detects_language = true,
+      .languages = {"en", "fr"},
+  };
+  server::LogMelConfig mel_cfg;
+  mel_cfg.pad_to_samples = 32 * 160;
+  mel_cfg.max_samples = 32 * 160;
+  const server::LogMelExtractor extractor(mel_cfg);
+  FakeAsrSession session;
+
+  const std::string ok_b64 = base64_encode(make_test_wav_f32(1600, 16000));
+  // Also exceeds max_samples, to check that the rate is rejected first.
+  const std::string bad_sr_b64 = base64_encode(make_test_wav_f32(10000, 44100));
+  const std::string long_b64 = base64_encode(make_test_wav_f32(6400, 16000));
+  std::istringstream in(
+      nlohmann::json{
+          {"op", "transcribe"},
+          {"request_id", 1},
+          {"wav_b64", ok_b64},
+          {"language", "fr"}}
+          .dump() +
+      "\n" +
+      nlohmann::json{
+          {"op", "transcribe"}, {"request_id", 2}, {"wav_b64", bad_sr_b64}}
+          .dump() +
+      "\n" +
+      nlohmann::json{
+          {"op", "transcribe"}, {"request_id", 3}, {"wav_b64", long_b64}}
+          .dump() +
+      "\n" +
+      nlohmann::json{
+          {"op", "transcribe"}, {"request_id", 4}, {"wav_b64", "!!!"}}
+          .dump() +
+      "\n");
+  std::ostringstream out;
+  run_asr_worker_stdio_loop(contract, caps, extractor, session, in, out);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 5u);
+  EXPECT_EQ(frames[0].at("task"), "asr");
+  EXPECT_EQ(frames[0].at("mel_bins"), 80);
+  EXPECT_EQ(frames[0].at("max_frames"), 32);
+  EXPECT_EQ(frames[0].at("hop_length"), 160);
+  EXPECT_TRUE(frames[0].at("detects_language").get<bool>());
+  EXPECT_TRUE(frames[1].at("done").get<bool>());
+  EXPECT_EQ(frames[1].at("text"), "transcribed:fr");
+  EXPECT_EQ(session.last_mel_size, 80u * 32u);
+  EXPECT_EQ(frames[2].at("code"), "invalid_argument");
+  EXPECT_NE(
+      frames[2].at("error").get<std::string>().find("44100"),
+      std::string::npos);
+  EXPECT_NE(
+      frames[2].at("error").get<std::string>().find("16000"),
+      std::string::npos);
+  EXPECT_EQ(frames[3].at("code"), "input_too_long");
+  EXPECT_EQ(frames[4].at("code"), "invalid_argument");
+}
+
+#if EXECUTORCH_AUDIO_WORKER_POSIX_CONTROL
+TEST(AudioWorkerLoopTest, AsrPreCancelSkipsTranscribe) {
+  int fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(fds), 0);
+  const uint64_t req_id = 1;
+  std::array<uint8_t, 8> frame{};
+  for (size_t i = 0; i < 8; ++i) {
+    frame[i] = static_cast<uint8_t>((req_id >> (8 * i)) & 0xFFu);
+  }
+  ASSERT_EQ(::write(fds[1], frame.data(), frame.size()), 8);
+  AudioCancellationController controller(fds[0]);
+  ASSERT_TRUE(controller.supported());
+
+  const AudioContract contract{"whisper", 16000};
+  const AsrCapabilities caps{
+      .mel_bins = 80, .min_frames = 32, .max_frames = 32};
+  server::LogMelConfig mel_cfg;
+  mel_cfg.pad_to_samples = 32 * 160;
+  mel_cfg.max_samples = 32 * 160;
+  const server::LogMelExtractor extractor(mel_cfg);
+  FakeAsrSession session;
+
+  const std::string ok_b64 = base64_encode(make_test_wav_f32(1600, 16000));
+  std::istringstream in(
+      nlohmann::json{
+          {"op", "transcribe"}, {"request_id", 1}, {"wav_b64", ok_b64}}
+          .dump() +
+      "\n");
+  std::ostringstream out;
+  run_asr_worker_stdio_loop(
+      contract, caps, extractor, session, in, out, &controller);
+  ::close(fds[1]);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 2u);
+  EXPECT_TRUE(frames[0].at("supports_cancel").get<bool>());
+  EXPECT_TRUE(frames[1].at("done").get<bool>());
+  EXPECT_TRUE(frames[1].at("cancelled").get<bool>());
+  EXPECT_EQ(frames[1].at("status"), "stopped");
+  EXPECT_EQ(session.last_mel_size, 0u);
 }
 #endif
 

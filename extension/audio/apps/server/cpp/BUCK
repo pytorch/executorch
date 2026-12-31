@@ -5,10 +5,20 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 oncall("executorch")
 
 runtime.cxx_library(
+    name = "base64",
+    exported_headers = ["base64.h"],
+    header_namespace = "executorch/extension/audio/apps/server/cpp",
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_library(
     name = "audio_worker_loop",
     exported_headers = ["audio_worker_loop.h"],
     header_namespace = "executorch/extension/audio/apps/server/cpp",
     exported_deps = [
+        ":base64",
+        "//executorch/extension/audio/apps/server/frontend:audio_frontend",
+        "//executorch/extension/audio/runtime/asr:asr_model",
         "//executorch/extension/audio/runtime/tts:tts_model",
     ],
     exported_external_deps = ["nlohmann_json"],
@@ -30,6 +40,7 @@ fbcode_target(
         "//executorch/backends/xnnpack:xnnpack_backend",
         "//executorch/configurations:optimized_native_cpu_ops",
         "//executorch/extension/audio/runtime:pte_model_dir",
+        "//executorch/extension/audio/runtime/asr:asr_models",
         "//executorch/extension/audio/runtime/tts:tts_models",
         "//executorch/extension/llm/custom_ops:custom_ops",
         "//executorch/extension/threadpool:threadpool",
@@ -60,6 +71,7 @@ non_fbcode_target(
         "//executorch/backends/xnnpack:xnnpack_backend",
         "//executorch/configurations:optimized_native_cpu_ops",
         "//executorch/extension/audio/runtime:pte_model_dir",
+        "//executorch/extension/audio/runtime/asr:asr_models",
         "//executorch/extension/audio/runtime/tts:tts_models",
         "//executorch/extension/llm/custom_ops:custom_ops",
         "//executorch/extension/threadpool:threadpool",

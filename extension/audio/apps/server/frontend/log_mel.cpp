@@ -12,7 +12,14 @@
 #include <executorch/runtime/platform/runtime.h>
 
 #include <nlohmann/json.hpp>
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wshadow"
+#endif
 #include <pocketfft_hdronly.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 #include <algorithm>
 #include <array>
@@ -177,6 +184,15 @@ void normalize(
   }
 }
 
+void check_length(const LogMelConfig& c, size_t samples) {
+  if (c.max_samples > 0 && samples > static_cast<size_t>(c.max_samples)) {
+    throw InputTooLongError(
+        "Audio has " + std::to_string(samples) +
+        " samples, more than the model's maximum of " +
+        std::to_string(c.max_samples));
+  }
+}
+
 void ensure_runtime_init() {
   static std::once_flag once;
   std::call_once(once, [] { executorch::runtime::runtime_init(); });
@@ -337,12 +353,7 @@ LogMelSpectrogram LogMelExtractor::extract(std::span<const float> wav) const {
   if (wav.empty()) {
     throw std::invalid_argument("Waveform must not be empty");
   }
-  if (config_.max_samples > 0 &&
-      wav.size() > static_cast<size_t>(config_.max_samples)) {
-    throw std::invalid_argument(
-        "Waveform length " + std::to_string(wav.size()) +
-        " exceeds max_samples " + std::to_string(config_.max_samples));
-  }
+  check_length(config_, wav.size());
   if (!std::all_of(
           wav.begin(), wav.end(), [](float x) { return std::isfinite(x); })) {
     throw std::invalid_argument("Waveform contains non-finite sample");
@@ -444,11 +455,7 @@ LogMelSpectrogram LogMelExtractor::extract_wav(
     throw std::invalid_argument("Truncated stereo WAV data");
   }
   const size_t n = wav->samples.size() / 2;
-  if (config_.max_samples > 0 && n > static_cast<size_t>(config_.max_samples)) {
-    throw std::invalid_argument(
-        "Waveform length " + std::to_string(n) + " exceeds max_samples " +
-        std::to_string(config_.max_samples));
-  }
+  check_length(config_, n);
   std::vector<float> mono(n);
   for (size_t i = 0; i < n; ++i) {
     mono[i] = static_cast<float>(

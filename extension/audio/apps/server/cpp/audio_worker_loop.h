@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include <executorch/extension/audio/apps/server/cpp/base64.h>
+#include <executorch/extension/audio/apps/server/frontend/log_mel.h>
+#include <executorch/extension/audio/runtime/asr/AsrModel.h>
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 #include <nlohmann/json.hpp>
 
@@ -47,40 +50,6 @@ inline void audio_worker_emit(std::ostream& out, const nlohmann::json& obj) {
   out << obj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
       << '\n';
   out.flush();
-}
-
-inline std::string base64_encode(std::span<const uint8_t> data) {
-  static constexpr char kAlphabet[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((data.size() + 2) / 3) * 4);
-  size_t i = 0;
-  while (i + 3 <= data.size()) {
-    const uint32_t triple = (static_cast<uint32_t>(data[i]) << 16) |
-        (static_cast<uint32_t>(data[i + 1]) << 8) |
-        static_cast<uint32_t>(data[i + 2]);
-    out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
-    out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
-    out.push_back(kAlphabet[triple & 0x3Fu]);
-    i += 3;
-  }
-  const size_t rem = data.size() - i;
-  if (rem == 1) {
-    const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
-    out.push_back(kAlphabet[(v >> 18) & 0x3Fu]);
-    out.push_back(kAlphabet[(v >> 12) & 0x3Fu]);
-    out.push_back('=');
-    out.push_back('=');
-  } else if (rem == 2) {
-    const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
-        (static_cast<uint32_t>(data[i + 1]) << 8);
-    out.push_back(kAlphabet[(v >> 18) & 0x3Fu]);
-    out.push_back(kAlphabet[(v >> 12) & 0x3Fu]);
-    out.push_back(kAlphabet[(v >> 6) & 0x3Fu]);
-    out.push_back('=');
-  }
-  return out;
 }
 
 inline bool pcm_f32_to_s16le(
@@ -605,12 +574,6 @@ inline void audio_worker_handle_request(
     const nlohmann::json& req,
     std::ostream& out,
     AudioCancellationController* controller = nullptr) {
-  if (!req.is_object()) {
-    detail::emit_audio_error(
-        out, std::nullopt, "Request must be a JSON object", "invalid_argument");
-    return;
-  }
-
   std::optional<uint64_t> request_id;
   try {
     if (!req.contains("request_id")) {
@@ -690,6 +653,45 @@ inline void audio_worker_handle_request(
   }
 }
 
+template <typename RequestHandler>
+inline void run_audio_worker_jsonl_loop(
+    const nlohmann::json& ready_message,
+    RequestHandler&& handle_request,
+    std::istream& in = std::cin,
+    std::ostream& out = std::cout) {
+  audio_worker_emit(out, ready_message);
+
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+      continue;
+    }
+    const nlohmann::json req = nlohmann::json::parse(line, nullptr, false);
+    if (req.is_discarded()) {
+      detail::emit_audio_error(
+          out, std::nullopt, "Invalid JSON", "invalid_argument");
+      continue;
+    }
+    if (!req.is_object()) {
+      detail::emit_audio_error(
+          out,
+          std::nullopt,
+          "Request must be a JSON object",
+          "invalid_argument");
+      continue;
+    }
+    try {
+      handle_request(req, out);
+    } catch (const std::invalid_argument& error) {
+      detail::emit_audio_error(
+          out, std::nullopt, error.what(), "invalid_argument");
+    } catch (const std::exception& error) {
+      detail::emit_audio_error(
+          out, std::nullopt, error.what(), "runtime_error");
+    }
+  }
+}
+
 inline void run_audio_worker_stdio_loop(
     const AudioContract& contract,
     const TtsCapabilities& capabilities,
@@ -705,25 +707,168 @@ inline void run_audio_worker_stdio_loop(
     controller = &*owned_controller;
   }
 
-  audio_worker_emit(
-      out,
+  run_audio_worker_jsonl_loop(
       audio_worker_ready_message(
-          contract, capabilities, controller->supported(), normalizes_text));
+          contract, capabilities, controller->supported(), normalizes_text),
+      [&](const nlohmann::json& req, std::ostream& response_out) {
+        audio_worker_handle_request(
+            contract, capabilities, session, req, response_out, controller);
+      },
+      in,
+      out);
+}
 
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
-      continue;
+inline nlohmann::json audio_worker_asr_ready_message(
+    const AudioContract& contract,
+    const AsrCapabilities& capabilities,
+    int hop_length,
+    bool supports_cancel = false) {
+  return nlohmann::json{
+      {"ready", true},
+      {"task", "asr"},
+      {"model", contract.model},
+      {"sample_rate", contract.sample_rate},
+      {"mel_bins", capabilities.mel_bins},
+      {"min_frames", capabilities.min_frames},
+      {"max_frames", capabilities.max_frames},
+      {"hop_length", hop_length},
+      {"detects_language", capabilities.detects_language},
+      {"languages", capabilities.languages},
+      {"supports_cancel", supports_cancel},
+      {"max_sessions", 1},
+  };
+}
+
+inline void audio_worker_handle_asr_request(
+    const AsrCapabilities& capabilities,
+    const server::LogMelExtractor& extractor,
+    AsrSession& session,
+    const nlohmann::json& req,
+    std::ostream& out,
+    AudioCancellationController* controller = nullptr) {
+  std::optional<uint64_t> request_id;
+  try {
+    if (!req.contains("request_id")) {
+      throw std::invalid_argument("request_id is required");
     }
-    const nlohmann::json req = nlohmann::json::parse(line, nullptr, false);
-    if (req.is_discarded()) {
-      detail::emit_audio_error(
-          out, std::nullopt, "Invalid JSON", "invalid_argument");
-      continue;
+    request_id =
+        detail::parse_uint64_field(req.at("request_id"), "request_id", true);
+    if (controller != nullptr && controller->supported()) {
+      controller->validate_request_id(*request_id);
     }
-    audio_worker_handle_request(
-        contract, capabilities, session, req, out, controller);
+    if (!req.contains("op") || !req.at("op").is_string() ||
+        req.at("op").get_ref<const std::string&>() != "transcribe") {
+      throw std::invalid_argument("op must be \"transcribe\"");
+    }
+    if (!req.contains("wav_b64") || !req.at("wav_b64").is_string()) {
+      throw std::invalid_argument("wav_b64 must be a base64 string");
+    }
+    const auto wav_bytes =
+        base64_decode_strict(req.at("wav_b64").get_ref<const std::string&>());
+    if (!wav_bytes.has_value() || wav_bytes->empty()) {
+      throw std::invalid_argument("wav_b64 must be non-empty valid base64");
+    }
+
+    std::optional<std::string> language;
+    if (req.contains("language") && !req.at("language").is_null()) {
+      if (!req.at("language").is_string()) {
+        throw std::invalid_argument("language must be a string");
+      }
+      const auto& lang = req.at("language").get_ref<const std::string&>();
+      if (!lang.empty()) {
+        language = lang;
+      }
+    }
+
+    AudioCancellationState cancel_state;
+    AudioCancellationController::ActiveRequest active;
+    if (controller != nullptr && controller->supported()) {
+      active = controller->activate(*request_id, cancel_state);
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    auto emit_cancelled = [&]() {
+      cancel_state.seal();
+      active.reset();
+      const double elapsed = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+      audio_worker_emit(
+          out,
+          nlohmann::json{
+              {"request_id", *request_id},
+              {"done", true},
+              {"cancelled", true},
+              {"text", ""},
+              {"status", "stopped"},
+              {"total_ms", elapsed},
+          });
+    };
+    if (cancel_state.cancelled()) {
+      emit_cancelled();
+      return;
+    }
+
+    const server::LogMelSpectrogram mel = extractor.extract_wav(*wav_bytes);
+    const AsrInput input{.mel = mel.data, .language = std::move(language)};
+    check_input(input, capabilities);
+    if (cancel_state.cancelled()) {
+      emit_cancelled();
+      return;
+    }
+    const AsrResult result = session.transcribe(input);
+    const bool cancelled = cancel_state.seal();
+    active.reset();
+    const double total_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+
+    audio_worker_emit(
+        out,
+        nlohmann::json{
+            {"request_id", *request_id},
+            {"done", true},
+            {"cancelled", cancelled},
+            {"text", result.text},
+            {"status",
+             result.status == AsrStatus::kTruncated ? "truncated" : "complete"},
+            {"total_ms", total_ms},
+        });
+  } catch (const server::InputTooLongError& error) {
+    detail::emit_audio_error(out, request_id, error.what(), "input_too_long");
+  } catch (const std::invalid_argument& error) {
+    detail::emit_audio_error(out, request_id, error.what(), "invalid_argument");
+  } catch (const std::exception& error) {
+    detail::emit_audio_error(out, request_id, error.what(), "runtime_error");
   }
+}
+
+inline void run_asr_worker_stdio_loop(
+    const AudioContract& contract,
+    const AsrCapabilities& capabilities,
+    const server::LogMelExtractor& extractor,
+    AsrSession& session,
+    std::istream& in = std::cin,
+    std::ostream& out = std::cout,
+    AudioCancellationController* controller_override = nullptr) {
+  std::optional<AudioCancellationController> owned_controller;
+  AudioCancellationController* controller = controller_override;
+  if (controller == nullptr) {
+    owned_controller.emplace();
+    controller = &*owned_controller;
+  }
+  run_audio_worker_jsonl_loop(
+      audio_worker_asr_ready_message(
+          contract,
+          capabilities,
+          extractor.config().hop_length,
+          controller->supported()),
+      [&](const nlohmann::json& req, std::ostream& response_out) {
+        audio_worker_handle_asr_request(
+            capabilities, extractor, session, req, response_out, controller);
+      },
+      in,
+      out);
 }
 
 } // namespace executorch::extension::audio

@@ -144,6 +144,8 @@ int main(int argc, char** argv) {
   bool supports_speed = false;
   bool normalizes_text = false;
   int sample_rate = 24000;
+  int64_t max_frames = 3000;
+  bool detects_language = false;
   std::string marker_path;
   std::string record_request_path;
   std::vector<std::string> voices;
@@ -173,6 +175,10 @@ int main(int argc, char** argv) {
       supports_speed = true;
     } else if (arg == "--normalizes-text") {
       normalizes_text = true;
+    } else if (arg == "--detects-language") {
+      detects_language = true;
+    } else if (parse_kv("--max-frames", sr_str)) {
+      max_frames = std::atoll(sr_str.c_str());
     } else if (parse_kv("--task", task)) {
     } else if (parse_kv("--input-kind", input_kind)) {
     } else if (parse_kv("--marker", marker_path)) {
@@ -208,6 +214,11 @@ int main(int argc, char** argv) {
       {"normalizes_text", normalizes_text},
       {"supports_cancel", supports_cancel && control_fd >= 0},
       {"max_sessions", 1},
+      {"mel_bins", 80},
+      {"min_frames", max_frames},
+      {"max_frames", max_frames},
+      {"hop_length", 160},
+      {"detects_language", detects_language},
   });
 
   std::string line;
@@ -222,6 +233,58 @@ int main(int argc, char** argv) {
       rf.flush();
     }
     const uint64_t req_id = req.at("request_id").get<uint64_t>();
+    if (req.value("op", "") == "transcribe") {
+      const std::string b64 = req.value("wav_b64", "");
+      if (b64 == "QkFEX1NS") {
+        emit(
+            {{"request_id", req_id},
+             {"error",
+              "Unsupported WAV sample rate 44100 Hz; expected 16000 Hz"},
+             {"code", "invalid_argument"}});
+      } else if (b64 == "UlVOVElNRQ==") {
+        emit(
+            {{"request_id", req_id},
+             {"error", "decoder crash"},
+             {"code", "runtime_error"}});
+      } else if (b64 == "Q1JBU0g=") {
+        return 1;
+      } else if (b64 == "U0xPVw==") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        emit(
+            {{"request_id", req_id},
+             {"done", true},
+             {"text", "slow-ok"},
+             {"status", "complete"},
+             {"total_ms", 300.0}});
+      } else if (b64 == "SEFORw==") {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        emit(
+            {{"request_id", req_id},
+             {"done", true},
+             {"text", "late"},
+             {"status", "complete"},
+             {"total_ms", 10000.0}});
+      } else if (b64 == "VFJVTkM=") {
+        emit(
+            {{"request_id", req_id},
+             {"done", true},
+             {"text", "cut"},
+             {"status", "truncated"},
+             {"total_ms", 1.5}});
+      } else {
+        const std::string lang =
+            req.contains("language") && req.at("language").is_string()
+            ? req.at("language").get<std::string>()
+            : "auto";
+        emit(
+            {{"request_id", req_id},
+             {"done", true},
+             {"text", "ok:" + lang + ":" + std::to_string(b64.size())},
+             {"status", "complete"},
+             {"total_ms", 1.5}});
+      }
+      continue;
+    }
     const std::string text = req.value("text", "");
 
     if (text == "EARLY_ERROR") {

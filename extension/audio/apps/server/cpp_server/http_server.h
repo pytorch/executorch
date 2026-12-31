@@ -86,8 +86,7 @@ class HttpResponseWriter {
 
 class HttpServer {
  public:
-  using RequestHandler =
-      std::function<void(const HttpRequest&, HttpResponseWriter&)>;
+  using RequestHandler = std::function<void(HttpRequest&, HttpResponseWriter&)>;
 
   explicit HttpServer(RequestHandler handler);
 
@@ -95,6 +94,16 @@ class HttpServer {
   HttpServer& operator=(const HttpServer&) = delete;
 
   ~HttpServer();
+
+  void set_max_body_bytes(size_t max_bytes) noexcept {
+    max_body_bytes_ = max_bytes;
+  }
+
+  // 0 means no limit. Extra requests with a body get 503 right after their
+  // headers.
+  void set_max_concurrent_body_requests(size_t max_requests) noexcept {
+    max_concurrent_body_requests_ = max_requests;
+  }
 
   void bind_and_listen(const std::string& host, int port);
 
@@ -133,6 +142,9 @@ class HttpServer {
 
   std::mutex conn_mutex_;
   std::vector<std::unique_ptr<ConnectionEntry>> connections_;
+  size_t max_body_bytes_ = 16 * 1024 * 1024;
+  size_t max_concurrent_body_requests_ = 0;
+  std::atomic<size_t> active_body_requests_{0};
 };
 
 } // namespace executorch::extension::audio::server
