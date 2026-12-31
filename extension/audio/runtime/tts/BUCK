@@ -14,6 +14,7 @@ runtime.cxx_library(
         "TtsModel.h",
         "TtsProfile.h",
     ],
+    deps = ["//executorch/extension/audio/runtime/common:choices"],
     exported_deps = [
         "//executorch/extension/audio/runtime:audio_model_dir",
         "//executorch/extension/audio/runtime/common:program",

@@ -8,35 +8,12 @@
 
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 
-#include <algorithm>
+#include <executorch/extension/audio/runtime/common/Choices.h>
+
 #include <cmath>
 #include <stdexcept>
-#include <string_view>
 
 namespace executorch::extension::audio {
-namespace {
-
-void check_choice(
-    std::string_view name,
-    const std::optional<std::string>& value,
-    const std::vector<std::string>& choices) {
-  if (!value || std::ranges::find(choices, *value) != choices.end()) {
-    return;
-  }
-  if (choices.empty()) {
-    throw std::invalid_argument(
-        "This model has no " + std::string(name) + " choice, got \"" + *value +
-        "\"");
-  }
-  std::string message =
-      "Unknown " + std::string(name) + " \"" + *value + "\"; choose from ";
-  for (size_t i = 0; i < choices.size(); ++i) {
-    message += (i ? ", " : "") + choices[i];
-  }
-  throw std::invalid_argument(message);
-}
-
-} // namespace
 
 TtsStatus TtsSession::synthesize_profiled(
     const TtsInput& input,

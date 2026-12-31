@@ -5,7 +5,10 @@ def define_common_targets():
         name = "runner_utils",
         srcs = ["runner_utils.cpp"],
         exported_headers = ["runner_utils.h"],
-        visibility = ["//executorch/backends/native/examples/..."],
+        visibility = [
+            "//executorch/backends/native/examples/...",
+            "//executorch/extension/audio/apps/cli/...",
+        ],
     )
 
     runtime.cxx_test(

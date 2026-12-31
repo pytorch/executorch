@@ -19,6 +19,10 @@ endif()
 add_library(
   extension_audio_runtime STATIC
   AudioModelDir.cpp
+  asr/AsrGeneration.cpp
+  asr/AsrModel.cpp
+  asr/AsrModels.cpp
+  common/Choices.cpp
   common/ModelIo.cpp
   common/NoiseGenerator.cpp
   common/Program.cpp
@@ -35,6 +39,7 @@ add_library(
   models/supertonic/SupertonicModel.cpp
   models/supertonic/text_processor.cpp
   models/supertonic/unicode_token_table.cpp
+  models/whisper/WhisperModel.cpp
   tts/TtsModel.cpp
   tts/TtsModels.cpp
   tts/TtsProfile.cpp
@@ -100,6 +105,7 @@ if(EXECUTORCH_BUILD_TESTS)
   add_executable(
     extension_audio_runtime_test
     test/AudioModelDirTest.cpp
+    asr/test/AsrModelTest.cpp
     common/test/NoiseGeneratorTest.cpp
     common/test/ProgramTest.cpp
     common/test/TextTest.cpp

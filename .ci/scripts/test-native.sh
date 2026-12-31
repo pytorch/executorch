@@ -209,6 +209,7 @@ if [[ "${component}" == ggml* ]]; then
         extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py \
         extension/audio/runtime/models/qwen3_tts/test/test_qwen3_tts_session.py \
         extension/audio/runtime/models/supertonic/test/test_supertonic_session.py \
+        extension/audio/runtime/models/whisper/test/test_whisper_session.py \
         extension/audio/runtime/tts/testing/test/test_compare_tts.py
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
     # native_batching_test skips without its packages, so export them and fail if

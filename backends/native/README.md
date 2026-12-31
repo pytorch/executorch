@@ -627,6 +627,11 @@ and prints the selected engine and device and the top-5 logits. When
 invalid arguments, 2 for a loading or execution error, and 3 for a reference
 mismatch.
 
+## Whisper speech recognition
+
+[Export and run Whisper with `et_audio asr`](../../extension/audio/runtime/README.md#run-whisper-on-precomputed-log-mel-features).
+The runner takes one precomputed log-mel window per call.
+
 ## Native LLM runner
 
 `EXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON` builds `run_hf_llm_vulkan` with Native

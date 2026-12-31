@@ -1,8 +1,7 @@
 # ExecuTorch audio runtime
 
-The [TTS interface](tts/TtsModel.h) streams mono PCM to a callback.
-Return `false` to stop synthesis. Copy any samples you need after the callback
-returns.
+Use `et_audio tts` for speech synthesis and `et_audio asr` for automatic
+speech recognition.
 
 ## Model directories
 
@@ -15,6 +14,39 @@ from all `.ptd` files in the directory. If the exporter set the
 `methods_share_state` constant, methods share the memory of their mutable
 buffers.
 
+## Run Whisper on precomputed log-mel features
+
+[Export](../export/README.md) a Native `.ptn` and transcribe one window.
+For a `.pte`, replace `native` with `portable` or `xnnpack`.
+
+`input_features.bin` contains raw, contiguous float32 values in the encoder's
+input shape `[1, num_mel_bins, 2 * max_source_positions]`. For
+`openai/whisper-tiny`, the shape is `[1, 80, 3000]`.
+
+[Build `et_audio`](#building-the-cli-with-cmake), export the model and run it:
+
+```bash
+python -m executorch.extension.audio.export \
+  --model openai/whisper-tiny --backend native --out-dir exports/whisper
+cmake-out/backends/native/examples/tts/et_audio asr \
+  --model_dir=exports/whisper --mel=input_features.bin
+```
+
+Whisper reads the decoder prefix, suppressed tokens and end-of-sequence (EOS)
+tokens from the exported `generation_config.json`. A null language token at
+position 1 triggers language detection. Pass `--language=fr` to choose the
+language and keep the exported task, or `--prompt=prompt_ids.txt` to replace
+the whole prefix using one token ID per line.
+
+The runner decodes generated tokens with `tokenizer.json`. If it reaches
+`--max_new_tokens` or fills the decoder context before EOS, it writes the
+partial transcript and reports truncation on stderr.
+
+To compare against eager inference, use the same features, prefix and token
+limit. Supply `--expected=expected_ids.txt` with one token ID per line,
+including the prefix and any generated EOS token. The runner exits with
+code 3 on a mismatch.
+
 ## Shared components
 
 Models inspect metadata and signatures through [`ProgramRef`](common/Program.h).
@@ -26,31 +58,44 @@ both refer to a `PteProgram`, which implements `Program` using ExecuTorch's
 The [Phonon session](models/phonon/PhononModel.cpp) uses FlowLM to generate
 latents and Mimi to decode them into audio.
 
-![Phonon model, session and components for .ptn and .pte](docs/architecture.png)
+### Model and session creation
 
-Run this command from the runtime directory to regenerate the image.
-[Mermaid source](docs/architecture.mmd)
+![et_audio selects a TTS or ASR model and creates a session backed by a Native session or an ExecuTorch program.](docs/architecture.png)
+
+### Whisper transcription
+
+For each window, [Whisper](models/whisper/WhisperModel.cpp) runs `encoder`
+once and passes its hidden states to `cross_kv`. This call returns no tensors.
+It fills the shared key and value buffers that `decoder` reads at every step.
+
+![Whisper uses the decoder logits to select tokens greedily until EOS or a limit, then returns the transcript, token IDs and status.](docs/whisper-asr.png)
+
+Regenerate both diagrams from [architecture.mmd](docs/architecture.mmd) and
+[whisper-asr.mmd](docs/whisper-asr.mmd) in this directory.
 
 ```bash
-npx @mermaid-js/mermaid-cli@10 -i docs/architecture.mmd -o docs/architecture.png \
-  -b white -w 1600 -s 2
+for diagram in architecture whisper-asr; do
+  npx @mermaid-js/mermaid-cli@10.9.1 -i "docs/$diagram.mmd" -o "docs/$diagram.png" \
+    -b white -w 1600 -s 2
+done
 ```
 
 ## Public API
 
-Depend on `tts:tts_models` for speech synthesis and add `:pte_model_dir` for
-`.pte` programs. Pass the loaded directory and its `ProgramRef` to
-`create_tts_model`. The [TTS registry](tts/TtsModels.cpp) selects the factory
-by model name.
-
-Query the model's capabilities, then call `create_session` with a `RunnerRef`
-for the same program. Each `TtsSession` borrows its runner exclusively.
-Keep the model and runner alive for the session's lifetime.
+The [CLI](../apps/cli/et_audio.cpp) passes the loaded directory and a
+`ProgramRef` to `create_tts_model` or `create_asr_model`. Call `create_session`
+with a `RunnerRef` for the same program. Each session borrows its runner
+exclusively. Keep the model and runner alive for the session's lifetime.
 
 - For `.ptn`, create a separate `ptn::Session` for each stream. Keep the
   engine host alive until all its sessions have been destroyed.
-- For `.pte`, use the same `PteProgram` for validation and execution.
-  A loaded `.pte` program serves one session at a time.
+- For `.pte`, depend on `:pte_model_dir` and use the same `PteProgram` for
+  validation and execution. A loaded program serves one session at a time.
+
+For [speech synthesis](tts/TtsModel.h), depend on
+[`tts:tts_models`](tts/TtsModels.cpp). Query the model's capabilities before
+preparing input. The callback receives mono PCM. Copy any samples you need
+to keep before returning from the callback. Return `false` to stop synthesis.
 
 Some models clean up the text before they split it, such as its punctuation and
 capitals. To replace a model's rules, pass a
@@ -59,7 +104,9 @@ long as the session. To skip cleanup, set `TtsInput::normalize_text` to `false`.
 This also skips it for the pieces of a long sentence, which then get no capital or
 final period.
 
-See the [TTS interface](tts/TtsModel.h) and [example caller](../apps/cli/et_audio.cpp).
+For [transcription](asr/AsrModel.h), depend on
+[`asr:asr_models`](asr/AsrModels.cpp). Query the model's capabilities before
+preparing input.
 
 ### Building the CLI with CMake
 
@@ -68,8 +115,9 @@ an engine. `EXECUTORCH_BUILD_NATIVE_GGML` builds `et_audio`, and
 `EXECUTORCH_BUILD_NATIVE_VULKAN` builds `et_audio_vulkan` for `.ptn`
 packages on the Vulkan engine. Only `et_audio` takes `.pte`, which also needs
 XNNPACK, the Module and Tensor extensions, and the optimized and LLM kernels.
-The `ggml-cpu` and `vulkan` jobs in `.ci/scripts/test-native.sh` show the full
-configurations.
+The `ggml-cpu` job in `.ci/scripts/test-native.sh` shows the full
+configuration and runs the TTS and ASR session tests; the `vulkan` job shows
+the Vulkan build.
 
 `EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`. GGML and
 XNNPACK each add their [PCM comparison](CONTRIBUTING.md#tts-session-tests)

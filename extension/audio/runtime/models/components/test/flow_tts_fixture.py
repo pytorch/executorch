@@ -215,6 +215,7 @@ def _run(directory, text, phonemes=None, temperature=None, *, profile=True, flag
     output = Path(directory) / "output.f32"
     command = [
         os.environ["ET_AUDIO"],
+        "tts",
         f"--model_dir={directory}",
         f"--output={output}",
         *flags,

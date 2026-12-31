@@ -1,0 +1,47 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "asr_model",
+    srcs = ["AsrModel.cpp"],
+    exported_headers = ["AsrModel.h"],
+    deps = ["//executorch/extension/audio/runtime/common:choices"],
+    exported_deps = [
+        "//executorch/extension/audio/runtime:audio_model_dir",
+        "//executorch/extension/audio/runtime/common:program",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_library(
+    name = "asr_generation",
+    srcs = ["AsrGeneration.cpp"],
+    exported_headers = ["AsrGeneration.h"],
+    deps = ["//executorch/extension/audio/runtime/common:common"],
+    exported_external_deps = ["nlohmann_json"],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+runtime.cxx_library(
+    name = "asr_models",
+    srcs = ["AsrModels.cpp"],
+    exported_deps = [":asr_model"],
+    deps = [
+        "//executorch/extension/audio/runtime/models/whisper:whisper",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "asr_model_test",
+    srcs = ["test/AsrModelTest.cpp"],
+    deps = [
+        ":asr_generation",
+        ":asr_models",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)

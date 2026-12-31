@@ -23,6 +23,13 @@ fbcode_target(
 )
 
 runtime.cxx_library(
+    name = "choices",
+    srcs = ["Choices.cpp"],
+    exported_headers = ["Choices.h"],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+runtime.cxx_library(
     name = "common",
     srcs = [
         "ModelIo.cpp",

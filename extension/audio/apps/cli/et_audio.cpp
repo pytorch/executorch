@@ -6,11 +6,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <executorch/backends/native/examples/runner_utils/runner_utils.h>
 #ifdef ET_AUDIO_USE_VULKAN
 #include <executorch/backends/native/runtime/vulkan/VulkanEngine.h>
 #else
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 #endif
+#include <executorch/extension/audio/runtime/asr/AsrModel.h>
 #ifdef TTS_WITH_PTE
 #include <executorch/extension/audio/runtime/PteModelDir.h>
 #include <executorch/extension/threadpool/threadpool.h>
@@ -26,21 +28,23 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
 DEFINE_string(
     model_dir,
     "",
-    "Model directory: one .ptn package, and the files "
-    "it uses; a build with the .pte pathway also takes one .pte program, run "
-    "on ExecuTorch");
+    "Directory containing a .ptn or .pte program and its model assets");
 DEFINE_string(text, "", "Text to synthesize");
 DEFINE_bool(
     phonemes_stdin,
     false,
     "Read prepared phoneme chunks, one per line");
-DEFINE_string(output, "", "Output file for mono float32 PCM");
+DEFINE_string(
+    output,
+    "",
+    "Output file for TTS PCM or ASR transcript (ASR defaults to stdout)");
 DEFINE_double(
     temperature,
     -1,
@@ -51,7 +55,8 @@ DEFINE_string(voice, "", "Voice name; empty uses the model's default");
 DEFINE_string(
     language,
     "",
-    "Language tag, for models that use it; empty uses the model's default");
+    "Language tag, for models that use it; empty detects it if the model can, "
+    "and otherwise uses the model's default");
 DEFINE_double(
     speed,
     -1,
@@ -64,13 +69,36 @@ DEFINE_bool(
     "splits a long sentence into");
 #ifndef ET_AUDIO_USE_VULKAN
 DEFINE_int32(threads, 4, "Number of CPU threads");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Directory a ggml built with GGML_BACKEND_DL loads its backend modules "
+    "from; empty loads from GGML_BACKEND_DIR if ggml was built with one, else "
+    "from this binary's directory (Linux and macOS only), which must be "
+    "trusted.");
 #endif
 DEFINE_bool(
     profile,
     true,
     "Report request latency and optional model stage timings");
 
+DEFINE_string(mel, "", "ASR input: one raw contiguous float32 log-mel window");
+DEFINE_string(
+    prompt,
+    "",
+    "Optional ASR decoder prefix token IDs, one per line");
+DEFINE_string(
+    expected,
+    "",
+    "Compare the ASR token IDs, including the prefix, with this reference file");
+DEFINE_int64(
+    max_new_tokens,
+    -1,
+    "Maximum number of ASR tokens to generate; negative decodes until the "
+    "context is full");
+
 namespace {
+namespace audio = executorch::extension::audio;
 
 void print_profile(
     const executorch::extension::audio::TtsMetrics& metrics,
@@ -105,11 +133,42 @@ void print_profile(
   }
 }
 
-} // namespace
-
-namespace audio = executorch::extension::audio;
-
-namespace {
+audio::TtsInput tts_input() {
+  if (FLAGS_output.empty() || FLAGS_text.empty() != FLAGS_phonemes_stdin) {
+    throw std::invalid_argument(
+        "TTS requires --output and either --text or --phonemes_stdin");
+  }
+  if (!FLAGS_mel.empty() || !FLAGS_prompt.empty() || !FLAGS_expected.empty() ||
+      !gflags::GetCommandLineFlagInfoOrDie("max_new_tokens").is_default) {
+    throw std::invalid_argument("ASR flags are invalid for TTS");
+  }
+  audio::TtsInput input{
+      .text = FLAGS_text,
+      .seed = FLAGS_seed,
+      .normalize_text = FLAGS_normalize_text};
+  if (FLAGS_temperature >= 0) {
+    input.temperature = static_cast<float>(FLAGS_temperature);
+  }
+  if (!FLAGS_voice.empty()) {
+    input.voice = FLAGS_voice;
+  }
+  if (!FLAGS_language.empty()) {
+    input.language = FLAGS_language;
+  }
+  if (std::isnan(FLAGS_speed) || FLAGS_speed >= 0) {
+    input.speed = static_cast<float>(FLAGS_speed);
+  }
+  if (FLAGS_phonemes_stdin) {
+    auto& chunks = input.text.emplace<audio::TtsInput::PhonemeChunks>();
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (!line.empty()) {
+        chunks.push_back(line);
+      }
+    }
+  }
+  return input;
+}
 
 struct Synthesizer {
 #ifdef TTS_WITH_PTE
@@ -123,12 +182,16 @@ struct Synthesizer {
   std::chrono::steady_clock::time_point loaded;
 };
 
-Synthesizer open_synthesizer(const std::string& dir) {
-#ifndef ET_AUDIO_USE_VULKAN
-  if (FLAGS_threads < 1) {
-    throw std::invalid_argument("--threads must be positive");
-  }
+std::unique_ptr<ptn::EngineHost> make_host() {
+#ifdef ET_AUDIO_USE_VULKAN
+  return ptn::VulkanEngineHost::create();
+#else
+  return ptn::GgmlEngineHost::create(
+      {.cpu_threads = FLAGS_threads, .backend_dir = FLAGS_backend_dir});
 #endif
+}
+
+Synthesizer open_synthesizer(const std::string& dir) {
   Synthesizer synthesizer;
 #ifdef TTS_WITH_PTE
   if (audio::PteModelDir::exists(dir)) {
@@ -148,12 +211,7 @@ Synthesizer open_synthesizer(const std::string& dir) {
   const auto model_dir = audio::AudioModelDir::load(dir);
   synthesizer.model = audio::create_tts_model(model_dir, model_dir.model);
   synthesizer.loaded = std::chrono::steady_clock::now();
-#ifdef ET_AUDIO_USE_VULKAN
-  synthesizer.host = ptn::VulkanEngineHost::create();
-#else
-  synthesizer.host =
-      ptn::GgmlEngineHost::create({.cpu_threads = FLAGS_threads});
-#endif
+  synthesizer.host = make_host();
   synthesizer.runner = std::make_unique<ptn::Session>(
       model_dir.model.create_session(*synthesizer.host));
   synthesizer.session = synthesizer.model->create_session(*synthesizer.runner);
@@ -161,82 +219,147 @@ Synthesizer open_synthesizer(const std::string& dir) {
   return synthesizer;
 }
 
+void synthesize(const std::string& dir) {
+  const audio::TtsInput input = tts_input();
+  using Clock = std::chrono::steady_clock;
+  const auto load_start = FLAGS_profile ? Clock::now() : Clock::time_point{};
+  const Synthesizer synthesizer = open_synthesizer(dir);
+  const auto session_end = FLAGS_profile ? Clock::now() : Clock::time_point{};
+  std::optional<audio::TtsProfile> profile;
+  if (FLAGS_profile) {
+    profile.emplace(synthesizer.sample_rate);
+  }
+  audio::check_input(input, synthesizer.model->capabilities());
+  std::ofstream output(FLAGS_output, std::ios::binary);
+  if (!output) {
+    throw std::system_error(
+        errno, std::generic_category(), "Cannot open " + FLAGS_output);
+  }
+  output.exceptions(std::ios::failbit | std::ios::badbit);
+  const audio::AudioCallback on_audio = [&](std::span<const float> pcm) {
+    // cppcheck-suppress invalidPointerCast ; write raw PCM bytes
+    output.write(reinterpret_cast<const char*>(pcm.data()), pcm.size_bytes());
+    return true;
+  };
+  const audio::TtsStatus status = profile
+      ? synthesizer.session->synthesize_profiled(input, on_audio, *profile)
+      : synthesizer.session->synthesize(input, on_audio);
+  output.close();
+  if (profile) {
+    print_profile(
+        profile->metrics(),
+        std::chrono::duration<double, std::milli>(
+            synthesizer.loaded - load_start)
+            .count(),
+        std::chrono::duration<double, std::milli>(
+            session_end - synthesizer.loaded)
+            .count());
+  }
+  std::cerr << "Wrote mono float32 PCM at " << synthesizer.sample_rate
+            << " Hz: "
+            << (status == audio::TtsStatus::kTruncated
+                    ? "truncated, a model limit ended speech early"
+                    : "complete")
+            << '\n';
+}
+
+std::vector<int64_t> read_ids(const std::string& path) {
+  std::vector<int64_t> ids;
+  for (const auto& line : ptn::runner_utils::read_lines(path)) {
+    if (line.empty()) {
+      continue;
+    }
+    std::istringstream input(line);
+    int64_t id;
+    if (!(input >> id) || id < 0 || !(input >> std::ws).eof()) {
+      throw std::invalid_argument("Invalid token ID in " + path + ": " + line);
+    }
+    ids.push_back(id);
+  }
+  if (ids.empty()) {
+    throw std::invalid_argument("No token IDs in " + path);
+  }
+  return ids;
+}
+
+int transcribe(
+    const audio::AudioModelFiles& dir,
+    audio::ProgramRef program,
+    audio::RunnerRef runner) {
+  if (FLAGS_mel.empty() || !FLAGS_text.empty() || FLAGS_phonemes_stdin ||
+      !FLAGS_voice.empty() ||
+      !gflags::GetCommandLineFlagInfoOrDie("speed").is_default ||
+      !gflags::GetCommandLineFlagInfoOrDie("normalize_text").is_default ||
+      !gflags::GetCommandLineFlagInfoOrDie("temperature").is_default ||
+      !gflags::GetCommandLineFlagInfoOrDie("seed").is_default) {
+    throw std::invalid_argument("ASR requires --mel; TTS flags are invalid");
+  }
+  const auto model = audio::create_asr_model(dir, program);
+  const auto mel = ptn::runner_utils::read_floats(FLAGS_mel);
+  const auto prompt =
+      FLAGS_prompt.empty() ? std::vector<int64_t>{} : read_ids(FLAGS_prompt);
+  audio::AsrInput input{.mel = mel, .decoder_prefix = prompt};
+  if (!FLAGS_language.empty()) {
+    input.language = FLAGS_language;
+  }
+  if (FLAGS_max_new_tokens >= 0) {
+    input.max_new_tokens = static_cast<size_t>(FLAGS_max_new_tokens);
+  }
+  auto session = model->create_session(runner);
+  const auto result = session->transcribe(input);
+  if (!FLAGS_expected.empty() && read_ids(FLAGS_expected) != result.token_ids) {
+    std::cerr << "ASR token IDs differ from " << FLAGS_expected << '\n';
+    return 3;
+  }
+  if (result.status == audio::AsrStatus::kTruncated) {
+    std::cerr << "ASR truncated at the token or decoder context limit\n";
+  }
+  if (FLAGS_output.empty()) {
+    std::cout << result.text << '\n';
+  } else {
+    std::ofstream output(FLAGS_output);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << result.text << '\n';
+    output.close();
+  }
+  return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
+  gflags::SetUsageMessage(
+      "et_audio [tts|asr] --model_dir=DIR (--text=TEXT --output=FILE | --mel=FILE)");
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   try {
-    const bool has_text = !FLAGS_text.empty();
-    if (argc != 1 || FLAGS_model_dir.empty() || FLAGS_output.empty() ||
-        has_text == FLAGS_phonemes_stdin) {
-      throw std::invalid_argument(
-          "Supply --model_dir, --output and either --text or --phonemes_stdin");
+#ifndef ET_AUDIO_USE_VULKAN
+    if (FLAGS_threads < 1) {
+      throw std::invalid_argument("--threads must be positive");
     }
-    audio::TtsInput input{
-        .text = FLAGS_text,
-        .seed = FLAGS_seed,
-        .normalize_text = FLAGS_normalize_text};
-    if (FLAGS_temperature >= 0) {
-      input.temperature = static_cast<float>(FLAGS_temperature);
+#endif
+    const std::string task =
+        argc == 2 ? argv[1] : (FLAGS_mel.empty() ? "tts" : "asr");
+    if (argc > 2 || (task != "tts" && task != "asr") ||
+        FLAGS_model_dir.empty()) {
+      throw std::invalid_argument(gflags::ProgramUsage());
     }
-    if (!FLAGS_voice.empty()) {
-      input.voice = FLAGS_voice;
-    }
-    if (!FLAGS_language.empty()) {
-      input.language = FLAGS_language;
-    }
-    if (std::isnan(FLAGS_speed) || FLAGS_speed >= 0) {
-      input.speed = static_cast<float>(FLAGS_speed);
-    }
-    if (FLAGS_phonemes_stdin) {
-      auto& chunks = input.text.emplace<audio::TtsInput::PhonemeChunks>();
-      std::string line;
-      while (std::getline(std::cin, line)) {
-        if (!line.empty()) {
-          chunks.push_back(line);
-        }
+    if (task == "asr") {
+#ifdef TTS_WITH_PTE
+      if (audio::PteModelDir::exists(FLAGS_model_dir)) {
+        executorch::extension::threadpool::get_threadpool()
+            ->_unsafe_reset_threadpool(FLAGS_threads);
+        const auto dir = audio::PteModelDir::load(FLAGS_model_dir);
+        return transcribe(
+            dir,
+            audio::ProgramRef(*dir.program),
+            audio::RunnerRef(*dir.program));
       }
+#endif
+      const auto dir = audio::AudioModelDir::load(FLAGS_model_dir);
+      auto host = make_host();
+      auto session = dir.model.create_session(*host);
+      return transcribe(dir, dir.model, session);
     }
-    using Clock = std::chrono::steady_clock;
-    const auto load_start = FLAGS_profile ? Clock::now() : Clock::time_point{};
-    const Synthesizer synthesizer = open_synthesizer(FLAGS_model_dir);
-    const auto session_end = FLAGS_profile ? Clock::now() : Clock::time_point{};
-    std::optional<audio::TtsProfile> profile;
-    if (FLAGS_profile) {
-      profile.emplace(synthesizer.sample_rate);
-    }
-    audio::check_input(input, synthesizer.model->capabilities());
-    std::ofstream output(FLAGS_output, std::ios::binary);
-    if (!output) {
-      throw std::system_error(
-          errno, std::generic_category(), "Cannot open " + FLAGS_output);
-    }
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    const audio::AudioCallback on_audio = [&](std::span<const float> pcm) {
-      // cppcheck-suppress invalidPointerCast ; write raw PCM bytes
-      output.write(reinterpret_cast<const char*>(pcm.data()), pcm.size_bytes());
-      return true;
-    };
-    const audio::TtsStatus status = profile
-        ? synthesizer.session->synthesize_profiled(input, on_audio, *profile)
-        : synthesizer.session->synthesize(input, on_audio);
-    output.close();
-    if (profile) {
-      print_profile(
-          profile->metrics(),
-          std::chrono::duration<double, std::milli>(
-              synthesizer.loaded - load_start)
-              .count(),
-          std::chrono::duration<double, std::milli>(
-              session_end - synthesizer.loaded)
-              .count());
-    }
-    std::cerr << "Wrote mono float32 PCM at " << synthesizer.sample_rate
-              << " Hz: "
-              << (status == audio::TtsStatus::kTruncated
-                      ? "truncated, a model limit ended speech early"
-                      : "complete")
-              << '\n';
+    synthesize(FLAGS_model_dir);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

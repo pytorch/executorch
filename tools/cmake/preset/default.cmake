@@ -207,7 +207,7 @@ cmake_dependent_option(
 )
 cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_TTS_RUNNER
-  "Build the native TTS runners for the enabled engines" OFF
+  "Build the native TTS and ASR runners for the enabled engines" OFF
   "EXECUTORCH_BUILD_NATIVE_VULKAN OR EXECUTORCH_BUILD_NATIVE_GGML" OFF
 )
 cmake_dependent_option(

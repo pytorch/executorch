@@ -15,6 +15,19 @@ or file and explain what was expected and what was found.
 Reuse components from `models/components/` and helpers from `common/`. Move
 model-specific code into a shared directory when a second model needs it.
 
+### ASR models
+
+Implement [`AsrModel` and `AsrSession`](asr/AsrModel.h). Report the model's
+capabilities and call `check_input` at the start of `transcribe`. Keep the
+decoding loop and decoder state in the session.
+
+Register `create_model` in the [ASR model table](asr/AsrModels.cpp) and add
+the model's build target to [`asr_models`](asr/BUCK).
+
+Compare `et_audio asr` with eager inference using the same features, decoder
+prefix and token limit. Check both the token IDs and the decoded text, as in
+the [Whisper session test](models/whisper/test/test_whisper_session.py).
+
 ### TTS models
 
 Implement [`TtsModel` and `TtsSession`](tts/TtsModel.h). Report the model's
@@ -54,8 +67,8 @@ one timing record.
 
 ## TTS session tests
 
-Unit-test host logic such as text preparation and chunking independently of
-the model.
+Test synthesis through `et_audio tts`. Test host logic such as text preparation
+and chunking independently of the model.
 
 For each supported format and backend, [compare PCM](tts/testing/BUCK)
 against eager PyTorch or the upstream runtime. Match the checkpoint,

@@ -1,0 +1,21 @@
+%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":12,"nodeSpacing":36,"rankSpacing":38},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"16px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; }"}}%%
+flowchart TB
+  subgraph window["Once per mel window"]
+    mel["--mel<br/>Precomputed float32 log-mel window"] --> encoder("encoder")
+    encoder -->|hidden states| cross("cross_kv")
+  end
+  cross -->|"shared key and value buffers"| decoder("decoder")
+  prefix["Decoder prefix<br/>generation_config.json, --language or --prompt"] --> decoder
+  decoder -->|logits| greedy("Greedy token selection")
+  greedy -->|next token| decoder
+  greedy -->|"EOS or token/context limit"| result["AsrResult<br/>Text, token IDs, status"]
+  tokenizer["tokenizer.json"] -->|decodes transcript text| result
+
+  linkStyle default stroke:#666666,stroke-width:1.5px
+  classDef method fill:#262626,stroke:#262626,color:#FFFFFF
+  classDef runtime fill:#FDE3DC,stroke:#C73A1D,color:#262626
+  classDef io fill:#FFFFFF,stroke:#888888,color:#262626
+  class encoder,cross,decoder method
+  class greedy,result runtime
+  class mel,prefix,tokenizer io
+  style window fill:#FFF7F4,stroke:#D59786,color:#262626
