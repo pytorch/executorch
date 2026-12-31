@@ -62,7 +62,7 @@ class SliceCopyVisitor(NodeVisitor):
             "Missing val in tensor metadata for input when serializing XNNStaticSlice",
         )
         output_shape = get_shape(node)
-        dim_of_slice = cast(int, node.args[1])
+        dim_of_slice = cast(int, node.args[1]) if len(node.args) > 1 else 0
 
         if "XNN_NHWC_NODE" in node.meta:
             input_shape = [input_shape[i] for i in PERM_NCHW_TO_NHWC]

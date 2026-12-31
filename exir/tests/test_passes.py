@@ -425,6 +425,37 @@ class TestPasses(unittest.TestCase):
             "executorch_exir_dialects_edge__ops_aten_slice_copy_Tensor", 3, exactly=True
         ).run(new_graph_module.code)
 
+    def test_returned_copy_of_mutated_input_is_kept(self) -> None:
+        class ReturnPrevious(torch.nn.Module):
+            def __init__(self, copy: Callable[[torch.Tensor], torch.Tensor]) -> None:
+                super().__init__()
+                self.copy = copy
+                self.register_buffer("state", torch.zeros(3))
+
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                previous = self.copy(self.state), self.copy(x)
+                self.state.add_(1)
+                x.add_(1)
+                return previous
+
+        copies = {
+            "to": lambda x: x.to(torch.float32, copy=True),
+            "slice_copy": lambda x: torch.slice_copy(x, 0),
+        }
+        for (name, copy_fn), partitioner in itertools.product(
+            copies.items(), ([], [XnnpackPartitioner()])
+        ):
+            with self.subTest(copy=name, delegated=bool(partitioner)):
+                model = ReturnPrevious(copy_fn)
+                ep = export(model, (torch.ones(3),), strict=True)
+                edge = to_edge_transform_and_lower(ep, partitioner=partitioner)
+                program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
+                for _ in range(2):
+                    actual = program.forward((torch.ones(3),))
+                    # The program may also return the mutated input first.
+                    for a, e in zip(actual[-2:], model(torch.ones(3))):
+                        self.assertTrue(torch.equal(a, e))
+
     def test_compile_to_edge(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:

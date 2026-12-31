@@ -85,6 +85,25 @@ class TestSliceCopy(unittest.TestCase):
         inputs = (torch.randn(5, 5),)
         self._test_slice_copy(Slice(), inputs, 1, 1)
 
+    def test_fp32_slice_copy_default_dim(self):
+        """
+        Export omits dim when it has its default value.
+        """
+
+        class SliceCopy(torch.nn.Module):
+            def forward(self, x):
+                return torch.slice_copy(x)
+
+        (
+            Tester(SliceCopy(), (torch.randn(5, 5),))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
     def test_fp32_slice_copy_stride_non_1(self):
         """
         XNNPACK does not support strided slicing.
