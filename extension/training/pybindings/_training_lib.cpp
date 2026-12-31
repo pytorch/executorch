@@ -50,6 +50,11 @@ struct PySGD final {
     fqns_.reserve(params_size);
 
     for (auto pair : py_named_params) {
+      // SGD ignores strides, so a parameter has to be laid out like its
+      // gradient, which step() requires to be contiguous.
+      if (!pair.second.is_contiguous()) {
+        throw std::runtime_error("Parameter is not contiguous.");
+      }
       fqns_.push_back(pair.first);
       std::string_view v{fqns_.back().c_str(), pair.first.size()};
 #ifndef USE_ATEN_LIB

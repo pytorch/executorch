@@ -181,9 +181,17 @@ at::Tensor alias_attensor_to_etensor(const torch::executor::Tensor& etensor) {
 }
 
 TensorPtr alias_tensor_ptr_to_attensor(at::Tensor& t) {
+  // make_tensor_ptr derives the dim order from the strides, and aborts if they
+  // leave gaps or overlap. A contiguous tensor keeps the default dim order.
+  std::vector<executorch::aten::StridesType> strides;
+  if (!t.is_contiguous()) {
+    strides.assign(t.strides().begin(), t.strides().end());
+  }
   return make_tensor_ptr(
       {t.sizes().begin(), t.sizes().end()},
       mutable_tensor_data_ptr_no_cow(t),
+      /*dim_order=*/{},
+      std::move(strides),
       torch::executor::ScalarType(t.scalar_type()));
 }
 

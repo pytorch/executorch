@@ -65,3 +65,9 @@ class TestTraining(unittest.TestCase):
         # the same inputs again and seeing that the loss is different.
         second_loss = tm.forward_backward("forward", m.get_inputs())
         self.assertFalse(torch.allclose(orig_loss[0], second_loss[0]))
+
+    def test_sgd_rejects_non_contiguous_params(self):
+        base = torch.zeros(4, 2)
+        for param in (base[::2], base.t()):
+            with self.assertRaisesRegex(RuntimeError, "Parameter is not contiguous"):
+                get_sgd_optimizer({"weight": param}, 0.1)

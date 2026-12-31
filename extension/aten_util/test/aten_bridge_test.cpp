@@ -155,6 +155,34 @@ TEST(ATenBridgeTest, AliasTensorPtrToATenTensor) {
   EXPECT_EQ(at_tensor.const_data_ptr(), et_tensor_ptr->const_data_ptr());
 }
 
+TEST(ATenBridgeTest, AliasTensorPtrToATenTensorKeepsStrides) {
+  auto transposed = at::randn({2, 3, 4}).transpose(0, 2);
+  auto channels_last =
+      at::randn({2, 3, 4, 5}).to(at::MemoryFormat::ChannelsLast);
+  for (auto& at_tensor : {transposed, channels_last}) {
+    auto aliased = at_tensor;
+    const auto et_tensor_ptr = alias_tensor_ptr_to_attensor(aliased);
+    EXPECT_TRUE(alias_attensor_to_etensor(*et_tensor_ptr).equal(at_tensor));
+  }
+}
+
+TEST(ATenBridgeTest, AliasTensorPtrToATenTensorContiguousDimOrder) {
+  // The stride of a dim of size 1 does not matter, so this is contiguous.
+  auto at_tensor = at::randn({2, 1, 3}).as_strided({2, 1, 3}, {3, 100, 1});
+  ASSERT_TRUE(at_tensor.is_contiguous());
+  const auto et_tensor_ptr = alias_tensor_ptr_to_attensor(at_tensor);
+  for (size_t i = 0; i < et_tensor_ptr->dim(); ++i) {
+    EXPECT_EQ(et_tensor_ptr->dim_order()[i], i);
+  }
+}
+
+TEST(ATenBridgeTest, AliasTensorPtrToATenTensorFailNotDense) {
+  auto stepped = at::randn({4, 2}).slice(0, 0, 4, 2);
+  ET_EXPECT_DEATH(alias_tensor_ptr_to_attensor(stepped), "");
+  auto expanded = at::randn({1, 3}).expand({2, 3});
+  ET_EXPECT_DEATH(alias_tensor_ptr_to_attensor(expanded), "");
+}
+
 // 0-dim (scalar) tensors legitimately have empty sizes/strides arrays whose
 // `.data()` may return nullptr. Regression test for T270603238: ensure
 // check_tensor_meta does not abort on valid 0-dim tensors. We pass nullptr
