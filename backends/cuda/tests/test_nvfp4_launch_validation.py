@@ -20,6 +20,7 @@ from executorch.backends.cuda.triton.kernels import (
     nvfp4_gated_gemm,
     nvfp4_kv,
     nvfp4_quantized_gemm as kernels,
+    nvfp4_small_m_gemm,
 )
 
 
@@ -418,6 +419,28 @@ def test_rocm_keeps_the_generic_tiles(capability):
         assert (
             nvfp4_gated_gemm._gate_up_kernel(16, 1024, 1) is nvfp4_gated_gemm._gate_up
         )
+
+
+@pytest.mark.parametrize(
+    "capability,hip,packed",
+    [
+        ((9, 0), None, False),
+        ((10, 0), None, True),
+        ((10, 3), None, True),
+        ((12, 0), None, False),
+        *((capability, "6.2", False) for capability in ROCM_CAPABILITIES),
+    ],
+)
+def test_w4a16_packs_pairs_only_on_nvidia_sm100_and_sm103(capability, hip, packed):
+    x = torch.empty(16, 1024, dtype=torch.bfloat16)
+    q, s = (torch.empty(512, k, dtype=torch.uint8) for k in (512, 64))
+    with fake_gpu(capability, hip), mock.patch.object(
+        nvfp4_small_m_gemm, "launch_nvfp4_kernel"
+    ) as launch:
+        nvfp4_small_m_gemm.launch_w4a16(16, x, q, s, torch.ones(1), False, 1)
+    assert launch.call_args.kwargs["PACKED"] is packed
+    # The PTX decoders, packed or not, are for NVIDIA GPUs.
+    assert launch.call_args.kwargs["PERMUTE"] is (hip is None)
 
 
 def test_unsplit_launch_needs_no_partial_workspace():

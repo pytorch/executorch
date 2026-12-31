@@ -179,6 +179,71 @@ def every_code_and_scale(k=4096):
     return q, s.repeat(1, k // 16)
 
 
+@pytest.mark.parametrize("arch", [100, 103, 120])
+def test_w4a16_launch_ttir(arch):
+    """Trace the actual packed and standard launcher signatures offline."""
+    from torch._higher_order_ops import triton_kernel_wrap
+    from triton.backends.compiler import GPUTarget
+
+    class Driver:
+        def get_current_target(self):
+            return GPUTarget("cuda", arch, 32)
+
+    x = torch.empty(16, 1024, dtype=torch.bfloat16)
+    q = torch.empty(512, 512, dtype=torch.uint8)
+    s = torch.empty(512, 64, dtype=torch.uint8)
+    with (
+        mock.patch.object(small_m, "is_sm100", return_value=arch in (100, 103)),
+        mock.patch.object(small_m, "launch_nvfp4_kernel") as launch,
+    ):
+        small_m.launch_w4a16(16, x, q, s, torch.ones(1), False, 1)
+    kernel, _, args, _ = launch.call_args.args
+    kwargs = dict(zip(kernel.fn.arg_names, args), **launch.call_args.kwargs)
+    assert kwargs["PACKED"] == (arch in (100, 103))
+    with mock.patch.object(triton.runtime.driver, "_active", Driver()):
+        triton_kernel_wrap.generate_ttir(kernel, kwargs, {})
+        access = triton_kernel_wrap.identify_accessed_tensors(kernel, kwargs, {})
+        assert {item.name for item in access.read_writes.writes} == {"Y"}
+
+
+@pytest.mark.skipif(not is_sm100(), reason="SM100 or SM103 required")
+@pytest.mark.parametrize("m,bm,bk", [(16, 16, 256), (15, 32, 128)])
+@pytest.mark.parametrize("divide", [False, True])
+def test_w4a16_packed_pairs(m, bm, bk, divide):
+    """Match both LM head layouts bitwise before the split-K reduction."""
+    q, s = every_code_and_scale()
+    n, k = q.shape[0], q.shape[1] * 2
+    pts = torch.linspace(0.01, 1.2, n, device="cuda")
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(2, m, n, device="cuda")
+    for packed in (False, True):
+        small_m._w4a16_permute.fn[(triton.cdiv(n, 64), 2)](
+            x,
+            q,
+            s,
+            pts,
+            pts,
+            out,
+            m,
+            n,
+            k,
+            2,
+            bm,
+            64,
+            bk,
+            PERMUTE=True,
+            ROW_PTS=True,
+            DIV_PTS=divide,
+            PACKED=packed,
+            num_warps=4,
+            num_stages=3,
+        )
+        if not packed:
+            reference = out.clone()
+            out.fill_(float("nan"))
+    assert torch.equal(out.view(torch.int32), reference.view(torch.int32))
+
+
 @pytest.mark.parametrize("hip", [None, "6.2"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_w4a16_decode_is_exact(dtype, hip):
