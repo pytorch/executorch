@@ -58,6 +58,14 @@ class MmapDataLoader final : public executorch::runtime::DataLoader {
       const char* file_name,
       MlockConfig mlock_config = MlockConfig::UseMlock);
 
+  /**
+   * Creates a loader for an explicitly UTF-8 encoded file path.
+   * On Windows this opens the corresponding wide path.
+   */
+  static executorch::runtime::Result<MmapDataLoader> from_utf8(
+      const char* file_name,
+      MlockConfig mlock_config = MlockConfig::UseMlock);
+
   /// DEPRECATED: Use the lowercase `from()` instead.
   ET_DEPRECATED static executorch::runtime::Result<MmapDataLoader> From(
       const char* file_name,
@@ -107,6 +115,11 @@ class MmapDataLoader final : public executorch::runtime::DataLoader {
       void* buffer) const override;
 
  private:
+  static executorch::runtime::Result<MmapDataLoader> from_impl(
+      const char* file_name,
+      MlockConfig mlock_config,
+      bool path_is_utf8);
+
   MmapDataLoader(
       int fd,
       size_t file_size,

@@ -2986,7 +2986,7 @@ inline std::unique_ptr<DataLoader> loader_from_buffer(
 }
 
 inline std::unique_ptr<DataLoader> loader_from_file(const std::string& path) {
-  Result<MmapDataLoader> res = MmapDataLoader::from(
+  Result<MmapDataLoader> res = MmapDataLoader::from_utf8(
       path.c_str(), MmapDataLoader::MlockConfig::UseMlockIgnoreErrors);
   THROW_IF_ERROR(
       res.error(),

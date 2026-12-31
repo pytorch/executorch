@@ -13,6 +13,12 @@
 #include <cstring>
 #include <limits>
 
+#if defined(_WIN32)
+#include <memory>
+#include <new>
+#include <windows.h>
+#endif
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -80,6 +86,19 @@ MmapDataLoader::~MmapDataLoader() {
 Result<MmapDataLoader> MmapDataLoader::from(
     const char* file_name,
     MmapDataLoader::MlockConfig mlock_config) {
+  return from_impl(file_name, mlock_config, /*path_is_utf8=*/false);
+}
+
+Result<MmapDataLoader> MmapDataLoader::from_utf8(
+    const char* file_name,
+    MlockConfig mlock_config) {
+  return from_impl(file_name, mlock_config, /*path_is_utf8=*/true);
+}
+
+Result<MmapDataLoader> MmapDataLoader::from_impl(
+    const char* file_name,
+    MlockConfig mlock_config,
+    ET_UNUSED bool path_is_utf8) {
   // Cache the page size.
   long page_size = get_os_page_size();
   if (page_size < 0) {
@@ -91,8 +110,37 @@ Result<MmapDataLoader> MmapDataLoader::from(
     return Error::InvalidState;
   }
 
-  // Use open() instead of fopen() because mmap() needs a file descriptor.
-  int fd = ::open(file_name, kOpenFlags);
+  // mmap() needs a file descriptor.
+  int fd;
+#if defined(_WIN32)
+  if (path_is_utf8) {
+    const int length = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, file_name, -1, nullptr, 0);
+    if (length <= 0) {
+      ET_LOG(Error, "Failed to decode UTF-8 path %s", file_name);
+      return Error::InvalidArgument;
+    }
+    std::unique_ptr<wchar_t[]> wide_path(new (std::nothrow) wchar_t[length]);
+    if (!wide_path) {
+      return Error::MemoryAllocationFailed;
+    }
+    if (::MultiByteToWideChar(
+            CP_UTF8,
+            MB_ERR_INVALID_CHARS,
+            file_name,
+            -1,
+            wide_path.get(),
+            length) == 0) {
+      ET_LOG(Error, "Failed to decode UTF-8 path %s", file_name);
+      return Error::InvalidArgument;
+    }
+    fd = ::_wopen(wide_path.get(), kOpenFlags);
+  } else {
+    fd = ::open(file_name, kOpenFlags);
+  }
+#else
+  fd = ::open(file_name, kOpenFlags);
+#endif
   if (fd < 0) {
     ET_LOG(
         Error,

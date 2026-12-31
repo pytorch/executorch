@@ -13,6 +13,10 @@
 #include <sstream>
 #include <vector>
 
+#if defined(_WIN32)
+#include <filesystem>
+#endif
+
 #if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -52,6 +56,47 @@ class MmapDataLoaderTest : public ::testing::Test {
 
   size_t page_size_;
 };
+
+#if defined(_WIN32)
+TEST_F(MmapDataLoaderTest, LoadsUtf8Path) {
+  const std::string contents = "mapped contents";
+  const TempFile file(contents);
+  const std::filesystem::path original(file.path());
+  auto path = original;
+  path += L"-\u4E2D\u6587.pte";
+
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(
+      original,
+      path,
+      std::filesystem::copy_options::overwrite_existing,
+      error))
+      << error.message();
+  struct RemoveOnExit {
+    const std::filesystem::path& path;
+    ~RemoveOnExit() {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+    }
+  } remove_on_exit{path};
+
+  const auto utf8 = path.u8string();
+  const std::string file_name(utf8.begin(), utf8.end());
+  auto loader = MmapDataLoader::from_utf8(
+      file_name.c_str(), MmapDataLoader::MlockConfig::NoMlock);
+  ASSERT_EQ(loader.error(), Error::Ok);
+  auto mapped = loader->load(0, contents.size(), DataLoader::SegmentInfo{});
+  ASSERT_EQ(mapped.error(), Error::Ok);
+  ASSERT_EQ(mapped->size(), contents.size());
+  EXPECT_EQ(0, std::memcmp(mapped->data(), contents.data(), contents.size()));
+}
+
+TEST_F(MmapDataLoaderTest, RejectsInvalidUtf8Path) {
+  const auto loader = MmapDataLoader::from_utf8(
+      "invalid-\xFF.pte", MmapDataLoader::MlockConfig::NoMlock);
+  EXPECT_EQ(loader.error(), Error::InvalidArgument);
+}
+#endif
 
 void MmapDataLoaderTest::test_in_bounds_loads_succeed(
     MmapDataLoader::MlockConfig mlock_config) {
