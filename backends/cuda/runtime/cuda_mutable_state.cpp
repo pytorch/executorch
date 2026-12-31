@@ -104,7 +104,7 @@ thread_local int tl_active_token = kNoMutableSession;
 
 bool handle_has_symbols(CudaDelegateHandle* h) {
   return h->get_num_constants && h->get_constant_name &&
-      h->get_constant_original_fqn && h->extract_constants_map &&
+      h->get_constant_original_fqn && h->extract_constants_map_entries &&
       h->update_user_managed_constant_buffer_pairs;
 }
 
@@ -281,11 +281,8 @@ Error build_descriptors(Context& c, CudaDelegateHandle* h) {
 
   std::unordered_map<std::string, aoti::AtenTensorHandle> extracted;
   ET_CHECK_OK_OR_RETURN_ERROR(
-      h->extract_constants_map(
-          container,
-          reinterpret_cast<aoti::AOTInductorConstantMapHandle>(&extracted),
-          /*use_inactive=*/false),
-      "mutable_state: extract_constants_map failed");
+      list_constants(*h, extracted),
+      "mutable_state: listing the constants failed");
 
   auto& table = c.desc[h];
   for (const auto& fqn : c.fqns) {

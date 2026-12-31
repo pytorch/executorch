@@ -99,7 +99,8 @@ void main() {
     return;
   }
 
-  const int idx = load_index(out_tidx);
+  int idx = load_index(out_tidx);
+  if (idx < 0) { idx += int(size_at(inp, index_params.x)); }
 
   TensorIndex self_tidx;
   initialize(self_tidx);

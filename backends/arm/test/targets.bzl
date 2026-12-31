@@ -239,6 +239,8 @@ def define_arm_tests():
                 "fbsource//third-party/tosa_tools:serializer",
                 "fbsource//third-party/tosa_tools:tosa_reference_model",
             ] + ([
+                "fbsource//third-party/tosa_tools:tosa_reference_model_cli",
+            ] if not runtime.is_oss and test_file == "misc/test_mxfp_conversion.py" else []) + ([
                 # Needed only by the OSS-only public API manifest tests above.
                 # Depending on them everywhere drags the top-level package
                 # __init__ (and its torch import) into pytest collection.

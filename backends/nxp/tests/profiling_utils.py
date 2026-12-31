@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_TARGET
 from executorch.devtools.etdump.serialize import deserialize_from_etdump_flatcc
 
 logger = logging.getLogger(__name__)
@@ -105,7 +106,9 @@ def get_neutron_compiler_version() -> str:
         return ""
 
 
-def get_neutron_kernel_kinds(target: str = "imxrt700") -> dict[int, str]:
+def get_neutron_kernel_kinds(
+    target: str = DEFAULT_TARGET,
+) -> dict[int, str]:
     """
     Retrieve kernel kinds supported by neutron_compiler for the specified target.
 
@@ -114,7 +117,6 @@ def get_neutron_kernel_kinds(target: str = "imxrt700") -> dict[int, str]:
     names.
 
     :param target: Target platform for which kernel kinds should be queried.
-    Defaults to "imxrt700".
     :return: Returns empty dict if neutron_compiler exits with an error.
     Otherwise, a dictionary where:
             - key: kernel ID (int)

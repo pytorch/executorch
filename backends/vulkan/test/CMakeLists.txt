@@ -74,6 +74,7 @@ if(TARGET vulkan_backend)
 
   set(COMPUTE_API_TEST_CPP
       ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_compute_api_test.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/float_to_half_staging_test.cpp
   )
 
   executorch_target_link_options_shared_lib(vulkan_backend)

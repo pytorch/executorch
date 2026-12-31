@@ -22,7 +22,7 @@ from executorch.backends.transforms.fused_quant.test.helpers import (
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.frontends.fused_quant.colorer import claim, CLAIM_KEY
+from executorch.frontends.fused_quant.colorer import claim, get_claim, is_colored
 from parameterized import parameterized
 from torch.export import ExportedProgram
 from torch.fx.passes.shape_prop import ShapeProp
@@ -491,7 +491,7 @@ class ToChannelsLastTest(unittest.TestCase):
         )
         self.assertEqual(len(permute_nodes), 3)
         for permute in permute_nodes:
-            self.assertNotIn(CLAIM_KEY, permute.meta)
+            self.assertIsNone(get_claim(permute))
         self.assertEqual(permute_nodes[0].args[1], [0, 2, 3, 1])
         self.assertEqual(permute_nodes[1].args[1], [0, 3, 1, 2])
         self.assertEqual(permute_nodes[2].args[1], [0, 3, 1, 2])
@@ -514,7 +514,7 @@ class ToChannelsLastTest(unittest.TestCase):
         getitems = graph.find_nodes(op="call_function", target=operator.getitem)
         self.assertEqual({node.args[1] for node in getitems}, {0, 1})
         for node in getitems:
-            self.assertEqual(node.meta[CLAIM_KEY], "test_backend")
+            self.assertEqual(get_claim(node), "test_backend")
 
         self.assertEqual(
             len(
@@ -788,7 +788,7 @@ class ToChannelsLastTest(unittest.TestCase):
         self.assertEqual(get_arg(claimed, "inp", torch.fx.Node).op, "placeholder")
         self.assertEqual(tuple(claimed.meta["val"].shape), (1, 4, 4, 4))
         self.assertEqual(
-            {n: n.meta[CLAIM_KEY] for n in graph.nodes if CLAIM_KEY in n.meta},
+            {n: get_claim(n) for n in graph.nodes if is_colored(n)},
             {claimed: "test_backend"},
         )
         self.assertEqual(
