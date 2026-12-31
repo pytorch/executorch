@@ -54,7 +54,7 @@ ctest --test-dir cmake-out/backends/mlx/test -R '^mlx_speculative_ops' --output-
 To run all registered tests:
 
 ```bash
-python -m executorch.backends.mlx.test.run_all_tests -j4 --clean-after
+python -m executorch.backends.mlx.test.run_all_tests -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) --clean-after
 ```
 
 ### Options
@@ -90,7 +90,7 @@ Running many tests can accumulate memory (torch/MLX/Metal allocations). These fl
 **Recommended for CI with memory constraints:**
 
 ```bash
-python -m executorch.backends.mlx.test.run_all_tests -j4 --max-tasks-per-worker 10 --clean-after
+python -m executorch.backends.mlx.test.run_all_tests -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) --max-tasks-per-worker 10 --clean-after
 ```
 
 ### Run a Specific Test

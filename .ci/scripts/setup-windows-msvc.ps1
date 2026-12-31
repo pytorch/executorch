@@ -42,7 +42,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Build with MSVC
-cmake --build $buildDir --config Release -j16
+cmake --build $buildDir --config Release -j $env:NUMBER_OF_PROCESSORS
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed. Exit code: $LASTEXITCODE."

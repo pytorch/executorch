@@ -50,7 +50,7 @@ emcmake cmake . -DEXECUTORCH_BUILD_WASM=ON \
     -DCMAKE_BUILD_TYPE=Release \
     -Bcmake-out-wasm-webgpu
 
-cmake --build cmake-out-wasm-webgpu --target executorch_wasm -j32
+cmake --build cmake-out-wasm-webgpu --target executorch_wasm -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1))
 ```
 
 The option requires `EXECUTORCH_BUILD_WASM` and `EXECUTORCH_BUILD_WEBGPU`, and it adds link options that only this configuration needs:

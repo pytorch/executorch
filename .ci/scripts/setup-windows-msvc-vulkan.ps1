@@ -41,7 +41,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-cmake --build $buildDir --config Release --target vulkan_backend -j16
+cmake --build $buildDir --config Release --target vulkan_backend -j $env:NUMBER_OF_PROCESSORS
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Vulkan backend MSVC build failed. Exit code: $LASTEXITCODE."
