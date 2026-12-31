@@ -195,20 +195,50 @@ for COMMIT in ${COMMITS}; do
 
     echo -e "${INFO} Checking commit ${COMMIT}"
 
-    # lintrunner on latest patches.
-    echo -e "${INFO} Lintrunner"
-    MYPYPATH=./src/ lintrunner --revision ${COMMIT}^1
-    if [[ $? != 0 ]]; then
-        echo -e "${ERROR} Failed linting"
-        FAILED=1
-    else
-        echo -e "${SUCCESS} Lintrunner OK"
+    # Compare merges to their first parent and root commits to the empty tree.
+    parents=$(git show -s --format=%P "$COMMIT") || exit 1
+    revisions=(--root "$COMMIT")
+    if [[ -n "$parents" ]]; then
+        revisions=("${parents%% *}" "$COMMIT")
+    fi
+    if ! git diff-tree --no-commit-id -r -M --name-status -z --diff-filter=ACDMR \
+        "${revisions[@]}" -- > "$check_output_dir/changes"; then
+        echo -e "${ERROR} Could not list files changed by ${COMMIT}" >&2
+        exit 1
     fi
 
-    commit_files=$(git diff-tree --no-commit-id --name-only \
-        --diff-filter=ACDMR ${COMMIT} -r)
+    commit_files=()
+    existing_lint_files=()
+    license_files=()
+    while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+        # A rename also removes the source path.
+        if [[ "$status" == R* ]]; then
+            commit_files+=("$path")
+        fi
+        case "$status" in
+            R*|C*) IFS= read -r -d '' path || exit 1 ;;
+        esac
+        commit_files+=("$path")
+        if [[ "$status" != D && -f "$path" ]]; then
+            existing_lint_files+=("$path")
+        fi
+        case "$status" in
+            R100) ;;
+            A|M|R*) license_files+=("$path") ;;
+        esac
+    done < "$check_output_dir/changes"
+    if [[ ${#existing_lint_files[@]} -gt 0 ]]; then
+        echo -e "${INFO} Lintrunner"
+        if ! MYPYPATH=./src/ lintrunner "${existing_lint_files[@]}"; then
+            echo -e "${ERROR} Failed linting"
+            FAILED=1
+        else
+            echo -e "${SUCCESS} Lintrunner OK"
+        fi
+    fi
+
     if [[ $RUN_DOCGEN -eq 0 ]]; then
-        for committed_file in $commit_files; do
+        for committed_file in "${commit_files[@]}"; do
             if is_docgen_trigger_file "${committed_file}"; then
                 RUN_DOCGEN=1
                 break
@@ -220,22 +250,6 @@ for COMMIT in ${COMMITS}; do
     # "$current_year Arm". This does not guarantee OK in ci but should be ok
     # most of the time.
     echo -e "${INFO} License check"
-
-    # Check only files with content changes.
-    # Skip pure moves/renames (R100) where file content is unchanged.
-    license_files=()
-    while IFS=$'\t' read -r status path1 path2; do
-        case "$status" in
-            A|M)
-                license_files+=("$path1")
-                ;;
-            R100)
-                ;;
-            R*)
-                license_files+=("$path2")
-                ;;
-        esac
-    done < <(git diff-tree --no-commit-id --name-status --diff-filter=AMR -r -M ${COMMIT})
 
     current_year=$(date +%Y)
     failed_license_check=false
@@ -330,7 +344,7 @@ for COMMIT in ${COMMITS}; do
 
     # Determine whether all modifications are under backends/arm or examples/arm
     only_arm_changes=true
-    for committed_file in $commit_files; do
+    for committed_file in "${commit_files[@]}"; do
         if [[ $committed_file != backends/arm/* && $committed_file != examples/arm/* ]]; then
             only_arm_changes=false
             break

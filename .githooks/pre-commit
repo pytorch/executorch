@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 # Pre-commit hook to automatically update PyTorch commit pin and sync c10 directories when torch_pin.py changes
 
 # Check if torch_pin.py is being committed
@@ -25,6 +29,12 @@ if git diff --cached --name-only | grep -q "^torch_pin.py$"; then
         echo "Please run: python .github/scripts/update_pytorch_pin.py"
         exit 1
     fi
+fi
+
+# Use a locally installed pre-commit hook when present (e.g., the Arm hook).
+local_hook="$(git rev-parse --git-dir)/hooks/pre-commit"
+if [[ -x "$local_hook" && ! "$local_hook" -ef "$0" ]]; then
+    exec "$local_hook" "$@"
 fi
 
 # --- lintrunner ---
