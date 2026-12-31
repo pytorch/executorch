@@ -800,3 +800,34 @@ class ToChannelsLastTest(unittest.TestCase):
             ),
             1,
         )
+
+    def test_prelu(self) -> None:
+        for shape, num_permutes in (((2, 3, 4, 5), 2), ((2, 3), 0)):
+            with self.subTest(shape=shape):
+                inp = torch.randint(-128, 128, shape, dtype=torch.int8)
+                weight = torch.tensor([-0.5, 0.0, 1.5])
+                builder = ProgramBuilder()
+                prelu = builder.call_operator(
+                    exir_ops.edge.fused_quant.prelu.default,
+                    args=(
+                        builder.placeholder("inp", inp),
+                        *create_per_tensor_qparams(builder, dtype=torch.float32),
+                        *create_per_tensor_qparams(builder, scale=2.0),
+                        builder.placeholder("weight", weight),
+                    ),
+                )
+                builder.output([prelu])
+                program = builder.get_program()
+                expected = program.module()(inp, weight)
+
+                result = ToChannelsLast().call(program.graph_module)
+
+                self.assertTrue(result.modified)
+                self.assert_bit_exact(expected, program.module()(inp, weight))
+                for target, count in (
+                    (exir_ops.edge.fused_quant.prelu.default, 0),
+                    (exir_ops.edge.fused_quant.prelu_channels_last.default, 1),
+                    (exir_ops.edge.aten.permute_copy.default, num_permutes),
+                ):
+                    nodes = program.graph.find_nodes(op="call_function", target=target)
+                    self.assertEqual(len(nodes), count)
