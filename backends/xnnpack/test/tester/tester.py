@@ -185,7 +185,7 @@ class Tester(TesterBase):
         )
 
     @staticmethod
-    def execute_from_file(pte: bytes, inputs: Tuple[Any, ...]) -> List[Any]:
+    def execute_from_file(pte: bytes, inputs: Tuple[Any, ...], **options) -> List[Any]:
         """Runs the forward method of the program `pte`, loaded from a file.
         Unlike a program loaded from a buffer, this one lets the delegates free
         the constant data they no longer need after init."""
@@ -194,7 +194,7 @@ class Tester(TesterBase):
             with open(pte_path, "wb") as f:
                 f.write(pte)
             program = Runtime.get().load_program(
-                pte_path, verification=Verification.Minimal
+                pte_path, verification=Verification.Minimal, **options
             )
             method = program.load_method("forward")
             outputs = [output.clone() for output in method.execute(inputs)]
