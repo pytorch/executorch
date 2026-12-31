@@ -10,11 +10,13 @@ Pipelines of ``backends/mlx/helion/codegen/packed_8da4w_kernels.py`` for
 the 30B 8da4w (group 256) projections: per weight shape and row count, the
 launches in order. On Apple GPUs without NAX (such as M4 and M2), activations
 are quantized to FP16 code values with an FP32 row scale (``w4a8_quant``),
-decode runs scalar matvecs on the weights' int16 words, and larger row counts
-run ``w4a8_fragq2``'s FP32 fragment MMAs on the FP16 codes widened to FP32 and
-the weights dequantized in FP32. These pipelines run
-only where the runtime finds no NAX (``REQUIRES_NAX``); every other row count,
-and every GPU with NAX, runs the operator's lowering.
+decode runs scalar matvecs on the weights' int16 words, 8 to 16 rows run FP32
+fragment MMAs on the FP16 codes widened to FP32 and the weights dequantized in
+FP32 (``w4a8_fragq2``), and from 24 rows half fragment MMAs (``w4a8_fragq2h``
+with ``metal_fragment_native_dtype``) take the weights rounded once to FP16, as
+MLX's quantized matmul does from 17 rows, and accumulate in FP32. These
+pipelines run only where the runtime finds no NAX (``REQUIRES_NAX``); every
+other row count, and every GPU with NAX, runs the operator's lowering.
 
 Configs are selected jointly across Apple M4 Max and Apple M2 Air so a single
 non-NAX target speeds up M4 without regressing M2 (every kept pipeline is faster
@@ -279,9 +281,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -309,9 +312,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -339,9 +343,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 8,
                     },
@@ -369,9 +374,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -399,9 +405,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 16, 128],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -429,9 +436,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -459,9 +467,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -489,9 +498,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -519,10 +529,11 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 32, 32],
                         "loop_orders": [[1, 0]],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "metal_tabulate_max_entries": 0,
                         "num_threads": [512, 0, 0],
@@ -768,9 +779,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -798,9 +810,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -828,9 +841,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 8,
                     },
@@ -858,9 +872,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -888,9 +903,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 16, 128],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -918,9 +934,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -948,9 +965,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1192,9 +1210,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -1222,9 +1241,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1252,9 +1272,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 8,
                     },
@@ -1282,9 +1303,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1312,9 +1334,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 16, 128],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -1342,9 +1365,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1592,9 +1616,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -1622,9 +1647,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -1652,9 +1678,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 8,
                     },
@@ -1682,9 +1709,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1712,9 +1740,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 16, 128],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -1742,9 +1771,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 16, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 2,
                     },
@@ -1992,9 +2022,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [32, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 4,
                     },
@@ -2022,9 +2053,10 @@ KERNELS = {
                     },
                 },
                 {
-                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2",
+                    "kernel": f"{KERNEL_MODULE}:w4a8_fragq2h",
                     "config": {
                         "block_sizes": [16, 32, 64],
+                        "metal_fragment_native_dtype": True,
                         "metal_matmul": "fragment",
                         "num_warps": 8,
                     },
