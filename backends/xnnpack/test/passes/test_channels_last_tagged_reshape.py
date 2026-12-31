@@ -26,6 +26,7 @@ from executorch.backends.xnnpack.utils.quant_utils import (
     is_quant,
     is_tagged_as_implicit_q_dq,
 )
+from executorch.backends.xnnpack.utils.utils import is_param_node
 from executorch.exir.dialects._ops import ops as exir_ops
 
 
@@ -1587,3 +1588,121 @@ class TestChannelsLastTaggedReshapePass(unittest.TestCase):
             .serialize()
             .run_method_and_compare_outputs()
         )
+
+    def _assert_4d_params_tagged_nchw(self, exported_program):
+        param_nodes = [
+            node
+            for node in exported_program.graph_module.graph.nodes
+            if is_param_node(exported_program, node)
+            and isinstance(node.meta.get("val"), torch.Tensor)
+            and node.meta["val"].ndim == 4
+        ]
+        self.assertTrue(param_nodes)
+        for node in param_nodes:
+            self.assertIn(ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, node.meta)
+            self.assertFalse(ChannelsLastTaggedReshapePass.is_nhwc_node(node))
+
+    def test_channels_last_param_input_to_nchw_no_extra_copy(self):
+        class ChannelsLastBufferSqueeze(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "buf",
+                    torch.randn(1, 4, 2, 2).to(memory_format=torch.channels_last),
+                )
+
+            def forward(self, x):
+                return x + self.buf.squeeze(0)
+
+        tester = (
+            Tester(ChannelsLastBufferSqueeze().eval(), (torch.randn(4, 2, 2),))
+            .export()
+            .to_edge()
+            .run_passes(self.PassStage)
+            .check_not([self.to_copy_name])
+            .run_method_and_compare_outputs()
+        )
+        self._assert_4d_params_tagged_nchw(
+            tester.get_artifact(StageType.RUN_PASSES).exported_program()
+        )
+
+    def test_channels_last_conv_filter(self):
+        x_contig = torch.randn(2, 16, 8, 8)
+        x_cl = x_contig.to(memory_format=torch.channels_last)
+        for mod, inp in (
+            (
+                torch.nn.Conv2d(16, 32, 3).to(memory_format=torch.channels_last),
+                x_contig,
+            ),
+            (
+                torch.nn.Conv2d(16, 32, 3).to(memory_format=torch.channels_last),
+                x_cl,
+            ),
+            (
+                torch.nn.ConvTranspose2d(16, 32, 3).to(
+                    memory_format=torch.channels_last
+                ),
+                x_contig,
+            ),
+        ):
+            with self.subTest(mod=type(mod).__name__, cl_in=inp is x_cl):
+                tester = (
+                    Tester(mod.eval(), (inp,))
+                    .export()
+                    .to_edge()
+                    .run_passes(self.PassStage)
+                )
+                if inp is x_cl:
+                    tester.check_not([self.to_copy_name])
+                else:
+                    tester.check_count({self.to_copy_name: 1})
+                tester.run_method_and_compare_outputs()
+                self._assert_4d_params_tagged_nchw(
+                    tester.get_artifact(StageType.RUN_PASSES).exported_program()
+                )
+                (
+                    Tester(mod.eval(), (inp,))
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs()
+                )
+
+    def test_quantized_channels_last_conv_filter(self):
+        x = torch.randn(2, 16, 8, 8)
+        for is_dynamic in (False, True):
+            with self.subTest(is_dynamic=is_dynamic):
+                mod = (
+                    torch.nn.Conv2d(16, 32, 3)
+                    .to(memory_format=torch.channels_last)
+                    .eval()
+                )
+                qconfig = get_symmetric_quantization_config(
+                    is_per_channel=True,
+                    is_dynamic=is_dynamic,
+                )
+                tester = (
+                    Tester(mod, (x,))
+                    .quantize(Quantize(quantization_config=qconfig))
+                    .export()
+                    .to_edge()
+                    .run_passes(self.PassStage)
+                    .run_method_and_compare_outputs()
+                )
+                self._assert_4d_params_tagged_nchw(
+                    tester.get_artifact(StageType.RUN_PASSES).exported_program()
+                )
+                # Dynamic quant leaves activations float so qtol is bypassed, matching test_conv3d.
+                lowered_tol = {"atol": 5e-2} if is_dynamic else {"qtol": 1}
+                (
+                    Tester(mod, (x,))
+                    .quantize(Quantize(quantization_config=qconfig))
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs(**lowered_tol)
+                )
