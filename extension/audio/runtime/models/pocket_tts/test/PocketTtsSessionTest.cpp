@@ -212,7 +212,8 @@ TEST_F(PocketTtsSessionTest, UsesTheCallersNormalizer) {
   const AddsBang normalizer;
   const auto session = model_->create_session(RunnerRef(program_), &normalizer);
   speak(*session);
-  EXPECT_EQ(program_.tokens, encode(*load_sentencepiece(*files_), "Bonjour.!"));
+  EXPECT_EQ(
+      program_.tokens, encode(*load_sentencepiece(*files_), "Bonjour.!!"));
 }
 
 } // namespace

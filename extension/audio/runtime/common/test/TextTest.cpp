@@ -56,6 +56,25 @@ TEST(TextTest, GroupsSegmentsUntilTheNextOneDoesNotFit) {
   EXPECT_EQ(group_segments({}, at_most_two), std::vector<std::string>{});
 }
 
+TEST(TextTest, CapitalizesAsciiAndLatin1Letters) {
+  for (const auto& [text, expected] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"hello", "Hello"},
+           {"élan", "Élan"},
+           {"þorn", "Þorn"},
+           {"÷", "÷"},
+           {"ÿ", "ÿ"},
+           {"9a", "9a"},
+           {"\xe9", "\xe9"}}) {
+    std::string result = text;
+    capitalize(result);
+    EXPECT_EQ(result, expected);
+  }
+  std::string quoted = "\"été";
+  capitalize(quoted, 1);
+  EXPECT_EQ(quoted, "\"Été");
+}
+
 TEST(TextTest, OnlyAsciiLettersAndDigitsAreAlphanumeric) {
   EXPECT_TRUE(is_ascii_alnum('A'));
   EXPECT_TRUE(is_ascii_alnum('z'));

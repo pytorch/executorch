@@ -165,7 +165,8 @@ Stop FlowLm::generate(
     if (!on_latent(latent_)) {
       return Stop::kCallback;
     }
-    if (eos_logit > config_.eos_threshold && countdown < 0) {
+    if (k >= limits.min_frames_before_eos &&
+        eos_logit > config_.eos_threshold && countdown < 0) {
       countdown = limits.frames_after_eos;
     }
     if (countdown == 0) {

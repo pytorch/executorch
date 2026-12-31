@@ -8,10 +8,12 @@ fbcode_target(
     name = "pocket_tts",
     srcs = [
         "PocketTtsModel.cpp",
+        "PocketTtsText.cpp",
         "PocketTtsTextNormalizer.cpp",
     ],
     exported_headers = [
         "PocketTtsModel.h",
+        "PocketTtsText.h",
         "PocketTtsTextNormalizer.h",
     ],
     exported_deps = [
@@ -32,6 +34,7 @@ fbcode_target(
     srcs = [
         "test/PocketTtsModelTest.cpp",
         "test/PocketTtsSessionTest.cpp",
+        "test/PocketTtsTextTest.cpp",
     ],
     env = {
         "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",

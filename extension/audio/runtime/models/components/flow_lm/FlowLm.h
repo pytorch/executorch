@@ -33,6 +33,7 @@ struct Config {
 struct Limits {
   int frames_after_eos = 0;
   int64_t max_frames = 0;
+  int64_t min_frames_before_eos = 0;
 };
 
 enum class Stop {

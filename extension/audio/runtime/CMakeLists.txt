@@ -29,6 +29,7 @@ add_library(
   models/phonon/PhononModel.cpp
   models/phonon/PhononTextNormalizer.cpp
   models/pocket_tts/PocketTtsModel.cpp
+  models/pocket_tts/PocketTtsText.cpp
   models/pocket_tts/PocketTtsTextNormalizer.cpp
   tts/TtsModel.cpp
   tts/TtsModels.cpp
@@ -101,6 +102,7 @@ if(EXECUTORCH_BUILD_TESTS)
     models/phonon/test/PhononModelTest.cpp
     models/pocket_tts/test/PocketTtsModelTest.cpp
     models/pocket_tts/test/PocketTtsSessionTest.cpp
+    models/pocket_tts/test/PocketTtsTextTest.cpp
     tts/test/TextNormalizerTest.cpp
     tts/test/TtsModelTest.cpp
     tts/test/TtsProfileTest.cpp

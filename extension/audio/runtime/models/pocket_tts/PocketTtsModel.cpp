@@ -9,65 +9,24 @@
 #include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsModel.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <complex>
 #include <cstring>
 #include <filesystem>
 #include <span>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include <executorch/backends/native/runtime/api/SafeTensors.h>
-#include <executorch/extension/audio/runtime/common/ModelIo.h>
 #include <executorch/extension/audio/runtime/common/Tensors.h>
-#include <executorch/extension/audio/runtime/common/Text.h>
 #include <executorch/extension/audio/runtime/models/components/flow_lm/FlowLm.h>
 #include <executorch/extension/audio/runtime/models/components/mimi/Mimi.h>
+#include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsText.h>
 #include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsTextNormalizer.h>
 #include <executorch/extension/audio/runtime/tts/Voices.h>
 
 namespace executorch::extension::audio::pocket_tts {
 namespace {
-
-// Chunking and stopping follow pocket-tts 1.0.3.
-constexpr size_t kMaxChunkTokens = 50;
-
-std::string decode(
-    const tokenizers::SPTokenizer& tokenizer,
-    std::span<const int64_t> tokens) {
-  std::string text;
-  uint64_t previous = tokenizer.bos_tok();
-  for (const int64_t token : tokens) {
-    const auto piece = tokenizer.decode(previous, token);
-    if (!piece.ok()) {
-      throw std::runtime_error(
-          "Could not decode token " + std::to_string(token));
-    }
-    previous = token;
-    if (piece->size() == 6 && piece->starts_with("<0x") &&
-        piece->back() == '>') {
-      unsigned char byte;
-      const char* hex = piece->data() + 3;
-      const auto [end, error] = std::from_chars(hex, hex + 2, byte, 16);
-      if (error == std::errc{} && end == hex + 2) {
-        text += static_cast<char>(byte);
-        continue;
-      }
-    }
-    text += *piece;
-  }
-  return text;
-}
-
-std::vector<int64_t> sentence_ends(const tokenizers::SPTokenizer& tokenizer) {
-  std::vector<int64_t> tokens = encode(tokenizer, ".!...?");
-  if (!tokens.empty()) {
-    tokens.erase(tokens.begin());
-  }
-  return tokens;
-}
 
 int64_t read_scalar(const std::string& path, const std::string& key) {
   const auto tensor = ptn::load_safetensor(path, key);
@@ -192,19 +151,13 @@ Voices<Voice> load_voices(
       });
 }
 
-struct Chunk {
-  std::vector<int64_t> tokens;
-  flow_lm::Limits limits;
-};
-
 class PocketTtsModel final : public TtsModel {
  public:
   PocketTtsModel(const AudioModelFiles& files, ProgramRef program)
       : flow_lm_(flow_lm::Config::load(program)),
         mimi_(mimi::Config::load(program)),
         voices_(load_voices(files, program, flow_lm_)),
-        tokenizer_(load_sentencepiece(files)),
-        sentence_ends_(sentence_ends(*tokenizer_)) {}
+        text_(files, mimi_.frame_rate, voices_.catalog.languages.front()) {}
 
   TtsCapabilities capabilities() const override {
     return voices_.capabilities(
@@ -224,29 +177,8 @@ class PocketTtsModel final : public TtsModel {
   const mimi::Config& mimi() const {
     return mimi_;
   }
-
-  std::vector<Chunk> chunks(
-      const std::string& text,
-      const TextNormalizer* normalizer) const {
-    const std::string cleaned = normalize(normalizer, text, "");
-    if (strip(cleaned).empty()) {
-      throw std::invalid_argument("Text is empty");
-    }
-    const std::vector<int64_t> tokens = encode(*tokenizer_, cleaned);
-    const auto decode_tokens = [this](std::span<const int64_t> span) {
-      return decode(*tokenizer_, span);
-    };
-    std::vector<Chunk> chunks;
-    for (const std::string& chunk : split_sentences(
-             tokens, sentence_ends_, decode_tokens, kMaxChunkTokens)) {
-      const size_t words = split_words(chunk).size();
-      const int frames_after_eos = words <= 4 ? 4 : 2;
-      const auto max_frames = static_cast<int64_t>(
-          (static_cast<double>(words) + 2.0) * mimi_.frame_rate);
-      chunks.push_back(
-          {encode(*tokenizer_, chunk), {frames_after_eos, max_frames}});
-    }
-    return chunks;
+  const PocketTtsText& text() const {
+    return text_;
   }
 
   std::unique_ptr<TtsSession> create_session(
@@ -257,8 +189,7 @@ class PocketTtsModel final : public TtsModel {
   flow_lm::Config flow_lm_;
   mimi::Config mimi_;
   Voices<Voice> voices_;
-  std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
-  std::vector<int64_t> sentence_ends_;
+  PocketTtsText text_;
   PocketTtsTextNormalizer normalizer_;
 };
 
@@ -276,7 +207,7 @@ class PocketTtsSession final : public TtsSession {
   TtsStatus synthesize(const TtsInput& input, const AudioCallback& on_audio)
       override {
     check_input(input, model_.capabilities());
-    const std::vector<Chunk> chunks = model_.chunks(
+    const auto chunks = model_.text().chunks(
         std::get<std::string>(input.text),
         input.normalize_text ? normalizer_ : nullptr);
     NoiseGenerator noise(input.seed);
@@ -290,10 +221,10 @@ class PocketTtsSession final : public TtsSession {
                 [&](const Voice& voice) { flow_lm_.load_kv(voice.kv); })
             .frames;
     TtsStatus status = TtsStatus::kComplete;
-    for (const Chunk& chunk : chunks) {
+    for (const auto& chunk : chunks) {
       mimi_.reset();
       const int64_t pos = flow_lm_.prefill_text(chunk.tokens, voice_end);
-      const flow_lm::Stop stop = flow_lm_.generate(
+      const auto stop = flow_lm_.generate(
           pos, chunk.limits, noise, stddev, [&](std::span<const float> latent) {
             return on_audio(mimi_.decode(latent, input.profile));
           });
@@ -328,36 +259,6 @@ std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program) {
   return std::make_unique<PocketTtsModel>(files, program);
-}
-
-std::vector<std::string> split_sentences(
-    std::span<const int64_t> tokens,
-    std::span<const int64_t> sentence_ends,
-    const std::function<std::string(std::span<const int64_t>)>& decode,
-    size_t max_tokens) {
-  std::vector<size_t> starts{0};
-  bool after_end = false;
-  for (size_t i = 0; i < tokens.size(); ++i) {
-    const bool is_end =
-        std::ranges::find(sentence_ends, tokens[i]) != sentence_ends.end();
-    if (after_end && !is_end) {
-      starts.push_back(i);
-    }
-    after_end = is_end;
-  }
-  starts.push_back(tokens.size());
-
-  std::vector<std::string> sentences;
-  for (size_t i = 1; i < starts.size(); ++i) {
-    sentences.push_back(
-        decode(tokens.subspan(starts[i - 1], starts[i] - starts[i - 1])));
-  }
-  auto chunks = group_segments(sentences, [&](size_t begin, size_t end) {
-    return starts[end] - starts[begin] <= max_tokens;
-  });
-  std::erase(chunks, "");
-  std::ranges::transform(chunks, chunks.begin(), strip);
-  return chunks;
 }
 
 } // namespace executorch::extension::audio::pocket_tts

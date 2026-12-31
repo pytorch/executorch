@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <executorch/extension/audio/runtime/common/ModelIo.h>
+
 namespace executorch::extension::audio {
 namespace {
 
@@ -49,6 +51,17 @@ uint32_t next_code_point(const std::string& text, size_t& i) {
 }
 
 // cppcheck-suppress unusedFunction
+void capitalize(std::string& text, size_t start) {
+  size_t end = start;
+  const auto point = next_code_point(text, end);
+  if (point >= 'a' && point <= 'z') {
+    text[start] -= 'a' - 'A';
+  } else if (
+      end - start == 2 && point >= 0xe0 && point <= 0xfe && point != 0xf7) {
+    text[start + 1] -= 0x20;
+  }
+}
+
 std::vector<std::string> split_words(const std::string& text) {
   std::vector<std::string> words;
   std::string word;
@@ -119,14 +132,10 @@ bool is_ascii_alnum(char c) {
 // cppcheck-suppress unusedFunction
 std::unique_ptr<tokenizers::SPTokenizer> load_sentencepiece(
     const AudioModelFiles& model_dir) {
-  const auto path = model_dir.asset("tokenizer.model");
-  if (!path) {
-    throw std::runtime_error(
-        "Needs a SentencePiece tokenizer.model in the model directory");
-  }
+  const auto path = require_asset(model_dir, "tokenizer.model");
   auto tokenizer = std::make_unique<tokenizers::SPTokenizer>();
-  if (tokenizer->load(path->string()) != tokenizers::Error::Ok) {
-    throw std::runtime_error("Could not load tokenizer " + path->string());
+  if (tokenizer->load(path.string()) != tokenizers::Error::Ok) {
+    throw std::runtime_error("Could not load tokenizer " + path.string());
   }
   return tokenizer;
 }

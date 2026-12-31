@@ -30,6 +30,7 @@ SECOND = (
 )
 
 CATALOG_PCM_SCALE = 32768
+FRAMES_BEFORE_EOS = 6
 
 
 class CatalogMimi(torch.nn.Module):
@@ -77,11 +78,9 @@ class PocketTtsSessionTest(unittest.TestCase):
             )
             return directory
 
-        cls.eos_position = max(cls.start(SHORT), cls.start(FIVE_WORDS)) + 1
+        cls.eos_position = max(cls.start(SHORT), cls.start(FIVE_WORDS)) + 6
         cls.eos = package("eos", cls.eos_position, 10.0)
         cls.eos_pte = package("eos_pte", cls.eos_position, 10.0, pte=True)
-        cls.early_eos = package("early_eos", 0, 1.0)
-        cls.early_eos_pte = package("early_eos_pte", 0, 1.0, pte=True)
         cls.budget = package("budget", 10**6, 0.25)
         cls.budget_pte = package("budget_pte", 10**6, 0.25, pte=True)
         cls.package = staticmethod(package)
@@ -92,8 +91,8 @@ class PocketTtsSessionTest(unittest.TestCase):
 
     def eos_frames(self, text, frames_from_eos):
         start = self.start(text)
-        first_eos = self.eos_position + 1 - start
-        return fixture.frames(0, start, first_eos + frames_from_eos)
+        eos = max(self.eos_position + 1 - start, FRAMES_BEFORE_EOS)
+        return fixture.frames(0, start, eos + frames_from_eos)
 
     def test_stops_after_a_tail_that_depends_on_the_word_count(self):
         for package in (self.eos, self.eos_pte):
@@ -127,16 +126,18 @@ class PocketTtsSessionTest(unittest.TestCase):
                 np.testing.assert_array_equal(pcm, self.eos_frames(text, 5))
 
     def test_reports_truncation_only_when_the_eos_tail_is_cut_short(self):
-        for text, count, expected in (
-            (SHORT, 4, "truncated"),
-            ("Hi there again.", 5, "complete"),
-        ):
-            for package in (self.early_eos, self.early_eos_pte):
-                with self.subTest(text=text, package=package.name):
-                    pcm, status = fixture.synthesize(package, text, temperature=0)
+        size = len(self.tokens.encode(SHORT)) / 3 + 2
+        complete = FRAMES_BEFORE_EOS + 5
+        for limit, expected in ((complete - 1, "truncated"), (complete, "complete")):
+            for pte in (False, True):
+                with self.subTest(limit=limit, pte=pte):
+                    package = self.package(
+                        f"limit-{limit}-{pte}", 0, 0.99 * limit / size, pte=pte
+                    )
+                    pcm, status = fixture.synthesize(package, SHORT, temperature=0)
                     self.assertEqual(status, expected)
                     np.testing.assert_array_equal(
-                        pcm, fixture.frames(0, self.start(text), count)
+                        pcm, fixture.frames(0, self.start(SHORT), limit)
                     )
 
     def test_restarts_each_chunk_from_the_voice_until_the_frame_budget(self):
@@ -144,8 +145,7 @@ class PocketTtsSessionTest(unittest.TestCase):
         self.assertTrue(
             len(first) <= 50 and len(second) <= 50 and len(first) + len(second) > 50
         )
-        self.assertIn(first[-1], self.tokens.encode(".!...?")[1:])
-        n1, n2 = (int((len(s.split()) + 2) * 0.25) for s in (FIRST, SECOND))
+        n1, n2 = (math.ceil((len(s) / 3 + 2) * 0.25) for s in (first, second))
 
         for budget in (self.budget, self.budget_pte):
             with self.subTest(package=budget.name):
@@ -254,7 +254,7 @@ class PocketTtsSessionTest(unittest.TestCase):
                         self.fail(error.stderr)
                     self.assertEqual(status, "complete")
                     expected = fixture.frames(
-                        0, frames + len(self.tokens.encode(SHORT)), 5
+                        0, frames + len(self.tokens.encode(SHORT)), 11
                     )
                     # Channel 1 holds the real part of key channels 2 and 3 before RoPE.
                     angle = 17 / math.sqrt(fixture.MAX_PERIOD)
@@ -269,6 +269,14 @@ class PocketTtsSessionTest(unittest.TestCase):
                     expected /= CATALOG_PCM_SCALE
                     np.testing.assert_allclose(pcm, expected, rtol=1e-6)
                     expected_audio[name] = pcm
+            first_clause = FIRST.removesuffix("?") + ","
+            self.assertLessEqual(len(self.tokens.encode(f"{SHORT} {first_clause}")), 50)
+            self.assertGreater(len(self.tokens.encode(f"{first_clause} {SECOND}")), 50)
+            pcm, status = fixture.synthesize(
+                directory, f"{SHORT} {first_clause} {SECOND}", temperature=0
+            )
+            self.assertEqual(status, "complete")
+            self.assertEqual(np.count_nonzero(pcm[:, 0] == 1 / CATALOG_PCM_SCALE), 2)
 
             for flag, message in (
                 ("--language=en", 'Unknown language "en"'),
@@ -304,6 +312,12 @@ class PocketTtsSessionTest(unittest.TestCase):
                 ) as error:
                     fixture.synthesize(directory, SHORT, temperature=0)
                 self.assertIn(message, error.exception.stderr)
+            fixture.write_voice_catalog(directory, ["alba"], "en-US")
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                fixture.synthesize(directory, SHORT, temperature=0)
+            self.assertIn(
+                "Unsupported Pocket TTS language: en-US", error.exception.stderr
+            )
 
     def test_profiling_preserves_pcm_and_times_mimi(self):
         expected = self.eos_frames(SHORT, 5)

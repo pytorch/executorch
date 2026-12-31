@@ -22,6 +22,9 @@ namespace executorch::extension::audio {
 
 uint32_t next_code_point(const std::string& text, size_t& i);
 
+// Capitalizes the ASCII or Latin-1 letter at start.
+void capitalize(std::string& text, size_t start = 0);
+
 // split_words and strip use Python's whitespace rules.
 std::vector<std::string> split_words(const std::string& text);
 

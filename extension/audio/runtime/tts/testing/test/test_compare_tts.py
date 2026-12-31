@@ -28,8 +28,8 @@ class CompareTtsTest(unittest.TestCase):
         root = Path(cls.temp.name)
         tokens = sentencepiece.SentencePieceProcessor(str(fixture.TOKENIZER))
         start = fixture.VOICE_FRAMES + len(tokens.encode(TEXT))
-        # EOS fires on the first latent, then Pocket TTS keeps four more frames.
-        cls.expected = fixture.frames(0, start, 5)
+        # Pocket TTS ignores EOS for six frames, then keeps four after it.
+        cls.expected = fixture.frames(0, start, 11)
         cls.packages = {}
         for format_name in ("ptn", "pte"):
             directory = root / format_name
@@ -72,8 +72,8 @@ class CompareTtsTest(unittest.TestCase):
                 )
                 self.assertEqual(fields["format"], format_name)
                 self.assertEqual(fields["model"], "pocket_tts")
-                self.assertEqual(fields["frames"], "5")
-                self.assertEqual(fields["reference_frames"], "5")
+                self.assertEqual(fields["frames"], "11")
+                self.assertEqual(fields["reference_frames"], "11")
                 self.assertEqual(float(fields["snr_db"]), math.inf)
                 self.assertEqual(float(fields["max_abs_error"]), 0)
                 self.assertEqual(fields["bitwise_equal"], "true")
