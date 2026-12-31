@@ -6,10 +6,10 @@
 
 # pyre-strict
 
-from functools import reduce
-
 import torch
 from executorch.exir.pass_base import ExportPass, map_args, PassResult, ProxyValue
+
+INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32)
 
 
 class ScalarToTensorPass(ExportPass):
@@ -27,10 +27,17 @@ class ScalarToTensorPass(ExportPass):
         # A float scalar next to a float64 tensor must not be rounded to float32
         # before the op promotes it back to float64.
         has_float64_tensor = any(t.dtype == torch.float64 for t in tensors)
-        only_zero_dim_tensors = bool(tensors) and all(t.dim() == 0 for t in tensors)
+        # Unlike a scalar, a zero-dim tensor has the same weight in type promotion
+        # as the other zero-dim tensors, so the exported dtype must be restored.
+        val = meta.data.get("val")
+        zero_dim_dtype = None
+        if isinstance(val, torch.Tensor) and all(t.dim() == 0 for t in tensors):
+            zero_dim_dtype = val.dtype
+        coerced = False
 
         # pyre-ignore
         def try_coerce(value, arg):
+            nonlocal coerced
             # Note: we want to create tensor constants instead of
             # FakeTensor or ProxyTensor. If python_dispatcher is enabled,
             # the fake_tensor_mode of inputs will be used so that we won't
@@ -40,28 +47,30 @@ class ScalarToTensorPass(ExportPass):
                 if isinstance(value, (float, int, bool)) and isinstance(
                     arg.type, torch.TensorType
                 ):
-                    self._modified = True
+                    self._modified = coerced = True
                     dtype = (
                         torch.float64
                         if isinstance(value, float) and has_float64_tensor
                         else None
                     )
                     tensor = torch.tensor(value, dtype=dtype)
-                    if only_zero_dim_tensors:
-                        # Unlike a scalar, a zero-dim tensor has the same weight
-                        # in type promotion as the other zero-dim tensors.
-                        promoted = reduce(
-                            torch.promote_types, (t.dtype for t in tensors)
-                        )
-                        tensor = tensor.to(
-                            torch.result_type(torch.empty((), dtype=promoted), value)
-                        )
+                    if tensor.dtype == torch.int64 and zero_dim_dtype in INT_DTYPES:
+                        tensor = tensor.to(zero_dim_dtype)
                     return tensor
 
                 return value
 
         args, kwargs = map_args(op, try_coerce, args, kwargs)
-        return super().call_operator(op, args, kwargs, meta)
+        result = super().call_operator(op, args, kwargs, meta)
+        if coerced and zero_dim_dtype and result.data.dtype != zero_dim_dtype:
+            # Cast the result and not the scalar, which would lose precision.
+            result = super().call_operator(
+                torch.ops.aten._to_copy.default,
+                (result,),
+                {"dtype": zero_dim_dtype},
+                meta,
+            )
+        return result
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
         self._modified = False

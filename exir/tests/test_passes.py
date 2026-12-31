@@ -706,10 +706,20 @@ class TestPasses(unittest.TestCase):
     def test_scalar_to_tensor_pass_keeps_zero_dim_dtype(self) -> None:
         class ScalarOps(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
-                return x + 1, 5 - x, x * 1.5, x / 2, x > 1.5, x.reshape(1) + 1
+                return (
+                    x + 1,
+                    5 - x,
+                    x * 0.1,
+                    x / 2,
+                    x / 300,
+                    x // 300,
+                    x > 1.5,
+                    x.reshape(1) + 1,
+                )
 
         for value, dtype in (
             (255, torch.uint8),
+            (100, torch.int8),
             (3, torch.int32),
             (3, torch.int64),
             (3, torch.float16),
