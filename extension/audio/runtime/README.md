@@ -1,7 +1,12 @@
 # ExecuTorch audio runtime
 
 Use `et_audio tts` for speech synthesis and `et_audio asr` for automatic
-speech recognition.
+speech recognition. `et_audio info --model_dir=DIR` lists a model's voices,
+languages and controls.
+
+```bash
+et_audio tts --model_dir=phonon --text="Hello there." --output=hello.wav
+```
 
 ## Model directories
 
@@ -19,9 +24,20 @@ buffers.
 [Export](../export/README.md) a Native `.ptn` and transcribe one window.
 For a `.pte`, replace `native` with `portable` or `xnnpack`.
 
-`input_features.bin` contains raw, contiguous float32 values in the encoder's
-input shape `[1, num_mel_bins, 2 * max_source_positions]`. For
-`openai/whisper-tiny`, the shape is `[1, 80, 3000]`.
+`input_features.bin` contains raw float32 values in row-major
+`[num_mel_bins, 2 * max_source_positions]` order, which is `[80, 3000]` for
+`openai/whisper-tiny`:
+
+```python
+import soundfile
+from transformers import WhisperFeatureExtractor
+
+# 16 kHz mono, at most 30 s
+audio, rate = soundfile.read("speech.wav", dtype="float32")
+extractor = WhisperFeatureExtractor.from_pretrained("openai/whisper-tiny")
+features = extractor(audio, sampling_rate=rate, return_tensors="np")
+features.input_features.tofile("input_features.bin")
+```
 
 [Build `et_audio`](#building-the-cli-with-cmake), export the model and run it:
 
@@ -44,8 +60,8 @@ partial transcript and reports truncation on stderr.
 
 To compare against eager inference, use the same features, prefix and token
 limit. Supply `--expected=expected_ids.txt` with one token ID per line,
-including the prefix and any generated EOS token. The runner exits with
-code 3 on a mismatch.
+including the prefix and any generated EOS token. On a mismatch, the runner
+prints both lists and exits with code 3.
 
 ## Shared components
 
@@ -123,10 +139,10 @@ the Vulkan build.
 XNNPACK each add their [PCM comparison](CONTRIBUTING.md#tts-session-tests)
 tool, `compare_ptn` and `compare_pte`.
 
-## TTS profiling
+## Profiling
 
-The CLI reports timings to stderr unless you pass `--profile=false`.
-`ttfa_ms` measures time to the first nonempty audio chunk. `rtf` divides
+The CLI reports load time and latency to stderr unless you pass
+`--profile=false`. For speech synthesis, `ttfa_ms` measures time to the first nonempty audio chunk. `rtf` divides
 synthesis time, including callbacks, by the duration of the audio delivered.
 
 In C++, pass a [`TtsProfile`](tts/TtsProfile.h) to

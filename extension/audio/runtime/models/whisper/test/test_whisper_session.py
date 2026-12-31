@@ -316,10 +316,122 @@ class WhisperSessionTest(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn("80 mel bins by 32 frames, got 1", result.stderr)
 
+    def test_describes_the_package(self):
+        fixed = self.configured(
+            self.directories["native"],
+            prefix=[2, 4, 6, NO_TIMESTAMPS],
+        )
+        cases = [(d, "detected", "en, fr") for d in self.directories.values()]
+        for directory, default, languages in (*cases, (fixed, "fr", "fr, en")):
+            with self.subTest(directory=directory.name, default=default):
+                result = subprocess.run(
+                    [os.environ["ET_AUDIO"], "info", f"--model_dir={directory}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    "model: whisper\nsample rate: 16000 Hz\ntask: asr\n"
+                    "mel bins: 80\nmel frames: 32 to 32\ndecoder prefix: yes\n"
+                    f"default language: {default}\nlanguages: {languages}\n",
+                    result.stdout,
+                )
+
     def test_rejects_tts_flags(self):
         directory = self.directories["native"]
-        for flag in ("--voice=alba", "--speed=1.5", "--normalize_text=false"):
+        for flag in (
+            "--text=Hi",
+            "--phonemes_stdin",
+            "--voice=alba",
+            "--speed=1.5",
+            "--normalize_text=false",
+            "--temperature=0",
+            "--seed=0",
+        ):
             with self.subTest(flag=flag):
                 result = self.run_asr(directory, f"--mel={self.mel}", flag)
                 self.assertNotEqual(0, result.returncode)
-                self.assertIn("TTS flags are invalid", result.stderr)
+                name = flag.partition("=")[0]
+                self.assertIn(f"{name} doesn't apply to asr", result.stderr)
+
+    def test_tts_rejects_asr_flags(self):
+        for flag in ("--mel=", "--prompt=", "--expected=", "--max_new_tokens=-1"):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [os.environ["ET_AUDIO"], "tts", "--model_dir=unused", flag],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(0, result.returncode)
+                name = flag.partition("=")[0]
+                self.assertIn(f"{name} doesn't apply to tts", result.stderr)
+
+    def test_writes_the_transcript_and_reports_a_mismatch(self):
+        output = self.vectors / "transcript.txt"
+        output.write_text("old transcript" * 100)
+        expected = self.vectors / "mismatch_ids.txt"
+        expected.write_text("2\n3\n")
+        result = self.run_asr(
+            self.directories["native"],
+            f"--mel={self.mel}",
+            f"--output={output}",
+            f"--expected={expected}",
+        )
+        self.assertEqual(3, result.returncode, result.stderr)
+        self.assertEqual("", result.stdout)
+        self.assertEqual(self.decode(self.expected_ids) + "\n", output.read_text())
+        self.assertIn("expected: 2 3\n", result.stderr)
+        actual = " ".join(map(str, self.expected_ids))
+        self.assertIn(f"  actual: {actual}\n", result.stderr)
+        self.assertIn("total_latency_ms=", result.stderr)
+
+    def test_keeps_the_output_file_when_input_is_rejected(self):
+        output = self.vectors / "kept.txt"
+        output.write_text("kept")
+        prompt = self.vectors / "unknown_ids.txt"
+        prompt.write_text("64\n")
+        for flag in ("--language=de", f"--prompt={prompt}"):
+            with self.subTest(flag=flag):
+                result = self.run_asr(
+                    self.directories["native"],
+                    f"--mel={self.mel}",
+                    f"--output={output}",
+                    flag,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("kept", output.read_text())
+
+    def test_writes_the_transcript_to_a_named_pipe(self):
+        pipe = self.vectors / "transcript.pipe"
+        os.mkfifo(pipe)
+        reader = subprocess.Popen(["cat", pipe], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(reader.kill)
+        result = self.run_asr(
+            self.directories["native"], f"--mel={self.mel}", f"--output={pipe}"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        transcript, _ = reader.communicate(timeout=60)
+        self.assertEqual(self.decode(self.expected_ids) + "\n", transcript)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs /dev/full")
+    def test_fails_if_the_transcript_cannot_be_written(self):
+        command = [
+            os.environ["ET_AUDIO"],
+            "asr",
+            f"--model_dir={self.directories['native']}",
+            f"--mel={self.mel}",
+        ]
+        with open("/dev/full", "w") as full:
+            for options, message in (
+                (["--output=/dev/full"], "Cannot write /dev/full: No space left"),
+                ([], "Cannot write to standard output: No space left"),
+            ):
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        [*command, *options],
+                        stdout=full,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.assertEqual(1, result.returncode)
+                    self.assertIn(message, result.stderr)

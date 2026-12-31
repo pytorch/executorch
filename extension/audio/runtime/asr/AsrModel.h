@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <executorch/extension/audio/runtime/AudioModelDir.h>
@@ -74,5 +75,8 @@ class AsrModel {
 std::unique_ptr<AsrModel> create_asr_model(
     const AudioModelFiles& files,
     ProgramRef program);
+
+// The views have static lifetime.
+std::vector<std::string_view> registered_asr_models();
 
 } // namespace executorch::extension::audio

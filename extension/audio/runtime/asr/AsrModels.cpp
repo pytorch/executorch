@@ -45,4 +45,14 @@ std::unique_ptr<AsrModel> create_asr_model(
   throw std::runtime_error("No ASR model named " + files.contract.model);
 }
 
+// cppcheck-suppress unusedFunction
+std::vector<std::string_view> registered_asr_models() {
+  std::vector<std::string_view> names;
+  names.reserve(kModels.size());
+  for (const ModelEntry& entry : kModels) {
+    names.push_back(entry.name);
+  }
+  return names;
+}
+
 } // namespace executorch::extension::audio

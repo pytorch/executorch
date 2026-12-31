@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import os
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -282,6 +284,81 @@ class PhononSessionTest(unittest.TestCase):
         for package in (self.eos, self.eos_pte):
             with self.subTest(package=package.name):
                 fixture.assert_mimi_profile(self, package, SHORT, expected)
+
+    def test_writes_wav(self):
+        pcm = fixture.frames(0, self.short_start, 6).tobytes()
+        header = struct.pack(
+            "<4sI8sIHHIIHHH4sII4sI",
+            b"RIFF",
+            50 + len(pcm),
+            b"WAVEfmt ",
+            18,
+            3,
+            1,
+            fixture.SAMPLE_RATE,
+            4 * fixture.SAMPLE_RATE,
+            4,
+            32,
+            0,
+            b"fact",
+            4,
+            len(pcm) // 4,
+            b"data",
+            len(pcm),
+        )
+        for name in ("output.wav", "OUTPUT.WAV"):
+            with self.subTest(name=name):
+                output = self.eos / name
+                output.write_bytes(b"old audio" * 100)
+                subprocess.run(
+                    [
+                        os.environ["ET_AUDIO"],
+                        "tts",
+                        f"--model_dir={self.eos}",
+                        f"--output={output}",
+                        f"--text={SHORT}",
+                        "--temperature=0",
+                    ],
+                    check=True,
+                )
+                self.assertEqual(header + pcm, output.read_bytes())
+
+    def test_keeps_the_output_file_when_synthesis_fails(self):
+        for name in ("kept.wav", "kept.f32"):
+            with self.subTest(name=name):
+                output = self.eos / name
+                output.write_text("kept")
+                result = subprocess.run(
+                    [
+                        os.environ["ET_AUDIO"],
+                        "tts",
+                        f"--model_dir={self.eos}",
+                        f"--output={output}",
+                        "--text= ",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("Text is empty", result.stderr)
+                self.assertEqual("kept", output.read_text())
+
+    def test_describes_the_package(self):
+        for package in (self.eos, self.eos_pte):
+            with self.subTest(package=package.name):
+                result = subprocess.run(
+                    [os.environ["ET_AUDIO"], "info", f"--model_dir={package}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    f"model: phonon\nsample rate: {fixture.SAMPLE_RATE} Hz\n"
+                    "task: tts\ninput: text\ntemperature: yes\nspeed: no\n"
+                    "text cleanup: yes\ndefault voice: default\nvoices: default\n"
+                    "default language: en\nlanguages: en\n",
+                    result.stdout,
+                )
 
     def test_loads_external_weights(self):
         self.assertTrue(any(p.suffix == ".ptd" for p in self.external_pte.iterdir()))
