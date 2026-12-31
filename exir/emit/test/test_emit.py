@@ -3345,6 +3345,35 @@ class TestEmit(unittest.TestCase):
         self.assertTrue(torch.allclose(model(x), et_module((x,))[0]))
         self.assertEqual(et_module.run_method("get_scale", [])[0].tolist(), [5.0])
 
+    def test_emit_constants_with_conj_or_neg_bit(self) -> None:
+        class AddConstants(nn.Module):
+            def __init__(self):
+                super().__init__()
+                spectrum = torch.tensor([1 + 0j, 2 + 3j, 4 + 0j])
+                self.register_buffer("spectrum", spectrum.conj())
+                self.weight = nn.Parameter(torch._neg_view(torch.ones(4)))
+
+            def forward(self, x):
+                return x + torch.fft.irfft(self.spectrum), x * self.weight
+
+        model = AddConstants()
+        self.assertTrue(model.spectrum.is_conj())
+        self.assertTrue(model.weight.is_neg())
+        x = torch.randn(4)
+        program = to_edge(
+            export(model, (x,), strict=True),
+            constant_methods={
+                "get_scale": torch._neg_view(torch.ones(2)),
+                "get_phase": torch.tensor([1 + 2j]).conj(),
+            },
+        ).to_executorch()
+
+        et_module = _load_for_executorch_from_buffer(program.buffer)
+        for expected, actual in zip(model(x), et_module((x,)), strict=True):
+            self.assertTrue(torch.allclose(expected, actual))
+        self.assertEqual(et_module.run_method("get_scale", [])[0].tolist(), [-1.0] * 2)
+        self.assertEqual(et_module.run_method("get_phase", [])[0].tolist(), [1 - 2j])
+
     def test_emit_user_input_with_zero_stride(self) -> None:
         class Double(nn.Module):
             def forward(self, x):
