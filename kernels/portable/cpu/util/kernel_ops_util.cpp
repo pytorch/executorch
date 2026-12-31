@@ -436,7 +436,7 @@ bool check_avg_pool2d_args(
   ET_LOG_AND_RETURN_IF_FALSE(
       kernel_size_is_valid(kernel_size, /*kernel_ndim=*/2));
   ET_LOG_AND_RETURN_IF_FALSE(
-      stride_is_valid(kernel_size, /*kernel_ndim=*/2, /*allow_empty=*/true));
+      stride_is_valid(stride, /*kernel_ndim=*/2, /*allow_empty=*/true));
   ET_LOG_AND_RETURN_IF_FALSE(padding_is_valid(
       padding, kernel_size, /*kernel_ndim=*/2, /*enforce_half_kernel=*/true));
 
@@ -755,10 +755,10 @@ bool check_max_pool2d_with_indices_args(
   ET_LOG_AND_RETURN_IF_FALSE(
       kernel_size_is_valid(kernel_size, /*kernel_ndim=*/2));
   ET_LOG_AND_RETURN_IF_FALSE(
-      stride_is_valid(kernel_size, /*kernel_ndim=*/2, /*allow_empty=*/true));
+      stride_is_valid(stride, /*kernel_ndim=*/2, /*allow_empty=*/true));
   ET_LOG_AND_RETURN_IF_FALSE(padding_is_valid(
       padding, kernel_size, /*kernel_ndim=*/2, /*enforce_half_kernel=*/true));
-  ET_LOG_AND_RETURN_IF_FALSE(dilation_is_valid(kernel_size, /*kernel_ndim=*/2));
+  ET_LOG_AND_RETURN_IF_FALSE(dilation_is_valid(dilation, /*kernel_ndim=*/2));
 
   return true;
 }
