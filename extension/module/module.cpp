@@ -8,6 +8,7 @@
 
 #include <executorch/extension/module/module.h>
 
+#include <cstring>
 #include <functional>
 
 #include <executorch/extension/data_loader/file_data_loader.h>
@@ -17,6 +18,7 @@
 #include <executorch/extension/module/ptn_module.h>
 #include <executorch/extension/named_data_map/merged_data_map.h>
 #include <executorch/runtime/core/device_memory_buffer.h>
+#include <executorch/runtime/core/exec_aten/util/tensor_util.h>
 #include <executorch/runtime/platform/runtime.h>
 
 namespace executorch {
@@ -58,6 +60,23 @@ runtime::Result<bool> is_ptn_source(runtime::DataLoader& loader) {
   // PTN packages are ZIP archives, whose signatures begin with "PK". The PTN
   // provider performs full package validation after this routing check.
   return bytes[0] == 'P' && bytes[1] == 'K';
+}
+
+// Returns true if a run may reuse the planned memory of this tensor input for
+// other values. It may not if the input is also an output, for example a state
+// that the method updates in place and that carries over to the next run.
+bool is_input_memory_reused(const Method& method, size_t input_index) {
+  const auto meta = method.method_meta().input_tensor_meta(input_index);
+  if (!meta.ok() || !meta->is_memory_planned()) {
+    return false;
+  }
+  const auto* input = &method.get_input(input_index);
+  for (size_t i = 0; i < method.outputs_size(); ++i) {
+    if (&method.get_output(i) == input) {
+      return false;
+    }
+  }
+  return true;
 }
 
 runtime::Result<std::unique_ptr<runtime::DataLoader>> make_data_loader(
@@ -699,9 +718,29 @@ runtime::Result<std::vector<runtime::EValue>> Module::execute(
   if (ptn_) {
     return ptn_->execute(method_name, input_values);
   }
-  auto& method = methods_.at(method_name).method;
+  auto& method_holder = methods_.at(method_name);
+  auto& method = method_holder.method;
   for (auto index = 0; index < input_values.size(); ++index) {
     ET_CHECK_OK_OR_RETURN_ERROR(method->set_input(input_values[index], index));
+  }
+  for (const auto& [index, input] : method_holder.preset_inputs) {
+    if (index < input_values.size()) {
+      continue;
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        !input.cleared, InvalidArgument, "Input %zu has been cleared.", index);
+    const auto& tensor = method->get_input(index).toTensor();
+    ET_CHECK_OK_OR_RETURN_ERROR(ET_RUNTIME_NAMESPACE::resize_tensor(
+        tensor, {input.sizes.data(), input.sizes.size()}));
+#ifdef USE_ATEN_LIB
+    // resize_tensor() reset the strides to contiguous ones.
+    tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
+        input.sizes, input.strides);
+#endif
+    if (!input.data.empty()) {
+      std::memcpy(
+          tensor.mutable_data_ptr(), input.data.data(), input.data.size());
+    }
   }
   ET_CHECK_OK_OR_RETURN_ERROR(method->execute());
   const auto outputs_size = method->outputs_size();
@@ -720,8 +759,25 @@ runtime::Error Module::set_input(
   if (ptn_) {
     return ptn_->set_input(method_name, input_value, input_index);
   }
-  auto& method = methods_.at(method_name).method;
-  return method->set_input(input_value, input_index);
+  auto& method_holder = methods_.at(method_name);
+  auto& method = method_holder.method;
+  const auto tag = method->method_meta().input_tag(input_index);
+  if (input_value.isNone() && tag.ok() && *tag == runtime::Tag::Tensor) {
+    method_holder.preset_inputs[input_index] = {/*cleared=*/true};
+    return runtime::Error::Ok;
+  }
+  ET_CHECK_OK_OR_RETURN_ERROR(method->set_input(input_value, input_index));
+  method_holder.preset_inputs.erase(input_index);
+  if (input_value.isTensor() && is_input_memory_reused(*method, input_index)) {
+    const auto& tensor = method->get_input(input_index).toTensor();
+    const auto* data = static_cast<const uint8_t*>(tensor.const_data_ptr());
+    method_holder.preset_inputs[input_index] = {
+        /*cleared=*/false,
+        {tensor.sizes().begin(), tensor.sizes().end()},
+        {tensor.strides().begin(), tensor.strides().end()},
+        {data, data + tensor.nbytes()}};
+  }
+  return runtime::Error::Ok;
 }
 
 runtime::Error Module::set_inputs(
@@ -731,9 +787,18 @@ runtime::Error Module::set_inputs(
   if (ptn_) {
     return ptn_->set_inputs(method_name, input_values);
   }
-  auto& method = methods_.at(method_name).method;
-  return method->set_inputs(executorch::aten::ArrayRef<runtime::EValue>(
-      input_values.data(), input_values.size()));
+  const auto inputs_size = methods_.at(method_name).method->inputs_size();
+  ET_CHECK_OR_RETURN_ERROR(
+      input_values.size() == inputs_size,
+      InvalidArgument,
+      "input size: %zu is not equal to method input size: %zu",
+      input_values.size(),
+      inputs_size);
+  for (size_t index = 0; index < inputs_size; ++index) {
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        set_input(method_name, input_values[index], index));
+  }
+  return runtime::Error::Ok;
 }
 
 runtime::Error Module::set_output(

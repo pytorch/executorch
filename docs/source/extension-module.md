@@ -175,7 +175,7 @@ module.set_input(input_value_1, 1);
 const auto result = module.forward(input_value_0);
 ```
 
-**Note:** The pre-set inputs are stored in the `Module` and can be reused multiple times for the next executions.
+**Note:** The pre-set inputs are stored in the `Module` and can be reused multiple times for the next executions. A memory-planned input, which is the default at export, is copied. For any other input only the data pointer is kept, so the tensor data must stay alive.
 
 Don't forget to clear or reset the inputs if you don't need them anymore by setting them to default-constructed `EValue`:
 

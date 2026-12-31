@@ -9,6 +9,7 @@
 #include <executorch/extension/module/module.h>
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <thread>
 #include <variant>
@@ -725,6 +726,64 @@ TEST_F(ModuleTest, TestUnsetInputs) {
 
   const auto result = module.forward();
   EXPECT_NE(result.error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestSetInputIsUsedByEveryExecution) {
+  Module module(std::getenv("ET_MODULE_ADD_SIN_MUL_COS_PATH"));
+  const auto x = full({2, 2}, 1.f);
+  const auto expected = full({2, 2}, std::cos(std::sin(1.f + 10.f) * 2.f));
+
+  // The Module keeps its own copy, so a temporary is fine.
+  ASSERT_EQ(module.set_input(full({2, 2}, 10.f), 1), Error::Ok);
+  for (int i = 0; i < 3; ++i) {
+    const auto result = module.forward(x);
+    ASSERT_EQ(result.error(), Error::Ok);
+    EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), *expected);
+  }
+
+  // An input passed to one execution does not replace the one set before.
+  ASSERT_EQ(module.forward({x, full({2, 2}, 2.f)}).error(), Error::Ok);
+  const auto result = module.forward(x);
+  ASSERT_EQ(result.error(), Error::Ok);
+  EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), *expected);
+}
+
+TEST_F(ModuleTest, TestSetInputsIsUsedByEveryExecution) {
+  Module module(std::getenv("ET_MODULE_ADD_SIN_MUL_COS_PATH"));
+  const auto expected = full({2, 2}, std::cos(std::sin(1.f + 10.f) * 2.f));
+
+  ASSERT_EQ(
+      module.set_inputs({full({2, 2}, 1.f), full({2, 2}, 10.f)}), Error::Ok);
+  for (int i = 0; i < 3; ++i) {
+    const auto result = module.forward();
+    ASSERT_EQ(result.error(), Error::Ok);
+    EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), *expected);
+  }
+}
+
+TEST_F(ModuleTest, TestSetInputKeepsStateUpdatedInPlace) {
+  Module module(std::getenv("ET_MODULE_INPUT_STATE_PATH"));
+
+  ASSERT_EQ(module.set_input(zeros({2, 2}), 1), Error::Ok);
+  for (int i = 1; i <= 3; ++i) {
+    const auto result = module.forward(ones({2, 2}));
+    ASSERT_EQ(result.error(), Error::Ok);
+    EXPECT_TENSOR_CLOSE(result->back().toTensor(), *full({2, 2}, 2.f * i));
+  }
+}
+
+TEST_F(ModuleTest, TestClearInput) {
+  Module module(std::getenv("ET_MODULE_ADD_SIN_MUL_COS_PATH"));
+  const auto x = full({2, 2}, 1.f);
+  const auto y = full({2, 2}, 10.f);
+
+  ASSERT_EQ(module.set_input(y, 1), Error::Ok);
+  ASSERT_EQ(module.forward(x).error(), Error::Ok);
+  ASSERT_EQ(module.set_input(EValue(), 1), Error::Ok);
+  EXPECT_EQ(module.forward(x).error(), Error::InvalidArgument);
+  EXPECT_EQ(module.forward({x, y}).error(), Error::Ok);
+  ASSERT_EQ(module.set_input(y, 1), Error::Ok);
+  EXPECT_EQ(module.forward(x).error(), Error::Ok);
 }
 
 TEST_F(ModuleTest, TestSetOutputInvalidIndex) {

@@ -17,6 +17,8 @@ def define_common_targets(is_fbcode=False):
             # an fbcode target path because the authoring/export tools
             # intentionally don't work in xplat (since they're host-only tools).
             "ET_MODULE_ADD_PATH": "$(location fbcode//executorch/test/models:exported_programs[ModuleAdd.pte])",
+            "ET_MODULE_ADD_SIN_MUL_COS_PATH": "$(location fbcode//executorch/test/models:exported_programs[ModuleAddSinMulCos.pte])",
+            "ET_MODULE_INPUT_STATE_PATH": "$(location fbcode//executorch/test/models:exported_programs[ModuleInputState.pte])",
             "ET_MODULE_ADD_MUL_PROGRAM_PATH": "$(location fbcode//executorch/test/models:exported_program_and_data[ModuleAddMul.pte])",
             "ET_MODULE_ADD_MUL_DATA_PATH": "$(location fbcode//executorch/test/models:exported_program_and_data[ModuleAddMul.ptd])",
             "ET_MODULE_LINEAR_PROGRAM_PATH": "$(location fbcode//executorch/test/models:exported_program_and_data[ModuleLinear.pte])",
