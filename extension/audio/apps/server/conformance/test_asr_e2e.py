@@ -119,6 +119,17 @@ def _export_tiny_whisper(model_dir: Path, backend: str) -> None:
 
 
 class AsrServerE2ETest(unittest.TestCase):
+    def test_passes_the_backend_dir_to_the_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "whisper"
+            _export_tiny_whisper(model_dir, "native")
+            # ggml rejects a backend directory unless GGML_BACKEND_DL is on.
+            with (
+                self.assertRaisesRegex(RuntimeError, "GGML_BACKEND_DL"),
+                run_cpp_server(model_dir, "whisper", f"--backend-dir={tmp}"),
+            ):
+                pass
+
     def test_whisper_ptn_and_pte_e2e_and_aba_repeatability(self) -> None:
         t = np.arange(32 * 160, dtype=np.float32) / 16000.0
         wav_a = _make_wav(0.5 * np.sin(2 * np.pi * 440.0 * t))

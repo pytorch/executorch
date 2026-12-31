@@ -87,6 +87,7 @@ std::string default_worker_bin(const char* argv0) {
 struct CliOptions {
   std::string worker_bin;
   std::string model_dir;
+  std::string backend_dir;
   std::string model_id = "executorch";
   int threads = 4;
   bool allow_openai_voice_aliases = false;
@@ -106,6 +107,7 @@ void print_usage(const char* argv0) {
       << "  --worker-bin PATH              Path to audio_worker (default: next to this binary)\n"
       << "  --model-id ID                  Served model ID (default: executorch)\n"
       << "  --threads N                    Worker CPU threads (default: 4)\n"
+      << "  --backend-dir PATH             Directory for dynamically loaded ggml backend modules\n"
       << "  --allow-openai-voice-aliases   Map OpenAI voice names to 'default'\n"
       << "  --max-input-chars N            Max input characters (default: 4096)\n"
       << "  --cancel-grace-s S             Cancel grace seconds (default: 5.0)\n"
@@ -189,6 +191,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.worker_bin = next_val();
     } else if (name == "--model-dir") {
       opts.model_dir = next_val();
+    } else if (name == "--backend-dir") {
+      opts.backend_dir = next_val();
     } else if (name == "--model-id") {
       opts.model_id = next_val();
     } else if (name == "--threads") {
@@ -264,13 +268,16 @@ int main(int argc, char** argv) {
     if (opts.worker_bin.empty()) {
       opts.worker_bin = default_worker_bin(argv[0]);
     }
-    const std::vector<std::string> worker_cmd = {
+    std::vector<std::string> worker_cmd = {
         opts.worker_bin,
         "--model_dir",
         opts.model_dir,
         "--threads",
         std::to_string(opts.threads),
     };
+    if (!opts.backend_dir.empty()) {
+      worker_cmd.insert(worker_cmd.end(), {"--backend_dir", opts.backend_dir});
+    }
     std::cerr << "Starting audio worker: " << opts.worker_bin << std::endl;
     auto worker = srv::spawn_audio_worker(worker_cmd, opts.cancel_grace_s);
 

@@ -8,7 +8,7 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_executable(et_audio et_audio.cpp)
   target_link_libraries(
     et_audio PRIVATE extension_audio_runtime native_ggml_engine
-                     native_runner_utils ${_native_runner_gflags}
+                     ${_native_runner_gflags}
   )
   if(EXECUTORCH_BUILD_XNNPACK)
     target_link_libraries(et_audio PRIVATE extension_audio_pte)
@@ -21,7 +21,7 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
   target_compile_definitions(et_audio_vulkan PRIVATE ET_AUDIO_USE_VULKAN)
   target_link_libraries(
     et_audio_vulkan PRIVATE extension_audio_runtime native_vulkan_engine
-                            native_runner_utils ${_native_runner_gflags}
+                            ${_native_runner_gflags}
   )
   install(TARGETS et_audio_vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

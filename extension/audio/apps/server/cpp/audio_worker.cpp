@@ -13,14 +13,10 @@
 #endif
 #include <executorch/extension/audio/apps/server/cpp/audio_worker_loop.h>
 #include <executorch/extension/audio/apps/server/frontend/log_mel.h>
-#ifdef TTS_WITH_PTE
-#include <executorch/extension/audio/runtime/PteModelDir.h>
-#include <executorch/extension/threadpool/threadpool.h>
-#endif
+#include <executorch/extension/audio/runtime/AudioPackage.h>
 #include <executorch/extension/audio/runtime/asr/AsrModel.h>
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 
-#include <algorithm>
 #include <optional>
 #include <stdexcept>
 
@@ -28,13 +24,13 @@ namespace executorch::extension::audio {
 namespace {
 
 void run_asr_worker(
-    const AudioModelFiles& files,
-    ProgramRef program,
+    const AudioPackage& package,
     RunnerRef runner,
     std::istream& in,
     std::ostream& out,
     AudioCancellationController* controller) {
-  const auto model = create_asr_model(files, program);
+  const auto& files = package.files();
+  const auto model = create_asr_model(files, package.program());
   const AsrCapabilities caps = model->capabilities();
   const auto mel_path = files.asset("mel_config.json");
   if (!mel_path) {
@@ -53,30 +49,6 @@ void run_asr_worker(
       files.contract, caps, extractor, *session, in, out, controller);
 }
 
-void run_model_worker(
-    const AudioModelFiles& files,
-    ProgramRef program,
-    RunnerRef runner,
-    std::istream& in,
-    std::ostream& out,
-    AudioCancellationController* controller) {
-  const auto asr_models = registered_asr_models();
-  if (std::ranges::find(asr_models, files.contract.model) != asr_models.end()) {
-    run_asr_worker(files, program, runner, in, out, controller);
-    return;
-  }
-  const auto model = create_tts_model(files, program);
-  auto session = model->create_session(runner);
-  run_audio_worker_stdio_loop(
-      files.contract,
-      model->capabilities(),
-      *session,
-      model->text_normalizer() != nullptr,
-      in,
-      out,
-      controller);
-}
-
 } // namespace
 
 void run_audio_worker(
@@ -93,33 +65,36 @@ void run_audio_worker(
   if (options.model_dir.empty() || options.threads < 1) {
     throw std::invalid_argument("model_dir must be non-empty and threads >= 1");
   }
-#ifdef TTS_WITH_PTE
-  if (PteModelDir::exists(options.model_dir)) {
-    if (options.reset_threadpool) {
-      executorch::extension::threadpool::get_threadpool()
-          ->_unsafe_reset_threadpool(options.threads);
-    }
-    const auto model_dir = PteModelDir::load(options.model_dir);
-    run_model_worker(
-        model_dir,
-        ProgramRef(*model_dir.program),
-        RunnerRef(*model_dir.program),
-        in,
-        out,
-        controller);
+#ifdef TTS_NO_GGML
+  constexpr bool kAllowPtn = false;
+  const AudioPackage::PtnHostFactory make_host;
+#else
+  constexpr bool kAllowPtn = true;
+  const AudioPackage::PtnHostFactory make_host = [&options] {
+    return ptn::GgmlEngineHost::create(
+        {.cpu_threads = options.threads, .backend_dir = options.backend_dir});
+  };
+#endif
+  AudioPackage package(options.model_dir, /*allow_pte=*/true, kAllowPtn);
+  const AudioTask task = package.task();
+  const RunnerRef runner = package.start(
+      {.threads = options.threads,
+       .reset_threadpool = options.reset_threadpool},
+      make_host);
+  if (task == AudioTask::kAsr) {
+    run_asr_worker(package, runner, in, out, controller);
     return;
   }
-#endif
-#ifndef TTS_NO_GGML
-  const auto model_dir = AudioModelDir::load(options.model_dir);
-  auto host = ptn::GgmlEngineHost::create({.cpu_threads = options.threads});
-  auto runner = model_dir.model.create_session(*host);
-  run_model_worker(model_dir, model_dir.model, runner, in, out, controller);
-#else
-  throw std::runtime_error(
-      "No .pte program found in " + options.model_dir +
-      " (this build does not include the ggml backend)");
-#endif
+  const auto model = create_tts_model(package.files(), package.program());
+  auto session = model->create_session(runner);
+  run_audio_worker_stdio_loop(
+      package.files().contract,
+      model->capabilities(),
+      *session,
+      model->text_normalizer() != nullptr,
+      in,
+      out,
+      controller);
 }
 
 } // namespace executorch::extension::audio

@@ -6,21 +6,16 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <executorch/backends/native/examples/runner_utils/runner_utils.h>
 #ifdef ET_AUDIO_USE_VULKAN
 #include <executorch/backends/native/runtime/vulkan/VulkanEngine.h>
 #else
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 #endif
+#include <executorch/extension/audio/runtime/AudioPackage.h>
 #include <executorch/extension/audio/runtime/asr/AsrModel.h>
-#ifdef TTS_WITH_PTE
-#include <executorch/extension/audio/runtime/PteModelDir.h>
-#include <executorch/extension/threadpool/threadpool.h>
-#endif
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
 #include <gflags/gflags.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -29,8 +24,6 @@
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
-#include <memory>
-#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -205,56 +198,39 @@ void print(const std::string& text) {
   }
 }
 
-class Package {
- public:
-  explicit Package(const std::string& dir) {
-#ifdef TTS_WITH_PTE
-    if (audio::PteModelDir::exists(dir)) {
-      const auto pte = audio::PteModelDir::load(dir);
-      files_ = pte;
-      pte_program_ = pte.program;
-      return;
-    }
-#endif
-    auto ptn = audio::AudioModelDir::load(dir);
-    files_ = ptn;
-    ptn_model_ = std::move(ptn.model);
-  }
-
-  const audio::AudioModelFiles& files() const {
-    return files_;
-  }
-
-  audio::ProgramRef program() const {
-    return pte_program_ ? audio::ProgramRef(*pte_program_)
-                        : audio::ProgramRef(ptn_model_.value());
-  }
-
-  audio::RunnerRef start() {
-    if (pte_program_) {
-#ifdef TTS_WITH_PTE
-      executorch::extension::threadpool::get_threadpool()
-          ->_unsafe_reset_threadpool(FLAGS_threads);
-#endif
-      return audio::RunnerRef(*pte_program_);
-    }
+audio::AudioPackage load_package() {
 #ifdef ET_AUDIO_USE_VULKAN
-    host_ = ptn::VulkanEngineHost::create();
+  return audio::AudioPackage(
+      FLAGS_model_dir, /*allow_pte=*/false, /*allow_ptn=*/true);
 #else
-    host_ = ptn::GgmlEngineHost::create(
-        {.cpu_threads = FLAGS_threads, .backend_dir = FLAGS_backend_dir});
+  return audio::AudioPackage(FLAGS_model_dir);
 #endif
-    session_.emplace(ptn_model_.value().create_session(*host_));
-    return audio::RunnerRef(*session_);
-  }
+}
 
- private:
-  audio::AudioModelFiles files_;
-  std::shared_ptr<audio::Program> pte_program_;
-  std::optional<ptn::Model> ptn_model_;
-  std::unique_ptr<ptn::EngineHost> host_;
-  std::optional<ptn::Session> session_;
-};
+audio::RunnerRef start_package(audio::AudioPackage& package) {
+#ifdef ET_AUDIO_USE_VULKAN
+  return package.start({}, [] { return ptn::VulkanEngineHost::create(); });
+#else
+  return package.start(
+      {.threads = FLAGS_threads, .reset_threadpool = true}, [] {
+        return ptn::GgmlEngineHost::create(
+            {.cpu_threads = FLAGS_threads, .backend_dir = FLAGS_backend_dir});
+      });
+#endif
+}
+
+void require_task(
+    const audio::AudioPackage& package,
+    audio::AudioTask expected) {
+  if (package.task() != expected) {
+    const bool actual_is_asr = expected == audio::AudioTask::kTts;
+    throw std::invalid_argument(
+        package.files().dir.string() + " contains the " +
+        (actual_is_asr ? "ASR" : "TTS") + " model " +
+        package.files().contract.model + "; use `et_audio " +
+        (actual_is_asr ? "asr" : "tts") + "`");
+  }
+}
 
 audio::TtsInput tts_input() {
   reject_flags("tts", {"mel", "prompt", "expected", "max_new_tokens"});
@@ -324,12 +300,13 @@ std::string wav_header(uint32_t sample_rate, uint64_t pcm_bytes) {
 void synthesize() {
   const audio::TtsInput input = tts_input();
   const auto start = std::chrono::steady_clock::now();
-  Package package(FLAGS_model_dir);
+  audio::AudioPackage package = load_package();
+  require_task(package, audio::AudioTask::kTts);
   const auto model =
       audio::create_tts_model(package.files(), package.program());
   audio::check_input(input, model->capabilities());
   const auto loaded = std::chrono::steady_clock::now();
-  const auto session = model->create_session(package.start());
+  const auto session = model->create_session(start_package(package));
   const auto ready = std::chrono::steady_clock::now();
 
   const int64_t sample_rate = package.files().contract.sample_rate;
@@ -369,9 +346,40 @@ void synthesize() {
             << '\n';
 }
 
+std::vector<float> read_floats(const std::string& path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) {
+    throw std::runtime_error("cannot open " + path);
+  }
+  const std::streamsize size = file.tellg();
+  if (size < 0 || size % static_cast<std::streamsize>(sizeof(float)) != 0) {
+    throw std::runtime_error("not a whole number of floats: " + path);
+  }
+  file.seekg(0, std::ios::beg);
+  std::vector<float> out(static_cast<size_t>(size) / sizeof(float));
+  // cppcheck-suppress invalidPointerCast
+  if (size > 0 && !file.read(reinterpret_cast<char*>(out.data()), size)) {
+    throw std::runtime_error("cannot read " + path);
+  }
+  return out;
+}
+
+std::vector<std::string> read_lines(const std::string& path) {
+  std::vector<std::string> lines;
+  std::ifstream file(path);
+  if (!file) {
+    throw std::runtime_error("cannot open " + path);
+  }
+  std::string line;
+  while (std::getline(file, line)) {
+    lines.push_back(line);
+  }
+  return lines;
+}
+
 std::vector<int64_t> read_ids(const std::string& path) {
   std::vector<int64_t> ids;
-  for (const auto& line : ptn::runner_utils::read_lines(path)) {
+  for (const auto& line : read_lines(path)) {
     if (line.empty()) {
       continue;
     }
@@ -409,7 +417,7 @@ int transcribe() {
   if (FLAGS_mel.empty()) {
     throw std::invalid_argument("asr requires --mel");
   }
-  const auto mel = ptn::runner_utils::read_floats(FLAGS_mel);
+  const auto mel = read_floats(FLAGS_mel);
   std::vector<int64_t> prefix, expected;
   if (!FLAGS_prompt.empty()) {
     prefix = read_ids(FLAGS_prompt);
@@ -426,12 +434,13 @@ int transcribe() {
   }
 
   const auto start = std::chrono::steady_clock::now();
-  Package package(FLAGS_model_dir);
+  audio::AudioPackage package = load_package();
+  require_task(package, audio::AudioTask::kAsr);
   const auto model =
       audio::create_asr_model(package.files(), package.program());
   audio::check_input(input, model->capabilities());
   const auto loaded = std::chrono::steady_clock::now();
-  const auto session = model->create_session(package.start());
+  const auto session = model->create_session(start_package(package));
   std::optional<OutputFile> output;
   if (!FLAGS_output.empty()) {
     output.emplace(FLAGS_output);
@@ -503,13 +512,12 @@ void print_info() {
        "prompt",
        "expected",
        "max_new_tokens"});
-  const Package package(FLAGS_model_dir);
+  const audio::AudioPackage package = load_package();
   const auto& contract = package.files().contract;
   std::ostringstream info;
   info << "model: " << contract.model
        << "\nsample rate: " << contract.sample_rate << " Hz\n";
-  const auto asr_models = audio::registered_asr_models();
-  if (std::ranges::find(asr_models, contract.model) != asr_models.end()) {
+  if (package.task() == audio::AudioTask::kAsr) {
     const auto caps =
         audio::create_asr_model(package.files(), package.program())
             ->capabilities();

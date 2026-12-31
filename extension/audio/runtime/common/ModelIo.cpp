@@ -256,13 +256,4 @@ void require_signature(
   }
 }
 
-// cppcheck-suppress unusedFunction
-bool has_signature(
-    ProgramRef model,
-    std::string_view method,
-    const std::vector<TensorSpec>& inputs,
-    const std::vector<TensorSpec>& outputs) {
-  return !signature_mismatch(model, method, inputs, outputs);
-}
-
 } // namespace executorch::extension::audio

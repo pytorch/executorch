@@ -15,7 +15,7 @@ flowchart TB
 
   subgraph cpp["Worker (process or iOS thread)"]
     direction TB
-    model("TtsModel or AsrModel<br/>Selected by the<br/>model directory")
+    model("TtsModel or AsrModel<br/>Chosen by<br/>AudioPackage::task()")
     loop("audio_worker_loop.h<br/>Reads requests, converts<br/>WAV to log-mels<br/>and audio to s16le")
     session("TtsSession or AsrSession<br/>Generates audio<br/>or a transcript")
     runner("RunnerRef")
@@ -29,7 +29,7 @@ flowchart TB
     runner -->|".pte"| pte
   end
 
-  dir -->|"AudioModelDir or PteModelDir"| model
+  dir -->|"AudioPackage"| model
   wclient <-->|"JSON lines over pipes"| loop
   wclient -.->|"Control pipe: ID to cancel"| loop
 

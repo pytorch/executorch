@@ -2,8 +2,8 @@
 flowchart TB
   export("export_audio --out-dir") -->|"--backend native"| dir["Model directory<br/>.ptn + model assets"]
   export -->|"--backend xnnpack"| pdir["Model directory<br/>.pte + model assets"]
-  dir -->|AudioModelDir::load| cli("et_audio")
-  pdir -->|PteModelDir::load| cli
+  dir -->|AudioPackage| cli("et_audio")
+  pdir -->|AudioPackage| cli
   cli -->|"tts / create_tts_model"| tts("TtsModel<br/>e.g. PocketTtsModel")
   cli -->|"asr / create_asr_model"| asr("AsrModel<br/>e.g. WhisperModel")
   tts -->|create_session| synth("TtsSession::synthesize<br/>Text or phoneme chunks → PCM")

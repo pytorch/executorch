@@ -19,6 +19,7 @@ endif()
 add_library(
   extension_audio_runtime STATIC
   AudioModelDir.cpp
+  AudioPackage.cpp
   asr/AsrGeneration.cpp
   asr/AsrModel.cpp
   asr/AsrModels.cpp
@@ -57,13 +58,14 @@ target_link_libraries(
 )
 
 if(EXECUTORCH_BUILD_XNNPACK)
+  target_compile_definitions(extension_audio_runtime PRIVATE TTS_WITH_PTE)
   target_sources(
     extension_audio_runtime PRIVATE PteModelDir.cpp common/PteProgram.cpp
   )
   target_link_libraries(
     extension_audio_runtime
     PUBLIC extension_module
-    PRIVATE extension_tensor
+    PRIVATE extension_tensor extension_threadpool
   )
 
   add_library(extension_audio_pte INTERFACE)
@@ -105,6 +107,7 @@ if(EXECUTORCH_BUILD_TESTS)
   add_executable(
     extension_audio_runtime_test
     test/AudioModelDirTest.cpp
+    test/AudioPackageTest.cpp
     asr/test/AsrModelTest.cpp
     common/test/NoiseGeneratorTest.cpp
     common/test/ProgramTest.cpp

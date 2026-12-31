@@ -55,7 +55,7 @@ def run_python_server(model_dir: Path, model_id: str) -> Iterator[str]:
 
 
 @contextmanager
-def run_cpp_server(model_dir: Path, model_id: str) -> Iterator[str]:
+def run_cpp_server(model_dir: Path, model_id: str, *flags: str) -> Iterator[str]:
     server_bin = Path(os.environ["AUDIO_SERVER_CPP"])
     worker_bin = Path(os.environ["AUDIO_WORKER"])
     command = [
@@ -64,6 +64,7 @@ def run_cpp_server(model_dir: Path, model_id: str) -> Iterator[str]:
         f"--model-id={model_id}",
         "--threads=2",
         "--port=0",
+        *flags,
     ]
     if worker_bin.parent != server_bin.parent:
         command.append(f"--worker-bin={worker_bin}")

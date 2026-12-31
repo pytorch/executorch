@@ -67,10 +67,4 @@ void require_signature(
     const std::vector<TensorSpec>& inputs,
     const std::vector<TensorSpec>& outputs);
 
-bool has_signature(
-    ProgramRef model,
-    std::string_view method,
-    const std::vector<TensorSpec>& inputs,
-    const std::vector<TensorSpec>& outputs);
-
 } // namespace executorch::extension::audio

@@ -16,6 +16,7 @@ namespace executorch::extension::audio {
 struct AudioWorkerOptions {
   std::string model_dir;
   int threads = 4;
+  std::string backend_dir;
   // Must be true for threads to apply to .pte models.
   bool reset_threadpool = false;
 };

@@ -7,7 +7,6 @@ def define_common_targets():
         exported_headers = ["runner_utils.h"],
         visibility = [
             "//executorch/backends/native/examples/...",
-            "//executorch/extension/audio/apps/cli/...",
         ],
     )
 

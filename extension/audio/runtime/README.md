@@ -100,15 +100,21 @@ done
 
 ## Public API
 
-The [CLI](../apps/cli/et_audio.cpp) passes the loaded directory and a
-`ProgramRef` to `create_tts_model` or `create_asr_model`. Call `create_session`
-with a `RunnerRef` for the same program. Each session borrows its runner
-exclusively. Keep the model and runner alive for the session's lifetime.
+Open a model directory with [`AudioPackage`](AudioPackage.h), which takes either
+format. Its `task()` tells you whether to call `create_tts_model` or
+`create_asr_model` with its `files()` and `program()`. Pass the `RunnerRef` from
+`start()` to the model's `create_session`. The [CLI](../apps/cli/et_audio.cpp)
+handles both tasks this way. Each session borrows its runner exclusively. Keep
+the package and model alive for the session's lifetime.
 
-- For `.ptn`, create a separate `ptn::Session` for each stream. Keep the
-  engine host alive until all its sessions have been destroyed.
-- For `.pte`, depend on `:pte_model_dir` and use the same `PteProgram` for
-  validation and execution. A loaded program serves one session at a time.
+Depend on `:audio_package`, or on `:audio_package_ptn` to leave out `.pte`
+support.
+
+- For `.ptn`, pass `start()` a function that creates the engine host. Each call
+  replaces the package's runner. To run several streams, load an
+  [`AudioModelDir`](AudioModelDir.h) and create a `ptn::Session` for each one.
+  Keep the engine host alive until all its sessions have been destroyed.
+- For `.pte`, a loaded program serves one session at a time.
 
 For [speech synthesis](tts/TtsModel.h), depend on
 [`tts:tts_models`](tts/TtsModels.cpp). Query the model's capabilities before

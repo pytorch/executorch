@@ -23,6 +23,41 @@ runtime.cxx_library(
     visibility = ["PUBLIC"],
 )
 
+runtime.cxx_library(
+    name = "audio_package",
+    srcs = ["AudioPackage.cpp"],
+    exported_headers = ["AudioPackage.h"],
+    preprocessor_flags = ["-DTTS_WITH_PTE"],
+    exported_deps = [
+        ":audio_model_dir",
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/runtime/common:program",
+    ],
+    deps = [
+        ":pte_model_dir",
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/threadpool:threadpool",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+runtime.cxx_library(
+    name = "audio_package_ptn",
+    srcs = ["AudioPackage.cpp"],
+    exported_headers = ["AudioPackage.h"],
+    exported_deps = [
+        ":audio_model_dir",
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/runtime/common:program",
+    ],
+    deps = [
+        "//executorch/extension/audio/runtime/asr:asr_models",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+    ],
+    visibility = ["PUBLIC"],
+)
+
 fbcode_target(
     _kind = runtime.cxx_test,
     name = "audio_model_dir_test",
@@ -31,6 +66,29 @@ fbcode_target(
     deps = [
         ":audio_model_dir",
         ":pte_model_dir",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "audio_package_test",
+    srcs = ["test/AudioPackageTest.cpp"],
+    preprocessor_flags = ["-DTTS_WITH_PTE"],
+    deps = [
+        ":audio_package",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "audio_package_ptn_test",
+    srcs = ["test/AudioPackageTest.cpp"],
+    deps = [
+        ":audio_package_ptn",
         "//executorch/backends/native/runtime/deserialize:package",
         "//executorch/backends/native/runtime/deserialize:package_test_data",
     ],

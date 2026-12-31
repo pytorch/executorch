@@ -9,17 +9,14 @@ fbcode_target(
     name = "et_audio",
     visibility = ["PUBLIC"],
     srcs = ["et_audio.cpp"],
-    preprocessor_flags = ["-DTTS_WITH_PTE"],
     deps = [
-        "//executorch/backends/native/examples/runner_utils:runner_utils",
         "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
         "//executorch/backends/xnnpack:xnnpack_backend",
         "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/runtime:audio_package",
         "//executorch/extension/audio/runtime/asr:asr_models",
-        "//executorch/extension/audio/runtime:pte_model_dir",
         "//executorch/extension/audio/runtime/tts:tts_models",
         "//executorch/extension/llm/custom_ops:custom_ops",
-        "//executorch/extension/threadpool:threadpool",
     ],
     external_deps = ["gflags"],
     **CPU_COMPAT
@@ -33,8 +30,8 @@ fbcode_target(
     srcs = ["et_audio.cpp"],
     preprocessor_flags = ["-DET_AUDIO_USE_VULKAN"],
     deps = [
-        "//executorch/backends/native/examples/runner_utils:runner_utils",
         "//executorch/backends/native/runtime/vulkan:vulkan_engine",
+        "//executorch/extension/audio/runtime:audio_package_ptn",
         "//executorch/extension/audio/runtime/asr:asr_models",
         "//executorch/extension/audio/runtime/tts:tts_models",
     ],

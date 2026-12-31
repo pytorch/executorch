@@ -51,4 +51,14 @@ std::unique_ptr<TtsModel> create_tts_model(
   throw std::runtime_error("No TTS model named " + files.contract.model);
 }
 
+// cppcheck-suppress unusedFunction
+std::vector<std::string_view> registered_tts_models() {
+  std::vector<std::string_view> names;
+  names.reserve(kModels.size());
+  for (const ModelEntry& entry : kModels) {
+    names.push_back(entry.name);
+  }
+  return names;
+}
+
 } // namespace executorch::extension::audio

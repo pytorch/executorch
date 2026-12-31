@@ -337,6 +337,23 @@ class WhisperSessionTest(unittest.TestCase):
                     result.stdout,
                 )
 
+    def test_tts_task_names_the_asr_model(self):
+        result = subprocess.run(
+            [
+                os.environ["ET_AUDIO"],
+                "tts",
+                f"--model_dir={self.directories['native']}",
+                "--text=Hi",
+                "--output=/dev/null",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(
+            "contains the ASR model whisper; use `et_audio asr`", result.stderr
+        )
+
     def test_rejects_tts_flags(self):
         directory = self.directories["native"]
         for flag in (

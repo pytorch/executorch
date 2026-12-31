@@ -19,6 +19,10 @@ DEFINE_string(
     "Model directory: one .ptn package or, in a build with the .pte pathway, "
     "one .pte program, and the files it uses");
 DEFINE_int32(threads, 4, "Number of CPU threads");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Directory for dynamically loaded ggml backend modules");
 
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -29,6 +33,7 @@ int main(int argc, char** argv) {
     executorch::extension::audio::run_audio_worker(
         {.model_dir = FLAGS_model_dir,
          .threads = FLAGS_threads,
+         .backend_dir = FLAGS_backend_dir,
          .reset_threadpool = true});
     return 0;
   } catch (const std::exception& error) {

@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -104,5 +105,7 @@ class TtsModel {
 std::unique_ptr<TtsModel> create_tts_model(
     const AudioModelFiles& files,
     ProgramRef program);
+
+std::vector<std::string_view> registered_tts_models();
 
 } // namespace executorch::extension::audio
