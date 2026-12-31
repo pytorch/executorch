@@ -22,3 +22,41 @@ fbcode_target(
         "//executorch/backends/native/runtime/deserialize:package_test_data",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "common",
+    srcs = [
+        "ModelIo.cpp",
+        "NoiseGenerator.cpp",
+        "Tensors.cpp",
+        "Text.cpp",
+    ],
+    exported_headers = [
+        "ModelIo.h",
+        "NoiseGenerator.h",
+        "Tensors.h",
+        "Text.h",
+    ],
+    exported_deps = [
+        ":program",
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/runtime:audio_model_dir",
+        "//pytorch/tokenizers:sentencepiece",
+    ],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "noise_generator_test",
+    srcs = ["test/NoiseGeneratorTest.cpp"],
+    deps = [":common"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "text_test",
+    srcs = ["test/TextTest.cpp"],
+    deps = [":common"],
+)

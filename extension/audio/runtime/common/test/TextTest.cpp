@@ -1,0 +1,56 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#include <executorch/extension/audio/runtime/common/Text.h>
+
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace executorch::extension::audio {
+namespace {
+
+TEST(TextTest, SplitsAndStripsWithPythonWhitespace) {
+  const std::string text = "  one\ttwo  thrée\n　";
+
+  EXPECT_EQ(
+      split_words(text), (std::vector<std::string>{"one", "two", "thrée"}));
+  EXPECT_EQ(strip(text), "one\ttwo  thrée");
+  EXPECT_EQ(strip(" \n "), "");
+}
+
+TEST(TextTest, RecognizesUnicodeWhitespace) {
+  for (const std::string space : {"\u0085", "\u00a0", "\u2028", "\u3000"}) {
+    EXPECT_EQ(strip(space + "a" + space), "a");
+    EXPECT_EQ(join(split_words("a" + space + "b")), "a b");
+  }
+}
+
+TEST(TextTest, AdvancesOneByteOnMalformedUtf8) {
+  for (const std::string bytes :
+       {"\xc3", "\xe2\x82", "\xc3!", "\xe2(\xa1", "\x80"}) {
+    SCOPED_TRACE(bytes);
+    size_t i = 0;
+    EXPECT_EQ(next_code_point(bytes, i), static_cast<unsigned char>(bytes[0]));
+    EXPECT_EQ(i, 1);
+    EXPECT_EQ(strip(" " + bytes + " "), bytes);
+    EXPECT_EQ(split_words(bytes), std::vector<std::string>{bytes});
+  }
+}
+
+TEST(TextTest, OnlyAsciiLettersAndDigitsAreAlphanumeric) {
+  EXPECT_TRUE(is_ascii_alnum('A'));
+  EXPECT_TRUE(is_ascii_alnum('z'));
+  EXPECT_TRUE(is_ascii_alnum('0'));
+  EXPECT_FALSE(is_ascii_alnum('_'));
+  EXPECT_FALSE(is_ascii_alnum('\xe9'));
+}
+
+} // namespace
+} // namespace executorch::extension::audio
