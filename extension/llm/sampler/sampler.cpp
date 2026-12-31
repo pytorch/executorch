@@ -34,6 +34,7 @@
  */
 
 #include <executorch/extension/llm/sampler/sampler.h>
+#include <executorch/runtime/platform/assert.h>
 #include <algorithm>
 #include <ctime>
 
@@ -127,6 +128,9 @@ int32_t Sampler::sample_topp(T* probabilities, float coin) {
   // have very low probabilities and are less likely to go "off the rails".
   // coin is a random number in [0, 1), usually from random_f32()
   int n = vocab_size_;
+  if (n <= 1) {
+    return 0;
+  }
   int n0 = 0;
   // quicksort indices in descending order of probabilities
   // values smaller than (1 - topp) / (n - 1) cannot be part of the result
@@ -141,6 +145,11 @@ int32_t Sampler::sample_topp(T* probabilities, float coin) {
       probindex[n0].prob = probabilities[i];
       n0++;
     }
+  }
+  if (n0 == 0) {
+    // No probability reached the cutoff, e.g. non-finite logits; fall back to
+    // the highest probability so last_idx stays a valid index.
+    return sample_argmax(probabilities);
   }
 
   auto compare = [](const ProbIndex<T>& a, const ProbIndex<T>& b) {
@@ -179,13 +188,19 @@ Sampler::Sampler(
     : vocab_size_(vocab_size),
       inv_temperature_(static_cast<bool>(temperature) ? 1.0f / temperature : 0),
       topp_(topp),
-      rng_state_(rng_seed) {}
+      rng_state_(rng_seed) {
+  ET_CHECK_MSG(
+      vocab_size_ >= 1, "vocab_size must be positive, got %d", vocab_size_);
+}
 
 Sampler::Sampler(int vocab_size, float temperature)
     : vocab_size_(vocab_size),
       inv_temperature_(static_cast<bool>(temperature) ? 1.0f / temperature : 0),
       topp_(kTopp),
-      rng_state_(std::time(nullptr)) {}
+      rng_state_(std::time(nullptr)) {
+  ET_CHECK_MSG(
+      vocab_size_ >= 1, "vocab_size must be positive, got %d", vocab_size_);
+}
 
 template <typename T>
 static void softmax(T* x, int size) {

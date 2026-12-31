@@ -10,6 +10,7 @@
 
 #include <executorch/extension/llm/sampler/sampler.h>
 
+#include <limits>
 #include <set>
 #include <vector>
 
@@ -178,4 +179,32 @@ TEST(SamplerTest, TestTopKTakesPrecedenceOverTopP) {
     int32_t out = sampler.sample(logits.data_ptr<float>());
     EXPECT_TRUE(allowed.count(out)) << "trial " << trial << " got " << out;
   }
+}
+
+TEST(SamplerTest, TestTopPWithSingleTokenVocab) {
+  Sampler sampler{
+      /*vocab_size*/ 1,
+      /*temperature*/ 1.0f,
+      /*topp*/ 0.9f,
+      /*rng_seed*/ 0};
+  float logits[1] = {1.0f};
+  EXPECT_EQ(sampler.sample(logits), 0);
+}
+
+TEST(SamplerTest, TestTopPWithNonFiniteProbabilities) {
+  // NaN logits filter out every candidate; sampling must fall back to a
+  // valid index instead of reading probindex[-1].
+  Sampler sampler{
+      /*vocab_size*/ 4,
+      /*temperature*/ 1.0f,
+      /*topp*/ 0.9f,
+      /*rng_seed*/ 0};
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  float logits[4] = {nan, nan, nan, nan};
+  EXPECT_EQ(sampler.sample(logits), 0);
+}
+
+TEST(SamplerTest, TestInvalidVocabSizeAborts) {
+  EXPECT_DEATH(Sampler(0, 1.0f, 0.9f, 0), "");
+  EXPECT_DEATH(Sampler(-1, 0.0f), "");
 }
