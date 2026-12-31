@@ -221,18 +221,19 @@ def _stream_to_file(
             )
 
         with open(archive_path, mode) as f:
+            last_pct = None
             for chunk in r.iter_content(1024 * 1024):
                 if not chunk:
                     continue
                 f.write(chunk)
                 downloaded += len(chunk)
-                if total:
-                    pct = downloaded * 100 / total
+                pct = downloaded * 100 // total if total else None
+                # A CI log shows each update as its own line.
+                if pct != last_pct:
+                    last_pct = pct
                     dl_mb = downloaded // (1024 * 1024)
                     total_mb = total // (1024 * 1024)
-                    _progress(
-                        f"\r[QNN] Downloading: {dl_mb}/{total_mb} MB ({pct:.0f}%)"
-                    )
+                    _progress(f"\r[QNN] Downloading: {dl_mb}/{total_mb} MB ({pct}%)")
         if total:
             _progress_newline()
 

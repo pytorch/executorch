@@ -407,12 +407,13 @@ if [ "$BUILD_X86_64" = true ]; then
 
     rm -f $PRJ_ROOT/backends/qualcomm/python/*
     cp -fv $BUILD_ROOT/backends/qualcomm/Py* "$PRJ_ROOT/backends/qualcomm/python"
-    # Keep an editable install's copy: it links the shared quantized kernels,
-    # so the Python runtime can run them. The build-x86 copy does not.
+    # Keep an editable install's copy if it loads: it links the shared quantized
+    # kernels, so the Python runtime can run them. The build-x86 copy does not.
     AOT_LIB=kernels/quantized/libquantized_ops_aot_lib.so
     if [ -f "$PRJ_ROOT/$AOT_LIB" ] &&
-        readelf -d "$PRJ_ROOT/$AOT_LIB" | grep -q libexecutorch_kernels_quantized; then
-        echo "[QNN] Keeping $AOT_LIB from the editable install. To refresh it, rerun the install."
+        readelf -d "$PRJ_ROOT/$AOT_LIB" | grep -q libexecutorch_kernels_quantized &&
+        "$PYTHON_EXECUTABLE" -c "import sys, torch; torch.ops.load_library(sys.argv[1])" "$PRJ_ROOT/$AOT_LIB"; then
+        echo "[QNN] Keeping $AOT_LIB from the editable install. Rerun ./install_executorch.sh --editable to refresh it."
     else
         cp -fv "$BUILD_ROOT/$AOT_LIB" "$PRJ_ROOT/kernels/quantized"
     fi
