@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import hashlib
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -16,23 +18,35 @@ import torch
 from executorch.backends.xnnpack.test.tester.tester import xnnpack_node_types
 from executorch.extension.audio.export.adapter import TargetProfile
 from executorch.extension.audio.export.flow_lm.mimi_step import mimi_zero_state
+from executorch.extension.audio.export.flow_lm.options import FLOW_BACKENDS
 from executorch.extension.audio.export.lowering import lower
 from executorch.extension.audio.export.pocket_tts.adapter import Adapter
 from executorch.extension.audio.export.pocket_tts.model import (
     PocketTTS,
     TimeVarianceNorm,
 )
-from executorch.extension.audio.export.pocket_tts.voice import load_voice
+from executorch.extension.audio.export.pocket_tts.spec import (
+    catalog_assets,
+    CATALOG_REVISION,
+    PocketOptions,
+    SPEC,
+)
 from executorch.extension.audio.export.quantization import quantize, QuantPlan
+from executorch.extension.audio.export.spec import HubFile
 from executorch.extension.audio.export.tests.flow_lm_fixtures import (
+    no_kv,
     random_model,
     tiny_config,
 )
 from executorch.extension.audio.export.tests.flow_lm_reference import (
     FlowLMReference,
+    kv_input,
     MimiReference,
 )
-from executorch.extension.pybindings.portable_lib import _load_for_executorch
+from executorch.extension.pybindings.portable_lib import (
+    _load_for_executorch,
+    _load_for_executorch_from_buffer,
+)
 from safetensors.torch import save_file
 from torch.nn import functional as F
 from torchao.quantization import IntxUnpackedToInt8Tensor
@@ -67,6 +81,7 @@ class PocketTTSTest(unittest.TestCase):
         state = model.state_dict()
         state["mimi.encoder.unused"] = torch.zeros(1)
         state["flow_lm.speaker_proj_weight"] = torch.zeros(1)
+        state["flow_lm.bos_before_voice"] = torch.zeros(1)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "model.safetensors"
             save_file(state, str(path))
@@ -99,14 +114,17 @@ class PocketTTSTest(unittest.TestCase):
         prompt = torch.randn(1, 7, model.cfg.dim)
         reference.prompt(prompt)
         programs["flow_lm"](
-            prompt, torch.arange(prompt.shape[1]), torch.zeros(1, model.cfg.latent_dim)
+            prompt,
+            torch.arange(prompt.shape[1]),
+            torch.zeros(1, model.cfg.latent_dim),
+            *no_kv(model, prompt.shape[1]),
         )
         pos += prompt.shape[1]
         embeds = model.flow_lm.bos_embeds()
         for _ in range(5):
             noise = torch.randn(1, model.cfg.latent_dim)
             latent, eos, embeds = programs["flow_lm"](
-                embeds, torch.tensor([pos]), noise
+                embeds, torch.tensor([pos]), noise, *no_kv(model, 1)
             )
             previous, expected_eos = reference.step(previous, noise)
             torch.testing.assert_close(latent, previous[:, 0], atol=1e-5, rtol=1e-5)
@@ -163,6 +181,7 @@ class PocketTTSTest(unittest.TestCase):
                     embeds,
                     torch.arange(pos, pos + seq),
                     torch.randn(1, model.cfg.latent_dim),
+                    *no_kv(model, seq),
                 )
                 actual = runtime.run_method("flow_lm", inputs)
                 expected = reference["flow_lm"](*inputs)
@@ -212,6 +231,7 @@ class PocketTTSTest(unittest.TestCase):
                         torch.randn(1, seq, model.cfg.dim),
                         torch.arange(pos, pos + seq),
                         torch.randn(1, model.cfg.latent_dim),
+                        *no_kv(model, seq),
                     )
                     for actual, expected in zip(
                         runtime.run_method("flow_lm", args), reference(*args)
@@ -221,14 +241,164 @@ class PocketTTSTest(unittest.TestCase):
                         )
                     pos += seq
 
-    def test_voice_inputs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "voice.safetensors"
-            voice = torch.randn(1, 5, 64)
-            save_file({"audio_prompt": voice}, str(path))
-            torch.testing.assert_close(load_voice(path, 64), voice)
-            with self.assertRaisesRegex(ValueError, "shape"):
-                load_voice(path, 32)
-            save_file({"speaker_wavs": voice}, str(path))
-            with self.assertRaisesRegex(ValueError, "audio_prompt"):
-                load_voice(path, 64)
+    def test_downloads_one_language(self):
+        files = frozenset(
+            {
+                "languages/english/model.safetensors",
+                "languages/spanish/model.safetensors",
+            }
+        )
+        variant = SPEC.for_options(PocketOptions(language="es"))
+        self.assertEqual(variant.revision, CATALOG_REVISION)
+        self.assertEqual(
+            variant.download_patterns(files, "pte", weights=True),
+            {
+                "languages/spanish/model.safetensors",
+                "languages/spanish/tokenizer.model",
+                "languages/spanish/embeddings/lola.safetensors",
+            },
+        )
+
+    def test_catalog_lists_voices_without_packaging_them(self):
+        embeddings = "languages/spanish/embeddings"
+        files = {
+            path: HubFile(SPEC.repo_id, CATALOG_REVISION, path, size, digit * 64)
+            for path, size, digit in (
+                (f"{embeddings}/anna.safetensors", 1, "a"),
+                (f"{embeddings}/lola.safetensors", 2, "b"),
+                ("languages/french/embeddings/estelle.safetensors", 3, "c"),
+                ("languages/spanish/model.safetensors", 4, "d"),
+            )
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / embeddings).mkdir(parents=True)
+            (directory / embeddings / "lola.safetensors").write_bytes(b"lola")
+            lola = {"name": "lola", "file": "voice-lola.safetensors"}
+            for hub_files, expected in (
+                (
+                    files,
+                    [
+                        lola
+                        | {
+                            "size": 2,
+                            "sha256": "b" * 64,
+                            "source": {
+                                "repo": SPEC.repo_id,
+                                "revision": CATALOG_REVISION,
+                                "path": f"{embeddings}/lola.safetensors",
+                            },
+                        },
+                        {
+                            "name": "anna",
+                            "file": "voice-anna.safetensors",
+                            "size": 1,
+                            "sha256": "a" * 64,
+                            "source": {
+                                "repo": SPEC.repo_id,
+                                "revision": CATALOG_REVISION,
+                                "path": f"{embeddings}/anna.safetensors",
+                            },
+                        },
+                    ],
+                ),
+                (
+                    None,
+                    [
+                        lola
+                        | {
+                            "size": 4,
+                            "sha256": hashlib.sha256(b"lola").hexdigest(),
+                        }
+                    ],
+                ),
+            ):
+                with self.subTest(online=hub_files is not None):
+                    assets = {a.filename: a for a in catalog_assets("es", hub_files)}
+                    self.assertEqual(
+                        set(assets),
+                        {"tokenizer.model", "voices.json", "voice-lola.safetensors"},
+                    )
+                    self.assertEqual(
+                        json.loads(assets["voices.json"].resolve(directory)),
+                        {"languages": ["es"], "voices": expected},
+                    )
+
+    def _check_voices(self, model, run):
+        cfg = model.cfg
+        generator = torch.Generator().manual_seed(42)
+
+        def rand(*size):
+            return torch.randn(*size, generator=generator)
+
+        voices = [
+            rand(2 * cfg.num_layers, frames, cfg.num_heads, cfg.head_dim)
+            for frames in (5, 2 * cfg.max_prefill + 3)
+        ]
+        silence = torch.zeros(1, cfg.latent_dim)
+        for voice in (*voices, *voices):
+            reference = FlowLMReference(model)
+            reference.load_kv(voice)
+            pos = 0
+
+            def step(embeds, noise, kv=None):
+                nonlocal pos
+                seq = embeds.shape[1]
+                kv = no_kv(model, seq) if kv is None else (kv, torch.zeros(1))
+                positions = torch.arange(pos, pos + seq)
+                pos += seq
+                return run(embeds, positions, noise, *kv)
+
+            for chunk in kv_input(voice, cfg.max_period).split(cfg.max_prefill, 1):
+                step(torch.zeros(1, chunk.shape[1], cfg.dim), silence, chunk.clone())
+            text = rand(1, 4, cfg.dim)
+            reference.prompt(text)
+            step(text, silence)
+            previous, embeds = None, model.flow_lm.bos_embeds()
+            for _ in range(3):
+                noise = rand(1, cfg.latent_dim)
+                latent, eos, embeds = step(embeds, noise)
+                previous, expected_eos = reference.step(previous, noise)
+                torch.testing.assert_close(latent, previous[:, 0], atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(eos, expected_eos, atol=1e-4, rtol=1e-4)
+
+    def test_voices_match_reference_after_switching(self):
+        model = random_model(TINY)
+        for backend in FLOW_BACKENDS:
+            with self.subTest(backend=backend), torch.no_grad():
+                bundle = Adapter().prepare(model, TargetProfile.for_backend(backend))
+                self._check_voices(model, bundle.modules["flow_lm"])
+        for backend in ("portable", "xnnpack"):
+            with self.subTest(program=backend):
+                bundle = Adapter().prepare(model, TargetProfile.for_backend(backend))
+                buffer = lower(bundle).program.get_pte_buffer()
+                runtime = _load_for_executorch_from_buffer(buffer)
+                self._check_voices(
+                    model,
+                    lambda *args, run=runtime.run_method: run("flow_lm", args),
+                )
+
+    def test_flow_lm_lowers_to_one_delegate(self):
+        model = random_model(TINY)
+        for backend in ("vulkan", "webgpu"):
+            with self.subTest(backend=backend):
+                bundle = Adapter().prepare(model, TargetProfile.for_backend(backend))
+                delegation = lower(bundle).description["delegation"]["flow_lm"]
+                self.assertEqual(delegation["delegates"], 1)
+                self.assertEqual(delegation["non_delegated_ops"], [])
+
+    def test_language_option_selects_the_packaged_files(self):
+        bundle = Adapter().prepare(
+            random_model(TINY),
+            TargetProfile.for_backend("portable"),
+            PocketOptions(language="fr"),
+        )
+        self.assertEqual(
+            [asset.source_path.as_posix() for asset in bundle.assets],
+            [
+                "languages/french/tokenizer.model",
+                "voices.json",
+                "languages/french/embeddings/estelle.safetensors",
+            ],
+        )
+        self.assertEqual(bundle.manifest_extra["model"], "pocket-tts-fr")

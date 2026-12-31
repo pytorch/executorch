@@ -97,3 +97,42 @@ class FlowLMStep(nn.Module):
         eos_logit = self.out_eos(h)
         next_embeds = self.input_linear(latent).reshape(1, 1, self.cfg.dim) + self.cond
         return latent, eos_logit, next_embeds
+
+
+class _KvInputs:
+    kv: torch.Tensor
+    compute_kv: torch.Tensor
+
+
+class _ProjectionOrInput(nn.Module):
+    def __init__(self, projection: nn.Module, inputs: _KvInputs, row: int):
+        super().__init__()
+        self.projection = projection
+        self.inputs = inputs
+        self.row = row
+
+    def forward(self, x):
+        given = self.inputs.kv[self.row : self.row + 1]
+        return self.projection(x) * self.inputs.compute_kv + given
+
+
+class KvInputFlowLMStep(FlowLMStep):
+    """A FlowLMStep that can write given keys and values to the KV cache.
+
+    kv f32[2 * num_layers, S, D] alternates each layer's keys and values. Keys are
+    half-split and not yet rotated, since choosing after RoPE stops some backends
+    from fusing attention. compute_kv f32[1] is 0 to write kv, or 1 to compute keys
+    and values from embeds, which requires kv to be all zero.
+    """
+
+    def __init__(self, model: FlowLMModel):
+        super().__init__(model)
+        self.kv_inputs = _KvInputs()
+        for i, layer in enumerate(self.layers):
+            attn = layer.self_attn
+            attn.k_proj = _ProjectionOrInput(attn.k_proj, self.kv_inputs, 2 * i)
+            attn.v_proj = _ProjectionOrInput(attn.v_proj, self.kv_inputs, 2 * i + 1)
+
+    def forward(self, embeds, cache_position, noise, kv, compute_kv):
+        self.kv_inputs.kv, self.kv_inputs.compute_kv = kv, compute_kv
+        return super().forward(embeds, cache_position, noise)

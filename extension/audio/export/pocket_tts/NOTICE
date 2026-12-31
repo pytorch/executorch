@@ -1,6 +1,7 @@
 This example adapts Pocket TTS by Kyutai:
 https://github.com/kyutai-labs/pocket-tts
-Reference implementation: pocket-tts 1.0.3 (model b6369a24).
+Reference implementation: upstream revision
+796abfa0037a4172e9334566b3cfbf6df8eec240.
 
 The export model uses the streaming building blocks from ../phonon; see
 ../phonon/NOTICE for their attribution. Pocket's time normalization and basic
@@ -31,7 +32,8 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The checkpoint and catalog voice are downloaded separately from
+The checkpoints and voice assets are downloaded separately from
 https://huggingface.co/kyutai/pocket-tts-without-voice-cloning
-at revision d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3. That model card declares
-CC BY 4.0: https://creativecommons.org/licenses/by/4.0/.
+at revision 0fc18535ef60b43603130f82832a2b6dbbe6b04b.
+The model card declares CC BY 4.0: https://creativecommons.org/licenses/by/4.0/.
+See https://huggingface.co/kyutai/tts-voices for the terms of individual voices.

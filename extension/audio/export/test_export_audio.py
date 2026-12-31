@@ -51,9 +51,10 @@ from executorch.extension.audio.export.quantization import (
     weight_info,
 )
 from executorch.extension.audio.export.registry import model_family, specs
-from executorch.extension.audio.export.spec import Asset
+from executorch.extension.audio.export.spec import Asset, HubFile
 from executorch.extension.audio.export.verification import record_test_vectors
 from executorch.extension.export_util.weight_producers import supported_schemes
+from huggingface_hub.hf_api import BlobLfsInfo, RepoSibling
 from torchao.quantization.granularity import (
     PerAxis,
     PerGroup,
@@ -106,7 +107,9 @@ class AudioExportTest(unittest.TestCase):
             self.assertEqual(model_family(temp, None), "phonon")
             with self.assertRaisesRegex(ValueError, "conflicts"):
                 model_family(temp, "whisper")
-            (checkpoint / "tts_b6369a24.safetensors").touch()
+            weights = checkpoint / "languages/english/model.safetensors"
+            weights.parent.mkdir(parents=True)
+            weights.touch()
             with self.assertRaisesRegex(ValueError, "--family"):
                 model_family(temp, None)
             self.assertEqual(model_family(temp, "pocket_tts"), "pocket_tts")
@@ -128,11 +131,9 @@ class AudioExportTest(unittest.TestCase):
             ("example/pocket", False),
         ):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp)
-                weights = "tts_b6369a24.safetensors"
-                (path / weights).touch()
+                weights = "languages/english/model.safetensors"
                 info = SimpleNamespace(
-                    sha="f" * 40, siblings=[SimpleNamespace(rfilename=weights)]
+                    sha="f" * 40, siblings=[RepoSibling(rfilename=weights)]
                 )
                 with (
                     patch(
@@ -151,13 +152,88 @@ class AudioExportTest(unittest.TestCase):
                 self.assertEqual(download.call_args.kwargs["revision"], info.sha)
                 self.assertIn(weights, download.call_args.kwargs["allow_patterns"])
 
+    def test_pocket_catalog_downloads_only_selected_language(self):
+        from executorch.extension.audio.export.pocket_tts.spec import (
+            CATALOG_REVISION,
+            SPEC,
+        )
+
+        weights = "languages/french/model.safetensors"
+        voices = [
+            f"languages/french/embeddings/{name}.safetensors"
+            for name in ("anna", "estelle")
+        ]
+        lfs = BlobLfsInfo(size=9, sha256="e" * 64, pointer_size=1)
+        catalog = SimpleNamespace(
+            sha=CATALOG_REVISION,
+            siblings=[
+                RepoSibling(rfilename=weights),
+                *(RepoSibling(rfilename=voice, lfs=lfs) for voice in voices),
+            ],
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch(
+                "executorch.extension.audio.export.source.HfApi.model_info",
+                return_value=catalog,
+            ) as info,
+            patch(
+                "executorch.extension.audio.export.source.snapshot_download",
+                return_value=temp,
+            ) as download,
+        ):
+            resolved = resolve_checkpoint(SPEC.repo_id, options={"language": "fr"})
+        info.assert_called_once_with(
+            SPEC.repo_id, revision=CATALOG_REVISION, files_metadata=True
+        )
+        self.assertEqual(resolved.revision, CATALOG_REVISION)
+        download.assert_called_once()
+        self.assertEqual(
+            download.call_args.kwargs["allow_patterns"],
+            [
+                "config.json",
+                voices[1],
+                weights,
+                "languages/french/tokenizer.model",
+            ],
+        )
+        self.assertEqual(
+            resolved.hub_files,
+            {
+                voice: HubFile(SPEC.repo_id, CATALOG_REVISION, voice, 9, "e" * 64)
+                for voice in voices
+            },
+        )
+
+    def test_pocket_catalog_resolves_the_pinned_offline_snapshot(self):
+        from executorch.extension.audio.export.pocket_tts.spec import (
+            CATALOG_REVISION,
+            SPEC,
+        )
+
+        directory = Path("snapshots") / CATALOG_REVISION
+        with (
+            patch("executorch.extension.audio.export.source.HF_HUB_OFFLINE", True),
+            patch("executorch.extension.audio.export.source.HfApi.model_info") as info,
+            patch(
+                "executorch.extension.audio.export.source.snapshot_download",
+                return_value=str(directory),
+            ) as snapshot,
+        ):
+            resolved = resolve_checkpoint(SPEC.repo_id, options={"language": "fr"})
+        snapshot.assert_called_once_with(
+            SPEC.repo_id, revision=CATALOG_REVISION, local_files_only=True
+        )
+        info.assert_not_called()
+        self.assertEqual(resolved.directory, directory)
+
     def test_random_weights_fetches_tokenizer_without_weights(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             _tiny_whisper_config().save_pretrained(path)
             (path / "tokenizer.json").write_text("{}")
             info = SimpleNamespace(
-                sha="f" * 40, siblings=[SimpleNamespace(rfilename="model.safetensors")]
+                sha="f" * 40, siblings=[RepoSibling(rfilename="model.safetensors")]
             )
             with (
                 patch(
@@ -1075,7 +1151,7 @@ class WhisperOptionsTest(unittest.TestCase):
             info = SimpleNamespace(
                 sha="a" * 40,
                 siblings=[
-                    SimpleNamespace(rfilename=n)
+                    RepoSibling(rfilename=n)
                     for n in ("config.json", "model.safetensors")
                 ],
             )

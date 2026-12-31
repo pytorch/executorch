@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Set
-from dataclasses import dataclass
+from collections.abc import Mapping, Set
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download, HfApi, snapshot_download
 from huggingface_hub.constants import HF_HUB_OFFLINE
 
-from .spec import ModelOptions, ModelSpec
+from .spec import HubFile, ModelOptions, ModelSpec
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class Checkpoint:
     directory: Path
     spec: ModelSpec
     revision: str | None = None
+    hub_files: Mapping[str, HubFile] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class CheckpointSource:
     repo_id: str | None = None
     revision: str | None = None
     filenames: frozenset[str] = frozenset()
+    hub_files: Mapping[str, HubFile] = field(default_factory=dict)
 
     def resolve(
         self,
@@ -40,15 +42,16 @@ class CheckpointSource:
         runtime: str,
         metadata_only: bool = False,
     ) -> Checkpoint:
+        spec = self.spec.for_options(options)
         if self.repo_id is None:
             assert self.directory is not None
-            return Checkpoint(self.directory, self.spec, self.revision)
+            return Checkpoint(self.directory, spec, self.revision)
         if metadata_only and self.directory is not None:
-            return Checkpoint(self.directory, self.spec, self.revision)
+            return Checkpoint(self.directory, spec, self.revision)
         patterns = {"config.json"}
         if not metadata_only:
             patterns.update(
-                self.spec.download_patterns(
+                spec.download_patterns(
                     self.filenames,
                     runtime,
                     weights=options.needs_weights,
@@ -57,7 +60,7 @@ class CheckpointSource:
         directory = snapshot_download(
             self.repo_id, revision=self.revision, allow_patterns=sorted(patterns)
         )
-        return Checkpoint(Path(directory), self.spec, self.revision)
+        return Checkpoint(Path(directory), spec, self.revision, self.hub_files)
 
 
 def _select(
@@ -124,7 +127,7 @@ def inspect_checkpoint(
         spec = _select(available, family, directory / "config.json", files, source)
         return CheckpointSource(spec, directory, revision=revision)
     repo_id = str(source)
-    info = HfApi().model_info(repo_id, revision=revision)
+    info = HfApi().model_info(repo_id, revision=revision, files_metadata=True)
     if info.sha is None or info.siblings is None:
         raise ValueError(f"Missing snapshot revision or file listing for {source}")
     files = frozenset(f.rfilename for f in info.siblings)
@@ -134,6 +137,16 @@ def inspect_checkpoint(
         else None
     )
     spec = _select(available, family, config, files, source)
+    hub_files = {
+        f.rfilename: HubFile(repo_id, info.sha, f.rfilename, f.lfs.size, f.lfs.sha256)
+        for f in info.siblings
+        if f.lfs is not None
+    }
     return CheckpointSource(
-        spec, config.parent if config is not None else None, repo_id, info.sha, files
+        spec,
+        config.parent if config is not None else None,
+        repo_id,
+        info.sha,
+        files,
+        hub_files,
     )

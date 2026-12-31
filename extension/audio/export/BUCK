@@ -118,7 +118,6 @@ fbcode_target(
         "pocket_tts/adapter.py",
         "pocket_tts/model.py",
         "pocket_tts/spec.py",
-        "pocket_tts/voice.py",
     ],
     visibility = ["PUBLIC"],
     deps = [

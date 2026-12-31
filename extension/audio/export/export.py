@@ -149,9 +149,13 @@ def export_audio(
             raise ValueError(
                 f"--family {family} conflicts with checkpoint family {spec.name}"
             )
-        assets_dir = source.resolve(options, runtime=target.runtime).directory
-    _check_assets(spec.assets(target.runtime), assets_dir)
-    adapter = spec.adapter()
+        checkpoint = source.resolve(options, runtime=target.runtime)
+        assets_dir, hub_files = checkpoint.directory, checkpoint.hub_files
+        _check_assets(checkpoint.spec.assets(target.runtime), assets_dir)
+    else:
+        hub_files = None
+        _check_assets(spec.for_options(options).assets(target.runtime), assets_dir)
+    adapter = spec.adapter(hub_files)
     if not isinstance(model, nn.Module):
         model = adapter.load(assets_dir, options)
     bundle = adapter.prepare(model, target, options)

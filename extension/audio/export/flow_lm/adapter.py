@@ -22,32 +22,31 @@ from .package import configure_package
 from .step import FlowLMStep
 
 
-_DEFAULT_OPTIONS = FlowLMOptions()
-
-
 def _default_linear_filter(method: str, path: str) -> bool:
     return method == "flow_lm" and path.startswith(("layers.", "flow_net."))
 
 
 class FlowLMAdapter(AudioAdapter[FlowLMModel, FlowLMOptions]):
     spec: ModelSpec
+    step_type: type[FlowLMStep] = FlowLMStep
 
-    def package_assets(self, model, runtime: str) -> tuple[Asset, ...]:
+    def package_assets(self, model, options, runtime: str) -> tuple[Asset, ...]:
         return self.spec.assets(runtime)
 
     @abstractmethod
     def manifest_fields(self, cfg, options): ...
 
     def prepare(
-        self, model, target: TargetProfile, options: FlowLMOptions = _DEFAULT_OPTIONS
+        self, model, target: TargetProfile, options: FlowLMOptions | None = None
     ):
+        options = options or self.spec.options({})
         model = copy.deepcopy(model, {id(p): p for p in model.parameters()})
         model.to_half_split_rope()
         with torch.no_grad():
             bos = model.flow_lm.bos_embeds().contiguous()
         modules = {
             "text_embed": model.text_embedding,
-            "flow_lm": FlowLMStep(model),
+            "flow_lm": self.step_type(model),
             "mimi_decode": MimiDecodeStep(
                 model.mimi,
                 emb_mean=model.flow_lm.emb_mean,
@@ -63,8 +62,8 @@ class FlowLMAdapter(AudioAdapter[FlowLMModel, FlowLMOptions]):
             model.family,
             target,
             prepare_methods(model, **modules),
-            program_metadata(model, modules["mimi_decode"]),
-            assets=self.package_assets(model, target.runtime),
+            program_metadata(model, modules["flow_lm"], modules["mimi_decode"]),
+            assets=self.package_assets(model, options, target.runtime),
             precision_types=(
                 transforms.ConvTranspose1dAs2d,
                 transforms.ConvTranspose1dAsConv1d,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Generic, Literal, TypeVar
@@ -17,7 +17,7 @@ from torch import nn, Tensor
 from torch.export import Dim
 from torch.utils._pytree import tree_leaves
 
-from .spec import Asset
+from .spec import Asset, HubFile
 
 
 @dataclass(frozen=True)
@@ -128,6 +128,9 @@ Options = TypeVar("Options")
 
 
 class AudioAdapter(ABC, Generic[Model, Options]):
+    def __init__(self, hub_files: Mapping[str, HubFile] | None = None) -> None:
+        self.hub_files = hub_files or {}
+
     @abstractmethod
     def load(self, checkpoint: Path, options: Options) -> Model: ...
 

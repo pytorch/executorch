@@ -22,6 +22,14 @@ def rope_interleaved(x, pos, max_period):
     return torch.stack([xr * c - xi * s, xr * s + xi * c], dim=-1).flatten(-2)
 
 
+def kv_input(kv, max_period):
+    """kv [2 * num_layers, T, H, hd] alternates keys, after RoPE, and values."""
+    pos = -torch.arange(kv.shape[1])
+    keys = rope_interleaved(kv[0::2], pos, max_period)
+    keys = torch.cat([keys[..., 0::2], keys[..., 1::2]], dim=-1)
+    return torch.stack([keys, kv[1::2]], dim=1).flatten(0, 1).flatten(2)
+
+
 class FlowLMReference:
     def __init__(self, model: FlowLMModel):
         assert model.rope_layout == "interleaved"
@@ -56,6 +64,12 @@ class FlowLMReference:
             x = x + layer.linear2(F.gelu(layer.linear1(layer.norm2(x))))
         self.pos += t
         return x
+
+    def load_kv(self, kv):
+        """kv [2 * num_layers, T, H, hd] alternates keys, after RoPE, and values."""
+        self.k = [keys[None] for keys in kv[0::2]]
+        self.v = [values[None] for values in kv[1::2]]
+        self.pos = kv.shape[1]
 
     def prompt(self, embeds):
         self.backbone(embeds)

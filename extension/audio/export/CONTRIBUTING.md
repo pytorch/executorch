@@ -76,6 +76,9 @@ checkpoint files, alternative weight layouts, and assets for each runtime.
 The resolver uses these declarations before it downloads weights. The adapter
 loads from the resolved local directory. [ModelSpec and Asset](spec.py)
 
+For TTS families with preset voices, emit `voices.json` with
+[`voice_catalog_asset`](spec.py), listing the default voice first.
+
 ### 2. Prepare the runtime methods
 
 Start with the calls the runtime needs. For each method, identify its inputs

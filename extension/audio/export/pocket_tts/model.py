@@ -28,7 +28,6 @@ class PocketConfig(FlowLMTTSConfig):
     ffn_dim: int = 4096
     flow_dim: int = 512
     eos_threshold: float = -4.0
-    temperature: float = 0.7
     max_context: int = 1024
 
 
@@ -102,7 +101,6 @@ class PocketTTS(FlowLMModel):
     def from_checkpoint(
         cls, checkpoint: str | Path, cfg: PocketConfig | None = None
     ) -> "PocketTTS":
-        # Catalog voices already contain projected audio_prompt embeddings.
-        return cls(cfg).load_weights(
-            Path(checkpoint), ENCODER_PREFIXES, ("flow_lm.speaker_proj_weight",)
-        )
+        # Each saved voice already includes the position for bos_before_voice.
+        ignored = ("flow_lm.speaker_proj_weight", "flow_lm.bos_before_voice")
+        return cls(cfg).load_weights(Path(checkpoint), ENCODER_PREFIXES, ignored)
