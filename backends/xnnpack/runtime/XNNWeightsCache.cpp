@@ -528,21 +528,39 @@ Error XNNWeightsCache::delete_packed_data(
   return Error::Ok;
 }
 
+// Ends the name of a packing stored next to one that has the same name but
+// another seed.
+static std::string seed_suffix(uint32_t seed) {
+  return "#" + std::to_string(seed);
+}
+
 std::optional<std::string> XNNWeightsCache::packed_name(
     const xnn_weights_cache_look_up_key* cache_key) const {
   auto kernel = unpacked_data_to_name_.find(cache_key->kernel);
   if (kernel == unpacked_data_to_name_.end()) {
     return std::nullopt;
   }
-  if (cache_key->bias == nullptr) {
-    return kernel->second;
+  std::string name = kernel->second;
+  if (cache_key->bias != nullptr) {
+    // A bias without a name would leave the same key as no bias.
+    auto bias = unpacked_data_to_name_.find(cache_key->bias);
+    if (bias == unpacked_data_to_name_.end()) {
+      return std::nullopt;
+    }
+    name += bias->second;
   }
-  // A bias without a name would leave the same key as no bias.
-  auto bias = unpacked_data_to_name_.find(cache_key->bias);
-  if (bias == unpacked_data_to_name_.end()) {
-    return std::nullopt;
+  // An entry that a runtime uses is not replaced by a packing with another
+  // seed. That packing gets a name of its own, which includes its seed.
+  std::string name_with_seed = name + seed_suffix(cache_key->seed);
+  auto entry = name_to_packed_data_metadata_.find(name);
+  const bool other_seed_in_use = entry != name_to_packed_data_metadata_.end() &&
+      entry->second.seed != cache_key->seed &&
+      (entry->second.ref_count > 0 || entry->second.in_current_runtime);
+  if (other_seed_in_use ||
+      name_to_packed_data_metadata_.count(name_with_seed) > 0) {
+    return name_with_seed;
   }
-  return kernel->second + bias->second;
+  return name;
 }
 
 size_t XNNWeightsCache::look_up(
@@ -560,6 +578,15 @@ size_t XNNWeightsCache::look_up(
   auto packed_weight_entry =
       context->name_to_packed_data_metadata_.find(weight_bias_name);
   if (packed_weight_entry == context->name_to_packed_data_metadata_.end()) {
+    // packed_name only returns a new name with a seed if the entry without it
+    // has another seed. Count that as a mismatch, so reserve_space saves the
+    // packing even after a cache file was loaded.
+    const std::string suffix = seed_suffix(cache_key->seed);
+    context->last_lookup_seed_mismatch_ =
+        weight_bias_name.size() > suffix.size() &&
+        weight_bias_name.compare(
+            weight_bias_name.size() - suffix.size(), suffix.size(), suffix) ==
+            0;
     return SIZE_MAX;
   }
   if (packed_weight_entry->second.conflicted) {
