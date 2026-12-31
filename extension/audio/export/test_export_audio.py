@@ -26,6 +26,7 @@ from executorch.extension.audio.export.adapter import (
     PreparedMethod,
     TargetProfile,
 )
+from executorch.extension.audio.export.backend_lint import BACKENDS
 from executorch.extension.audio.export.checkpoint import resolve_checkpoint
 from executorch.extension.audio.export.export import export_audio, main
 from executorch.extension.audio.export.lowering import (
@@ -49,7 +50,7 @@ from executorch.extension.audio.export.quantization import (
     Scheme,
     weight_info,
 )
-from executorch.extension.audio.export.registry import model_family
+from executorch.extension.audio.export.registry import model_family, specs
 from executorch.extension.audio.export.spec import Asset
 from executorch.extension.audio.export.verification import record_test_vectors
 from executorch.extension.export_util.weight_producers import supported_schemes
@@ -92,6 +93,12 @@ def _require_mlx() -> None:
 
 
 class AudioExportTest(unittest.TestCase):
+    def test_backend_lint_covers_registered_backends(self):
+        registered = {backend for spec in specs() for backend in spec.backends}
+        self.assertLessEqual(
+            registered, BACKENDS, "Update backend_lint.py for new backends"
+        )
+
     def test_local_family_and_conflicting_layouts(self):
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)

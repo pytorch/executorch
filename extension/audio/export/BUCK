@@ -181,8 +181,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_test,
+    name = "test_backend_lint",
+    srcs = [
+        "backend_lint.py",
+        "test_backend_lint.py",
+    ],
+    resources = glob(
+        ["**/*.py"],
+        exclude = ["backend_lint.py", "**/test_*.py", "**/tests/**/*.py"],
+    ),
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
     name = "test_export_audio",
-    srcs = ["test_export_audio.py"],
+    srcs = ["backend_lint.py", "test_export_audio.py"],
     preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
     deps = [
         ":export_audio_lib",

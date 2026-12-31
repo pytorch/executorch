@@ -31,13 +31,35 @@ tokenizer. Both runtimes publish declared assets alongside the program.
 | Native `.ptn` | Embedded in the program | Test vectors are embedded in the same file. |
 | ExecuTorch `.pte` | Constant methods in the program and a JSON manifest alongside it | External tensor data goes in `.ptd` files. A `.bpte` holds bundled test vectors, with replay order in the manifest. |
 
-## Backend settings
+## Keep model code independent of the backend
 
-Use the [shared recipes](../../export_util/recipes.py) for default PTE lowering.
-Audio adapts the recipe to the model's methods, including methods that must stay
-portable. The [quantization presets](../../export_util/quantization.py) also
-supply the LLM exporter's TorchAO defaults. The [weight producers](../../export_util/weight_producers.py)
-list the supported schemes and packing constraints for each backend and module kind.
+Start with the same eager model and method wrappers for every target.
+Declare supported backends in [`ModelSpec`](spec.py). Keep backend checks
+and optimization flags out of the model, its wrappers and the family adapter.
+
+Before adding a rewrite, check whether lowering already handles the
+operation. If only one engine needs a transpose, put it in that engine's
+lowering so other engines can run the same program with the original layout.
+
+Have `prepare()` pass the target to the code that needs it. Keep these
+decisions separate so a new backend can reuse an existing file format.
+
+| File | Decision | Target fields |
+| --- | --- | --- |
+| `rewrites.py` | Which modules to replace before graph capture | `backend` |
+| `lowering.py` | Which methods to delegate and how to lower them | `backend`, `runtime` |
+| `package.py` | How to store constants and metadata | `runtime` |
+
+Use the [shared recipes](../../export_util/recipes.py) for PTE defaults and
+[audio lowering](lowering.py) for per-method delegation. The audio and LLM
+exporters share [TorchAO presets](../../export_util/quantization.py). See the
+[weight producers](../../export_util/weight_producers.py) for supported schemes
+and packing constraints.
+
+The [`AUDIOBACKEND` lint](backend_lint.py) checks imports, target access
+and backend names in model code. The ExecuTorch pre-commit hook runs it
+through Lintrunner. In fbsource, run
+`buck2 test fbcode//executorch/extension/audio/export:test_backend_lint`.
 
 ## Adding a model family
 
@@ -58,6 +80,10 @@ loads from the resolved local directory. [ModelSpec and Asset](spec.py)
 
 Start with the calls the runtime needs. For each method, identify its inputs
 and outputs, which dimensions can vary, and who owns any state between calls.
+Keep signatures and output order consistent across formats wherever possible
+so the same caller can use both. If a signature relies on a convention such as
+indexing a combined embedding table, document it in both the exporter and
+the runner.
 
 In `<family>/adapter.py`, implement `AudioAdapter.load()` to turn a resolved
 checkpoint into an eager model. Put checkpoint-specific weight mapping with
@@ -65,6 +91,9 @@ the family. Both checkpoint and in-memory exports call `prepare()`. If
 preparation rewrites modules or weights, isolate those changes from the
 caller's model. Wrappers can share read-only parameters and must own any
 buffers they mutate.
+
+If a rewrite moves state into or out of the program, derive the method's
+inputs, outputs and metadata from the rewritten module.
 
 Return an `AudioExportBundle` with one `PreparedMethod` per exported name.
 Set `AudioExportBundle.name` to the registered family name. Lowering writes
@@ -93,13 +122,13 @@ The [Mimi decoder](flow_lm/mimi.py) defines the codec layers, and the
 the streaming state.
 
 Put reusable operator replacements in [transforms.py](transforms.py).
-Keep the rules for selecting them in the architecture's [rewrite function](flow_lm/rewrites.py).
+Choose which replacements to apply in the architecture's rewrite function.
 
 ### 3. Register the family
 
-Add the family directory name to `FAMILIES`. Define a Buck library for the
-family's files and dependencies, then add it to `export_audio_lib` so the CLI
-can import the adapter. [Registry](registry.py) · [Buck targets](BUCK)
+Add the family directory name to `FAMILIES` in the [registry](registry.py).
+Define a Buck library for the family's files and dependencies, then add it to
+`export_audio_lib` so the CLI can import the adapter. [Buck targets](BUCK)
 
 ### 4. Test the runtime contract
 

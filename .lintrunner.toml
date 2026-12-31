@@ -371,6 +371,15 @@ command = [
 ]
 
 [[linter]]
+code = 'AUDIOBACKEND'
+include_patterns = ['extension/audio/export/**/*.py']
+command = [
+    'python',
+    'extension/audio/export/backend_lint.py',
+    '@{{PATHSFILE}}',
+]
+
+[[linter]]
 code = 'ETJAVANEUTRAL'
 include_patterns = [
     'extension/java/**/*.kt',
