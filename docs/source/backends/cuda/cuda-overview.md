@@ -233,11 +233,11 @@ each call's host-semantic fingerprint at export. CuTe kernels need Helion's ahea
 (`helion.experimental.cute_export`); without it a CuTe call, and the Helion attention swap below, are refused with an
 error naming it.
 
-#### Prefill attention on Helion's SM120 BF16-KV attention plan
+#### Prefill attention on Helion's BF16-KV attention plan
 
 `CompileSpec("helion_attention_mode", ...)` (read only for a program with the off-graph KV cache's manifest
 compile spec, the only programs it serves; no environment variable sets it) makes the CUDA backend's off-graph KV lowering
-(`LowerOffGraphKVPass`) emit prefill steps' attention as native Helion calls of Helion's SM120
+(`LowerOffGraphKVPass`) emit prefill steps' attention as native Helion calls of Helion's
 BF16-KV attention plan, which `LowerHelionPass` lowers: the batched-sequence decomposition hands each
 attention call's facts to the swap's emitter (`HelionPrefillAttention`) where it would emit
 `triton::sdpa_varlen`. `OFF`, the default (and an empty value), builds no emitter: the lowering is unchanged. `ON`
@@ -250,7 +250,8 @@ short-segment split per layer kind: a sliding layer from 192 rows, a global laye
 (with the split at 17 rows in a program of several sequences), and a global layer's NVFP4 storage on
 the plan's NVFP4 mode from 256 rows (no split; one config for every T). The values come from a sweep on an RTX
 5080 (1 and 16 sequences, histories up to 32k, with and without decode rows); the table's comment
-lists what they have not been validated on, the RTX 5090 among them. A
+lists what they have not been validated on, the RTX 5090 among them. SM100 and SM103 take the same
+rows, which were not tuned for them. A
 static step's calls keep `sdpa_varlen`: the static steps of the programs the swap serves are decode
 widths (`forward_{N}` up to 64 rows, DFlash's verify blocks). In a program lowered for
 `max_seqs` 1 the kernel is the source's one-segment spelling, which reads the first row of
@@ -277,12 +278,15 @@ pool (past 2M tokens at 2 kv heads) keeps `sdpa_varlen`, decided at export and c
 left by design, so no program allocates a scratch past that limit. The report logs its choice at INFO
 level. A sliding layer's q4_gs32_zpf16 or NVFP4 ring keeps `sdpa_varlen`. The rows of the scratch past the history are never written, and the plan
 never reads them: its loads zero-fill the keys past `kv_end`. The swap runs only when the export GPU
-is an SM120 part (compute capability 12.0) or an SM89 part (8.9, the RTX 4090, on its own routes,
-`ROUTES_SM89`, where a global layer's NVFP4 storage keeps `sdpa_varlen` in place of the plan's NVFP4 mode,
-which decodes with an sm_100 instruction) and the target is not Windows; elsewhere every call keeps
+is an SM120 part (compute capability 12.0), an SM100 or SM103 part (10.0 and 10.3, on their own tiles
+and SM120's routes) or an SM89 part (8.9, the RTX 4090, on its own routes, `ROUTES_SM89`, where a
+global layer's NVFP4 storage keeps `sdpa_varlen` in place of the plan's NVFP4 mode, which decodes with
+an sm_100 instruction) and the target is not Windows; elsewhere every call keeps
 `sdpa_varlen`, with an INFO line. It needs Helion's C export (above) and its BF16-KV attention plan with the launch that takes the query length at
 run time on the export GPU (the plan
 module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
+SM100 and SM103 need a newer Helion than the minimum above: 1.6.5 lists only 12.0 and 8.9, so there the
+swap keeps `sdpa_varlen`, and an export with `--helion-attention`, which is strict, fails.
 
 Muse Glimmer's batching export (`examples/models/muse-glimmer/export/export_solo.py --helion-attention`)
 sets the mode per method: it exports `forward_others_helion`, the dynamic prefill method with the swap on
@@ -351,7 +355,8 @@ weight's `SM89_MAX_M` cutoff (128 to 512 rows). If the program's M range crosses
 `torch.cond` selects the Triton op above it. Static methods keep Triton. With `--forward-sizes 1,4`,
 the dynamic method can receive fewer than 65 rows and uses the first config for those calls.
 
-`export_solo.py --helion-q4-gemm` implies `--helion-attention`. Both swaps apply only to
+`export_solo.py --helion-q4-gemm` implies `--helion-attention`. It is refused on an export GPU without
+these kernels, such as SM100 and SM103, unless `--helion-capability` names another GPU. Both swaps apply only to
 `forward_others_helion`; `forward_others` keeps the default kernels. To use Helion only on the RTX 4090
 in a single program for an RTX 4090 and an RTX 5090, pass `--helion-q4-gemm --helion-capability 8.9`
 on **both** exports, then merge them with `executorch.backends.cuda.merge_ptes`. Both exports record

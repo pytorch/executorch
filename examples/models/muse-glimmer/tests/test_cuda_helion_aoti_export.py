@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """End-to-end CUDA exports of programs whose prefill attention runs on Helion's
-SM120 BF16-KV attention plan, through the CUDA backend's AOTInductor compile.
+BF16-KV attention plan, through the CUDA backend's AOTInductor compile.
 
 The swap-plan tests (``test_cuda_helion_swap_plan.py``) stop before the CUDA
 backend compiles, and the attention-swap tests lower the swapped program and
@@ -142,12 +142,13 @@ def _export_in_this_process(
     return handler.messages, None
 
 
-def _sm120_with_helion() -> bool:
-    return _gpu_with_helion((12, 0))
+def _packed_with_helion() -> bool:
+    return _gpu_with_helion((10, 0), (10, 3), (12, 0))
 
 
 @unittest.skipUnless(
-    _gpu_with_helion((12, 0), (8, 9)), "needs an SM120 or SM89 GPU and Helion's plan"
+    _gpu_with_helion((10, 0), (10, 3), (12, 0), (8, 9)),
+    "needs an SM100, SM103, SM120 or SM89 GPU and Helion's plan",
 )
 class HelionAttentionAotiExportTest(unittest.TestCase):
     def _export(
@@ -215,7 +216,9 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
         self.assertEqual(self._export(16, "nvfp4"), {"sliding": 3})
 
     @unittest.skipUnless(
-        _sm120_with_helion() and helion_attention_swap.missing_nvfp4_plan() is None,
+        _packed_with_helion()
+        and helion_attention_swap.missing_nvfp4_plan(torch.cuda.get_device_capability())
+        is None,
         "needs Helion's NVFP4-KV attention plan",
     )
     def test_nvfp4_kv_of_16_sequences(self) -> None:

@@ -1537,7 +1537,7 @@ def main() -> None:
         "--helion-attention",
         action="store_true",
         help="CUDA with --use-offgraph-kv-cache --kv-layout sequence: also export "
-        "the target's prefill method with its attention on Helion's SM120 "
+        "the target's prefill method with its attention on Helion's "
         "BF16-KV attention plan, as export_solo.py --helion-attention does",
     )
     parser.add_argument(

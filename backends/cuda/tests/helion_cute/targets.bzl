@@ -46,8 +46,8 @@ def define_common_targets(is_fbcode = False):
         ],
     )
 
-    # The attention swap's tests. Every class but the SM120 one needs no GPU;
-    # the SM120 class skips, as no remote-execution GPU is an SM120 part.
+    # The attention swap's tests. HelionAttentionSwapTest skips, as this target
+    # asks for no GPU; every other class needs none.
     # CondOperandLayoutTest loads an AOTInductor package, which needs libtorch's
     # aoti_torch_* symbols (//caffe2:libtorch) and an unpacked PAR.
     python_unittest(

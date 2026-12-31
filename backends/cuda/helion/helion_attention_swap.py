@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Route prefill steps' attention over BF16 storage, or a global layer's q4_gs32_zpf16 or NVFP4 storage, to Helion's SM120 BF16-KV attention plan.
+"""Route prefill steps' attention over BF16 storage, or a global layer's q4_gs32_zpf16 or NVFP4 storage, to Helion's BF16-KV attention plan.
 
 ``docs/source/backends/cuda/cuda-overview.md`` describes the modes, what the
 swap serves and how it reports its choices. In short:
@@ -77,7 +77,7 @@ Helion's ``bf16_kv_attention_runtime.py``, ``sm120_bf16_kv_attention_runtime.py`
 before the plan's rename).
 
 The emitter keeps every call on ``sdpa_varlen``, with an INFO line, unless the
-export GPU is an SM120 part (compute capability 12.0) and the target is not
+export GPU is in ``_PLAN_DEVICES`` and the target is not
 Windows, and with a warning when Helion lacks what the swaps need
 (``missing_helion_plan``). The report names the calls it keeps for a reason
 other than the plan's design; the strict mode (``strict_mode``) raises
@@ -203,7 +203,8 @@ class Route(NamedTuple):
 # 1.14x over the nine history/decode mixes at 256, 1.15x at 512, 1.13x at 1024,
 # 1.16x at 4096; 0.89-0.95x below 256), and the split loses more than it wins
 # (geomean over T >= 256 below the plan alone at 5 of 7 T), so it has none.
-# Not validated: the RTX 5090
+# SM100 and SM103 take these thresholds untuned: no sweep ran on them.
+# Not validated either: the RTX 5090
 # (twice the SMs, other wave steps), steps of several prompts, DFlash's verify
 # blocks, decode rows past 32k in the sweep, and end-to-end throughput.
 ROUTES: dict[str, Route] = {
@@ -396,19 +397,20 @@ def strict_mode(compile_specs: Any) -> bool:
 # 5080 and 5090), where its configs (T_RANGE_CONFIGS) and routes (ROUTES) were
 # picked and tested, and SM89 (8.9: the RTX 4090), which runs the same configs
 # (a hill-climb of every knob there found none more than 1% faster) on its own
-# routes (ROUTES_SM89). The plan module names the GPUs it serves
+# routes (ROUTES_SM89). SM100 (10.0) and SM103 (10.3) use their own tiles
+# (_range_table) on SM120's routes. The plan module names the GPUs it serves
 # (PLAN_CAPABILITIES; SM120 where it names none): the swap runs on a GPU both
 # name (missing_helion_plan).
-_PLAN_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (8, 9))
+_PLAN_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (10, 0), (10, 3), (8, 9))
 # The export GPUs on which a global layer's packed storage takes the plan over
 # the BF16 scratch (triton::kv_scratch decodes its q4_gs32_zpf16 or NVFP4 rows,
-# and the plan reads BF16): SM120 and SM89, where those paths were validated.
-_SCRATCH_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (8, 9))
+# and the plan reads BF16): the plan's GPUs, where those paths were validated.
+_SCRATCH_DEVICES: tuple[tuple[int, int], ...] = _PLAN_DEVICES
 # The export GPUs on which a global layer's NVFP4 storage takes the plan's NVFP4
-# mode, which decodes it in the kernel: SM120 (its cvt.rn.f16x2.e2m1x2 is an
-# sm_100 instruction). On another GPU of _PLAN_DEVICES such a call keeps
-# sdpa_varlen, by design.
-_PACKED_DEVICES: tuple[tuple[int, int], ...] = ((12, 0),)
+# mode, which decodes it in the kernel: SM100, SM103 and SM120 (its
+# cvt.rn.f16x2.e2m1x2 is an sm_100 instruction). On another GPU of _PLAN_DEVICES
+# such a call keeps sdpa_varlen, by design.
+_PACKED_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (10, 0), (10, 3))
 
 
 def plan_capability() -> tuple[int, int] | None:
@@ -981,7 +983,7 @@ def dynamic_attention_kernel(
     T below its route's ``min_query`` to sdpa_varlen. ``segmented``: the source's
     varlen spelling (a program of several sequences), with ``ring`` its ring (a
     sliding layer's rows); ``nvfp4``: the NVFP4 source."""
-    key = (window, scale, low, high, segmented, nvfp4, ring)
+    key = (plan_capability(), window, scale, low, high, segmented, nvfp4, ring)
     with _KERNELS_LOCK:
         if key not in _DYNAMIC_KERNELS:
             helion = importlib.import_module("helion")
@@ -1019,6 +1021,21 @@ def _range_table(
 ) -> tuple[tuple[int | None, dict[str, object]], ...]:
     """The layer kind's ranges of ``T_RANGE_CONFIGS`` (``nvfp4``: a global
     layer's NVFP4 storage on the plan's NVFP4 mode)."""
+    if plan_capability() in ((10, 0), (10, 3)):
+        # SM100 and SM103 fit three 4-warp CTAs per SM with either two stages of
+        # 32 packed keys (41 KiB/CTA) or 48 BF16 keys (48 KiB/CTA).
+        return (
+            (
+                None,
+                {
+                    "cute_bf16_kv_attn_bn": 32 if nvfp4 else 48,
+                    "cute_bf16_kv_attn_rev": True,
+                    "cute_bf16_kv_attn_warps": 4,
+                    "cute_bf16_kv_attn_ctas": 3,
+                    "cute_bf16_kv_attn_tail": 32,
+                },
+            ),
+        )
     if nvfp4:
         return T_RANGE_CONFIGS["global_nvfp4"]
     return T_RANGE_CONFIGS["sliding" if window > 0 else "global"]
@@ -1355,7 +1372,7 @@ class HelionPrefillAttention:
             elif capability is None:
                 unserved = (
                     "the export GPU is not one the plan runs on (_PLAN_DEVICES: an "
-                    "SM120 or SM89 part)"
+                    "SM100, SM103, SM120 or SM89 part)"
                 )
             self._environment = (capability, unserved)
         return self._environment
@@ -1405,7 +1422,7 @@ class HelionPrefillAttention:
                 return Ineligible(
                     f"a global layer's packed storage on compute capability "
                     f"{capability[0]}.{capability[1]} (the plan's packed paths run on "
-                    "SM120)",
+                    "SM100, SM103 and SM120)",
                     by_design=True,
                 )
             if k.storage_offset() != 0 or v.storage_offset() != 0:
@@ -1428,7 +1445,7 @@ class HelionPrefillAttention:
             return Ineligible(
                 f"a global layer's packed storage on compute capability "
                 f"{capability[0]}.{capability[1]} (the plan reads its BF16 scratch "
-                "on SM120 and SM89)",
+                "on SM100, SM103, SM120 and SM89)",
                 by_design=True,
             )
         missing = self.missing(segmented, capability)
