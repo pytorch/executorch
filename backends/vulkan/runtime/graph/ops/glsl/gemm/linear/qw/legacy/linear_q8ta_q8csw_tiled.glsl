@@ -124,7 +124,7 @@ void main() {
         weight_scales_tile);
   }
 
-  if (M - m >= TILE_M) {
+  if (M - m >= TILE_M && N4 - n4 >= TILE_N4) {
     write_output_tile_no_checks(out_tile, n4, m, N4, M);
   } else {
     write_output_tile_with_checks(out_tile, n4, m, N4, M);
