@@ -1665,6 +1665,36 @@ class TestPasses(unittest.TestCase):
                 self.assertEqual(actual.dtype, dtype)
                 self.assertTrue(torch.equal(actual, ScaleByFirst()(x)))
 
+    def test_symbolic_scalar_keeps_output_dtype(self) -> None:
+        class Ops(torch.nn.Module):
+            def forward(
+                self, x: torch.Tensor, n: torch.Tensor
+            ) -> Tuple[torch.Tensor, ...]:
+                n = n.item()
+                return x + n, n * x, x / n, x > n
+
+        for (dtype, value), shape in itertools.product(
+            (
+                (torch.bool, 3),
+                (torch.uint8, 300),
+                (torch.int8, 300),
+                (torch.int16, 3),
+                (torch.int32, 3),
+                (torch.float16, 3),
+                (torch.float16, 0.1),
+                (torch.bfloat16, 0.1),
+                (torch.int8, 0.1),
+            ),
+            ((), (2,)),
+        ):
+            with self.subTest(dtype=dtype, value=value, shape=shape):
+                inputs = (torch.ones(shape, dtype=dtype), torch.tensor(value))
+                et = to_edge(export(Ops(), inputs, strict=True)).to_executorch()
+                actual = _load_for_executorch_from_buffer(et.buffer).forward(inputs)
+                for a, e in zip(actual, Ops()(*inputs)):
+                    self.assertEqual(a.dtype, e.dtype)
+                    self.assertTrue(torch.equal(a, e))
+
     def test_remove_assert_pass(self) -> None:
         class Foo(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
