@@ -618,6 +618,154 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate NAX"):
             h.use_kernels(KERNELS, KERNELS)
 
+    def test_fused_rmsnorm_prologue_lowers_and_falls_back(self):
+        self.addCleanup(h._KERNELS.clear)
+        spec = {
+            **PIPELINE2,
+            "rmsnorm_launch": _launch(
+                "pipe2_rmsnorm_l0",
+                [("x", "x"), ("w", "norm_w")],
+                [("xq", [2, K], "int8"), ("sx", [2], "float16")],
+            ),
+        }
+        h.use_kernels({f"{N},{K},{GROUP}": {"exact": [spec], "nax": True}})
+        self.assertTrue(h.has_fused_prologue("rmsnorm"))
+
+        class FusedRMSNormLinear(Linear):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(K, dtype=torch.float32))
+
+            def forward(self, x):
+                return h.rmsnorm_packed_8da4w_linear_helion(
+                    x, self.weight, 1e-5, self.codes, self.scale, self.offset
+                )
+
+        _, graph = lowered_graph(FusedRMSNormLinear())
+        dev = device_gate(graph)
+        nax_kernels = kernels_reached(graph, dev["then_chain_idx"])
+        self.assertIn("pipe2_rmsnorm_l0", nax_kernels)
+        self.assertIn("pipe2_l1", nax_kernels)
+        self.assertNotIn("pipe2_l0", nax_kernels)
+
+        # Fallback path emits unfused RMSNormNode + operator lowering without Helion kernels.
+        sw = switch_gate(graph)
+        fallback_ops = {
+            n.get("op_name")
+            for n in graph["instruction_chains"][sw["else_chain_idx"]]["instructions"]
+        }
+        self.assertIn("RMSNormNode", fallback_ops)
+        h._KERNELS.clear()
+        counts, _ = lowered_graph(FusedRMSNormLinear())
+        self.assertEqual(counts.get("RMSNormNode", 0), 1)
+        self.assertFalse(h.has_fused_prologue("rmsnorm"))
+
+    def test_fused_swiglu_prologue_lowers_and_falls_back(self):
+        self.addCleanup(h._KERNELS.clear)
+        spec = {
+            **PIPELINE2,
+            "swiglu_launch": _launch(
+                "pipe2_swiglu_l0",
+                [("gu", "x")],
+                [("xq", [2, K], "int8"), ("sx", [2], "float16")],
+            ),
+        }
+        h.use_kernels({f"{N},{K},{GROUP}": {"exact": [spec], "nax": True}})
+        self.assertTrue(h.has_fused_prologue("swiglu"))
+
+        class FusedSwiGLULinear(Linear):
+            def forward(self, gate_up):
+                return h.swiglu_packed_8da4w_linear_helion(
+                    gate_up, self.codes, self.scale, self.offset
+                )
+
+        _, graph = lowered_graph(FusedSwiGLULinear(), k=2 * K)
+        dev = device_gate(graph)
+        nax_kernels = kernels_reached(graph, dev["then_chain_idx"])
+        self.assertIn("pipe2_swiglu_l0", nax_kernels)
+        self.assertIn("pipe2_l1", nax_kernels)
+        self.assertNotIn("pipe2_l0", nax_kernels)
+
+        sw = switch_gate(graph)
+        fallback_ops = {
+            n.get("op_name")
+            for n in graph["instruction_chains"][sw["else_chain_idx"]]["instructions"]
+        }
+        self.assertIn("SigmoidNode", fallback_ops)
+        h._KERNELS.clear()
+        counts, _ = lowered_graph(FusedSwiGLULinear(), k=2 * K)
+        self.assertEqual(counts.get("SigmoidNode", 0), 1)
+        self.assertFalse(h.has_fused_prologue("swiglu"))
+
+    def test_fused_prologue_eps_mismatch_dtype_and_missing_spec_fall_back(self):
+        self.addCleanup(h._KERNELS.clear)
+        spec2 = {
+            **PIPELINE2,
+            "rmsnorm_launch": _launch(
+                "pipe2_rmsnorm_l0",
+                [("x", "x"), ("w", "norm_w")],
+                [("xq", [2, K], "int8"), ("sx", [2], "float16")],
+            ),
+            "swiglu_launch": _launch(
+                "pipe2_swiglu_l0",
+                [("gu", "x")],
+                [("xq", [2, K], "int8"), ("sx", [2], "float16")],
+            ),
+        }
+        # exact1 (rows=1) has no fused prologue; spec2 (rows=2) has both.
+        h.use_kernels(
+            {f"{N},{K},{GROUP}": {"exact": [_kernel("exact1", 1), spec2], "nax": True}}
+        )
+
+        class FusedRMSNormEps(Linear):
+            def __init__(self, eps, w_dtype=torch.float32):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(K, dtype=w_dtype))
+                self.eps = eps
+
+            def forward(self, x):
+                return h.rmsnorm_packed_8da4w_linear_helion(
+                    x, self.weight, self.eps, self.codes, self.scale, self.offset
+                )
+
+        # 1) eps != 1e-5 falls back to unfused RMSNormNode + pipe2_l0 inside NAX chain.
+        _, graph = lowered_graph(FusedRMSNormEps(1e-6))
+        dev = device_gate(graph)
+        nax_kernels = kernels_reached(graph, dev["then_chain_idx"])
+        self.assertNotIn("pipe2_rmsnorm_l0", nax_kernels)
+        self.assertIn("pipe2_l0", nax_kernels)
+        self.assertIn("pipe2_l1", nax_kernels)
+
+        # 2) Non-FP32 norm_w falls back cleanly (casts norm_w to FP32 before RMSNormNode).
+        _, graph_bf16w = lowered_graph(FusedRMSNormEps(1e-5, w_dtype=torch.bfloat16))
+        dev_w = device_gate(graph_bf16w)
+        nax_w = kernels_reached(graph_bf16w, dev_w["then_chain_idx"])
+        self.assertNotIn("pipe2_rmsnorm_l0", nax_w)
+        self.assertIn("pipe2_l0", nax_w)
+
+        # 3) Row count matching exact1 (which has no rmsnorm_launch) runs unfused
+        # RMSNormNode + activation_codes_fp16 + exact1.
+        _, graph_m1 = lowered_graph(FusedRMSNormEps(1e-5), rows=1)
+        dev_m1 = device_gate(graph_m1)
+        nax_m1 = kernels_reached(graph_m1, dev_m1["then_chain_idx"])
+        self.assertIn("packed_int4_linear_activation_codes_fp16", nax_m1)
+        self.assertIn("exact1", nax_m1)
+        self.assertNotIn("pipe2_rmsnorm_l0", nax_m1)
+
+        # 4) Same for SwiGLU at rows=1 (no swiglu_launch on exact1).
+        class FusedSwiGLU(Linear):
+            def forward(self, gate_up):
+                return h.swiglu_packed_8da4w_linear_helion(
+                    gate_up, self.codes, self.scale, self.offset
+                )
+
+        _, graph_swi_m1 = lowered_graph(FusedSwiGLU(), rows=1, k=2 * K)
+        dev_swi_m1 = device_gate(graph_swi_m1)
+        nax_swi_m1 = kernels_reached(graph_swi_m1, dev_swi_m1["then_chain_idx"])
+        self.assertIn("packed_int4_linear_activation_codes_fp16", nax_swi_m1)
+        self.assertIn("exact1", nax_swi_m1)
+        self.assertNotIn("pipe2_swiglu_l0", nax_swi_m1)
+
 
 if __name__ == "__main__":
     import argparse

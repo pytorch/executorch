@@ -48,7 +48,7 @@ from executorch.backends.mlx.helion.tools.generate_cache_kernels import (
 #: ``activation_codes_fp16``), the operator's unsigned INT4 ``codes`` (even k
 #: in the low nibble), its group-major ``scale`` and ``offset``, or an
 #: earlier launch's output (``launch<i>.<name>``).
-SOURCES = ("x", "xq", "s", "codes", "scale", "offset")
+SOURCES = ("x", "norm_w", "xq", "s", "codes", "scale", "offset")
 
 
 def _launch(name, kernel, config, mk, inputs_from) -> Dict[str, Any]:
@@ -80,43 +80,68 @@ def capture(req: Dict[str, Any], args: Sequence[Tuple[List[int], str]]) -> Any:
     return helion_capture.capture_launch(req, tensors).to_mlx(init_value=None)
 
 
+def _capture_stage_launch(
+    label: str, launch: Dict[str, Any], stage_idx: int, launch_name: str
+) -> Dict[str, Any]:
+    module, kernel = launch["kernel"].split(":")
+    fn = vars(importlib.import_module(module))[kernel]
+    params = list(inspect.signature(fn).parameters)
+    args = launch["args"]
+    if sorted(args) != sorted(params):
+        raise ValueError(f"{label}: {kernel} takes {params}, given {sorted(args)}")
+    for p in params:
+        src = args[p][2]
+        if src is not None and src not in SOURCES:
+            at, _, out_name = src.partition(".")
+            j = int(at.removeprefix("launch")) if at.startswith("launch") else -1
+            if not 0 <= j < stage_idx or not out_name:
+                raise ValueError(f"{label}: reads invalid source {src}")
+    req = {"module": module, "kernel": kernel, "config": launch["config"]}
+    mk = capture(req, [args[p][:2] for p in params])
+    read = list(mk.input_names)
+    if any(args[p][2] is None for p in read):
+        raise ValueError(f"{label}: reads an argument with no source")
+    inputs_from = [args[p][2] for p in read]
+    return _launch(launch_name, launch["kernel"], launch["config"], mk, inputs_from)
+
+
+def _capture_fused_prologue_launch(
+    name: str, key: str, fused: Dict[str, Any], base_l0: Dict[str, Any]
+) -> Dict[str, Any]:
+    fused_launch = _capture_stage_launch(
+        f"{name}/{key}", fused, stage_idx=0, launch_name=f"{name}_{key}"
+    )
+    for field in ("output_names", "output_shapes", "output_dtypes"):
+        if fused_launch[field] != base_l0[field]:
+            raise ValueError(
+                f"{name}/{key}: {field} {fused_launch[field]} != "
+                f"launch0 {base_l0[field]}"
+            )
+    return fused_launch
+
+
 def pipeline_spec(name: str, pipeline: Dict[str, Any]) -> Dict[str, Any]:
     """A pipeline of kernels for one row count: each launch a kernel at a
     config, captured at its arguments' exact shapes, the tensors it reads
     wired from ``SOURCES`` or an earlier launch's outputs (byte views: a
     source's shape is the launch's own), and ``output`` the launch output
     that is the linear's result."""
-    launches = []
-    for i, launch in enumerate(pipeline["launches"]):
-        module, kernel = launch["kernel"].split(":")
-        fn = vars(importlib.import_module(module))[kernel]
-        params = list(inspect.signature(fn).parameters)
-        args = launch["args"]
-        if sorted(args) != sorted(params):
-            raise ValueError(f"{name}: {kernel} takes {params}, given {sorted(args)}")
-        for p in params:
-            src = args[p][2]
-            if src is not None and src not in SOURCES:
-                at, _, out_name = src.partition(".")
-                j = int(at.removeprefix("launch")) if at.startswith("launch") else -1
-                if not 0 <= j < i or not out_name:
-                    raise ValueError(f"{name}: launch {i} reads {src}")
-        req = {"module": module, "kernel": kernel, "config": launch["config"]}
-        mk = capture(req, [args[p][:2] for p in params])
-        read = list(mk.input_names)
-        if any(args[p][2] is None for p in read):
-            raise ValueError(f"{name}: launch {i} reads an argument with no source")
-        inputs_from = [args[p][2] for p in read]
-        launches.append(
-            _launch(f"{name}_l{i}", launch["kernel"], launch["config"], mk, inputs_from)
-        )
+    launches = [
+        _capture_stage_launch(f"{name}: launch {i}", launch, i, f"{name}_l{i}")
+        for i, launch in enumerate(pipeline["launches"])
+    ]
     at, _, out_name = pipeline["output"].partition(".")
     last = int(at.removeprefix("launch"))
     if last != len(launches) - 1 or out_name not in launches[last]["output_names"]:
         raise ValueError(
             f"{name}: the result {pipeline['output']} is not the last launch's"
         )
-    return {"launches": launches, "output": [last, out_name]}
+    spec: Dict[str, Any] = {"launches": launches, "output": [last, out_name]}
+    for key in ("rmsnorm_launch", "swiglu_launch"):
+        fused = pipeline.get(key)
+        if fused is not None:
+            spec[key] = _capture_fused_prologue_launch(name, key, fused, launches[0])
+    return spec
 
 
 def check_capture(target, gpu: str) -> None:

@@ -142,6 +142,110 @@ def validate_torchao_export(
         )
 
 
+class _FusedRMSNormPackedLinear(torch.nn.Module):
+    def __init__(self, norm_mod: torch.nn.Module, packed_mod: torch.nn.Module, op):
+        super().__init__()
+        if isinstance(norm_mod.weight, torch.nn.Parameter):
+            self.weight = norm_mod.weight
+        else:
+            self.register_buffer("weight", norm_mod.weight)
+        self.eps = float(norm_mod.eps)
+        self.register_buffer("codes", packed_mod.codes)
+        self.register_buffer("scale", packed_mod.scale)
+        self.register_buffer("offset", packed_mod.offset)
+        self._op = op
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype == torch.float32:
+            x = x.bfloat16()
+        return self._op(x, self.weight, self.eps, self.codes, self.scale, self.offset)
+
+
+class _FusedSwiGLUPackedMLP(torch.nn.Module):
+    def __init__(self, mlp: torch.nn.Module, op):
+        super().__init__()
+        self.norm = mlp.norm
+        self.gate_up_proj = mlp.gate_up_proj
+        self.down_proj = mlp.down_proj
+        self._op = op
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.gate_up_proj(self.norm(x))
+        if h.dtype == torch.float32:
+            h = h.bfloat16()
+        return self._op(
+            h,
+            self.down_proj.codes,
+            self.down_proj.scale,
+            self.down_proj.offset,
+        )
+
+
+def _is_fusable_rmsnorm_pair(norm_mod, linear_mod, packed_cls) -> bool:
+    return (
+        isinstance(linear_mod, packed_cls)
+        and getattr(linear_mod, "bias", None) is None
+        and norm_mod is not None
+        and getattr(norm_mod, "weight", None) is not None
+        and norm_mod.weight.dtype == torch.float32
+        and getattr(norm_mod, "out_dtype", None) in (None, torch.bfloat16)
+        and abs(float(norm_mod.eps) - 1e-5) < 1e-12
+    )
+
+
+def _is_fusable_swiglu_mlp(mlp, packed_cls) -> bool:
+    return (
+        mlp is not None
+        and getattr(mlp, "fuse_gate_up", False)
+        and getattr(mlp, "swiglu_fp32", False)
+        and isinstance(getattr(mlp, "down_proj", None), packed_cls)
+        and getattr(mlp.down_proj, "bias", None) is None
+    )
+
+
+def _fuse_helion_prologues(
+    model, packed_cls, use_rms: bool, use_swi: bool, rms_op, swi_op
+) -> tuple[int, int]:
+    n_rms, n_swi = 0, 0
+    for layer in getattr(model, "layers", ()):
+        attn = getattr(layer, "self_attn", None)
+        if (
+            use_rms
+            and attn is not None
+            and getattr(attn, "fuse_qkv", False)
+            and _is_fusable_rmsnorm_pair(
+                getattr(attn, "qkv_proj_norm", None),
+                getattr(attn, "qkv_proj", None),
+                packed_cls,
+            )
+        ):
+            attn.qkv_proj = _FusedRMSNormPackedLinear(
+                attn.qkv_proj_norm, attn.qkv_proj, rms_op
+            )
+            attn.qkv_proj_norm = torch.nn.Identity()
+            n_rms += 1
+        mlp = getattr(layer, "mlp", None)
+        if (
+            use_rms
+            and mlp is not None
+            and getattr(mlp, "fuse_gate_up", False)
+            and _is_fusable_rmsnorm_pair(
+                getattr(mlp, "norm", None),
+                getattr(mlp, "gate_up_proj", None),
+                packed_cls,
+            )
+        ):
+            mlp.gate_up_proj = _FusedRMSNormPackedLinear(
+                mlp.norm, mlp.gate_up_proj, rms_op
+            )
+            mlp.norm = torch.nn.Identity()
+            n_rms += 1
+        if use_swi and _is_fusable_swiglu_mlp(mlp, packed_cls):
+            layer.mlp = _FusedSwiGLUPackedMLP(mlp, swi_op)
+            n_swi += 1
+    return n_rms, n_swi
+
+
 def transform_torchao_model_for_mlx(model) -> None:
     """Route the packed linears to ``mlx::packed_8da4w_linear``, or to its Helion
     lowering once ``packed_int4_linear_helion.load_kernels`` has run."""
@@ -153,6 +257,7 @@ def transform_torchao_model_for_mlx(model) -> None:
         packed_8da4w_linear_helion,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
+        _PackedLinear,
         replace_8da4w_weights,
     )
 
@@ -165,6 +270,29 @@ def transform_torchao_model_for_mlx(model) -> None:
         return linear(x, codes, scale, offset)
 
     replace_8da4w_weights(model, packed_linear=mlx_linear, quantize_activations=False)
+
+    if not kernels_loaded():
+        return
+
+    from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion import (
+        has_fused_prologue,
+        rmsnorm_packed_8da4w_linear_helion,
+        swiglu_packed_8da4w_linear_helion,
+    )
+
+    n_rms, n_swi = _fuse_helion_prologues(
+        model,
+        _PackedLinear,
+        has_fused_prologue("rmsnorm"),
+        has_fused_prologue("swiglu"),
+        rmsnorm_packed_8da4w_linear_helion,
+        swiglu_packed_8da4w_linear_helion,
+    )
+    if n_rms or n_swi:
+        print(
+            f"[muse_glimmer mlx] Fused Helion 8da4w prologues: "
+            f"{n_rms} RMSNorm->quant_i8, {n_swi} SwiGLU(gate_up)->quant_i8"
+        )
 
 
 #: The 8da4w Helion targets by the Metal device name of the GPU each is pinned
