@@ -122,6 +122,15 @@ def chunk_gated_delta_rule(
     """
     _validate_inputs(q, k, v, g, beta, initial_state)
 
+    # All wrapped FLA kernels index assuming contiguous memory; empty_like()
+    # below also inherits input strides if inputs are not made contiguous.
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
+    g = g.contiguous()
+    beta = beta.contiguous()
+    initial_state = initial_state.contiguous()
+
     B, T, H, K = q.shape
     V = v.shape[-1]
     BT = CHUNK_SIZE

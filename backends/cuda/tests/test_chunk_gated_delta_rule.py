@@ -273,6 +273,112 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
 
         self.assertLess((o_ours.float() - o_ref.float()).abs().max().item(), 0.01)
 
+    def test_eager_noncontiguous_inputs(self):
+        torch.manual_seed(0)
+        rule = torch.ops.triton.chunk_gated_delta_rule
+        names = ("q", "k", "v", "g", "beta", "initial_state")
+        q = F.normalize(
+            torch.randn(B, H, T, K, dtype=torch.bfloat16, device="cuda"), dim=-1
+        ).transpose(1, 2)
+        k = F.normalize(
+            torch.randn(B, H, T, K, dtype=torch.bfloat16, device="cuda"), dim=-1
+        ).transpose(1, 2)
+        v = torch.randn(B, H, T, V, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+        g = F.logsigmoid(
+            torch.randn(B, H, T, dtype=torch.bfloat16, device="cuda")
+        ).transpose(1, 2)
+        beta = (
+            torch.rand(B, H, T, dtype=torch.bfloat16, device="cuda")
+            .sigmoid()
+            .transpose(1, 2)
+        )
+        h0 = torch.randn(B, H, V, K, dtype=torch.bfloat16, device="cuda").transpose(
+            2, 3
+        )
+        noncontig = (q, k, v, g, beta, h0)
+        contig = tuple(t.contiguous() for t in noncontig)
+        for name, t in zip(names, noncontig):
+            self.assertFalse(t.is_contiguous(), f"{name} should be non-contiguous")
+
+        with torch.no_grad():
+            ref_o, ref_s = rule(*contig)
+            for idx, name in enumerate(names):
+                with self.subTest(case=f"transposed_{name}"):
+                    args = list(contig)
+                    args[idx] = noncontig[idx]
+                    o, s = rule(*args)
+                    self.assertTrue(o.is_contiguous())
+                    self.assertTrue(s.is_contiguous())
+                    self.assertTrue(torch.equal(o, ref_o))
+                    self.assertTrue(torch.equal(s, ref_s))
+
+            with self.subTest(case="all_transposed"):
+                o, s = rule(*noncontig)
+                self.assertTrue(o.is_contiguous())
+                self.assertTrue(s.is_contiguous())
+                self.assertTrue(torch.equal(o, ref_o))
+                self.assertTrue(torch.equal(s, ref_s))
+
+            with self.subTest(case="step_sliced_seq"):
+                q_s = F.normalize(
+                    torch.randn(B, T * 2, H, K, dtype=torch.bfloat16, device="cuda"),
+                    dim=-1,
+                )[:, ::2]
+                k_s = F.normalize(
+                    torch.randn(B, T * 2, H, K, dtype=torch.bfloat16, device="cuda"),
+                    dim=-1,
+                )[:, ::2]
+                v_s = torch.randn(B, T * 2, H, V, dtype=torch.bfloat16, device="cuda")[
+                    :, ::2
+                ]
+                g_s = F.logsigmoid(
+                    torch.randn(B, T * 2, H, dtype=torch.bfloat16, device="cuda")
+                )[:, ::2]
+                b_s = torch.rand(
+                    B, T * 2, H, dtype=torch.bfloat16, device="cuda"
+                ).sigmoid()[:, ::2]
+                nc_s = (q_s, k_s, v_s, g_s, b_s, h0)
+                c_s = tuple(t.contiguous() for t in nc_s)
+                for name, t in zip(names, nc_s):
+                    self.assertFalse(t.is_contiguous(), f"{name} should be strided")
+                exp_o, exp_s = rule(*c_s)
+                got_o, got_s = rule(*nc_s)
+                self.assertTrue(got_o.is_contiguous())
+                self.assertTrue(got_s.is_contiguous())
+                self.assertTrue(torch.equal(got_o, exp_o))
+                self.assertTrue(torch.equal(got_s, exp_s))
+
+            with self.subTest(case="broadcast_zero_stride"):
+                b_bc = 2
+                q_b = F.normalize(
+                    torch.randn(b_bc, T, H, K, dtype=torch.bfloat16, device="cuda"),
+                    dim=-1,
+                )
+                k_b = F.normalize(
+                    torch.randn(b_bc, T, H, K, dtype=torch.bfloat16, device="cuda"),
+                    dim=-1,
+                )
+                v_b = torch.randn(b_bc, T, H, V, dtype=torch.bfloat16, device="cuda")
+                g_b = F.logsigmoid(
+                    torch.randn(b_bc, T, 1, dtype=torch.bfloat16, device="cuda")
+                ).expand(b_bc, T, H)
+                beta_b = torch.rand(
+                    b_bc, T, H, dtype=torch.bfloat16, device="cuda"
+                ).sigmoid()
+                h0_b = torch.randn(
+                    1, H, K, V, dtype=torch.bfloat16, device="cuda"
+                ).expand(b_bc, H, K, V)
+                self.assertFalse(g_b.is_contiguous())
+                self.assertFalse(h0_b.is_contiguous())
+                exp_o, exp_s = rule(
+                    q_b, k_b, v_b, g_b.contiguous(), beta_b, h0_b.contiguous()
+                )
+                got_o, got_s = rule(q_b, k_b, v_b, g_b, beta_b, h0_b)
+                self.assertTrue(got_o.is_contiguous())
+                self.assertTrue(got_s.is_contiguous())
+                self.assertTrue(torch.equal(got_o, exp_o))
+                self.assertTrue(torch.equal(got_s, exp_s))
+
     def test_export_cuda(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             pte_path = export_chunk_gated_delta(tmpdir)
