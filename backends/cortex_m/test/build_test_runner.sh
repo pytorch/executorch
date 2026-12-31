@@ -59,6 +59,7 @@ ops_list=(
     aten::arange.start_out
     aten::clamp.out
     aten::mul.out
+    aten::div.out
     aten::elu.out
     aten::expand_copy.out
     aten::exp.out

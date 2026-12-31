@@ -63,7 +63,7 @@ class CortexMTensorDiv(torch.nn.Module):
 
 # Divisors are kept strictly positive so the quantized denominator never lands
 # on its zero point (which the kernel maps to a 0 quotient).
-test_cases = {
+quantized_cases = {
     "self_rank_1": McuTestCase(
         CortexMSelfDiv(),
         (ramp_tensor(1, 5, (10,)),),
@@ -94,6 +94,11 @@ test_cases = {
         CortexMTensorDiv(),
         (ramp_tensor(1, 10, (8,)), ramp_tensor(0.05, 2.5, (8,))),
     ),
+}
+
+# Both quantizers leave broadcast division in float, so run the fallback once.
+test_cases = {
+    **quantized_cases,
     "broadcast_1": McuTestCase(
         CortexMTensorDiv(),
         (ramp_tensor(1, 5, (1,)), ramp_tensor(1, 5, (2, 2, 2, 2))),
@@ -125,7 +130,7 @@ def test_dialect_div(test_case, cortex_m_target):
     )
 
 
-@parametrize("test_case", test_cases, xfails=xfail_cases_dialect)
+@parametrize("test_case", test_cases)
 def test_implementation_div(test_case, cortex_m_target):
     tester = CortexMTester(
         test_case.model, test_case.example_inputs, target_config=cortex_m_target
@@ -151,7 +156,7 @@ def test_dialect_div_int16(test_case, cortex_m_target):
     )
 
 
-@parametrize("test_case", test_cases, xfails=xfail_cases_dialect)
+@parametrize("test_case", quantized_cases)
 def test_implementation_div_int16(test_case, cortex_m_target):
     tester = CortexMTester(
         test_case.model, test_case.example_inputs, target_config=cortex_m_target
