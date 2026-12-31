@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -21,6 +22,8 @@ namespace native {
 using executorch::aten::Tensor;
 
 namespace {
+
+using ::executorch::runtime::kRealHBF16DtypeGroup;
 
 // Rounds a floating point value to the closest integer. Values with a
 // fractional part of exactly 0.5 are rounded to the closest even integer. Uses
@@ -42,6 +45,10 @@ inline CTYPE round_to_even(CTYPE a) {
 } // namespace
 
 Tensor& round_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&round_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -65,19 +72,21 @@ Tensor& round_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
 
   auto in_scalar_type = in.scalar_type();
 
-  ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, "round.out", CTYPE, [&] {
-    apply_unary_map_fn(
-        [in_scalar_type](const CTYPE val_in) {
-          if (isIntegralType(in_scalar_type, /*includeBool=*/false)) {
-            return val_in;
-          } else {
-            return static_cast<CTYPE>(round_to_even<CTYPE>(val_in));
-          }
-        },
-        in.const_data_ptr<CTYPE>(),
-        out.mutable_data_ptr<CTYPE>(),
-        in.numel());
-  });
+  dispatch(
+      kRealHBF16DtypeGroup, in_dtypes, ctx, "round.out", [&](auto in_dtype) {
+        using CTYPE = typename decltype(in_dtype)::type;
+        apply_unary_map_fn(
+            [in_scalar_type](const CTYPE val_in) {
+              if (isIntegralType(in_scalar_type, /*includeBool=*/false)) {
+                return val_in;
+              } else {
+                return static_cast<CTYPE>(round_to_even<CTYPE>(val_in));
+              }
+            },
+            in.const_data_ptr<CTYPE>(),
+            out.mutable_data_ptr<CTYPE>(),
+            in.numel());
+      });
 
   return out;
 }

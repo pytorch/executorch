@@ -7,13 +7,17 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/pattern.h>
-#include <executorch/kernels/portable/cpu/util/functional_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
 namespace internal {
+namespace {
+
+struct Owner;
+
+} // namespace
 
 Tensor& unary_ufunc_realhbf16(
     float (*fn_float)(float),
@@ -21,39 +25,8 @@ Tensor& unary_ufunc_realhbf16(
     KernelRuntimeContext& ctx,
     const Tensor& in,
     Tensor& out) {
-  // Resize for dynamic shape
-  ET_KERNEL_CHECK_MSG(
-      ctx,
-      resize_tensor(out, in.sizes()) == Error::Ok,
-      InvalidArgument,
-      out,
-      "Failed to resize output tensor.");
-
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_shape_and_dtype(in, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
-
-  ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, __func__, CTYPE, [&] {
-    apply_unary_map_fn(
-        [fn_double, fn_float](const CTYPE val_in) {
-          if constexpr (std::is_same_v<CTYPE, double>) {
-            (void)fn_float;
-            double xi = static_cast<double>(val_in);
-            return fn_double(xi);
-          } else {
-            (void)fn_double;
-            float xi = static_cast<float>(val_in);
-            return static_cast<CTYPE>(fn_float(xi));
-          }
-        },
-        in.const_data_ptr<CTYPE>(),
-        out.mutable_data_ptr<CTYPE>(),
-        in.numel());
-  });
-
-  return out;
+  return unary_ufunc_realhbf16_kept<::executorch::runtime::kAllDtypes, Owner>(
+      fn_float, fn_double, ctx, in, out);
 }
 
 } // namespace internal

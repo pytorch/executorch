@@ -7,17 +7,28 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+
+} // namespace
 
 using executorch::aten::Tensor;
 
 Tensor&
 logical_not_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&logical_not_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<2>(out);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -33,10 +44,20 @@ logical_not_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
 
   ET_KERNEL_CHECK(ctx, tensors_have_same_shape(in, out), InvalidArgument, out);
 
-  ET_SWITCH_REALHBBF16_TYPES(
-      in.scalar_type(), ctx, "logical_not.out", CTYPE_IN, [&] {
-        ET_SWITCH_REALHBBF16_TYPES(
-            out.scalar_type(), ctx, "logical_not.out", CTYPE_OUT, [&] {
+  dispatch(
+      kRealHBBF16DtypeGroup,
+      in_dtypes,
+      ctx,
+      "logical_not.out",
+      [&](auto in_dtype) {
+        using CTYPE_IN = typename decltype(in_dtype)::type;
+        dispatch(
+            kRealHBBF16DtypeGroup,
+            out_dtypes,
+            ctx,
+            "logical_not.out",
+            [&](auto out_dtype) {
+              using CTYPE_OUT = typename decltype(out_dtype)::type;
               apply_unary_map_fn(
                   [](const CTYPE_IN val_in) {
                     return static_cast<CTYPE_OUT>(!static_cast<bool>(val_in));

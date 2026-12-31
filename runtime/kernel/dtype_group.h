@@ -36,7 +36,10 @@ constexpr DtypeGroup<
     dtype_bit(::executorch::aten::ScalarType::Double)>
     kFloatDtypeGroup{};
 constexpr DtypeGroup<
-    kFloatDtypeGroup.kMask | dtype_bit(::executorch::aten::ScalarType::Half) |
+    kFloatDtypeGroup.kMask | dtype_bit(::executorch::aten::ScalarType::Half)>
+    kFloatHDtypeGroup{};
+constexpr DtypeGroup<
+    kFloatHDtypeGroup.kMask |
     dtype_bit(::executorch::aten::ScalarType::BFloat16)>
     kFloatHBF16DtypeGroup{};
 constexpr DtypeGroup<kIntDtypeGroup.kMask | kFloatDtypeGroup.kMask>

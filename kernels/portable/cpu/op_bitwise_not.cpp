@@ -9,11 +9,17 @@
 #include <cmath>
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kIntDtypeGroup;
+
+} // namespace
 
 using executorch::aten::Tensor;
 
@@ -23,6 +29,10 @@ using executorch::aten::Tensor;
  **/
 Tensor&
 bitwise_not_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&bitwise_not_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -46,7 +56,8 @@ bitwise_not_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
         out.mutable_data_ptr<bool>(),
         in.numel());
   } else if (isIntegralType(in.scalar_type(), /*includeBool=*/false)) {
-    ET_SWITCH_INT_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
+    dispatch(kIntDtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+      using CTYPE = typename decltype(in_dtype)::type;
       apply_unary_map_fn(
           [](const CTYPE val_in) { return ~val_in; },
           in.const_data_ptr<CTYPE>(),

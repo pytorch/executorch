@@ -10,12 +10,18 @@
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kFloatHBF16DtypeGroup;
+
+} // namespace
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
@@ -25,6 +31,10 @@ Tensor& leaky_relu_out(
     const Tensor& in,
     const Scalar& negative_slope,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&leaky_relu_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -43,25 +53,31 @@ Tensor& leaky_relu_out(
 
   ET_KERNEL_CHECK(ctx, in_type == out_type, InvalidArgument, out);
 
-  ET_SWITCH_FLOATHBF16_TYPES(in_type, ctx, "leaky_relu.out", CTYPE, [&]() {
-    auto opt_negative_slope_casted =
-        utils::internal::check_overflow_scalar_cast<CTYPE>(negative_slope);
-    ET_KERNEL_CHECK(
-        ctx, opt_negative_slope_casted.has_value(), InvalidArgument, );
-    auto negative_slope_casted = opt_negative_slope_casted.value();
+  dispatch(
+      kFloatHBF16DtypeGroup,
+      in_dtypes,
+      ctx,
+      "leaky_relu.out",
+      [&](auto in_dtype) {
+        using CTYPE = typename decltype(in_dtype)::type;
+        auto opt_negative_slope_casted =
+            utils::internal::check_overflow_scalar_cast<CTYPE>(negative_slope);
+        ET_KERNEL_CHECK(
+            ctx, opt_negative_slope_casted.has_value(), InvalidArgument, );
+        auto negative_slope_casted = opt_negative_slope_casted.value();
 
-    apply_unary_map_fn(
-        [negative_slope_casted](const CTYPE val_in) {
-          if (val_in >= 0) {
-            return val_in;
-          } else {
-            return val_in * negative_slope_casted;
-          }
-        },
-        in.const_data_ptr<CTYPE>(),
-        out.mutable_data_ptr<CTYPE>(),
-        in.numel());
-  });
+        apply_unary_map_fn(
+            [negative_slope_casted](const CTYPE val_in) {
+              if (val_in >= 0) {
+                return val_in;
+              } else {
+                return val_in * negative_slope_casted;
+              }
+            },
+            in.const_data_ptr<CTYPE>(),
+            out.mutable_data_ptr<CTYPE>(),
+            in.numel());
+      });
 
   return out;
 }
