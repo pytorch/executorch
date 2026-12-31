@@ -36,6 +36,7 @@ from executorch.exir.graph_module import (
     contains_any_call_fn_target_op,
     get_control_flow_submodules,
 )
+from executorch.exir.lowered_backend_module import get_lowered_submodules
 from executorch.exir.operator.convert import _pybind_schema_to_native_schema
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
 from executorch.exir.pass_base import PassBase
@@ -1650,6 +1651,41 @@ def to_edge(
     return epm
 
 
+def _check_cuda_buffer_sharing(programs: dict[str, ExportedProgram]) -> None:
+    """Reject writes to method-local buffers read by another method's CUDA delegate."""
+    if len(programs) < 2:
+        return
+
+    # Delegation removes the writes it owns from the method's output signature.
+    writers: dict[str, set[str]] = defaultdict(set)
+    for method, program in programs.items():
+        for fqn in program.graph_signature.buffers_to_mutate.values():
+            writers[fqn].add(method)
+    if not writers:
+        return
+
+    for reader, program in programs.items():
+        for _, delegate, _ in get_lowered_submodules(program.graph_module):
+            if delegate.backend_id != "CudaBackend":
+                continue
+            partition = delegate.original_module
+            buffers = partition.graph_signature.inputs_to_buffers
+            for node in partition.graph.find_nodes(op="placeholder"):
+                if not node.users or node.meta.get(EDGE_LIFTED_TENSOR_CONSTANT_META):
+                    continue
+                buffer_name = buffers.get(node.name)
+                if buffer_name is None or buffer_name not in writers:
+                    continue
+                other_writers = writers[buffer_name] - {reader}
+                if other_writers:
+                    raise RuntimeError(
+                        f"Method {min(other_writers)!r} writes buffer {buffer_name!r} "
+                        f"outside its delegates, so the CUDA delegate in method {reader!r} "
+                        "cannot see the update. Keep the buffer inside both delegates, "
+                        "pass the value as a method input, or rename unrelated buffers."
+                    )
+
+
 class EdgeProgramManager:
     """
     Package of one or more `ExportedPrograms` in Edge dialect. Designed to simplify
@@ -1883,6 +1919,8 @@ class EdgeProgramManager:
             fold_constant_transposes folds nothing.
 
         Raises:
+            RuntimeError: If a CUDA delegate reads a buffer that another method
+                writes outside its delegates.
             RuntimeError: If an earlier call on this manager folded a weight
                 transpose and this call leaves fold_constant_transposes off,
                 which is the default, or uses external_constants. Copy the
@@ -1900,6 +1938,7 @@ class EdgeProgramManager:
                 "external_constants. Copy the manager before the first call."
             )
         programs = self._edge_programs
+        _check_cuda_buffer_sharing(programs)
         if fold:
             programs = fold_constant_transposes(programs, self._config_methods)
         folded = {

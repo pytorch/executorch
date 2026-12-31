@@ -37,7 +37,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     parse_offgraph_kv_manifest,
     ring_physical_capacity,
 )
-from executorch.exir import to_edge
+from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._serialize._named_data_store import NamedDataStore
 from executorch.exir.backend.backend_details import PreprocessResult
@@ -1041,6 +1041,44 @@ class TestCudaPartitioner(unittest.TestCase):
                 self.assertIsNone(tag)
             else:
                 self.assertIn(tag, result.partition_tags)
+
+    def test_cross_method_buffer_ownership(self) -> None:
+        """A CUDA delegate would read the initial value after a write outside it."""
+
+        class AccessState(torch.nn.Module):
+            def __init__(self, action: str) -> None:
+                super().__init__()
+                self.action = action
+                self.register_buffer("state", torch.zeros(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                if self.action == "read":
+                    return x + self.state
+                value = x if self.action == "input" else x + x
+                self.state.copy_(value)
+                return value if self.action == "returned" else x.sin()
+
+        inputs = (torch.ones(2),)
+        for action in ("returned", "input", "computed"):
+            with self.subTest(action=action), patch.object(
+                CudaBackend,
+                "_preprocess_with_weight_collector",
+                return_value=PreprocessResult(processed_bytes=b"cuda"),
+            ):
+                edge = to_edge_transform_and_lower(
+                    {
+                        "read": export(AccessState("read"), inputs),
+                        "write": export(AccessState(action), inputs),
+                    },
+                    partitioner=[CudaPartitioner([])],
+                )
+                if action == "computed":
+                    edge.to_executorch()
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "'write'.*'state'.*'read'"
+                    ):
+                        edge.to_executorch()
 
     def test_unread_mutated_buffer_goes_to_the_partition_that_writes_it(
         self,
