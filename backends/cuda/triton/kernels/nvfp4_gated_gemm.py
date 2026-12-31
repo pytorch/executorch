@@ -73,6 +73,7 @@ def _gate_up(
     BK: tl.constexpr,
     GROUP_M: tl.constexpr,
     ROW_PTS: tl.constexpr,
+    WEIGHT_MAJOR: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -87,7 +88,12 @@ def _gate_up(
     n = (column + (lane // (BN // 2)) * (N // 2)).to(tl.int64)
     kp = tl.arange(0, BK // 2)
     sp = tl.arange(0, BK // 16)
-    acc = tl.zeros((BM, BN), tl.float32)
+    # For small M, put 128 weight rows on tcgen05's fixed M dimension.
+    # Keep the K traversal and the split-K partial layout unchanged.
+    if WEIGHT_MAJOR:
+        acc = tl.zeros((BN, BM), tl.float32)
+    else:
+        acc = tl.zeros((BM, BN), tl.float32)
     chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
     for offset in range(chunk):
         block = split * chunk + offset
@@ -113,7 +119,12 @@ def _gate_up(
             (column[:, None] < N // 2) & (s[None, :] < K // 16),
             0,
         ).to(tl.float8e4nv, bitcast=True)
-        acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc)
+        if WEIGHT_MAJOR:
+            acc = tl.dot_scaled(tl.trans(b), sb, "e2m1", tl.trans(a), sa, "e2m1", acc)
+        else:
+            acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc)
+    if WEIGHT_MAJOR:
+        acc = tl.trans(acc)
     if SPLIT_K > 1:
         tl.store(
             C + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
@@ -135,6 +146,18 @@ def _gate_up(
 
 
 _gate_up_sm100 = sm100_scaled_gemm(_gate_up)
+_gate_up_sm100_small = sm100_scaled_gemm(_gate_up, weight_major=(256, 2))
+
+
+def _gate_up_kernel(max_rows, k, split_k):
+    """The tuner for a declared row bound: a tuned pick is looked up by the
+    example M alone, which a dynamic export can share with a decode step."""
+    if not is_sm100():
+        return _gate_up
+    # Whole K256 tiles keep the split boundaries of the K128 tiles.
+    if max_rows is not None and max_rows <= 16 and k % (256 * split_k) == 0:
+        return _gate_up_sm100_small
+    return _gate_up_sm100
 
 
 @triton.jit
@@ -185,12 +208,17 @@ def _launch_w4a4_gate_up_impl(
             split_k,
         )
 
+    kernel = _gate_up_kernel(max_rows, k, split_k)
+    # PyTorch analyzes a kernel only with every argument passed; the SM100 tiles
+    # carry WEIGHT_MAJOR themselves.
+    flags = {"WEIGHT_MAJOR": False} if kernel is _gate_up else {}
     launch_nvfp4_kernel(
-        _gate_up_sm100 if is_sm100() else _gate_up,
+        kernel,
         grid,
         (a, sa, g, qdata, scale, pts, partial, m, n, k, split_k),
         7,
         ROW_PTS=pts.numel() != 1,
+        **flags,
     )
     if split_k > 1 and not _QUEUING_ONLY.get():
         wrap_triton(_reduce_gate_up)[(triton.cdiv(m * (n // 2), 256),)](

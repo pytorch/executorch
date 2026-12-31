@@ -333,6 +333,48 @@ def test_gate_up_launch_ttir(arch):
         assert {item.name for item in access.read_writes.writes} == {"C"}
 
 
+@pytest.mark.skipif(not nvfp4_gated_gemm.is_sm100(), reason="SM100 or SM103 required")
+@pytest.mark.parametrize("m", [7, 16])
+@pytest.mark.parametrize("split", [1, 2])
+@pytest.mark.parametrize("row_scales", [False, True])
+def test_sm100_gate_up_weight_major(m, split, row_scales):
+    """Check both the unsplit epilogue and each split-K partial bit for bit."""
+    k = 1024
+    w = CudaNVFP4Tensor.fuse_along_output(shards(k, device="cuda")[:2])
+    # Include several N tiles and an incomplete final gate/up tile.
+    q, scale = w.qdata.repeat(8, 1), w.scale.repeat(8, 1)
+    pts = (
+        w.per_tensor_scale.flatten().repeat(8)
+        if row_scales
+        else torch.tensor([0.25], device="cuda")
+    )
+    n = q.shape[0]
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    args = (*nvfp4_quantize_activation(x), q, scale, pts)
+    kernel = nvfp4_gated_gemm._gate_up_kernel(m, k, split)
+    # A cached winner at this example M must not reach a wider dynamic export.
+    for bound in (64, None):
+        large = nvfp4_gated_gemm._gate_up_kernel(bound, k, split)
+        assert large is not kernel
+        assert all(not c.kwargs["WEIGHT_MAJOR"] for c in large.configs)
+
+    def run(config):
+        shape = (split, m, n) if split > 1 else (m, n // 2)
+        out = torch.full(shape, torch.nan, device="cuda")
+        kernel.fn[(triton.cdiv(n, config.kwargs["BN"]), split)](
+            *args, out, m, n, k, split, ROW_PTS=row_scales, **config.all_kwargs()
+        )
+        assert torch.isfinite(out).all()
+        return out
+
+    tiles = [c for c in kernel.configs if c.kwargs["BN"] == 128]
+    baseline = next(c for c in tiles if not c.kwargs["WEIGHT_MAJOR"])
+    candidate = next(c for c in tiles if c.kwargs["WEIGHT_MAJOR"])
+    assert torch.equal(
+        run(candidate).view(torch.int32), run(baseline).view(torch.int32)
+    )
+
+
 @CUDA
 @NATIVE_FP4
 @pytest.mark.parametrize("wide", [False, True])
