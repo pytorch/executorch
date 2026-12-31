@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -66,6 +67,8 @@ from executorch.examples.models.muse_glimmer.model.model import (
 )
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     enable_offgraph_kv_cache,
+)
+from executorch.examples.models.muse_glimmer.source_transformations.kv_cache import (
     nvfp4_kv_layer_dtypes,
     q4_gs32_zpf16_kv_layer_dtypes,
 )
