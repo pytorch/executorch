@@ -8,6 +8,7 @@
 
 #include <executorch/backends/xnnpack/runtime/XNNCompiler.h>
 #include <executorch/backends/xnnpack/runtime/XNNPACKBackend.h>
+#include <executorch/backends/xnnpack/runtime/XNNStatus.h>
 #include <executorch/backends/xnnpack/runtime/XNNWeightsCache.h>
 #include <executorch/backends/xnnpack/runtime/XNNWorkspace.h>
 #include <executorch/backends/xnnpack/runtime/XnnpackBackendOptions.h>
@@ -52,8 +53,8 @@ class XnnpackBackend final
     if (status != xnn_status_success) {
       ET_LOG(
           Error,
-          "Failed to initialize, XNNPACK status: 0x%x",
-          (unsigned int)status);
+          "Failed to initialize, XNNPACK status: %s",
+          xnnpack::delegate::xnn_status_to_string(status));
       return;
     }
   }
