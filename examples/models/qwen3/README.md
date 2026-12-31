@@ -68,5 +68,52 @@ Note that you have to apply the chat template manually for the C++ runner.
 
 To run the model on an example iOS or Android app, see the Llama README's [Step 5: Build Mobile apps](../llama/README.md#step-5-build-mobile-apps) section.
 
+### Compare base and LoRA inference on CPU
+
+Use the [multimethod CI workflow](../../../.ci/scripts/test_lora_multimethod.sh)
+to compare `base_forward` and `lora_forward` in one XNNPACK program. Both
+methods use 8da4w quantization with group size 32. The standalone
+`qwen3_xnnpack_lora.yaml` defaults to FP32, so comparing its output with
+this program would also measure the effect of quantization.
+
+From the repository root, run the following in Bash with the LLM export
+dependencies and `huggingface_hub` installed. Use a fresh output directory.
+The model and math adapter revisions match the CI example.
+
+```bash
+set -e
+out=$(mktemp -d /tmp/qwen3-lora.XXXXXXXX)
+echo "Output directory: $out"
+base=$(python -m executorch.examples.models.llama.hf_download snapshot \
+  Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca)
+adapter=$(python -c 'from huggingface_hub import snapshot_download
+print(snapshot_download("lucylq/qwen3_06B_lora_math",
+    revision="0e6bc3a88a597c5abc4872734eec8db3a9fdd846",
+    allow_patterns=["adapter_config.json", "adapter_model.safetensors"]))')
+python -m executorch.examples.models.qwen3.convert_weights "$base" "$out/base.pth"
+export LORA_ADAPTER_CHECKPOINT="$adapter/adapter_model.safetensors"
+export LORA_ADAPTER_CONFIG="$adapter/adapter_config.json"
+python -m extension.llm.export.export_llm \
+  --config examples/models/qwen3/config/qwen3_multimethod.yaml \
+  "+base.checkpoint=$out/base.pth" "export.output_name=$out/multimethod.pte"
+```
+
+With `llama_main` built, run both methods in the same shell using the
+same prompt and greedy decoding. Each process starts with a fresh cache.
+
+```bash
+for method in base_forward lora_forward; do
+  echo "$method"
+  cmake-out/examples/models/llama/llama_main \
+    --model_path="$out/multimethod.pte" --method_name="$method" \
+    --tokenizer_path="$base/" --temperature=0 --seq_len=100 \
+    --prompt=$'<|im_start|>user\nCalculate 15% of 80?<|im_end|>\n<|im_start|>assistant\n'
+done
+```
+
+Compare the completions as a smoke test. A change in logits can leave
+greedy tokens unchanged. For an Arm&reg; delegate comparison, compare each
+method against its corresponding CPU result at the same precision.
+
 ### FAQ
 For more help with exporting or running this model, feel free to ask in our [discord channel](https://discord.gg/UEjkY9Zs).
