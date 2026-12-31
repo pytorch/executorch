@@ -133,6 +133,32 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "qwen3_decoder",
+    srcs = ["qwen3_decoder.py"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/cache:positioned_static_layer",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "qwen3_tts",
+    srcs = glob(["qwen3_tts/**/*.py"]),
+    deps = [
+        ":export_core",
+        ":export_transforms",
+        ":qwen3_decoder",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "supertonic",
     srcs = [
         "supertonic/adapter.py",
@@ -181,6 +207,7 @@ fbcode_target(
         ":export_quantization",
         ":phonon",
         ":pocket_tts",
+        ":qwen3_tts",
         ":supertonic",
         ":whisper",
         "//caffe2:torch",
@@ -225,6 +252,28 @@ fbcode_target(
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_qwen3_tts",
+    srcs = [
+        "tests/test_qwen3_tts_assets.py",
+        "tests/test_qwen3_tts_codec.py",
+        "tests/test_qwen3_tts_talker.py",
+    ],
+    env = {"MKL_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+    deps = [
+        ":export_core",
+        ":export_lowering",
+        ":qwen3_tts",
+        "//caffe2:torch",
+        "//executorch/extension/pybindings:portable_lib",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/tokenizers:tokenizers",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
 )

@@ -107,6 +107,52 @@ class ConvTranspose1dAsConv1d(nn.Module):
         return y if self.bias is None else y + self.bias.view(1, -1, 1)
 
 
+class Conv1dAs2d(nn.Module):
+    """Keep the 4-D weight constant for backend prepacking."""
+
+    def __init__(self, conv: nn.Conv1d):
+        super().__init__()
+        self.weight = nn.Parameter(
+            conv.weight.detach().unsqueeze(2), requires_grad=False
+        )
+        self.bias = conv.bias
+        self.stride = (1, conv.stride[0])
+        self.padding = (0, conv.padding[0])
+        self.dilation = (1, conv.dilation[0])
+        self.groups = conv.groups
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, n = x.shape
+        y = F.conv2d(
+            x.reshape(b, c, 1, n),
+            self.weight,
+            self.bias,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+        )
+        return y.reshape(b, y.shape[1], y.shape[3])
+
+
+class UpsampleConv2d(nn.Module):
+    def __init__(self, conv: ConvTranspose1dAsConv1d):
+        super().__init__()
+        self.weight = nn.Parameter(
+            conv.weight.detach().unsqueeze(2), requires_grad=False
+        )
+        self.bias = conv.bias
+        self.out_channels = conv.out_channels
+        self.stride = conv.stride
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, n = x.shape
+        y = F.conv2d(x.reshape(b, c, 1, n), self.weight, padding=(0, 1))
+        y = y.reshape(b, self.out_channels, self.stride, n + 1).transpose(2, 3)
+        y = y.reshape(b, self.out_channels, (n + 1) * self.stride)
+        return y if self.bias is None else y + self.bias.view(1, -1, 1)
+
+
 class DepthwiseConvTranspose1dAsMul(nn.Module):
     """Requires a bias-free depthwise convolution with kernel_size == 2 * stride."""
 

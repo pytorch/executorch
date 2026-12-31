@@ -1,0 +1,11 @@
+Qwen3-TTS attribution
+====================
+
+The CustomVoice talker, code predictor, and 12 Hz speech tokenizer decoder
+follow Qwen3-TTS as distributed in the qwen-tts 0.1.1 release:
+
+  https://github.com/Qwen/Qwen3-TTS
+  https://pypi.org/project/qwen-tts/0.1.1/
+
+Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0. See LICENSE.qwen3-tts.

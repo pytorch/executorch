@@ -296,18 +296,20 @@ def _lower_pte(bundle, recipe, programs, observed) -> ExportSession:
                     record_weight_layouts,
                 ],
             )
-    session = export(
-        models,
-        example_inputs={
-            name: [method.example_inputs] for name, method in bundle.methods.items()
-        },
-        dynamic_shapes={
-            name: method.dynamic_shapes for name, method in bundle.methods.items()
-        },
-        constant_methods={**bundle.metadata, **bundle.constant_tensors},
-        export_recipe=recipe,
-        name=bundle.name,
-    )
+    # Fake convolution's MKLDNN size check would narrow dynamic shape ranges.
+    with torch.backends.mkldnn.flags(enabled=False):
+        session = export(
+            models,
+            example_inputs={
+                name: [method.example_inputs] for name, method in bundle.methods.items()
+            },
+            dynamic_shapes={
+                name: method.dynamic_shapes for name, method in bundle.methods.items()
+            },
+            constant_methods={**bundle.metadata, **bundle.constant_tensors},
+            export_recipe=recipe,
+            name=bundle.name,
+        )
     _check_pte_state(bundle, session.get_executorch_program_manager())
     return session
 
@@ -323,7 +325,9 @@ def _check_pte_state(bundle, programs) -> None:
         ]
         written[method] = set(signature.buffers_to_mutate.values())
         used[method] = set(signature.inputs_to_buffers.values())
-        delegated[method] = {name for s in inner for name in s.inputs_to_buffers.values()}
+        delegated[method] = {
+            name for s in inner for name in s.inputs_to_buffers.values()
+        }
         mutable.update(written[method], *(s.buffers_to_mutate.values() for s in inner))
     _check_starts_at_zero(bundle, written)
     if not bundle.shared_state:
