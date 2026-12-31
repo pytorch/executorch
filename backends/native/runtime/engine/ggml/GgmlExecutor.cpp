@@ -248,16 +248,20 @@ struct StateBlock {
   ggml_backend_buffer_ptr buffer;
 };
 
-// Whether a node of `method` reads value `id`, or the method returns it.
+bool is_write_back_target(const Method& method, ValueId id) {
+  return std::ranges::any_of(method.output_specs, [id](const OutputSpec& spec) {
+    return spec.kind == OutputKind::BufferMutation && spec.target_id == id;
+  });
+}
+
 // Quantization parameters are bound but only read through their weight.
 bool graph_uses(const Method& method, ValueId id) {
   const std::vector<ValueId>& outputs = method.graph.output_ids;
   return !method.graph.value(id).consumer_ids.empty() ||
-      std::find(outputs.begin(), outputs.end(), id) != outputs.end();
+      std::find(outputs.begin(), outputs.end(), id) != outputs.end() ||
+      is_write_back_target(method, id);
 }
 
-// Whether `method` writes what `binding` binds: as a mutated binding, through
-// an output that writes back to it, or by a node that mutates it in place.
 bool writes_binding(const Method& method, const DataBinding& binding) {
   const ValueId id = binding.value_id;
   if (binding.mutated) {
@@ -266,9 +270,7 @@ bool writes_binding(const Method& method, const DataBinding& binding) {
   if (!valid(id)) {
     return false;
   }
-  if (std::ranges::any_of(method.output_specs, [id](const OutputSpec& spec) {
-        return spec.kind == OutputKind::BufferMutation && spec.target_id == id;
-      })) {
+  if (is_write_back_target(method, id)) {
     return true;
   }
   const auto mutates_id = [id](const NamedArgument& input) {

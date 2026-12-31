@@ -1685,6 +1685,26 @@ TEST(GgmlEngineTest, SharedBufferLivesWithItsContext) {
   EXPECT_EQ(run_read(*reader), filled(6.0f));
 }
 
+TEST(GgmlEngineTest, WriteOnlyBufferSurvivesWriterRelease) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {4});
+  program.buffer("state", {4});
+  program.end_method("write", "x", fbs::OutputKind::BUFFER_MUTATION, "state");
+  program.buffer("state", {4});
+  program.end_method("read", "state");
+
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish_program());
+  auto writer = context->compile("write");
+  ASSERT_EQ(writer->num_outputs(), 0);
+  const auto input = filled(5.0f);
+  writer->set_input(0, input.data(), input.size(), ScalarType::Float);
+  writer->execute();
+  writer.reset();
+  auto reader = context->compile("read");
+  EXPECT_EQ(run_read(*reader), input);
+}
+
 TEST(GgmlEngineTest, ContextsDoNotShareMutableBuffers) {
   auto host = GgmlEngineHost::create();
   const std::vector<uint8_t> program = make_counter_program();
