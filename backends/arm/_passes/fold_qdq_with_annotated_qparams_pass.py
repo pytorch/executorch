@@ -6,7 +6,7 @@
 
 import copy
 
-from typing import cast, ClassVar, Optional, Set, Type
+from typing import Any, Callable, cast, ClassVar, Optional, Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass, ArmPass
@@ -23,7 +23,12 @@ from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.remove_noop_pass import RemoveNoopPass
 from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
-from executorch.backends.arm.constants import DQ_OPS, Q_OPS
+from executorch.backends.arm.constants import (
+    DEQUANT_PER_TENSOR_OP,
+    DQ_OPS,
+    Q_OPS,
+    QUANT_PER_TENSOR_OP,
+)
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.exir import ExportedProgram
 
@@ -158,6 +163,151 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         self.exported_program = exported_program
         self.preserve_partial_binary_tensor_qdq = preserve_partial_binary_tensor_qdq
 
+    def _extract_dq_qargs(self, arg: Node) -> QuantArgs:
+        args = arg.args
+        scales = args[1]
+        if (
+            isinstance(scales, Node)
+            and self.exported_program is not None
+            and is_param_node(self.exported_program, scales)
+        ):
+            scales = get_param_tensor(self.exported_program, scales)
+        zps = args[2]
+        if (
+            isinstance(zps, Node)
+            and self.exported_program is not None
+            and is_param_node(self.exported_program, zps)
+        ):
+            zps = get_param_tensor(self.exported_program, zps)
+        return QuantArgs.from_operator(arg.target, (args[0], scales, zps, *args[3:]))
+
+    @staticmethod
+    def _is_scalar_qargs(q: QuantArgs) -> bool:
+        return (
+            not q.per_channel
+            and isinstance(q.scale, (int, float))
+            and isinstance(q.zp, int)
+        )
+
+    @staticmethod
+    def _make_qdq(
+        graph: torch.fx.Graph,
+        op: Callable[..., Any],
+        inp: Node,
+        q: QuantArgs,
+        src_meta: dict[str, Any],
+    ) -> Node:
+        n = graph.call_function(op, (inp, q.scale, q.zp, q.qmin, q.qmax, q.dtype))
+        if isinstance(val := src_meta.get("val"), torch.Tensor):
+            dtype = q.dtype if op == QUANT_PER_TENSOR_OP else torch.float32
+            n.meta["val"] = val.new_empty(val.shape, dtype=dtype)
+        if (stack_trace := src_meta.get("stack_trace")) is not None:
+            n.meta["stack_trace"] = stack_trace
+        return n
+
+    def _extract_mismatched_cat_qparams(
+        self, node: Node
+    ) -> Optional[
+        tuple[
+            list[Node], list[QuantArgs], list[tuple[Node, QuantArgs]], QuantArgs, bool
+        ]
+    ]:
+        if node.target != exir_ops.edge.aten.cat.default or not node.args:
+            return None
+        raw_inputs = node.args[0]
+        if not isinstance(raw_inputs, (list, tuple)) or not raw_inputs:
+            return None
+        if not all(isinstance(e, Node) and e.target in DQ_OPS for e in raw_inputs):
+            return None
+        inputs = [cast(Node, e) for e in raw_inputs]
+        in_qargs = [self._extract_dq_qargs(e) for e in inputs]
+        users = list(node.users)
+        if not users or not all(
+            u.target in Q_OPS and u.args and u.args[0] is node for u in users
+        ):
+            return None
+        out_q_users = [(u, QuantArgs.from_operator(u.target, u.args)) for u in users]
+        if not all(
+            self._is_scalar_qargs(q) for q in in_qargs + [q for _, q in out_q_users]
+        ):
+            return None
+
+        target = (
+            in_qargs[0]
+            if all(q == in_qargs[0] for q in in_qargs)
+            else out_q_users[0][1]
+        )
+        if all(q == target for q in in_qargs) and all(
+            q == target for _, q in out_q_users
+        ):
+            return None
+        return inputs, in_qargs, out_q_users, target, isinstance(raw_inputs, tuple)
+
+    @staticmethod
+    def _clone_dq_if_shared(graph: torch.fx.Graph, elem: Node) -> Node:
+        if len(elem.users) <= 1:
+            return elem
+        dq_src = graph.call_function(cast(Callable[..., Any], elem.target), elem.args)
+        if isinstance(val := elem.meta.get("val"), torch.Tensor):
+            dq_src.meta["val"] = val.new_empty(val.shape, dtype=val.dtype)
+        if (st := elem.meta.get("stack_trace")) is not None:
+            dq_src.meta["stack_trace"] = st
+        return dq_src
+
+    def _fold_cat_with_mismatched_qparams(
+        self, graph_module: GraphModule, node: Node
+    ) -> bool:
+        """Fold aten.cat directly while keeping DQ->Q rescale edges on
+        mismatches.
+        """
+        extracted = self._extract_mismatched_cat_qparams(node)
+        if extracted is None:
+            return False
+        inputs, in_qargs, out_q_users, target, was_tuple = extracted
+
+        graph = graph_module.graph
+        remapped: dict[Node, Node] = {}
+        dqs_to_prune: set[Node] = set()
+        new_inputs = list(inputs)
+        with graph.inserting_before(node):
+            for idx, (elem, qargs) in enumerate(zip(inputs, in_qargs)):
+                if qargs == target:
+                    new_inputs[idx] = cast(Node, elem.args[0])
+                    dqs_to_prune.add(elem)
+                    continue
+                if elem not in remapped:
+                    dq_src = self._clone_dq_if_shared(graph, elem)
+                    remapped[elem] = self._make_qdq(
+                        graph, QUANT_PER_TENSOR_OP, dq_src, target, elem.meta
+                    )
+                new_inputs[idx] = remapped[elem]
+
+        node.update_arg(0, tuple(new_inputs) if was_tuple else new_inputs)
+        for dq in dqs_to_prune:
+            if not dq.users:
+                graph.erase_node(dq)
+
+        node.meta["input_qparams"] = {0: target}
+        node.meta["output_qparams"] = {0: target}
+        if (special := _get_special_dtype(target)) and node.all_input_nodes:
+            node.all_input_nodes[0].meta[TosaSpecialDtype.meta_key()] = special
+
+        mismatched_outs = [u for u, q in out_q_users if q != target]
+        if mismatched_outs:
+            with graph.inserting_after(node):
+                dq_out = self._make_qdq(
+                    graph, DEQUANT_PER_TENSOR_OP, node, target, node.meta
+                )
+            for u in mismatched_outs:
+                u.replace_input_with(node, dq_out)
+
+        for u, q in out_q_users:
+            if q == target:
+                u.replace_all_uses_with(node)
+                graph.erase_node(u)
+
+        return True
+
     def _extract_input_params(
         self, arg_list: list[Node]
     ) -> tuple[Optional[QuantArgs], set[Node]]:
@@ -168,24 +318,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
                 return None, set()
             arg_quant: Optional[QuantArgs] = None
             if arg.target in DQ_OPS:
-                args = arg.args
-                scales = args[1]
-                if (
-                    isinstance(scales, Node)
-                    and self.exported_program is not None
-                    and is_param_node(self.exported_program, scales)
-                ):
-                    scales = get_param_tensor(self.exported_program, scales)
-                zps = args[2]
-                if (
-                    isinstance(zps, Node)
-                    and self.exported_program is not None
-                    and is_param_node(self.exported_program, zps)
-                ):
-                    zps = get_param_tensor(self.exported_program, zps)
-                arg_quant = QuantArgs.from_operator(
-                    arg.target, (args[0], scales, zps, *args[3:])
-                )
+                arg_quant = self._extract_dq_qargs(arg)
                 nodes_to_remove.add(arg)
             if arg_quant is not None:
                 if input_qparams is None:
@@ -404,6 +537,11 @@ class FoldAndAnnotateQParamsPass(ArmPass):
                     f'Unexpected key "output_qparams" found in meta for node {n}. '
                     "output_qparams should not have been set at this point"
                 )
+
+            if self._fold_cat_with_mismatched_qparams(graph_module, n):
+                graph_modified = True
+                metadata_modified = True
+                continue
 
             input_qparams: dict[int, QuantArgs] = {}
             input_nodes_to_remove: dict[int, set[Node]] = {}
