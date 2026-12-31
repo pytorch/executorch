@@ -26,6 +26,7 @@ using ptn::kLong;
 } // namespace
 
 Config Config::load(ProgramRef model) {
+  const bool has_bos_method = model.signature("bos_embeds").has_value();
   const int64_t max_context = require_int(model, "max_context", 1, 1 << 20);
   Config config{
       require_int(model, "dim", 1, 1 << 16),
@@ -38,8 +39,10 @@ Config Config::load(ProgramRef model) {
           std::numeric_limits<double>::lowest(),
           std::numeric_limits<double>::max()),
       require_double(model, "temperature", 0.0, 100.0),
-      require_int(
-          model, "audio_bos_id", 0, std::numeric_limits<int64_t>::max()),
+      has_bos_method
+          ? std::nullopt
+          : std::optional(require_int(
+                model, "audio_bos_id", 0, std::numeric_limits<int64_t>::max())),
   };
   const int64_t d = config.dim, p = config.max_prefill;
   require_signature(
@@ -47,6 +50,9 @@ Config Config::load(ProgramRef model) {
       "text_embed",
       {{kLong, {1, p}, {1, 1}}},
       {{kFloat, {1, p, d}, {1, 1, d}}});
+  if (has_bos_method) {
+    require_signature(model, "bos_embeds", {}, {{kFloat, {1, 1, d}}});
+  }
   require_signature(
       model,
       "flow_lm",
@@ -62,7 +68,7 @@ Config Config::load(ProgramRef model) {
 FlowLm::FlowLm(RunnerRef session, const Config& config)
     : session_(session),
       config_(config),
-      bos_embeds_(embed_tokens({&config.audio_bos_id, 1})),
+      bos_embeds_(bos_embeds()),
       noise_(config.latent_dim),
       latent_(config.latent_dim),
       next_embeds_(config.dim) {}
@@ -88,6 +94,18 @@ std::vector<float> FlowLm::embed_tokens(std::span<const int64_t> tokens) const {
       "text_embed",
       {{kLong, {1, seq}, const_cast<int64_t*>(tokens.data())}},
       {{kFloat, {1, seq, config_.dim}, embeds.data()}});
+  return embeds;
+}
+
+std::vector<float> FlowLm::bos_embeds() const {
+  if (config_.audio_bos_id) {
+    return embed_tokens({&*config_.audio_bos_id, 1});
+  }
+  std::vector<float> embeds(config_.dim);
+  run(session_,
+      "bos_embeds",
+      {},
+      {{kFloat, {1, 1, config_.dim}, embeds.data()}});
   return embeds;
 }
 

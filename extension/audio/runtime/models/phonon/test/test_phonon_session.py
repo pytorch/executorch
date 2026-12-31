@@ -45,6 +45,17 @@ class VoiceAwareFlowLm(fixture.FlowLm):
         return super().forward(embeds, positions, noise + self.channel_sum)
 
 
+class MimiWithoutState(torch.nn.Module):
+    def forward(self, latent):
+        return torch.cat([latent, latent[:, :, :1]], dim=2)
+
+
+class MimiWithWrongState(fixture.MimiWithState):
+    def forward(self, latent, frames):
+        pcm, frames = super().forward(latent, frames)
+        return pcm, frames.repeat(2)
+
+
 class PhononSessionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -58,13 +69,17 @@ class PhononSessionTest(unittest.TestCase):
             ({1: frames},),
         )
 
-        def package(name, eos_position, frame_rate, **metadata):
+        def package(name, eos_position, frame_rate, pte=False, mimi=None, **metadata):
             directory = Path(cls.temp.name) / name
             directory.mkdir()
-            fixture.save_package(
+            save = fixture.save_pte_package if pte else fixture.save_package
+            extra = {"voice_embed": cls.voice_embed}
+            if mimi is not None:
+                extra["mimi_decode"] = mimi
+            save(
                 directory,
                 "phonon",
-                fixture.export_programs(eos_position, {"voice_embed": cls.voice_embed}),
+                fixture.export_programs(eos_position, extra, pte=pte),
                 frame_rate,
                 **metadata,
             )
@@ -80,6 +95,46 @@ class PhononSessionTest(unittest.TestCase):
         cls.budget = package("budget", 10**6, frame_rate=0.25)
         cls.bad_dim = package("bad_dim", 10**6, frame_rate=1.0, dim=0)
         cls.bad_prefill = package("bad_prefill", 10**6, frame_rate=1.0, max_prefill=8)
+        cls.eos_pte = package("eos_pte", cls.short_start + 1, 10.0, pte=True)
+        (cls.eos_pte / "phonon.pte").rename(cls.eos_pte / "phonon_8da4w.pte")
+        cls.external_pte = package(
+            "external", cls.short_start + 1, 10.0, pte=True, external_constants=True
+        )
+        cls.budget_pte = package("budget_pte", 10**6, 0.25, pte=True)
+        cls.missing_model = package(
+            "missing_model", 0, 1.0, pte=True, include_model=False
+        )
+        cls.empty_model = package("empty_model", 0, 1.0, pte=True, model="")
+        cls.bad_model = package("bad_model", 0, 1.0, pte=True, model=7)
+        cls.bad_dim_pte = package("bad_dim_pte", 10**6, 1.0, pte=True, dim=0)
+        cls.bad_rate = package("bad_rate", 0, 1.0, pte=True, sample_rate=0)
+        cls.bad_bos = package(
+            "bad_bos",
+            0,
+            1.0,
+            pte=True,
+            bos_embeds=torch.full((1, 1, fixture.DIM + 1), fixture.BOS),
+        )
+        cls.scalar_bos = package("scalar_bos", 0, 1.0, pte=True, bos_embeds=1)
+        cls.bad_flag = package("bad_flag", 0, 1.0, pte=True, mimi_state_in_program=2)
+        latent = torch.zeros(1, 1, fixture.LATENT_DIM)
+        cls.no_state = package(
+            "no_state",
+            0,
+            1.0,
+            pte=True,
+            mimi=(MimiWithoutState(), (latent,), None),
+        )
+        cls.bad_state = package(
+            "bad_state",
+            0,
+            1.0,
+            pte=True,
+            mimi=(MimiWithWrongState(), (latent, torch.zeros(1)), None),
+        )
+        cls.bad_prefill_pte = package(
+            "bad_prefill_pte", 10**6, 1.0, pte=True, max_prefill=8
+        )
 
     def test_prefills_projected_half_precision_voice(self):
         programs = fixture.export_programs(
@@ -102,47 +157,81 @@ class PhononSessionTest(unittest.TestCase):
         np.testing.assert_array_equal(pcm, expected)
 
     def test_generates_until_three_frames_after_end_of_speech(self):
-        pcm, status = fixture.synthesize(self.eos, SHORT, temperature=0)
+        for eos in (self.eos, self.eos_pte):
+            with self.subTest(package=eos.name):
+                pcm, status = fixture.synthesize(eos, SHORT, temperature=0)
 
+                np.testing.assert_array_equal(
+                    pcm, fixture.frames(0, self.short_start, 6)
+                )
+                self.assertEqual(status, "complete")
+
+    def test_loads_external_weights(self):
+        self.assertTrue(any(p.suffix == ".ptd" for p in self.external_pte.iterdir()))
+        pcm, _ = fixture.synthesize(self.external_pte, SHORT, temperature=0)
         np.testing.assert_array_equal(pcm, fixture.frames(0, self.short_start, 6))
-        self.assertEqual(status, "complete")
 
     def test_continues_mimi_across_chunks_until_the_frame_budget(self):
         first, second = (len(self.tokens.encode(s)) for s in (FIRST, SECOND))
         self.assertTrue(first <= 50 and second <= 50 and first + second > 50)
         n1, n2 = (math.ceil((t / 3 + 2) * 0.25) for t in (first, second))
 
-        pcm, status = fixture.synthesize(
-            self.budget, f"{FIRST} {SECOND}", temperature=0
-        )
+        for budget in (self.budget, self.budget_pte):
+            with self.subTest(package=budget.name):
+                pcm, status = fixture.synthesize(
+                    budget, f"{FIRST} {SECOND}", temperature=0
+                )
 
-        self.assertEqual(status, "truncated")
-        np.testing.assert_array_equal(
-            pcm,
-            np.concatenate(
-                [
-                    fixture.frames(0, VOICE_FRAMES + first, n1),
-                    fixture.frames(n1, VOICE_FRAMES + second, n2),
-                ]
-            ),
-        )
+                self.assertEqual(status, "truncated")
+                np.testing.assert_array_equal(
+                    pcm,
+                    np.concatenate(
+                        [
+                            fixture.frames(0, VOICE_FRAMES + first, n1),
+                            fixture.frames(n1, VOICE_FRAMES + second, n2),
+                        ]
+                    ),
+                )
 
     def test_samples_with_the_default_temperature(self):
-        sampled, _ = fixture.synthesize(self.eos, SHORT)
-        explicit, _ = fixture.synthesize(self.eos, SHORT, temperature=0.5)
-        np.testing.assert_array_equal(sampled, explicit)
-        exact = fixture.frames(0, self.short_start, 6)
+        for eos in (self.eos, self.eos_pte):
+            with self.subTest(package=eos.name):
+                sampled, _ = fixture.synthesize(eos, SHORT)
+                explicit, _ = fixture.synthesize(eos, SHORT, temperature=0.5)
+                np.testing.assert_array_equal(sampled, explicit)
+                exact = fixture.frames(0, self.short_start, 6)
 
-        np.testing.assert_array_equal(sampled[:, :2], exact[:, :2])
-        self.assertTrue(np.all(sampled[:, 2] != exact[:, 2]))
+                np.testing.assert_array_equal(sampled[:, :2], exact[:, :2])
+                self.assertTrue(np.all(sampled[:, 2] != exact[:, 2]))
 
     def test_names_what_the_package_gets_wrong(self):
         for package, message in [
+            (self.missing_model, "Package lacks metadata model"),
+            (self.empty_model, "Package metadata model must be a nonempty string"),
+            (self.bad_model, "Package metadata model must be a nonempty string"),
+            (self.bad_rate, "Package metadata sample_rate = 0 is outside"),
+            (
+                self.bad_bos,
+                "bos_embeds output 0: expected Float[1,1,4], got Float[1,1,5]",
+            ),
+            (self.scalar_bos, "bos_embeds output 0 is not a supported tensor"),
+            (self.bad_flag, "mimi_state_in_program = 2 is outside [0, 1]"),
+            (self.no_state, "mimi_decode requires at least one state input"),
+            (self.bad_state, "mimi_decode output 1: expected Float[1], got Float[2]"),
             (self.bad_dim, "phonon: Package metadata dim = 0 is outside [1, 65536]"),
             (
                 self.bad_prefill,
                 "phonon: text_embed input 0: expected Long[1,8] from [1,1], "
                 "got Long[1,16] from [1,1]",
+            ),
+            (
+                self.bad_dim_pte,
+                "phonon: Package metadata dim = 0 is outside [1, 65536]",
+            ),
+            (
+                self.bad_prefill_pte,
+                "phonon: text_embed input 0: expected Long[1,8] from [1,1], "
+                "got Long[1,16]",
             ),
         ]:
             with self.subTest(package=package.name):
@@ -151,6 +240,8 @@ class PhononSessionTest(unittest.TestCase):
                 self.assertIn(message, error.exception.stderr)
 
     def test_rejects_pronunciation_chunks(self):
-        with self.assertRaises(subprocess.CalledProcessError) as error:
-            fixture.synthesize(self.eos, phonemes="hˈaɪ\n")
-        self.assertIn("raw text", error.exception.stderr)
+        for eos in (self.eos, self.eos_pte):
+            with self.subTest(package=eos.name):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    fixture.synthesize(eos, phonemes="hˈaɪ\n")
+                self.assertIn("raw text", error.exception.stderr)

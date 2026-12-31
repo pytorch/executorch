@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -22,7 +23,7 @@ namespace executorch::extension::audio::flow_lm {
 struct Config {
   int64_t dim, latent_dim, max_context, max_prefill;
   double eos_threshold, temperature;
-  int64_t audio_bos_id;
+  std::optional<int64_t> audio_bos_id;
 
   static Config load(ProgramRef model);
 };
@@ -62,6 +63,7 @@ class FlowLm {
 
  private:
   std::vector<float> embed_tokens(std::span<const int64_t> tokens) const;
+  std::vector<float> bos_embeds() const;
   float step(const float* embeds, int64_t seq, int64_t pos);
 
   RunnerRef session_;

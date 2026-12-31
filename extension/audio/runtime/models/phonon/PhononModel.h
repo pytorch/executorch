@@ -19,6 +19,7 @@
 
 namespace executorch::extension::audio::phonon {
 
+// Requires tokenizer.model and default-voice.safetensors.
 std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program);

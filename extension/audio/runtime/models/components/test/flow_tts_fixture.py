@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, to_edge
 from executorch.exir.native import to_native
 
 DIM, LATENT_DIM, FRAME_SAMPLES = 4, 2, 3
@@ -45,7 +46,20 @@ class Mimi(torch.nn.Module):
         return torch.cat([frames.view(1, 1, 1), latent], dim=2)
 
 
-def export_programs(eos_position, extra=None, flow_lm=FlowLm):
+class MimiWithState(torch.nn.Module):
+    def forward(self, latent, frames):
+        frames = frames + 1
+        return torch.cat([frames.view(1, 1, 1), latent], dim=2), frames
+
+
+def mimi_program(pte):
+    latent = torch.zeros(1, 1, LATENT_DIM)
+    if pte:
+        return MimiWithState(), (latent, torch.zeros(1)), None
+    return Mimi(), (latent, torch.ones(1)), None
+
+
+def export_programs(eos_position, extra=None, pte=False, flow_lm=FlowLm):
     seq = torch.export.Dim("seq", min=1, max=MAX_PREFILL)
     weights = torch.zeros(AUDIO_BOS_ID + 1, DIM)
     weights[:, 0] = torch.arange(AUDIO_BOS_ID + 1)
@@ -61,11 +75,7 @@ def export_programs(eos_position, extra=None, flow_lm=FlowLm):
             (torch.zeros(1, 2, DIM), torch.arange(2), torch.zeros(1, LATENT_DIM)),
             ({1: seq}, {0: seq}, None),
         ),
-        "mimi_decode": (
-            Mimi(),
-            (torch.zeros(1, 1, LATENT_DIM), torch.ones(1)),
-            None,
-        ),
+        "mimi_decode": mimi_program(pte),
     } | (extra or {})
     return {
         name: torch.export.export(module, inputs, dynamic_shapes=shapes)
@@ -93,6 +103,45 @@ def save_package(directory, model, programs, frame_rate, temperature=0.5, **meta
         }
         | metadata,
     ).save(str(directory / "model.ptn"))
+    shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
+
+
+def save_pte_package(
+    directory,
+    family,
+    programs,
+    frame_rate,
+    temperature=0.5,
+    *,
+    external_constants=False,
+    include_model=True,
+    **metadata,
+):
+    directory = Path(directory)
+    if include_model:
+        metadata.setdefault("model", family)
+    program = to_edge(
+        programs,
+        constant_methods={
+            "sample_rate": 24000,
+            "mimi_state_in_program": 0,
+            "dim": DIM,
+            "latent_dim": LATENT_DIM,
+            "frame_samples": FRAME_SAMPLES,
+            "frame_rate": float(frame_rate),
+            "max_context": MAX_CONTEXT,
+            "max_prefill": MAX_PREFILL,
+            "eos_threshold": 0.0,
+            "temperature": float(temperature),
+            "bos_embeds": torch.full((1, 1, DIM), BOS),
+        }
+        | metadata,
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).to_executorch(ExecutorchBackendConfig(external_constants=external_constants))
+    with (directory / f"{family}.pte").open("wb") as file:
+        program.write_to_file(file)
+    if external_constants:
+        program.write_tensor_data_to_file(directory)
     shutil.copyfile(TOKENIZER, directory / "tokenizer.model")
 
 
