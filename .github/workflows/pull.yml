@@ -406,9 +406,8 @@ jobs:
           "${audio_tests}::QuantizationTest::test_unsupported_schemes_fail_before_checkpoint_access"
         python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
           --backend xnnpack --out-dir phonon_exports/xnnpack
-        make phonon-cpu
-        cmake-out/examples/models/phonon/phonon_runner \
-          --model_path phonon_exports/xnnpack/phonon.pte \
+        python -m executorch.examples.models.phonon.run_phonon \
+          --model phonon_exports/xnnpack/phonon.pte \
           --text "Hello from ExecuTorch." \
           --output phonon.wav
         # 16-bit mono WAV with at least 0.5 s of audio at 24 kHz.

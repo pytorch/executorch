@@ -51,8 +51,8 @@ state is explicit and starts at zero for each utterance.
 
 XNNPACK runs supported linear and convolution operations. FlowLM attention
 uses `llama::sdpa_with_kv_cache`; the runtime must include the LLM custom
-operators as well as XNNPACK and portable/optimized kernels, as in the Phonon
-CPU build. Encoding new voices is outside this export; `--voice` accepts
+operators as well as XNNPACK and portable/optimized kernels. Encoding new
+voices is outside this export; `--voice` accepts
 another compatible catalog `.safetensors` file containing `audio_prompt`.
 
 The XNNPACK Python runner handles one short utterance at a time and rejects text

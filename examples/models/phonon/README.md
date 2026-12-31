@@ -20,51 +20,26 @@ python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
   --backend "$BACKEND" \
   --out-dir "phonon_exports/$BACKEND"
 
-# Build the matching runner (Vulkan requires the Vulkan SDK and glslc).
-# Remove cmake-out before building for another backend.
-make "phonon-${BACKEND/xnnpack/cpu}"
-
 # Synthesize
-DATA_PATH=""
+DATA=()
 if [ "$BACKEND" = cuda ]; then
-  DATA_PATH="phonon_exports/cuda/aoti_cuda_blob.ptd"
+  DATA=(--data-path phonon_exports/cuda/aoti_cuda_blob.ptd)
 fi
-cmake-out/examples/models/phonon/phonon_runner \
-  --model_path="phonon_exports/$BACKEND/phonon.pte" \
-  --data_path="$DATA_PATH" \
-  --text="Hello from ExecuTorch." \
-  --output=hello.wav
+python -m executorch.examples.models.phonon.run_phonon \
+  --model "phonon_exports/$BACKEND/phonon.pte" "${DATA[@]}" \
+  --text "Hello from ExecuTorch." \
+  --output hello.wav
 # Prints "Wrote hello.wav: 2.16 s of audio, 27 frames, ..." for an FP32 export.
 ```
 
 Export downloads `gradium/phonon-31m-en` at a pinned revision (or reads
 a local directory supplied to `--model`) and writes `phonon.pte`, `phonon.json` (the inputs and
 outputs of its four methods), the tokenizer and the default voice.
-`--voice_path` takes another voice from
+`--voice` takes another voice from
 [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices);
 `--temperature` (0.3 by default, 0 for no noise) and `--seed` control sampling.
-`run_phonon.py` is the same runner in Python and generates the same audio from
-the same program (`python -m executorch.examples.models.phonon.run_phonon
---model phonon_exports/$BACKEND/phonon.pte --text "Hello from ExecuTorch."
---output hello_py.wav`, plus `--data-path` for CUDA).
-
-`--stream` writes 16-bit mono PCM to stdout as each 80 ms frame is decoded,
-instead of the WAV file, so playback starts after the first frame:
-
-```bash
-cmake-out/examples/models/phonon/phonon_runner --model_path=... --text="..." --stream |
-  aplay -q -f S16_LE -r 24000 -c 1     # macOS: play -q -t raw -r 24000 -e signed -b 16 -c 1 -
-```
-
-`--benchmark` synthesizes the text 4 times and prints, for the first (cold)
-run and the median of the other three (warm), the real-time factor (synthesis
-time over audio duration), the time to first audio, the audio duration and the
-median time of a `flow_lm` step and a `mimi_decode` call:
-
-```bash
-cmake-out/examples/models/phonon/phonon_runner --model_path=phonon_exports/xnnpack/phonon.pte \
-  --text="The quick brown fox jumps over the lazy dog." --benchmark
-```
+For C++, the [audio runtime](../../../extension/audio/runtime/README.md)
+runs the same exported directory.
 
 XNNPACK delegates the linear and convolution ops; the flow LM's attention runs
 as the ExecuTorch custom op `llama::sdpa_with_kv_cache`.
@@ -109,10 +84,7 @@ CUDA export requires a CUDA toolkit; with its `nvcc` on `PATH`,
 `./install_executorch.sh` installs CUDA-enabled PyTorch and the CUDA backend.
 Each method runs in one CUDA partition, with float32 inputs and outputs and
 FP32 (or BF16) model computation. Export produces `phonon.pte` and
-`aoti_cuda_blob.ptd`; pass the latter through `--data_path` as shown above. If
-the runner cannot load a method on a system with an older libstdc++, put the
-exporting Python environment's libraries first:
-`export LD_LIBRARY_PATH="$(python -c 'import sys; print(sys.prefix)')/lib:$LD_LIBRARY_PATH"`.
+`aoti_cuda_blob.ptd`; pass the latter through `--data-path` as shown above.
 
 BF16 halves the weights, but small differences grow through the autoregressive
 loop into a different take of the same text; FP32 matches the official runtime

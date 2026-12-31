@@ -1127,10 +1127,9 @@ jobs:
         python -m pytest extension/audio/export/tests/test_phonon.py examples/models/phonon/test_run_phonon.py -q
         python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
           --backend cuda --out-dir phonon_exports/cuda
-        make phonon-cuda
-        cmake-out/examples/models/phonon/phonon_runner \
-          --model_path phonon_exports/cuda/phonon.pte \
-          --data_path phonon_exports/cuda/aoti_cuda_blob.ptd \
+        python -m executorch.examples.models.phonon.run_phonon \
+          --model phonon_exports/cuda/phonon.pte \
+          --data-path phonon_exports/cuda/aoti_cuda_blob.ptd \
           --text "Hello from ExecuTorch." \
           --output phonon.wav
         # 16-bit mono WAV with at least 0.5 s of audio at 24 kHz.

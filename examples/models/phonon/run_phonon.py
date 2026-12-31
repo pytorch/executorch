@@ -36,7 +36,7 @@ def prepare_text(text: str) -> Tuple[str, int]:
     letter or digit. Returns the text and how many frames to keep generating
     after the end-of-speech logit fires (3 for texts of up to 4 words, else 1).
 
-    Letters and digits are ASCII, as in the C++ runner. Numbers, symbols,
+    Only ASCII letters and digits count. Numbers, symbols,
     abbreviations, URLs and other non-word input are not normalized (the
     official runtime has English rules for them)."""
     words = text.split()
@@ -84,8 +84,9 @@ def frame_budget(num_tokens: int, frame_rate: float) -> int:
 
 
 class NoiseGenerator:
-    """Gaussian noise of the flow head, identical to phonon::NoiseGenerator in
-    the C++ runner: splitmix64 uniforms and the Box-Muller transform."""
+    """Gaussian noise of the flow head, identical to NoiseGenerator in
+    extension/audio/runtime/common: splitmix64 uniforms and the Box-Muller
+    transform."""
 
     MASK = (1 << 64) - 1
 
