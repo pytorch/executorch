@@ -1658,6 +1658,36 @@ class TestEmit(unittest.TestCase):
         program_mul._emitter_output.program
         self.assertIsNotNone(program_mul.debug_handle_map)
 
+    def test_emit_delegate_debug_handles_end_with_outputs(self) -> None:
+        """
+        The Inspector pairs the outputs of a delegate with its last debug handles.
+        """
+
+        class AddSinCos(torch.nn.Module):
+            def forward(self, x, y):
+                a = x + y
+                return a, torch.cos(torch.sin(a))
+
+        edge = to_edge(export(AddSinCos(), (torch.ones(2), torch.ones(2)), strict=True))
+        add, sin, cos = (
+            node.meta["debug_handle"]
+            for node in edge.exported_program().graph.nodes
+            if node.op == "call_function"
+        )
+        program = edge.to_backend(ExecutorBackendPartitioner()).to_executorch()
+
+        self.assertEqual(
+            list(program.debug_handle_map["forward"].values()), [[sin, add, cos]]
+        )
+        self.assertEqual(
+            list(
+                program._emitter_output.instruction_id_to_num_outs_map[
+                    "forward"
+                ].values()
+            ),
+            [2],
+        )
+
     def test_final_graph_module_update_debug_handle(self) -> None:
         class SimpleAddMul(torch.nn.Module):
             def __init__(self) -> None:

@@ -2042,6 +2042,44 @@ class TestInspector(unittest.TestCase):
                         f"Stack trace for {op_name} doesn't contain file info",
                     )
 
+    @disable_if(sys.platform.startswith("win"), "Skipping on Windows")
+    def test_numeric_gap_of_delegate_output_used_inside_delegate(self):
+        class AddTanhSigmoid(torch.nn.Module):
+            def forward(self, x, y):
+                a = x + y
+                return a, torch.sigmoid(torch.tanh(a))
+
+        inputs = (torch.tensor([[0.5, -1.0, 2.0]]), torch.tensor([[1.0, 2.0, 0.5]]))
+        program = to_edge_transform_and_lower(
+            export(AddTanhSigmoid(), inputs, strict=True),
+            partitioner=[XnnpackPartitioner()],
+            generate_etrecord=True,
+        ).to_executorch()
+        etrecord = program.get_etrecord()
+        etrecord.update_representative_inputs(list(inputs))
+        module = _load_for_executorch_from_buffer(
+            program.buffer, enable_etdump=True, debug_buffer_size=1024 * 1024
+        )
+        module.forward(inputs)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            etdump_path = os.path.join(tmp_dir, "etdump.etdp")
+            debug_buffer_path = os.path.join(tmp_dir, "debug_buffer.bin")
+            module.write_etdump_result_to_file(etdump_path, debug_buffer_path)
+            if not os.path.exists(etdump_path):
+                self.skipTest(
+                    "Event tracer not enabled. Run with --config executorch.event_tracer_enabled=true"
+                )
+            df = Inspector(
+                etdump_path=etdump_path,
+                etrecord=etrecord,
+                debug_buffer_path=debug_buffer_path,
+            ).calculate_numeric_gap("MSE")
+
+        self.assertEqual(len(df), 2)
+        for gap in df["gap"]:
+            self.assertLess(gap[0], 1e-6)
+
     def _gen_random_float_list(self) -> List[float]:
         return [random.uniform(0, 10) for _ in range(RAW_DATA_SIZE)]
 
