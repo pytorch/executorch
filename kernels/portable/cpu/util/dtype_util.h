@@ -8,12 +8,14 @@
 
 #pragma once
 
+#include <executorch/runtime/kernel/dtype_dispatch.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
 namespace utils {
+
 namespace internal {
 
 template <typename To, typename From>
@@ -434,6 +436,73 @@ bool check_tensor_dtype(
     const Tensor t,
     SupportedTensorDtypes dtypes,
     const ScalarType compute_type);
+
+/// The dtypes check_tensor_dtype admits for supported and CTYPE_COMPUTE.
+template <typename CTYPE_COMPUTE>
+constexpr ::executorch::runtime::DtypeMask supported_dtypes(
+    SupportedTensorDtypes supported) {
+  using ::executorch::runtime::dtype_bit;
+  constexpr ScalarType compute = CppTypeToScalarType<CTYPE_COMPUTE>::value;
+  switch (supported) {
+    case SupportedTensorDtypes::REALHBBF16:
+      return ::executorch::runtime::kRealHBBF16DtypeGroup.kMask;
+    case SupportedTensorDtypes::REALHBF16:
+      return ::executorch::runtime::kRealHBF16DtypeGroup.kMask;
+    case SupportedTensorDtypes::FLOATHBF16:
+      return ::executorch::runtime::kFloatHBF16DtypeGroup.kMask;
+    case SupportedTensorDtypes::INTB:
+      return ::executorch::runtime::kIntBDtypeGroup.kMask;
+    case SupportedTensorDtypes::BOOL:
+      return dtype_bit(ScalarType::Bool);
+    case SupportedTensorDtypes::BOOL_OR_BYTE:
+      return dtype_bit(ScalarType::Bool) | dtype_bit(ScalarType::Byte);
+    case SupportedTensorDtypes::SAME_AS_COMPUTE:
+      return dtype_bit(compute);
+    case SupportedTensorDtypes::SAME_AS_COMMON:
+      return compute == ScalarType::Float ? dtype_bit(ScalarType::Float) |
+              dtype_bit(ScalarType::Half) | dtype_bit(ScalarType::BFloat16)
+                                          : dtype_bit(compute);
+  }
+  return 0;
+}
+
+/// get_load_to_compute_fn for the dtypes of supported that the build keeps.
+template <
+    typename CTYPE_COMPUTE,
+    SupportedTensorDtypes supported,
+    ::executorch::runtime::DtypeMask selected>
+load_to_compute_fn<CTYPE_COMPUTE> get_selected_load_fn(
+    KernelRuntimeContext& ctx,
+    const Tensor& t,
+    const char* name) {
+  load_to_compute_fn<CTYPE_COMPUTE> fn = nullptr;
+  ::executorch::runtime::
+      dispatch_dtype<supported_dtypes<CTYPE_COMPUTE>(supported), selected>(
+          t.scalar_type(), ctx, name, [&](auto dtype) {
+            fn =
+                load_and_convert<CTYPE_COMPUTE, typename decltype(dtype)::type>;
+          });
+  return fn;
+}
+
+/// get_store_compute_to_tensor_fn for the dtypes of supported that the build
+/// keeps.
+template <
+    typename CTYPE_COMPUTE,
+    SupportedTensorDtypes supported,
+    ::executorch::runtime::DtypeMask selected>
+store_compute_to_tensor_fn<CTYPE_COMPUTE> get_selected_store_fn(
+    KernelRuntimeContext& ctx,
+    const Tensor& t,
+    const char* name) {
+  store_compute_to_tensor_fn<CTYPE_COMPUTE> fn = nullptr;
+  ::executorch::runtime::dispatch_dtype<
+      supported_dtypes<CTYPE_COMPUTE>(supported),
+      selected>(t.scalar_type(), ctx, name, [&](auto dtype) {
+    fn = convert_and_store<typename decltype(dtype)::type, CTYPE_COMPUTE>;
+  });
+  return fn;
+}
 
 /// Return the one output type we are willing to emit specialized code
 /// to handle, given a compute type of CTYPE_COMPUTE and supported

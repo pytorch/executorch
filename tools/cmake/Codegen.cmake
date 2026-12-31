@@ -317,6 +317,7 @@ function(generate_bindings_for_kernels)
   set(_gen_command_sources
       ${_out_dir}/RegisterCodegenUnboxedKernelsEverything.cpp
       ${_out_dir}/Functions.h ${_out_dir}/NativeFunctions.h
+      ${_out_dir}/selected_dtype_calls.h
   )
 
   if(GEN_FUNCTIONS_YAML)
@@ -493,14 +494,17 @@ function(gen_operators_lib)
         # Create a custom target for the header to ensure proper dependency
         # tracking
         add_custom_target(
-          selected_portable_kernels_header DEPENDS ${_opvariant_h}
+          selected_portable_kernels_header
+          DEPENDS ${_opvariant_h} ${_out_dir}/selected_dtype_calls.h
         )
         add_dependencies(
           selected_portable_kernels selected_portable_kernels_header
         )
         # Apply the compile definition for dtype selective build
         target_compile_definitions(
-          selected_portable_kernels PRIVATE EXECUTORCH_SELECTIVE_BUILD_DTYPE=1
+          selected_portable_kernels
+          PRIVATE EXECUTORCH_SELECTIVE_BUILD_DTYPE=1
+                  EXECUTORCH_SELECTIVE_BUILD_DTYPE_V2=1
         )
 
         target_link_libraries(${GEN_LIB_NAME} PUBLIC selected_portable_kernels)

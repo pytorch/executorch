@@ -8,6 +8,7 @@
 #include <c10/util/irange.h>
 
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
@@ -15,6 +16,8 @@ namespace torch {
 namespace executor {
 namespace native {
 namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
 
 bool check_flip_args(const Tensor& in, IntArrayRef dims, const Tensor& out) {
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
@@ -44,7 +47,9 @@ Tensor& flip_out(
     const Tensor& in,
     IntArrayRef dims,
     Tensor& out) {
-  (void)ctx;
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&flip_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
 
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
@@ -68,7 +73,8 @@ Tensor& flip_out(
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "flip_out";
 
-  ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
+  dispatch(kRealHBBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+    using CTYPE = typename decltype(in_dtype)::type;
     const CTYPE* in_data = in.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 

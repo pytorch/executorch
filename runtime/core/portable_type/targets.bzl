@@ -81,3 +81,9 @@ def define_common_targets():
             "//executorch/kernels/...",
         ],
     )
+
+    # codegen/gen.py reads the ScalarType names from it.
+    runtime.export_file(
+        name = "scalar_type.h",
+        visibility = ["PUBLIC"],
+    )

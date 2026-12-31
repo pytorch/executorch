@@ -50,6 +50,20 @@ def define_common_targets():
         ],
     )
 
+    runtime.cxx_library(
+        name = "dtype_dispatch",
+        exported_headers = ["dtype_dispatch.h", "dtype_group.h", "dtype_mask.h"],
+        visibility = ["PUBLIC"],
+        exported_deps = [":kernel_includes"],
+    )
+
+    runtime.cxx_library(
+        name = "dtype_selection",
+        exported_headers = ["dtype_selection.h"],
+        visibility = ["PUBLIC"],
+        exported_deps = [":dtype_dispatch"],
+    )
+
     for aten_mode in get_aten_mode_options():
         aten_suffix = "_aten" if aten_mode else ""
 

@@ -61,6 +61,7 @@ def define_common_targets():
             "templates/aten_interned_strings.h": "templates/aten_interned_strings.h",
             "templates/RegisterDispatchDefinitions.ini": "templates/RegisterDispatchDefinitions.ini",
             "templates/RegisterDispatchKeyCustomOps.cpp": "templates/RegisterDispatchKeyCustomOps.cpp",
+            "templates/selected_dtype_calls.h": "templates/selected_dtype_calls.h",
         },
         deps = [
             ":api",

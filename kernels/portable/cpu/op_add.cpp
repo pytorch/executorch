@@ -9,12 +9,32 @@
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
 #include <executorch/kernels/portable/cpu/util/kernel_ops_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kComplexHDtypeGroup;
+using ::executorch::runtime::kRealBDtypeGroup;
+using utils::SupportedTensorDtypes;
+
+// The dtype each kernel computes in. It both chooses the runtime compute dtype
+// and prunes it.
+constexpr ScalarType add_common_dtype(ScalarType a, ScalarType b) {
+  return ::executorch::runtime::promoteTypes(a, b);
+}
+
+// add_scalar_out requires out to have the common dtype, so out's dtype
+// determines the compute dtype whatever the Scalar's dtype.
+constexpr ScalarType add_scalar_compute_dtype(ScalarType out) {
+  return utils::get_compute_type(out);
+}
+
+} // namespace
 
 Tensor& add_out(
     KernelRuntimeContext& ctx,
@@ -22,8 +42,18 @@ Tensor& add_out(
     const Tensor& b,
     const Scalar& alpha,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&add_out>();
+  const auto a_dtypes = kSelectedDtypes.arg_dtypes<1>(a);
+  const auto b_dtypes = kSelectedDtypes.arg_dtypes<2>(b);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto common_dtypes =
+      kSelectedDtypes.compute_dtypes<&add_common_dtype>(a_dtypes, b_dtypes);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&utils::compute_type_of>(common_dtypes);
+
   // Common Dtype
-  ScalarType common_type = promoteTypes(a.scalar_type(), b.scalar_type());
+  ScalarType common_type = common_dtypes.dtype();
 
   // Check Common Dtype
   ET_KERNEL_CHECK(
@@ -44,9 +74,6 @@ Tensor& add_out(
       InvalidArgument,
       out);
 
-  // Compute Dtype
-  ScalarType compute_type = utils::get_compute_type(common_type);
-
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "add.out");
 
@@ -61,35 +88,43 @@ Tensor& add_out(
             a.scalar_type() == out.scalar_type(),
         InvalidArgument,
         out);
-    ET_SWITCH_COMPLEXH_TYPES(out.scalar_type(), ctx, op_name, CTYPE, [&]() {
-      CTYPE val_alpha = utils::scalar_to<CTYPE>(alpha);
-      apply_binary_elementwise_fn<CTYPE, CTYPE, CTYPE>(
-          [val_alpha](const CTYPE val_a, const CTYPE val_b) {
-            return val_a + val_alpha * val_b;
-          },
-          a,
-          b,
-          out);
-    });
+    dispatch(
+        kComplexHDtypeGroup, out_dtypes, ctx, op_name, [&](auto out_dtype) {
+          using CTYPE = typename decltype(out_dtype)::type;
+          CTYPE val_alpha = utils::scalar_to<CTYPE>(alpha);
+          apply_binary_elementwise_fn<CTYPE, CTYPE, CTYPE>(
+              [val_alpha](const CTYPE val_a, const CTYPE val_b) {
+                return val_a + val_alpha * val_b;
+              },
+              a,
+              b,
+              out);
+        });
   } else {
-    ET_SWITCH_REALB_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-      CTYPE_COMPUTE val_alpha;
-      ET_KERNEL_CHECK(
-          ctx, utils::extract_scalar(alpha, &val_alpha), InvalidArgument, );
-      utils::apply_bitensor_elementwise_fn<
-          CTYPE_COMPUTE,
-          op_name,
-          utils::SupportedTensorDtypes::REALHBBF16>(
-          [val_alpha](const auto& val_a, const auto& val_b) {
-            return val_a + val_alpha * val_b;
-          },
-          ctx,
-          a,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          b,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          out);
-    });
+    dispatch(
+        kRealBDtypeGroup,
+        compute_dtypes,
+        ctx,
+        op_name,
+        [&](auto compute_dtype) {
+          using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+          CTYPE_COMPUTE val_alpha;
+          ET_KERNEL_CHECK(
+              ctx, utils::extract_scalar(alpha, &val_alpha), InvalidArgument, );
+          utils::apply_selected_elementwise_fn(
+              [val_alpha](const auto& val_a, const auto& val_b) {
+                return val_a + val_alpha * val_b;
+              },
+              ctx,
+              op_name,
+              compute_dtype,
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  out_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  a_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  b_dtypes));
+        });
   }
 
   return out;
@@ -101,6 +136,13 @@ Tensor& add_scalar_out(
     const Scalar& b,
     const Scalar& alpha,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&add_scalar_out>();
+  const auto a_dtypes = kSelectedDtypes.arg_dtypes<1>(a);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&add_scalar_compute_dtype>(out_dtypes);
+
   // Common Dtype
   ScalarType common_type = utils::promote_type_with_scalar(a.scalar_type(), b);
 
@@ -120,33 +162,32 @@ Tensor& add_scalar_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, a.sizes()) == Error::Ok, InvalidArgument, out);
 
-  // Compute Dtype
-  ScalarType compute_type = utils::get_compute_type(common_type);
-
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "add.Scalar_out");
 
-  ET_SWITCH_REALB_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
-    CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(b);
-    CTYPE_COMPUTE val_alpha;
-    ET_KERNEL_CHECK(
-        ctx, utils::extract_scalar(alpha, &val_alpha), InvalidArgument, );
-    auto val_alpha_times_b = val_alpha * val_b;
-    utils::apply_unitensor_elementwise_fn<
-        CTYPE_COMPUTE,
-        op_name,
-        utils::SupportedTensorDtypes::SAME_AS_COMMON>(
-        [val_alpha_times_b](const auto& val_a) {
-          // Cast here supports vectorization; either it does nothing
-          // or it casts from CTYPE_COMPUTE to
-          // Vectorized<CTYPE_COMPUTE>.
-          return val_a + decltype(val_a)(val_alpha_times_b);
-        },
-        ctx,
-        a,
-        utils::SupportedTensorDtypes::REALHBBF16,
-        out);
-  });
+  dispatch(
+      kRealBDtypeGroup, compute_dtypes, ctx, op_name, [&](auto compute_dtype) {
+        using CTYPE_COMPUTE = typename decltype(compute_dtype)::type;
+        CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(b);
+        CTYPE_COMPUTE val_alpha;
+        ET_KERNEL_CHECK(
+            ctx, utils::extract_scalar(alpha, &val_alpha), InvalidArgument, );
+        auto val_alpha_times_b = val_alpha * val_b;
+        utils::apply_selected_elementwise_fn(
+            [val_alpha_times_b](const auto& val_a) {
+              // Cast here supports vectorization; either it does nothing
+              // or it casts from CTYPE_COMPUTE to
+              // Vectorized<CTYPE_COMPUTE>.
+              return val_a + decltype(val_a)(val_alpha_times_b);
+            },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<SupportedTensorDtypes::SAME_AS_COMMON>(
+                out_dtypes),
+            utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                a_dtypes));
+      });
 
   return out;
 }
