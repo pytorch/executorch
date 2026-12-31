@@ -3659,6 +3659,7 @@ TEST_F(PrefixReuseTest, PromptEndRetentionValidation) {
   for (const auto mode :
        {PromptEndRetention::Newest, PromptEndRetention::InitialAndNewest}) {
     config = ServingRuntimeConfig{};
+    config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
     config.prefix_prompt_end_retention = mode;
     config.prefix_cache_capacity = 0;
     start();
@@ -3666,9 +3667,21 @@ TEST_F(PrefixReuseTest, PromptEndRetentionValidation) {
     ASSERT_TRUE(error);
     EXPECT_EQ(error->code, ErrorCode::InvalidArgument);
     EXPECT_FALSE(runtime->info().ready);
+
+    // Bounded retention requires PromptEndCapture::Every.
+    config = ServingRuntimeConfig{};
+    config.prefix_checkpoint_prompt_end = PromptEndCapture::Initial;
+    config.prefix_prompt_end_retention = mode;
+    config.prefix_cache_capacity = 2;
+    start();
+    const auto err_capture = runtime->open_session_async("invalid").get();
+    ASSERT_TRUE(err_capture);
+    EXPECT_EQ(err_capture->code, ErrorCode::InvalidArgument);
+    EXPECT_FALSE(runtime->info().ready);
   }
   config = ServingRuntimeConfig{};
   config.prefix_cache_capacity = 2;
+  config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
   config.prefix_prompt_end_retention = PromptEndRetention::Newest;
   config.prefix_checkpoint_interval = 8;
   start();
@@ -3678,6 +3691,20 @@ TEST_F(PrefixReuseTest, PromptEndRetentionValidation) {
 
   config = ServingRuntimeConfig{};
   config.prefix_cache_capacity = 2;
+  config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
+  config.prefix_prompt_end_retention = PromptEndRetention::Newest;
+  config.prefix_checkpoint_policy =
+      [](const batching::PrefixIdentity&, batching::Position, bool) {
+        return std::vector<batching::PrefixCheckpoint>{};
+      };
+  start();
+  auto err_policy = runtime->open_session_async("invalid").get();
+  ASSERT_TRUE(err_policy);
+  EXPECT_EQ(err_policy->code, ErrorCode::InvalidArgument);
+
+  config = ServingRuntimeConfig{};
+  config.prefix_cache_capacity = 2;
+  config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
   config.prefix_prompt_end_retention = PromptEndRetention::InitialAndNewest;
   config.prefix_cache_retention = [](const auto&, const auto&) {
     return std::optional<std::size_t>{0};
@@ -3699,29 +3726,34 @@ TEST_F(
   const std::vector<Token> b_prompt{10, 11, 12};
   submit(output(), b_prompt, "b").wait();
 
-  const std::vector<Token> a_turn1{1, 2, 3};
-  const std::vector<Token> a_turn2{1, 2, 3, 100, 4};
-  const std::vector<Token> a_turn3{1, 2, 3, 100, 4, 100, 5};
+  const std::vector<Token> a_turn1{1, 2, 3, 99, 4};
+  const std::vector<Token> a_turn2{1, 2, 3, 100, 5};
+  const std::vector<Token> a_turn3{1, 2, 3, 100, 5, 100, 6};
   submit(output(), a_turn1, "a").wait();
   submit(output(), a_turn2, "a").wait();
   submit(output(), a_turn3, "a").wait();
 
   auto b_replay = output();
-  submit(b_replay, b_prompt, "other_b").wait();
+  submit(b_replay, b_prompt, std::nullopt).wait();
   ASSERT_TRUE(b_replay->terminal);
+  ASSERT_FALSE(b_replay->terminal->error);
   EXPECT_EQ(b_replay->terminal->stats.reused_prompt_tokens, b_prompt.size() - 1);
 
   auto a_newest_replay = output();
-  submit(a_newest_replay, a_turn3, "other_a3").wait();
+  submit(a_newest_replay, a_turn3, std::nullopt).wait();
   ASSERT_TRUE(a_newest_replay->terminal);
+  ASSERT_FALSE(a_newest_replay->terminal->error);
   EXPECT_EQ(
       a_newest_replay->terminal->stats.reused_prompt_tokens,
       a_turn3.size() - 1);
 
+  // Branched older turn of "a" was replaced by a_turn2/a_turn3; only the
+  // shared prefix {1, 2, 3} with a_turn3 remains reusable.
   auto a_old_replay = output();
-  submit(a_old_replay, a_turn1, "other_a1").wait();
+  submit(a_old_replay, a_turn1, std::nullopt).wait();
   ASSERT_TRUE(a_old_replay->terminal);
-  EXPECT_EQ(a_old_replay->terminal->stats.reused_prompt_tokens, 0u);
+  ASSERT_FALSE(a_old_replay->terminal->error);
+  EXPECT_EQ(a_old_replay->terminal->stats.reused_prompt_tokens, 3u);
 }
 
 TEST_F(
@@ -3773,6 +3805,120 @@ TEST_F(
 
 TEST_F(
     PrefixReuseTest,
+    InitialAndNewestKeepsNextCompletedTurnInitialAfterEarlyCancel) {
+  config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
+  config.prefix_prompt_end_retention = PromptEndRetention::InitialAndNewest;
+  config.prefix_cache_capacity = 4;
+  start();
+
+  // Cancel the first turn before its first token so no initial snapshot is
+  // inserted into the cache.
+  const std::vector<Token> cancelled_first{90, 91, 92};
+  executor.cloning.hold();
+  auto first = output();
+  auto first_handle = submit(first, cancelled_first, "a", 4);
+  first_handle.cancel();
+  executor.cloning.release();
+  first_handle.wait();
+  ASSERT_TRUE(first->terminal);
+  EXPECT_EQ(first->terminal->finish_reason, FinishReason::Cancelled);
+
+  // The next completed turn must be tagged initial=true and stay protected
+  // across subsequent turns.
+  const std::vector<Token> a_init{1, 2, 3};
+  const std::vector<Token> a_mid{1, 2, 3, 99, 4};
+  const std::vector<Token> a_newest{1, 2, 3, 100, 5};
+  submit(output(), a_init, "a").wait();
+  submit(output(), a_mid, "a").wait();
+  submit(output(), a_newest, "a").wait();
+
+  auto init_replay = output();
+  submit(init_replay, a_init, std::nullopt).wait();
+  ASSERT_TRUE(init_replay->terminal);
+  ASSERT_FALSE(init_replay->terminal->error);
+  EXPECT_EQ(init_replay->terminal->stats.reused_prompt_tokens, a_init.size() - 1);
+
+  auto mid_replay = output();
+  submit(mid_replay, a_mid, std::nullopt).wait();
+  ASSERT_TRUE(mid_replay->terminal);
+  ASSERT_FALSE(mid_replay->terminal->error);
+  EXPECT_EQ(mid_replay->terminal->stats.reused_prompt_tokens, a_init.size());
+
+  auto newest_replay = output();
+  submit(newest_replay, a_newest, std::nullopt).wait();
+  ASSERT_TRUE(newest_replay->terminal);
+  ASSERT_FALSE(newest_replay->terminal->error);
+  EXPECT_EQ(
+      newest_replay->terminal->stats.reused_prompt_tokens, a_newest.size() - 1);
+}
+
+TEST_F(
+    PrefixReuseTest,
+    PromptEndRetentionKeepsFirstOwnerOnConcurrentSamePromptCapture) {
+  config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
+  config.prefix_prompt_end_retention = PromptEndRetention::Newest;
+  config.prefix_cache_capacity = 3;
+  config.max_prefix_captures = 2;
+  start();
+
+  // Seed a third session "c" so any leak beyond 1 entry for "a" or "b" would
+  // overflow capacity 3 and evict "c".
+  const std::vector<Token> c_prompt{50, 51, 52};
+  submit(output(), c_prompt, "c").wait();
+
+  // Both "a" and "b" miss admission lookup on the same prompt and race to
+  // clone & insert it concurrently.
+  const std::vector<Token> shared{1, 2, 3, 99, 4};
+  executor.cloning.hold();
+  auto a_out = output();
+  auto b_out = output();
+  auto a_handle = submit(a_out, shared, "a");
+  ASSERT_TRUE(executor.cloning.wait());
+  auto b_handle = submit(b_out, shared, "b");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  executor.cloning.release();
+  a_handle.wait();
+  b_handle.wait();
+  ASSERT_TRUE(a_out->terminal);
+  ASSERT_FALSE(a_out->terminal->error);
+  ASSERT_TRUE(b_out->terminal);
+  ASSERT_FALSE(b_out->terminal->error);
+  EXPECT_GE(executor.clone_calls.load(), 2u);
+
+  // Continue both conversations (no implicit reset): whichever session won
+  // ownership of `shared` replaces it on turn 2; the loser inserts its own
+  // turn 2, and turn 3 on each replaces only its own turn 2. Total live
+  // entries stay at 3: [c, a_turn3, b_turn3].
+  const std::vector<Token> a_turn2{1, 2, 3, 99, 4, 100, 20};
+  const std::vector<Token> b_turn2{1, 2, 3, 99, 4, 100, 30};
+  const std::vector<Token> a_turn3{1, 2, 3, 99, 4, 100, 20, 100, 21};
+  const std::vector<Token> b_turn3{1, 2, 3, 99, 4, 100, 30, 100, 31};
+  submit(output(), a_turn2, "a").wait();
+  submit(output(), b_turn2, "b").wait();
+  submit(output(), a_turn3, "a").wait();
+  submit(output(), b_turn3, "b").wait();
+
+  auto c_replay = output();
+  submit(c_replay, c_prompt, std::nullopt).wait();
+  ASSERT_TRUE(c_replay->terminal);
+  ASSERT_FALSE(c_replay->terminal->error);
+  EXPECT_EQ(c_replay->terminal->stats.reused_prompt_tokens, c_prompt.size() - 1);
+
+  auto a_replay = output();
+  submit(a_replay, a_turn3, std::nullopt).wait();
+  ASSERT_TRUE(a_replay->terminal);
+  ASSERT_FALSE(a_replay->terminal->error);
+  EXPECT_EQ(a_replay->terminal->stats.reused_prompt_tokens, a_turn3.size() - 1);
+
+  auto b_replay = output();
+  submit(b_replay, b_turn3, std::nullopt).wait();
+  ASSERT_TRUE(b_replay->terminal);
+  ASSERT_FALSE(b_replay->terminal->error);
+  EXPECT_EQ(b_replay->terminal->stats.reused_prompt_tokens, b_turn3.size() - 1);
+}
+
+TEST_F(
+    PrefixReuseTest,
     PromptEndRetentionPreservesRetryReuseForCancelStopAndFailure) {
   config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
   config.prefix_prompt_end_retention = PromptEndRetention::Newest;
@@ -3799,7 +3945,7 @@ TEST_F(
   EXPECT_EQ(cancelled->terminal->finish_reason, FinishReason::Cancelled);
 
   auto retry_cancel = output();
-  submit(retry_cancel, a_turn2, "a", 1, {100}).wait();
+  submit(retry_cancel, a_turn2, "a", 1, 100).wait();
   ASSERT_TRUE(retry_cancel->terminal);
   EXPECT_EQ(
       retry_cancel->terminal->stats.reused_prompt_tokens, a_turn2.size() - 1);
@@ -3838,8 +3984,9 @@ TEST_F(
 
   // Session "b" remained protected across all retries/turns of "a".
   auto b_replay = output();
-  submit(b_replay, b_prompt, "other_b").wait();
+  submit(b_replay, b_prompt, std::nullopt).wait();
   ASSERT_TRUE(b_replay->terminal);
+  ASSERT_FALSE(b_replay->terminal->error);
   EXPECT_EQ(b_replay->terminal->stats.reused_prompt_tokens, b_prompt.size() - 1);
 }
 
@@ -3856,13 +4003,15 @@ TEST_F(
   submit(output(), {20, 21, 22}, "c").wait();
 
   auto b_replay = output();
-  submit(b_replay, {10, 11, 12}, "other_b").wait();
+  submit(b_replay, {10, 11, 12}, std::nullopt).wait();
   ASSERT_TRUE(b_replay->terminal);
+  ASSERT_FALSE(b_replay->terminal->error);
   EXPECT_EQ(b_replay->terminal->stats.reused_prompt_tokens, 2u);
 
   auto a_replay = output();
-  submit(a_replay, {1, 2, 3}, "other_a").wait();
+  submit(a_replay, {1, 2, 3}, std::nullopt).wait();
   ASSERT_TRUE(a_replay->terminal);
+  ASSERT_FALSE(a_replay->terminal->error);
   EXPECT_EQ(a_replay->terminal->stats.reused_prompt_tokens, 0u);
 }
 
@@ -3871,41 +4020,58 @@ TEST_F(
     PromptEndRetentionHandlesDeduplicationAndCloseResetConsistently) {
   config.prefix_checkpoint_prompt_end = PromptEndCapture::Every;
   config.prefix_prompt_end_retention = PromptEndRetention::Newest;
-  config.prefix_cache_capacity = 2;
+  config.prefix_cache_capacity = 6;
   start();
 
   const std::vector<Token> shared{1, 2, 3};
   submit(output(), shared, "a").wait();
   const auto clones_after_a = executor.clone_calls.load();
 
-  // Deduplicated hit on "b" reuses without cloning again.
+  // Deduplicated hit on "b" reuses without a capture clone (only the reuse clone).
   auto b_hit = output();
   submit(b_hit, shared, "b").wait();
   ASSERT_TRUE(b_hit->terminal);
   EXPECT_EQ(b_hit->terminal->stats.reused_prompt_tokens, shared.size() - 1);
   EXPECT_EQ(executor.clone_calls.load(), clones_after_a + 1);
 
-  // Resetting "a" preserves the shared snapshot while giving "a" a fresh
-  // lifecycle ID so its next turns replace only its new lifecycle's entry.
+  // Resetting "a" starts a fresh lifecycle ID so its next turns replace only
+  // its new lifecycle's entry; with capacity 6 (> live entries), the
+  // pre-reset lifecycle's snapshot must remain reusable.
   ASSERT_FALSE(runtime->reset_session_async("a").get());
   submit(output(), {10, 11, 12}, "b").wait();
   submit(output(), {20, 21, 22}, "a").wait();
   submit(output(), {20, 21, 22, 100, 23}, "a").wait();
 
+  auto shared_check = output();
+  submit(shared_check, shared, std::nullopt).wait();
+  ASSERT_TRUE(shared_check->terminal);
+  ASSERT_FALSE(shared_check->terminal->error);
+  EXPECT_EQ(
+      shared_check->terminal->stats.reused_prompt_tokens, shared.size() - 1);
+
   auto b_check = output();
-  submit(b_check, {10, 11, 12}, "other_b").wait();
+  submit(b_check, {10, 11, 12}, std::nullopt).wait();
   ASSERT_TRUE(b_check->terminal);
+  ASSERT_FALSE(b_check->terminal->error);
   EXPECT_EQ(b_check->terminal->stats.reused_prompt_tokens, 2u);
 
-  // Closing "a" and reopening also starts a fresh lifecycle ID.
+  // Closing "a" and reopening also starts a fresh lifecycle ID, leaving the
+  // previous lifecycle's newest snapshot intact below capacity.
   ASSERT_FALSE(runtime->close_session_async("a").get());
   ASSERT_FALSE(runtime->open_session_async("a").get());
   submit(output(), {30, 31, 32}, "a").wait();
   submit(output(), {30, 31, 32, 100, 33}, "a").wait();
 
+  auto prev_a_check = output();
+  submit(prev_a_check, {20, 21, 22, 100, 23}, std::nullopt).wait();
+  ASSERT_TRUE(prev_a_check->terminal);
+  ASSERT_FALSE(prev_a_check->terminal->error);
+  EXPECT_EQ(prev_a_check->terminal->stats.reused_prompt_tokens, 4u);
+
   auto a_check = output();
-  submit(a_check, {30, 31, 32, 100, 33}, "other_a").wait();
+  submit(a_check, {30, 31, 32, 100, 33}, std::nullopt).wait();
   ASSERT_TRUE(a_check->terminal);
+  ASSERT_FALSE(a_check->terminal->error);
   EXPECT_EQ(a_check->terminal->stats.reused_prompt_tokens, 4u);
 }
 

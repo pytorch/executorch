@@ -1634,4 +1634,128 @@ TEST_F(
   EXPECT_EQ(cache.size(), 1u);
 }
 
+TEST_F(PrefixCacheTest, ReplacementPolicyReplacesBeforeCapacity) {
+  int retention_calls = 0;
+  int replacement_calls = 0;
+  const auto owner_a = std::make_shared<int>(1);
+  const auto owner_b = std::make_shared<int>(2);
+  PrefixCache cache(
+      4,
+      [&](const auto&, const auto& entries) {
+        ++retention_calls;
+        return std::optional<std::size_t>{entries.size() - 1};
+      },
+      [&](const auto& incoming, const auto& entries)
+          -> PrefixCacheReplacementDecision {
+        ++replacement_calls;
+        const auto* incoming_owner = static_cast<const int*>(incoming.metadata.get());
+        if (!incoming_owner) {
+          return {std::nullopt};
+        }
+        for (std::size_t i = entries.size(); i-- > 0;) {
+          const auto* entry_owner = static_cast<const int*>(entries[i].metadata.get());
+          if (entry_owner && *entry_owner == *incoming_owner) {
+            return {i};
+          }
+        }
+        return {std::nullopt};
+      });
+
+  ASSERT_TRUE(cache.insert({1, 2, 3}, snapshot({1, 2, 3}), owner_a));
+  ASSERT_TRUE(cache.insert({10, 11, 12}, snapshot({10, 11, 12}), owner_b));
+  EXPECT_EQ(cache.size(), 2u);
+  EXPECT_EQ(retention_calls, 0);
+
+  // Cache is below capacity (2 < 4), yet owner_a's new entry eagerly replaces
+  // owner_a's previous entry while leaving owner_b intact.
+  ASSERT_TRUE(cache.insert({4, 5, 6}, snapshot({4, 5, 6}), owner_a));
+  EXPECT_EQ(cache.size(), 2u);
+  EXPECT_EQ(retention_calls, 0);
+  EXPECT_EQ(replacement_calls, 2);
+  EXPECT_FALSE(cache.lookup({1, 2, 3}));
+  EXPECT_TRUE(cache.lookup({4, 5, 6}));
+  EXPECT_TRUE(cache.lookup({10, 11, 12}));
+}
+
+TEST_F(PrefixCacheTest, ReplacementPolicyFallsBackToRetentionWhenFull) {
+  int retention_calls = 0;
+  PrefixCache cache(
+      2,
+      [&](const auto&, const auto& entries) {
+        ++retention_calls;
+        return std::optional<std::size_t>{entries.size() - 1};
+      },
+      [](const auto&, const auto&) -> PrefixCacheReplacementDecision {
+        return {std::nullopt};
+      });
+
+  ASSERT_TRUE(cache.insert({1, 2, 3}, snapshot({1, 2, 3})));
+  ASSERT_TRUE(cache.insert({4, 5, 6}, snapshot({4, 5, 6})));
+  EXPECT_EQ(retention_calls, 0);
+  ASSERT_TRUE(cache.insert({7, 8, 9}, snapshot({7, 8, 9})));
+  EXPECT_EQ(retention_calls, 1);
+  EXPECT_EQ(cache.size(), 2u);
+  EXPECT_FALSE(cache.lookup({1, 2, 3}));
+  EXPECT_TRUE(cache.lookup({4, 5, 6}));
+  EXPECT_TRUE(cache.lookup({7, 8, 9}));
+}
+
+TEST_F(PrefixCacheTest, ReplacementPolicyInvalidIndexOrThrowDeclinesInsert) {
+  PrefixCache invalid_index_cache(
+      3,
+      {},
+      [](const auto&, const auto& entries) -> PrefixCacheReplacementDecision {
+        return {entries.size()};
+      });
+  ASSERT_TRUE(invalid_index_cache.insert({1, 2, 3}, snapshot({1, 2, 3})));
+  EXPECT_FALSE(invalid_index_cache.insert({4, 5, 6}, snapshot({4, 5, 6})));
+  EXPECT_EQ(invalid_index_cache.size(), 1u);
+  EXPECT_TRUE(invalid_index_cache.lookup({1, 2, 3}));
+  EXPECT_FALSE(invalid_index_cache.lookup({4, 5, 6}));
+
+#if ET_HAS_EXCEPTIONS
+  PrefixCache throwing_cache(
+      3,
+      {},
+      [](const auto&, const auto&) -> PrefixCacheReplacementDecision {
+        throw std::runtime_error("policy failure");
+      });
+  ASSERT_TRUE(throwing_cache.insert({1, 2, 3}, snapshot({1, 2, 3})));
+  EXPECT_FALSE(throwing_cache.insert({4, 5, 6}, snapshot({4, 5, 6})));
+  EXPECT_EQ(throwing_cache.size(), 1u);
+  EXPECT_TRUE(throwing_cache.lookup({1, 2, 3}));
+  EXPECT_FALSE(throwing_cache.lookup({4, 5, 6}));
+#endif
+}
+
+TEST_F(PrefixCacheTest, DuplicateInsertSkipsReplacementAndKeepsOwnerMetadata) {
+  int replacement_calls = 0;
+  int seen_incoming_owner = -1;
+  const auto owner_a = std::make_shared<int>(1);
+  const auto owner_b = std::make_shared<int>(2);
+  PrefixCache cache(
+      3,
+      {},
+      [&](const auto&, const auto& entries)
+          -> PrefixCacheReplacementDecision {
+        ++replacement_calls;
+        seen_incoming_owner =
+            entries.empty() ? -1 : *static_cast<const int*>(entries[0].metadata.get());
+        return {std::nullopt};
+      });
+
+  ASSERT_TRUE(cache.insert({1, 2, 3}, snapshot({1, 2, 3}), owner_a));
+  EXPECT_EQ(replacement_calls, 0);
+
+  // Duplicate key skips replacement_policy and preserves owner_a metadata.
+  ASSERT_TRUE(cache.insert({1, 2, 3}, snapshot({1, 2, 3}), owner_b));
+  EXPECT_EQ(replacement_calls, 0);
+  EXPECT_EQ(cache.size(), 1u);
+
+  // Next distinct insertion observes owner_a (1), not owner_b (2).
+  ASSERT_TRUE(cache.insert({4, 5, 6}, snapshot({4, 5, 6}), owner_b));
+  EXPECT_EQ(replacement_calls, 1);
+  EXPECT_EQ(seen_incoming_owner, 1);
+}
+
 } // namespace

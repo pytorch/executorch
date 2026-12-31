@@ -40,9 +40,11 @@ namespace serving {
 // explicit open or reset. Every captures the prompt end of every generation.
 enum class ET_EXPERIMENTAL PromptEndCapture { Initial, Every };
 
-// All keeps global LRU eviction with no per-session limit. Newest keeps at most
-// each session's newest prompt end. InitialAndNewest keeps at most each
-// session's initial and newest prompt ends.
+// All keeps global LRU eviction with no per-lifecycle limit. Newest keeps at
+// most one prompt end per named-session lifecycle. InitialAndNewest keeps at
+// most the initial and newest prompt ends per named-session lifecycle.
+// Anonymous requests are unaffected, and close/reset starts a new lifecycle
+// whose previous entries fall back to global LRU.
 enum class ET_EXPERIMENTAL PromptEndRetention {
   All,
   Newest,
@@ -82,9 +84,12 @@ struct ET_EXPERIMENTAL ServingRuntimeConfig {
   // capacity and is rejected with an interval or policy, whose serialized
   // checkpoint lane would drop prompt ends while another checkpoint is pending.
   PromptEndCapture prefix_checkpoint_prompt_end = PromptEndCapture::Initial;
-  // Per-session prompt-end retention policy. All uses global LRU with no
-  // per-session limit; Newest and InitialAndNewest require cache capacity and
-  // cannot be combined with periodic/custom checkpoints or custom retention.
+  // Prompt-end retention policy per named-session lifecycle. All uses global
+  // LRU. Newest and InitialAndNewest eagerly replace older entries within the
+  // same lifecycle (even before capacity is reached, bounding snapshot memory)
+  // and require PromptEndCapture::Every and cache capacity; they cannot be
+  // combined with periodic/custom checkpoints or custom retention. Anonymous
+  // requests are unaffected.
   PromptEndRetention prefix_prompt_end_retention = PromptEndRetention::All;
   // Override the interval and prompt-end capture with increasing checkpoints
   // in (start, prompt.size()]; return prompt.size() to keep the prompt end.

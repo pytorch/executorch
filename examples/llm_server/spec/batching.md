@@ -50,13 +50,17 @@ nonzero interval, whose serialized capture lane would drop prompt ends while
 another checkpoint is pending. Capture is best effort. Without an interval, a prompt end already in the cache is
 refreshed instead of cloned again, and a snapshot becomes reusable and frees its
 capture slot at the source request's first output after the clone completes, or
-when the request finishes. Retention uses global LRU; early checkpoints are not
-protected, and with `every` each captured turn takes an entry.
-`--prefix-prompt-end-retention` (`all`, `newest`, or `initial-and-newest`) can
-cap per-session prompt-end retention to each session's newest or initial + newest
-prompt ends within the shared `--prefix-cache-entries` capacity without
-reserving space. This prevents one long conversation from evicting other
-sessions' prompt ends, trading off reuse when returning to older turns.
+when the request finishes. With `--prefix-prompt-end-retention=all` (the default), retention uses global
+LRU; early checkpoints are not protected, and with `every` each captured turn
+takes an entry. With `newest` or `initial-and-newest` (which require
+`--prefix-checkpoint-prompt-end=every` and `--prefix-cache-entries > 0`), each
+named-session lifecycle eagerly replaces its own older prompt-end snapshots
+within the shared cache capacity, even before the cache is full, keeping at most
+its newest or initial + newest entries. Anonymous requests are unaffected, and
+close/reset starts a new lifecycle whose previous entries fall back to global
+LRU. This bounds per-lifecycle snapshot memory and prevents one long named
+conversation from evicting other sessions' prompt ends, trading off reuse on
+branched older turns (or on backends that cannot clone at a shorter position).
 
 A snapshot only helps a request whose prompt starts with the same tokens. The
 Python adapters splice a named session's own generated tokens into its earlier

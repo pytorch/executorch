@@ -201,22 +201,50 @@ def test_every_prompt_end_rejects_periodic_capture(argv, capsys):
     )
 
 
-def test_prompt_end_retention_reaches_worker_and_validates(argv, launch, capsys):
+def test_prompt_end_retention_validation(argv, capsys):
     assert serve._parse_args(argv).prefix_prompt_end_retention == "all"
     for value, error in (
-        ("newest", "requires --prefix-cache-entries > 0"),
-        ("initial-and-newest", "requires --prefix-cache-entries > 0"),
+        ("newest", "requires --prefix-checkpoint-prompt-end every"),
+        ("initial-and-newest", "requires --prefix-checkpoint-prompt-end every"),
         ("invalid", "invalid choice"),
     ):
         with pytest.raises(SystemExit):
             serve._parse_args(argv + ["--prefix-prompt-end-retention", value])
         assert error in capsys.readouterr().err
+    for value in ("newest", "initial-and-newest"):
+        with pytest.raises(SystemExit):
+            serve._parse_args(
+                argv
+                + [
+                    "--prefix-cache-entries",
+                    "3",
+                    "--prefix-prompt-end-retention",
+                    value,
+                ]
+            )
+        assert (
+            "requires --prefix-checkpoint-prompt-end every"
+            in capsys.readouterr().err
+        )
+        with pytest.raises(SystemExit):
+            serve._parse_args(
+                argv
+                + [
+                    "--prefix-checkpoint-prompt-end",
+                    "every",
+                    "--prefix-prompt-end-retention",
+                    value,
+                ]
+            )
+        assert "requires --prefix-cache-entries > 0" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         serve._parse_args(
             argv
             + [
                 "--prefix-cache-entries",
                 "3",
+                "--prefix-checkpoint-prompt-end",
+                "every",
                 "--prefix-checkpoint-interval",
                 "64",
                 "--prefix-prompt-end-retention",
@@ -226,7 +254,7 @@ def test_prompt_end_retention_reaches_worker_and_validates(argv, launch, capsys)
     assert "cannot be combined" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("mode", ("newest", "initial-and-newest"))
+@pytest.mark.parametrize("mode", ("all", "newest", "initial-and-newest"))
 def test_prompt_end_retention_reaches_worker(argv, launch, mode):
     serve.main(
         argv
@@ -240,7 +268,10 @@ def test_prompt_end_retention_reaches_worker(argv, launch, mode):
         ]
     )
     command = launch.stages["spawn"].call_args.args[0]
-    assert command[command.index("--prefix_prompt_end_retention") + 1] == mode
+    if mode == "all":
+        assert "--prefix_prompt_end_retention" not in command
+    else:
+        assert command[command.index("--prefix_prompt_end_retention") + 1] == mode
 
 
 @pytest.mark.parametrize(

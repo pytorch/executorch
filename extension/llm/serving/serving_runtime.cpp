@@ -61,6 +61,8 @@ struct TextRequest {
   std::size_t start_position = 0;
   bool started = false;
   bool capture_lane = false;
+  std::uint64_t capture_lifecycle_id = 0;
+  bool capture_initial_prompt_end = false;
   std::optional<batching::PrefixCache::PromptCapture> prefix_capture;
 
   void emit(GenerationEvent event) {
@@ -245,7 +247,7 @@ struct ServingRuntime::Impl {
     SessionPhase phase = SessionPhase::Opening;
     std::optional<batching::Session> session;
     std::uint64_t incarnation = 0;
-    std::uint64_t session_id = 0;
+    std::uint64_t lifecycle_id = 0;
     bool prompt_end_captured = false;
     RequestId active_request = 0;
     batching::PrefixIdentityPtr logical_history;
@@ -253,7 +255,7 @@ struct ServingRuntime::Impl {
   };
 
   struct PromptEndMetadata {
-    std::uint64_t session_id = 0;
+    std::uint64_t lifecycle_id = 0;
     bool initial = false;
   };
 
@@ -286,7 +288,8 @@ struct ServingRuntime::Impl {
             !(config.prefix_checkpoint_prompt_end == PromptEndCapture::Every &&
               uses_checkpoint_observer(config)) &&
             !(config.prefix_prompt_end_retention != PromptEndRetention::All &&
-              (uses_checkpoint_observer(config) ||
+              (config.prefix_checkpoint_prompt_end != PromptEndCapture::Every ||
+               uses_checkpoint_observer(config) ||
                config.prefix_cache_retention)) &&
             config.prefix_checkpoint_interval <=
                 static_cast<std::size_t>(
@@ -440,8 +443,7 @@ struct ServingRuntime::Impl {
       }
       it = sessions_.try_emplace(command.key).first;
       it->second.incarnation = next_incarnation_++;
-      it->second.session_id = next_session_id_++;
-      it->second.prompt_end_captured = false;
+      it->second.lifecycle_id = next_lifecycle_id_++;
     } else {
       if (it == sessions_.end()) {
         return ServingError{
@@ -453,7 +455,7 @@ struct ServingRuntime::Impl {
       }
       it->second.active_request = 0;
       it->second.incarnation = next_incarnation_++;
-      it->second.session_id = next_session_id_++;
+      it->second.lifecycle_id = next_lifecycle_id_++;
       it->second.prompt_end_captured = false;
       retired_history = std::move(it->second.logical_history);
       it->second.dirty = false;
@@ -1245,17 +1247,27 @@ struct ServingRuntime::Impl {
 
   void collect_capture(const Request& request) {
     // Settle clones on control, outside locks, before releasing the shared row.
+    bool inserted = false;
 #if ET_HAS_EXCEPTIONS
     try {
 #endif
       if (request->text->prefix_capture) {
-        request->text->prefix_capture->collect();
+        inserted = request->text->prefix_capture->collect();
       }
 #if ET_HAS_EXCEPTIONS
     } catch (...) {
       // Optional cache maintenance must not change the generation outcome.
     }
 #endif
+    if (inserted && request->text->capture_initial_prompt_end &&
+        request->request.key) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = sessions_.find(SessionKey(*request->request.key));
+      if (it != sessions_.end() &&
+          it->second.lifecycle_id == request->text->capture_lifecycle_id) {
+        it->second.prompt_end_captured = true;
+      }
+    }
   }
 
   void enqueue_capture(const Request& request) {
@@ -1334,7 +1346,7 @@ struct ServingRuntime::Impl {
       }
       it = sessions_.try_emplace(key).first;
       it->second.incarnation = next_incarnation_++;
-      it->second.session_id = next_session_id_++;
+      it->second.lifecycle_id = next_lifecycle_id_++;
     }
     it->second.active_request = request->id;
     request->completion.incarnation = it->second.incarnation;
@@ -1392,15 +1404,8 @@ struct ServingRuntime::Impl {
       it->second.phase = SessionPhase::Open;
     }
     auto& session = *it->second.session;
-    const std::uint64_t session_id = it->second.session_id;
+    const std::uint64_t lifecycle_id = it->second.lifecycle_id;
     const bool initial_prompt_end = !it->second.prompt_end_captured;
-    if ((opening ||
-         config_.prefix_checkpoint_prompt_end == PromptEndCapture::Every) &&
-        request->text && request->text->prompt &&
-        config_.prefix_cache_capacity != 0 &&
-        !uses_checkpoint_observer(config_)) {
-      it->second.prompt_end_captured = true;
-    }
     if (!request->text) {
       it->second.dirty = true;
     }
@@ -1503,7 +1508,9 @@ struct ServingRuntime::Impl {
           batching::CheckpointMetadata metadata;
           if (config_.prefix_prompt_end_retention != PromptEndRetention::All) {
             metadata = std::make_shared<PromptEndMetadata>(
-                PromptEndMetadata{session_id, initial_prompt_end});
+                PromptEndMetadata{lifecycle_id, initial_prompt_end});
+            request->text->capture_lifecycle_id = lifecycle_id;
+            request->text->capture_initial_prompt_end = initial_prompt_end;
           }
           request->text->prefix_capture = prefix_cache_.capture_identity(
               session, *request->text->prompt, std::move(metadata));
@@ -1792,28 +1799,24 @@ struct ServingRuntime::Impl {
     return [keep_initial](
                const batching::PrefixCacheEntryView& incoming,
                const batching::PrefixCacheEntries& entries)
-               -> std::optional<std::size_t> {
+               -> batching::PrefixCacheReplacementDecision {
       const auto* incoming_meta =
           static_cast<const PromptEndMetadata*>(incoming.metadata.get());
       if (!incoming_meta) {
-        return std::nullopt;
+        return {std::nullopt};
       }
-      std::optional<std::size_t> oldest_any;
       for (std::size_t i = entries.size(); i-- > 0;) {
         const auto* entry_meta =
             static_cast<const PromptEndMetadata*>(entries[i].metadata.get());
         if (!entry_meta ||
-            entry_meta->session_id != incoming_meta->session_id) {
+            entry_meta->lifecycle_id != incoming_meta->lifecycle_id) {
           continue;
         }
-        if (!oldest_any) {
-          oldest_any = i;
-        }
-        if (keep_initial && !entry_meta->initial) {
-          return i;
+        if (!keep_initial || !entry_meta->initial) {
+          return {i};
         }
       }
-      return keep_initial ? std::nullopt : oldest_any;
+      return {std::nullopt};
     };
   }
 
@@ -2087,7 +2090,7 @@ struct ServingRuntime::Impl {
   std::deque<Command> inbox_;
   std::unordered_map<SessionKey, Slot> sessions_;
   std::uint64_t next_incarnation_ = 1;
-  std::uint64_t next_session_id_ = 1;
+  std::uint64_t next_lifecycle_id_ = 1;
   RequestId next_request_id_ = 1;
   std::unordered_map<RequestId, Request> requests_;
   Request retiring_;

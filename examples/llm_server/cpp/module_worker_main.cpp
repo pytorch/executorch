@@ -80,6 +80,11 @@ int main(int argc, char** argv) {
   }
   const bool bounded_prompt_end_retention =
       prompt_end_retention != serving::PromptEndRetention::All;
+  if (bounded_prompt_end_retention && !every_prompt_end) {
+    std::cerr << "--prefix_prompt_end_retention=newest|initial-and-newest "
+                 "requires --prefix_checkpoint_prompt_end=every\n";
+    return 1;
+  }
   if (bounded_prompt_end_retention && FLAGS_prefix_checkpoint_interval) {
     std::cerr << "--prefix_prompt_end_retention cannot be combined with "
                  "--prefix_checkpoint_interval\n";
@@ -96,7 +101,8 @@ int main(int argc, char** argv) {
         << "--pte and --tokenizer are required; capacity limits must be positive"
            "; prefix-cache limits must be nonnegative; "
            "--prefix_checkpoint_interval, --prefix_checkpoint_prompt_end=every, "
-           "and --prefix_prompt_end_retention require --prefix_cache_entries > 0\n";
+           "and --prefix_prompt_end_retention=newest|initial-and-newest "
+           "require --prefix_cache_entries > 0\n";
     return 1;
   }
   serving::ServingRuntimeConfig config;

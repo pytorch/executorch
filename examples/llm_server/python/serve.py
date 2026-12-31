@@ -70,6 +70,11 @@ def _validate_limits(
             "--prefix-checkpoint-prompt-end every cannot be combined with "
             "--prefix-checkpoint-interval"
         )
+    if bounded_retention and not every_prompt_end:
+        parser.error(
+            f"--prefix-prompt-end-retention {prefix_prompt_end_retention} requires "
+            "--prefix-checkpoint-prompt-end every"
+        )
     if bounded_retention and args.prefix_checkpoint_interval:
         parser.error(
             f"--prefix-prompt-end-retention {prefix_prompt_end_retention} cannot "

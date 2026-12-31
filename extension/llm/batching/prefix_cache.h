@@ -303,7 +303,11 @@ class ET_EXPERIMENTAL PrefixCache {
   }
 
   // Takes an idle clone at exactly tokens.size(); refusal releases it.
-  // Duplicate keys refresh recency and metadata, keeping the existing snapshot.
+  // Duplicate keys refresh recency and keep the existing snapshot. Without a
+  // replacement_policy they refresh metadata (releasing previous hints); with
+  // a replacement_policy they skip the policy and keep the existing owner's
+  // metadata so shared prompts retain their original owner (matching admission
+  // hits).
   bool insert(
       const std::vector<Token>& tokens,
       Session snapshot,
@@ -323,7 +327,9 @@ class ET_EXPERIMENTAL PrefixCache {
       return false;
     }
     if (touch_identity(tokens)) {
-      entries_.front().metadata = std::move(metadata);
+      if (!replacement_policy_) {
+        entries_.front().metadata = std::move(metadata);
+      }
       return true;
     }
 #if ET_HAS_EXCEPTIONS
@@ -344,7 +350,8 @@ class ET_EXPERIMENTAL PrefixCache {
           try {
 #endif
             index =
-                replacement_policy_(EntryView{tokens, metadata}, entries);
+                replacement_policy_(EntryView{tokens, metadata}, entries)
+                    .replace_index;
 #if ET_HAS_EXCEPTIONS
           } catch (...) {
             return false;
