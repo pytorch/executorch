@@ -31,6 +31,28 @@ class TestTraining(unittest.TestCase):
         def get_inputs(self):
             return (torch.ones(3, dtype=torch.float32), torch.tensor([1.0, 0.0, 0.0]))
 
+    def test_named_parameters_follow_the_last_method(self):
+        modules = {"a": self.ModuleSimpleTrain(), "b": self.ModuleSimpleTrain()}
+        inputs = modules["a"].get_inputs()
+        programs = {
+            name: _export_forward_backward(torch.export.export(m, inputs, strict=True))
+            for name, m in modules.items()
+        }
+        tm = _load_for_executorch_for_training_from_buffer(
+            to_edge(programs).to_executorch().buffer
+        )
+        for name, m in modules.items():
+            tm.forward_backward(name, inputs)
+            for fqn, param in tm.named_parameters().items():
+                self.assertTrue(torch.equal(param, m.get_parameter(fqn)))
+
+        # A step with the gradients of b only changes the weights of b.
+        loss_a = tm.forward_backward("a", inputs)[0]
+        loss_b = tm.forward_backward("b", inputs)[0]
+        get_sgd_optimizer(tm.named_parameters(), 0.1).step(tm.named_gradients())
+        self.assertLess(tm.forward_backward("b", inputs)[0], loss_b)
+        self.assertEqual(tm.forward_backward("a", inputs)[0], loss_a)
+
     def test(self):
         m = self.ModuleSimpleTrain()
         ep = torch.export.export(m, m.get_inputs(), strict=True)
@@ -55,9 +77,9 @@ class TestTraining(unittest.TestCase):
 
         optimizer.step(tm.named_gradients())
 
-        # The python module caches the param tensors after the first
-        # inference. So this doesn't test if the params are actually
-        # updated in cpp world.
+        # The python module returns the param tensors of the last inference.
+        # So this doesn't test if the params are actually updated in cpp
+        # world.
         for p, cloned_p in zip(tm.named_parameters().values(), cloned_params):
             self.assertFalse(torch.allclose(p, cloned_p))
 
