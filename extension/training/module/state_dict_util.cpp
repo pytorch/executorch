@@ -8,6 +8,10 @@
 
 #include <executorch/extension/training/module/state_dict_util.h>
 
+#include <cinttypes>
+#include <cstddef>
+#include <cstdlib>
+
 namespace executorch {
 namespace extension {
 namespace training {
@@ -58,6 +62,7 @@ load_state_dict(const runtime::NamedDataMap& data_map) {
           Error,
           "Failed to load data into tensor, likely a malformed .ptd 0x%" PRIx32,
           static_cast<uint32_t>(load_into_error));
+      free(data);
       return load_into_error;
     }
 
@@ -70,24 +75,13 @@ load_state_dict(const runtime::NamedDataMap& data_map) {
     for (auto x : metadata_res->dim_order()) {
       dim_order.push_back(x);
     }
-    std::vector<executorch::aten::StridesType> strides;
-    for (auto stride_index = 0; stride_index < metadata_res->sizes().size();
-         stride_index++) {
-      if (stride_index == 0) {
-        strides.push_back(1);
-      } else {
-        strides.insert(
-            strides.begin(),
-            sizes.at(stride_index) * strides.at(stride_index - 1));
-      }
-    }
 
-    // create tensor
+    // create tensor, with the strides implied by sizes and dim_order
     auto tensor = make_tensor_ptr(
         sizes,
         data,
         dim_order,
-        strides,
+        /*strides=*/{},
         metadata_res->scalar_type(),
         exec_aten::DeviceType::CPU,
         exec_aten::TensorShapeDynamism::STATIC,

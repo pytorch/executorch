@@ -399,6 +399,7 @@ THREADPOOL_SRCS = [
 EXTENSION_THREADPOOL_SRCS = ["extension/threadpool/" + x for x in THREADPOOL_SRCS]
 
 EXTENSION_TRAINING_SRCS = [
+    "extension/training/module/state_dict_util.cpp",
     "extension/training/module/training_module.cpp",
     "extension/training/optimizer/adamw.cpp",
     "extension/training/optimizer/sgd.cpp",
