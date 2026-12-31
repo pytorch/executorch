@@ -101,6 +101,29 @@ class AudioExportTest(unittest.TestCase):
             registered, BACKENDS, "Update backend_lint.py for new backends"
         )
 
+    def test_every_spec_pins_repo_and_revision(self):
+        for spec in specs():
+            with self.subTest(family=spec.name):
+                self.assertTrue(spec.repo_id)
+                self.assertRegex(spec.revision or "", r"^[0-9a-f]{40}$")
+
+    def test_cli_reports_import_error_without_traceback(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        stderr = StringIO()
+        with (
+            patch(
+                "executorch.extension.audio.export.export.export_audio",
+                side_effect=ImportError("requires transformers >= 5.15.0"),
+            ),
+            redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as result,
+        ):
+            main(["--model", "local", "--family", "whisper", "--out-dir", "out"])
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("requires transformers >= 5.15.0", stderr.getvalue())
+
     def test_local_family_and_conflicting_layouts(self):
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
@@ -259,7 +282,13 @@ class AudioExportTest(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(
                 download.call_args.kwargs["allow_patterns"],
-                ["config.json", "generation_config.json", "tokenizer.json"],
+                [
+                    "config.json",
+                    "generation_config.json",
+                    "preprocessor_config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                ],
             )
 
     def test_dynamic_method_keeps_shape_contract_and_cache_after_rename(self):
@@ -931,6 +960,58 @@ class AudioExportTest(unittest.TestCase):
             self.assertEqual(generation["prefix"], [2, 10])
             self.assertEqual(generation["languages"], {})
             self.assertEqual(generation["eos_token_id"], config.eos_token_id)
+            mel = json.loads((dest / "mel_config.json").read_text())
+            self.assertEqual(mel["n_mels"], config.num_mel_bins)
+            self.assertEqual(mel["n_fft"], 400)
+            self.assertEqual(mel["hop_length"], 160)
+
+    def test_whisper_exports_mel_config_from_checkpoint(self):
+        from transformers import (
+            WhisperFeatureExtractor,
+            WhisperForConditionalGeneration,
+        )
+
+        with tempfile.TemporaryDirectory() as temp:
+            ckpt = Path(temp) / "ckpt"
+            ckpt.mkdir()
+            config = _tiny_whisper_config()
+            config.num_mel_bins = 128
+            model = WhisperForConditionalGeneration(config).eval()
+            model.save_pretrained(ckpt)
+            (ckpt / "tokenizer.json").write_text("{}")
+            fe = WhisperFeatureExtractor(feature_size=128, n_fft=512, hop_length=160)
+            (ckpt / "processor_config.json").write_text(
+                json.dumps({"feature_extractor": fe.to_dict()})
+            )
+            dest = Path(temp) / "out"
+            export_audio(ckpt, out_dir=dest)
+            mel = json.loads((dest / "mel_config.json").read_text())
+            self.assertEqual(mel["n_mels"], 128)
+            self.assertEqual(mel["n_fft"], 512)
+            self.assertEqual(mel["win_length"], 512)
+            self.assertEqual(mel["hop_length"], 160)
+            from executorch.extension.audio.export.mel_config import MelConfig
+
+            self.assertEqual(
+                MelConfig(**mel).to_json(),
+                (dest / "mel_config.json").read_text(),
+            )
+
+            in_mem = Path(temp) / "in_mem"
+            export_audio(model, family="whisper", assets_dir=ckpt, out_dir=in_mem)
+            self.assertEqual(json.loads((in_mem / "mel_config.json").read_text()), mel)
+
+            (ckpt / "processor_config.json").unlink()
+            (ckpt / "preprocessor_config.json").write_text(json.dumps(fe.to_dict()))
+            preproc = Path(temp) / "preproc"
+            export_audio(ckpt, out_dir=preproc, random_weights=True)
+            self.assertEqual(json.loads((preproc / "mel_config.json").read_text()), mel)
+
+            (ckpt / "preprocessor_config.json").write_text(
+                json.dumps({"sampling_rate": 24000})
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported Whisper"):
+                export_audio(ckpt, out_dir=Path(temp) / "bad", random_weights=True)
 
 
 class PhononCheckpointTest(unittest.TestCase):

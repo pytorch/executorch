@@ -68,6 +68,8 @@ on:
       - examples/models/llama/tokenizer/**
       - extension/audio/apps/cli/**
       - extension/audio/apps/server/**
+      - extension/audio/export/**
+      - extension/audio/frontend/**
       - extension/audio/runtime/**
       - extension/llm/tokenizers
       - extension/llm/export/**

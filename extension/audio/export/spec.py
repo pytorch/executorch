@@ -39,6 +39,8 @@ class Asset:
     source: str | Path | None = None
     role: str | None = None
     optional: bool = False
+    # download_patterns skips this, so list any checkpoint file it reads in
+    # ModelSpec.checkpoint_files.
     content: bytes | Callable[[Path | None], bytes] | None = None
     validate: Callable[[Path], object] | None = None
 
@@ -47,7 +49,6 @@ class Asset:
         return Path(self.source or self.filename)
 
     def resolve(self, directory: Path | None) -> bytes | Path | None:
-        """Return embedded or built bytes, a local file, or None when optional and absent."""
         if callable(self.content):
             return self.content(directory)
         if self.content is not None:

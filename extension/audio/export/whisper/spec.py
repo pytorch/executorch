@@ -46,7 +46,12 @@ SPEC = ModelSpec(
     WhisperOptions,
     detect,
     ("native", "portable", "xnnpack"),
-    ("config.json", "generation_config.json"),
+    (
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+    ),
     (
         ("model.safetensors",),
         ("model-*.safetensors", "model.safetensors.index.json"),
@@ -54,4 +59,6 @@ SPEC = ModelSpec(
         ("pytorch_model-*.bin", "pytorch_model.bin.index.json"),
     ),
     assets,
+    repo_id="openai/whisper-tiny",
+    revision="169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
 )

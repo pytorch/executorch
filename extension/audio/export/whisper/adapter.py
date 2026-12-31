@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -15,11 +17,14 @@ import torch
 from torch.export import Dim
 
 from ..adapter import Asset, AudioAdapter, AudioExportBundle, PreparedMethod
+from ..mel_config import MelConfig
 from ..spec import tensor_spec
 from .spec import assets, WhisperOptions
 
 if TYPE_CHECKING:
     from transformers import WhisperConfig, WhisperForConditionalGeneration
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 
 def decoder_prefix(model: WhisperForConditionalGeneration) -> list[int | None]:
@@ -162,6 +167,57 @@ def prepare_methods(model, example_features):
     }
 
 
+def _whisper_mel_config(directory: Path | None, num_mel_bins: int) -> MelConfig:
+    n_fft, hop_length = 400, 160
+    has_config = False
+    if directory is not None:
+        has_config = (directory / "preprocessor_config.json").is_file()
+        if not has_config and (directory / "processor_config.json").is_file():
+            proc = json.loads((directory / "processor_config.json").read_text())
+            has_config = isinstance(proc, dict) and (
+                "feature_extractor" in proc or "audio_processor" in proc
+            )
+    if has_config:
+        from transformers import WhisperFeatureExtractor
+
+        fe = WhisperFeatureExtractor.from_pretrained(directory, local_files_only=True)
+        if (
+            fe.sampling_rate != 16000
+            or fe.feature_size != num_mel_bins
+            or fe.dither != 0.0
+            or fe.padding_value != 0.0
+            or fe.padding_side != "right"
+        ):
+            raise ValueError(
+                f"Unsupported Whisper feature extractor settings in {directory}: "
+                f"sampling_rate={fe.sampling_rate}, feature_size={fe.feature_size} "
+                f"(expected {num_mel_bins}), dither={fe.dither}, "
+                f"padding_value={fe.padding_value}, padding_side={fe.padding_side!r}"
+            )
+        n_fft, hop_length = fe.n_fft, fe.hop_length
+    elif directory is not None:
+        logger.warning(
+            "No preprocessor config in %s; using default Whisper mel recipe", directory
+        )
+    return MelConfig(
+        sample_rate=16000,
+        n_mels=num_mel_bins,
+        n_fft=n_fft,
+        win_length=n_fft,
+        hop_length=hop_length,
+        preemphasis=0.0,
+        periodic_window=True,
+        pad_mode="reflect",
+        log_base="log10",
+        log_floor_mode="clamp",
+        log_floor=1e-10,
+        normalization="dynamic_range_affine",
+        dynamic_range=8.0,
+        affine_offset=4.0,
+        affine_scale=0.25,
+    )
+
+
 class Adapter(AudioAdapter["WhisperForConditionalGeneration", WhisperOptions]):
     def load(self, checkpoint: Path, options: WhisperOptions):
         from transformers import (
@@ -238,6 +294,7 @@ class Adapter(AudioAdapter["WhisperForConditionalGeneration", WhisperOptions]):
             "begin_suppress_tokens": in_vocabulary(config.begin_suppress_tokens),
             "no_timestamps_token_id": getattr(config, "no_timestamps_token_id", None),
         }
+        num_mel_bins = model.config.num_mel_bins
         return AudioExportBundle(
             "whisper",
             target,
@@ -251,6 +308,13 @@ class Adapter(AudioAdapter["WhisperForConditionalGeneration", WhisperOptions]):
                     "generation_config.json",
                     role="generation_config",
                     content=json.dumps(generation, indent=2).encode(),
+                ),
+                Asset(
+                    "mel_config.json",
+                    role="mel_config",
+                    content=lambda d: _whisper_mel_config(d, num_mel_bins)
+                    .to_json()
+                    .encode(),
                 ),
             ),
         )

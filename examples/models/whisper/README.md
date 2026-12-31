@@ -84,10 +84,10 @@ python -m executorch.extension.audio.export \
   --model openai/whisper-tiny --out-dir whisper_native
 ```
 
-The directory contains `whisper.ptn`, `tokenizer.json`, and
-`generation_config.json`. Add `--with-test-vectors` to embed reference calls
-in the Native package. With `--backend portable` or `--backend xnnpack`, the
-same flag writes `whisper.bpte` beside `whisper.pte`.
+The directory contains `whisper.ptn`, `tokenizer.json`,
+`generation_config.json`, and `mel_config.json`. Add `--with-test-vectors` to
+embed reference calls in the Native package. With `--backend portable` or
+`--backend xnnpack`, the same flag writes `whisper.bpte` beside `whisper.pte`.
 
 ### Preprocessor
 

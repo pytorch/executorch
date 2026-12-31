@@ -1,0 +1,49 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "audio_frontend",
+    srcs = ["log_mel.cpp"],
+    exported_headers = ["log_mel.h"],
+    header_namespace = "executorch/extension/audio/apps/server/frontend",
+    deps = [
+        "//executorch/extension/llm/runner:wav_loader",
+        "//executorch/runtime/platform:platform",
+    ] + ([] if runtime.is_oss else ["fbsource//third-party/pocket_fft:pocketfft"]),
+    external_deps = ["nlohmann_json"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "test_audio_frontend",
+    srcs = ["tests/test_audio_frontend.cpp"],
+    deps = [":audio_frontend"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "log_mel_cli",
+    srcs = ["tests/log_mel_cli.cpp"],
+    deps = [":audio_frontend"],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_whisper_log_mel_parity",
+    srcs = ["tests/test_whisper_log_mel_parity.py"],
+    env = {"LOG_MEL_CLI": "$(location :log_mel_cli)"},
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/audio/export:export_core",
+        "//executorch/extension/audio/export:whisper",
+        "//executorch/extension/audio/frontend:whisper_log_mel_lib",
+        "fbsource//third-party/pypi/librosa:librosa",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)

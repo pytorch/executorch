@@ -39,6 +39,8 @@ features = extractor(audio, sampling_rate=rate, return_tensors="np")
 features.input_features.tofile("input_features.bin")
 ```
 
+`mel_config.json` in the export directory records the log-mel recipe.
+
 [Build `et_audio`](#building-the-cli-with-cmake), export the model and run it:
 
 ```bash

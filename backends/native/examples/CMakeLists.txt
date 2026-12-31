@@ -25,6 +25,10 @@ if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
   add_subdirectory(
     ${EXECUTORCH_ROOT}/extension/audio/apps/cli ${CMAKE_CURRENT_BINARY_DIR}/tts
   )
+  add_subdirectory(
+    ${EXECUTORCH_ROOT}/extension/audio/apps/server/frontend
+    ${CMAKE_CURRENT_BINARY_DIR}/audio_server_frontend
+  )
   if(EXECUTORCH_BUILD_NATIVE_GGML)
     add_subdirectory(
       ${EXECUTORCH_ROOT}/extension/audio/apps/server/cpp

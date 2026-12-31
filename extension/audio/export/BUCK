@@ -6,7 +6,7 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.python_library,
     name = "export_core",
-    srcs = ["adapter.py", "source.py", "spec.py"],
+    srcs = ["adapter.py", "mel_config.py", "source.py", "spec.py"],
     visibility = ["PUBLIC"],
     deps = [
         "//caffe2:torch",

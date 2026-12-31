@@ -106,6 +106,9 @@ together. Use `dynamic_shapes=None` for a static method. If a later call
 consumes state returned by the previous one, a `follow_up_calls` callable
 can build its inputs from those outputs. [Adapter and method contract](adapter.py)
 
+ASR families that take log-mel features should also emit
+[`MelConfig`](mel_config.py) as `mel_config.json`.
+
 To [share state](adapter.py), register the same tensor under the same fully
 qualified buffer name in each method. List writers before readers in
 `methods`. The exporter records their examples as one sequence in that order.
