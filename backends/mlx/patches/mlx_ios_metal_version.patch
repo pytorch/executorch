@@ -1,0 +1,52 @@
+Detect the Metal version and SDK version for iOS builds.
+
+MLX probes the macOS SDK and the Metal language version only when the CMake
+target is macOS. For an iOS target it sets MLX_METAL_VERSION to 0 and leaves
+MACOS_SDK_VERSION unset, so the Metal 4 (NAX) kernels are never built for
+iOS, whatever the deployment target. A19 iPhones then run without the GPU
+matrix units even when the app targets iOS 26.2.
+
+Probe the iOS device or simulator SDK the same way. Builds that target an
+older iOS report an older Metal version (iOS 17.0 reports 310), so the
+kernels they build do not change; a build that targets iOS 26.2 or newer gets
+the NAX kernels, which MLX only uses on GPUs that have them.
+
+Upstream candidate; carried locally until MLX probes the Metal version for
+iOS targets.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ecabcb7a..e2525df6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -228,6 +228,31 @@ if(MLX_BUILD_METAL)
+       OUTPUT_VARIABLE MLX_METAL_VERSION
+       OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+     message(STATUS "Metal version: ${MLX_METAL_VERSION}")
++  elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    string(TOLOWER "${CMAKE_OSX_SYSROOT}" _mlx_osx_sysroot)
++    if(_mlx_osx_sysroot MATCHES "iphonesimulator")
++      set(_mlx_ios_sdk iphonesimulator)
++      set(_mlx_ios_min_flag "-mios-simulator-version-min")
++    else()
++      set(_mlx_ios_sdk iphoneos)
++      set(_mlx_ios_min_flag "-mios-version-min")
++    endif()
++    # The Metal 4 kernel gates read MACOS_SDK_VERSION. iOS SDKs share the
++    # macOS SDK numbering (26.x), so on iOS it holds the iOS SDK version.
++    execute_process(
++      COMMAND xcrun -sdk ${_mlx_ios_sdk} --show-sdk-version
++      OUTPUT_VARIABLE MACOS_SDK_VERSION
++      OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
++    execute_process(
++      COMMAND
++        zsh "-c"
++        "echo \"__METAL_VERSION__\" | xcrun -sdk ${_mlx_ios_sdk} metal ${_mlx_ios_min_flag}=${CMAKE_OSX_DEPLOYMENT_TARGET} -E -x metal -P - | tail -1"
++      OUTPUT_VARIABLE MLX_METAL_VERSION
++      OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
++    message(
++      STATUS
++        "Metal version: ${MLX_METAL_VERSION} (${_mlx_ios_sdk} SDK ${MACOS_SDK_VERSION})"
++    )
+   else()
+     set(MLX_METAL_VERSION 0)
+   endif()

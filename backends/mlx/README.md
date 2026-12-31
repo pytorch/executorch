@@ -81,6 +81,21 @@ you must also set the environment variable when running the binary:
 ET_MLX_ENABLE_OP_LOGGING=1 ./cmake-out/my_app
 ```
 
+### iOS on A19 GPUs
+
+MLX uses the GPU matrix units of A19 and M5 chips (its NAX kernels) only when
+it is built for iOS 26.2 or newer. The iOS presets target an older iOS, so
+those kernels are left out by default. To include them, configure the iOS
+preset with a 26.2 deployment target:
+
+```bash
+cmake --preset ios -DEXECUTORCH_BUILD_MLX=ON -DDEPLOYMENT_TARGET=26.2 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.2
+```
+
+The app then needs iOS 26.2 or newer. On older GPUs MLX keeps using its
+regular kernels.
+
 ### Debugging
 
 Set `ET_MLX_DEBUG=1` during AOT (export/compilation) to see detailed debug
