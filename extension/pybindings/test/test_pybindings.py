@@ -1178,6 +1178,8 @@ print("lines through Python:", "".join(Sink.text).count("Program identifier"))
                 capture_output=True,
                 text=True,
                 timeout=120,
+                # Coverage's exit hook needs the GIL, which the logging threads hold.
+                env={k: v for k, v in os.environ.items() if not k.startswith("COV")},
             )
             self.assertEqual(
                 completed.returncode, 0, f"{mode}: {completed.stderr[-2000:]}"
