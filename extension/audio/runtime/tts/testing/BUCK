@@ -1,0 +1,67 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "pcm_comparison",
+    srcs = ["PcmComparison.cpp"],
+    exported_headers = ["PcmComparison.h"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "pcm_comparison_test",
+    srcs = ["test/PcmComparisonTest.cpp"],
+    deps = [":pcm_comparison"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "compare_ptn",
+    srcs = ["compare_tts.cpp"],
+    deps = [
+        ":pcm_comparison",
+        "//executorch/backends/native/runtime/engine:ggml_engine_flags_cpu",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+    ],
+    external_deps = ["gflags"],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "compare_pte",
+    srcs = ["compare_tts.cpp"],
+    preprocessor_flags = ["-DTTS_WITH_PTE"],
+    deps = [
+        ":pcm_comparison",
+        "//executorch/backends/xnnpack:xnnpack_backend",
+        "//executorch/configurations:optimized_native_cpu_ops",
+        "//executorch/extension/audio/runtime:pte_model_dir",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+        "//executorch/extension/llm/custom_ops:custom_ops",
+        "//executorch/extension/threadpool:threadpool",
+    ],
+    external_deps = ["gflags"],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_compare_tts",
+    srcs = ["test/test_compare_tts.py"],
+    env = {
+        "COMPARE_PTE": "$(location :compare_pte)",
+        "COMPARE_PTN": "$(location :compare_ptn)",
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//executorch/extension/audio/runtime/models/components/test:flow_tts_fixture",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/sentencepiece:sentencepiece",
+    ],
+)

@@ -110,7 +110,10 @@ def define_common_targets():
             external_deps = ["gflags"],
             labels = ggml_ci_labels(variant),
             platforms = None if variant == "cpu" else [CXX],
-            visibility = ["//executorch/backends/native/..."],
+            visibility = [
+                "//executorch/backends/native/...",
+                "//executorch/extension/audio/runtime/tts/testing/...",
+            ],
             **compat
         )
 

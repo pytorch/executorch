@@ -41,23 +41,22 @@ one timing record.
 Unit-test host logic such as text preparation and chunking independently of
 the model.
 
-Run a real checkpoint on the same input in the session and in a reference
-implementation (eager PyTorch or the upstream runtime). Use the same seed
-and zero temperature when supported. Compare frame counts first, then use
-signal-to-noise ratio or maximum absolute sample error to account for
-floating-point differences between engines.
+For each supported format and backend, [compare PCM](tts/testing/BUCK)
+against eager PyTorch or the upstream runtime. Match the checkpoint,
+voice, input and seed. Use zero temperature when supported.
+
+For Native, run with defaults, then with the applicable [precision and
+exact flags](../../../backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp).
+Keep the device and reference fixed.
 
 ## Pull requests
 
 Use the title `[Audio][Runtime][Model] Add support for <model name>`.
 
-List the devices used in the test plan. For Native (`.ptn`) models, report
-results against the same reference twice, first with the engine defaults,
-then with the applicable `exact_*` and precision options enabled. Name the
-options you changed in [`GgmlEngineOptions`](../../../backends/native/runtime/engine/ggml/GgmlEngine.h).
-Keep the checkpoint, input, device and sampling settings fixed. For each
-TTS run, report the frame count and either SNR in dB or maximum absolute
-sample error.
+List the devices used in the test plan. For each TTS run, report the
+format, backend, nondefault flags, frame count (sample count if
+frames are unavailable) and either SNR in dB or maximum absolute sample
+error.
 
 Include the following statement in the pull request.
 

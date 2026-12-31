@@ -64,6 +64,28 @@ if(EXECUTORCH_BUILD_XNNPACK)
 endif()
 
 if(EXECUTORCH_BUILD_TESTS)
+  add_library(extension_audio_testing STATIC tts/testing/PcmComparison.cpp)
+  target_link_libraries(extension_audio_testing PUBLIC extension_audio_runtime)
+
+  if(EXECUTORCH_BUILD_NATIVE_GGML)
+    add_executable(
+      compare_ptn
+      tts/testing/compare_tts.cpp
+      ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
+    )
+    target_link_libraries(
+      compare_ptn PRIVATE extension_audio_testing native_ggml_engine
+                          ${_native_runner_gflags}
+    )
+  endif()
+  if(EXECUTORCH_BUILD_XNNPACK)
+    add_executable(compare_pte tts/testing/compare_tts.cpp)
+    target_link_libraries(
+      compare_pte PRIVATE extension_audio_testing extension_audio_pte
+                          ${_native_runner_gflags}
+    )
+  endif()
+
   add_executable(
     extension_audio_runtime_test
     test/AudioModelDirTest.cpp
@@ -74,9 +96,10 @@ if(EXECUTORCH_BUILD_TESTS)
     models/pocket_tts/test/PocketTtsModelTest.cpp
     tts/test/TtsModelTest.cpp
     tts/test/TtsProfileTest.cpp
+    tts/testing/test/PcmComparisonTest.cpp
   )
   target_link_libraries(
-    extension_audio_runtime_test PRIVATE extension_audio_runtime native_package
+    extension_audio_runtime_test PRIVATE extension_audio_testing native_package
                                          native_graph_schema GTest::gtest_main
   )
   if(EXECUTORCH_BUILD_XNNPACK)

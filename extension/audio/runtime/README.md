@@ -62,7 +62,9 @@ XNNPACK, the Module and Tensor extensions, and the optimized and LLM kernels.
 The `ggml-cpu` and `vulkan` jobs in `.ci/scripts/test-native.sh` show the full
 configurations.
 
-`EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`.
+`EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`. GGML and
+XNNPACK each add their [PCM comparison](CONTRIBUTING.md#tts-session-tests)
+tool, `compare_ptn` and `compare_pte`.
 
 ## TTS profiling
 

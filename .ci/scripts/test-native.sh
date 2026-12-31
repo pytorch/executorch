@@ -53,6 +53,7 @@ case "${component}" in
       -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON
       -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
     )
+    targets+=(compare_ptn compare_pte)
     # TODO: run the other sample tests once they pass.
     targets+=(run_hf_llm_ggml run_whisper_ggml_cpu et_audio extension_audio_runtime_test native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_runtime_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
@@ -197,10 +198,13 @@ if [[ "${component}" == ggml* ]]; then
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
     ET_AUDIO="${PWD}/${build_dir}/backends/native/examples/tts/et_audio" \
+      COMPARE_PTN="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_ptn" \
+      COMPARE_PTE="${PWD}/${build_dir}/backends/native/examples/extension_audio_runtime/compare_pte" \
       TOKENIZER_RESOURCES="${PWD}/extension/llm/tokenizers/test/resources" \
       python -m unittest \
         extension/audio/runtime/models/phonon/test/test_phonon_session.py \
-        extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py
+        extension/audio/runtime/models/pocket_tts/test/test_pocket_tts_session.py \
+        extension/audio/runtime/tts/testing/test/test_compare_tts.py
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
     # native_batching_test skips without its packages, so export them and fail if
     # any case still skips.
