@@ -53,9 +53,9 @@ class TrainingModule:
         fqn = self.model.run_method(self.fqn_method_prefix + method_name, ())
 
         self.named_grads = dict(zip(fqn, grads))
-        if self.named_params is None:
-            params = full_outputs[params_start_idx:]
-            self.named_params = dict(zip(fqn, params))
+        # These alias the weights of this method, so they have to follow it.
+        params = full_outputs[params_start_idx:]
+        self.named_params = dict(zip(fqn, params))
 
         return user_outs
 
