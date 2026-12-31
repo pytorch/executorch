@@ -1010,6 +1010,11 @@ def _build_method_graph(
 ]:
     _validate_tensor_user_inputs(graph_signature)
     output_specs, mutated_fqns = _build_output_specs(output_names, graph_signature)
+    mutated_fqns.update(
+        n.meta["native_mutable_buffer"]
+        for n in graph_module.graph.nodes
+        if n.op == "placeholder" and "native_mutable_buffer" in n.meta
+    )
     packed_quant = {
         n.name: n.meta["native_packed_quant"]
         for n in graph_module.graph.nodes

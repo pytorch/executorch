@@ -339,17 +339,17 @@ def _merge_constants(
     return merged
 
 
-def _check_shared_mutable_buffers(program: Program) -> None:
-    """Hold the merged Program to serialize_program's cross-method guarantee.
-
-    A mutable buffer fqn used by several methods is one runtime buffer, so its
-    shape and dtype must agree. serialize_program validates this; merge_programs
-    concatenates methods without looking, so check it here instead.
-    """
+def _check_shared_mutable_buffers(program: Program, data_keys: set[str]) -> None:
+    """All methods must agree on each buffer's storage, shape, layout and dtype."""
     seen: dict[str, tuple[str, object]] = {}
     for method in program.methods:
         meta_by_name = {tv.name: tv.meta for tv in (method.graph.tensor_values or [])}
         for buffer in method.mutable_buffers or []:
+            if buffer.fqn in data_keys:
+                raise ValueError(
+                    f"to_native: buffer {buffer.fqn!r} is zero-initialized in "
+                    f"method {method.name!r} but data-backed in another method"
+                )
             meta = meta_by_name.get(buffer.name)
             if meta is None:
                 continue
@@ -369,12 +369,13 @@ def _validate_merged_program(
     """Reject an incomplete or structurally invalid merged native program."""
     # Validate graph SSA, nested subgraphs, mutable-buffer metadata, and constant
     # bindings before applying the cross-method/package-wide checks below.
-    validate_program(program, set(constants))
-    _check_shared_mutable_buffers(program)
+    data_keys = set(constants)
+    validate_program(program, data_keys)
+    _check_shared_mutable_buffers(program, data_keys)
 
     # Catches any data key the validator does not cover, including quantization
     # scale/zero-point keys carried by graph tensor metadata.
-    missing = sorted(collect_data_keys(program) - constants.keys())
+    missing = sorted(collect_data_keys(program) - data_keys)
     if missing:
         raise ValueError(
             f"to_native: constant(s) referenced by the graph have no backing "
@@ -500,21 +501,13 @@ def to_native(
 ) -> NativeProgramManager:
     """Lower ExportedProgram(s) through the native backend.
 
-    ``programs`` is a single ``ExportedProgram`` (lowered as the sole ``forward``
-    method) or a dict mapping method name to ``ExportedProgram``.
-
-    Immutable constant keys are namespaced as ``<method>/<key>``, including for a
-    single method. Keys mutated by any method become ``state/<key>`` in every
-    method, so state remains shared across methods. Equal immutable tensors
-    deduplicate on save.
-
-    Nothing about lowering is configurable yet. The passes, the partitioner, and
-    the edge compile config are all owned here, because correctness of the package
-    depends on them. Exposing the compile config is worth reconsidering.
-    ETRecord is likewise deferred.
+    If any method writes a buffer, all methods access it as ``state/<key>``.
+    Immutable constants use ``<method>/<key>`` even for a single method.
+    Equal immutable tensors share storage on save.
 
     Args:
-        programs: The exported program(s) to lower.
+        programs: A single program becomes ``forward``. A dictionary maps
+            method names to programs.
         metadata: Values a runtime reads by name, the package's counterpart to a
             PTE's ``constant_methods``: each a bool, int, float, str, or a list
             of those. Saved as the package's metadata.json.
@@ -551,20 +544,24 @@ def to_native(
         get_lowered_submodules,
     )
 
-    # Methods in a package share mutable buffers, so a buffer one method writes
-    # is not constant in the others. Passes that fold buffer values into weights
-    # must skip any buffer written by any method, not just their own.
-    mutable_buffers = {
-        buffer
-        for program in method_programs.values()
-        for buffer in program.graph_signature.buffers_to_mutate.values()
-    }
+    # Folding a buffer into a reader's weights would hide other methods' writes.
+    mutable_buffers: set[str] = set()
+    zero_initialized: set[str] = set()
+    for program in method_programs.values():
+        signature = program.graph_signature
+        writes = set(signature.buffers_to_mutate.values())
+        mutable_buffers.update(writes)
+        zero_initialized.update(writes.intersection(signature.non_persistent_buffers))
 
     edge = to_edge_transform_and_lower(
         method_programs,
         transform_passes=get_default_passes(mutable_buffers=mutable_buffers),
         partitioner=[
-            NativePartitioner(external_constants_tag=None, _serialize_as_ptn=True)
+            NativePartitioner(
+                external_constants_tag=None,
+                _serialize_as_ptn=True,
+                _zero_initialized_buffers=frozenset(zero_initialized),
+            )
         ],
         compile_config=get_default_compile_config(),
     )

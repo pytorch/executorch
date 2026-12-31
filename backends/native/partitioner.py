@@ -203,16 +203,17 @@ class NativePartitioner(Partitioner):
         external_constants_tag: Optional[str] = "native_weights",
         *,
         _serialize_as_ptn: bool = False,
+        _zero_initialized_buffers: frozenset[str] = frozenset(),
     ) -> None:
         """Partition for the native backend.
 
         Args:
-            external_constants_tag: NamedDataStore tag for constant data, or None
-                to embed it in the PTE.
-            _serialize_as_ptn: Private, for ``to_native`` only. A program lowered
-                with this set has no constants to serialize into a PTE, so
-                ``to_executorch`` would emit an incomplete one. Public callers get
-                the ordinary ExecuTorch delegate path.
+            external_constants_tag: NamedDataStore tag for constants, or None
+                to embed them in the PTE.
+            _serialize_as_ptn: Reserved for ``to_native``. This path omits the
+                constants that ``to_executorch`` needs to build a complete PTE.
+            _zero_initialized_buffers: Nonpersistent buffers written by any
+                method in the PTN, including methods other than this one.
         """
         from executorch.backends.native.preprocess import NativeBackend
 
@@ -223,6 +224,8 @@ class NativePartitioner(Partitioner):
                 "_serialize_as_ptn=True."
             )
 
+        self._serialize_as_ptn = _serialize_as_ptn
+        self._zero_initialized_buffers = _zero_initialized_buffers
         compile_specs: List[CompileSpec] = []
         if external_constants_tag is not None:
             compile_specs.append(
@@ -310,6 +313,21 @@ class NativePartitioner(Partitioner):
             partition_tags[tag] = self.delegation_spec
 
         tag_constant_data(exported_program)
+        if self._serialize_as_ptn:
+            sig = exported_program.graph_signature
+            buffers = sig.inputs_to_buffers
+            non_persistent = sig.non_persistent_buffers
+            nodes = {node.name: node for node in gm.graph.nodes}
+            writers = {key: nodes[name] for name, key in sig.buffers_to_mutate.items()}
+            for name, key in buffers.items():
+                buffer = nodes[name]
+                if key in self._zero_initialized_buffers and key in non_persistent:
+                    buffer.meta["native_mutable_buffer"] = key
+                # A full overwrite has no data dependency on the old buffer.
+                if not buffer.users and key in writers:
+                    tag = writers[key].meta.get("delegation_tag")
+                    if tag is not None:
+                        buffer.meta["delegation_tag"] = tag
         tag_mutated_buffer(exported_program)
 
         return PartitionResult(
