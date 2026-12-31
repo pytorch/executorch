@@ -22,3 +22,17 @@ fbcode_target(
     external_deps = ["gflags"],
     **CPU_COMPAT
 )
+
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "et_audio_vulkan",
+    visibility = ["PUBLIC"],
+    srcs = ["et_audio.cpp"],
+    preprocessor_flags = ["-DET_AUDIO_USE_VULKAN"],
+    deps = [
+        "//executorch/backends/native/runtime/vulkan:vulkan_engine",
+        "//executorch/extension/audio/runtime/tts:tts_models",
+    ],
+    external_deps = ["gflags"],
+)

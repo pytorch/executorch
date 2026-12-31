@@ -54,17 +54,19 @@ See the [TTS interface](tts/TtsModel.h) and [example caller](../apps/cli/et_audi
 
 ### Building the CLI with CMake
 
-Enable `EXECUTORCH_BUILD_NATIVE`, `EXECUTORCH_BUILD_NATIVE_GGML` and
-`EXECUTORCH_BUILD_NATIVE_TTS_RUNNER` to build `et_audio` for `.ptn`. For
-`.pte`, also enable XNNPACK, the Module and Tensor extensions, and the
-optimized and LLM kernels. The `ggml-cpu` job in `.ci/scripts/test-native.sh`
-shows the full configuration and runs both models' session tests.
+Enable `EXECUTORCH_BUILD_NATIVE`, `EXECUTORCH_BUILD_NATIVE_TTS_RUNNER` and
+an engine. `EXECUTORCH_BUILD_NATIVE_GGML` builds `et_audio`, and
+`EXECUTORCH_BUILD_NATIVE_VULKAN` builds `et_audio_vulkan` for `.ptn`
+packages on the Vulkan engine. Only `et_audio` takes `.pte`, which also needs
+XNNPACK, the Module and Tensor extensions, and the optimized and LLM kernels.
+The `ggml-cpu` and `vulkan` jobs in `.ci/scripts/test-native.sh` show the full
+configurations.
 
 `EXECUTORCH_BUILD_TESTS` adds `extension_audio_runtime_test`.
 
 ## TTS profiling
 
-`et_audio` reports timings to stderr unless you pass `--profile=false`.
+The CLI reports timings to stderr unless you pass `--profile=false`.
 `ttfa_ms` measures time to the first nonempty audio chunk. `rtf` divides
 synthesis time, including callbacks, by the duration of the audio delivered.
 

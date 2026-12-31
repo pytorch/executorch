@@ -122,12 +122,13 @@ case "${component}" in
   vulkan)
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_VULKAN=ON
+      -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_VISION_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
       -DEXECUTORCH_VULKAN_SHADER_COMPILE_NTHREADS="${build_jobs}"
     )
-    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan native_vulkan_engine_test native_vulkan_passes_test native_runner_utils_test)
-    test_regex='^native_((vulkan_passes|runner_utils)_test|vulkan_engine_test(_writeback)?)$'
+    targets+=(native_vulkan_engine run_classification run_hf_llm_vulkan et_audio_vulkan extension_audio_runtime_test native_vulkan_engine_test native_vulkan_passes_test native_runner_utils_test)
+    test_regex='^native_((vulkan_passes|runner_utils)_test|vulkan_engine_test(_writeback)?)$|^extension_audio_runtime_test$'
     ;;
   *)
     echo "Unknown native component: ${component}" >&2

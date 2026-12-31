@@ -212,8 +212,8 @@ cmake_dependent_option(
 )
 cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_TTS_RUNNER
-  "Build et_audio for GGML CPU packages and, with XNNPACK, ExecuTorch programs"
-  OFF "EXECUTORCH_BUILD_NATIVE_GGML" OFF
+  "Build the native TTS runners for the enabled engines"
+  OFF "EXECUTORCH_BUILD_NATIVE_VULKAN OR EXECUTORCH_BUILD_NATIVE_GGML" OFF
 )
 cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_LLM_RUNNER "Build the native LLM runners" OFF

@@ -6,7 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#ifdef ET_AUDIO_USE_VULKAN
+#include <executorch/backends/native/runtime/vulkan/VulkanEngine.h>
+#else
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#endif
 #ifdef TTS_WITH_PTE
 #include <executorch/extension/audio/runtime/PteModelDir.h>
 #include <executorch/extension/threadpool/threadpool.h>
@@ -27,7 +31,7 @@
 DEFINE_string(
     model_dir,
     "",
-    "Model directory: one .ptn package, run on the ggml engine, and the files "
+    "Model directory: one .ptn package, and the files "
     "it uses; a build with the .pte pathway also takes one .pte program, run "
     "on ExecuTorch");
 DEFINE_string(text, "", "Text to synthesize");
@@ -42,7 +46,9 @@ DEFINE_double(
     "Sampling temperature, for models that sample; negative uses the model's "
     "default");
 DEFINE_uint64(seed, 0, "Seed for synthesis");
+#ifndef ET_AUDIO_USE_VULKAN
 DEFINE_int32(threads, 4, "Number of CPU threads");
+#endif
 DEFINE_bool(
     profile,
     true,
@@ -103,6 +109,11 @@ struct Synthesizer {
 };
 
 Synthesizer open_synthesizer(const std::string& dir) {
+#ifndef ET_AUDIO_USE_VULKAN
+  if (FLAGS_threads < 1) {
+    throw std::invalid_argument("--threads must be positive");
+  }
+#endif
   Synthesizer synthesizer;
 #ifdef TTS_WITH_PTE
   if (audio::PteModelDir::exists(dir)) {
@@ -122,8 +133,12 @@ Synthesizer open_synthesizer(const std::string& dir) {
   const auto model_dir = audio::AudioModelDir::load(dir);
   synthesizer.model = audio::create_tts_model(model_dir, model_dir.model);
   synthesizer.loaded = std::chrono::steady_clock::now();
+#ifdef ET_AUDIO_USE_VULKAN
+  synthesizer.host = ptn::VulkanEngineHost::create();
+#else
   synthesizer.host =
       ptn::GgmlEngineHost::create({.cpu_threads = FLAGS_threads});
+#endif
   synthesizer.runner = std::make_unique<ptn::Session>(
       model_dir.model.create_session(*synthesizer.host));
   synthesizer.session = synthesizer.model->create_session(*synthesizer.runner);
@@ -138,7 +153,7 @@ int main(int argc, char** argv) {
   try {
     const bool has_text = !FLAGS_text.empty();
     if (argc != 1 || FLAGS_model_dir.empty() || FLAGS_output.empty() ||
-        FLAGS_threads < 1 || has_text == FLAGS_phonemes_stdin) {
+        has_text == FLAGS_phonemes_stdin) {
       throw std::invalid_argument(
           "Supply --model_dir, --output and either --text or --phonemes_stdin");
     }
