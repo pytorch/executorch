@@ -61,6 +61,10 @@ if(EXECUTORCH_BUILD_XNNPACK)
     INTERFACE xnnpack_backend optimized_native_cpu_ops_lib
               $<LINK_LIBRARY:WHOLE_ARCHIVE,custom_ops> extension_threadpool
   )
+  # libexecutorch.so already registers the primitive operators.
+  if(NOT EXECUTORCH_BUILD_SHARED)
+    target_link_libraries(extension_audio_pte INTERFACE executorch)
+  endif()
 endif()
 
 if(EXECUTORCH_BUILD_TESTS)
@@ -103,7 +107,9 @@ if(EXECUTORCH_BUILD_TESTS)
                                          native_graph_schema GTest::gtest_main
   )
   if(EXECUTORCH_BUILD_XNNPACK)
-    target_compile_definitions(extension_audio_runtime_test PRIVATE TTS_WITH_PTE)
+    target_compile_definitions(
+      extension_audio_runtime_test PRIVATE TTS_WITH_PTE
+    )
   endif()
   add_dependencies(extension_audio_runtime_test native_graph_schema_gen)
   add_test(NAME extension_audio_runtime_test
