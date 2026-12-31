@@ -13,6 +13,7 @@ from executorch.devtools import parse_etrecord
 
 from executorch.exir import ExportedProgram
 from executorch.exir.backend.backend_api import LoweredBackendModule
+from executorch.exir.constant_inputs import ConstantInputs
 
 
 def _get_tensor_data(node: torch.fx.Node, tensor: torch.Tensor) -> Dict[str, Any]:
@@ -71,19 +72,34 @@ def _get_nested_model_data(  # noqa: C901
     if delegate_blob_data is None:
         delegate_blob_data = []
 
-    for node in graph_module.graph.nodes:
-        if node.op == "placeholder" and exported_program is not None:
-            sig = exported_program.graph_signature
-            fqn = None
-            if node.name in getattr(sig, "inputs_to_parameters", {}):
-                fqn = sig.inputs_to_parameters[node.name]
-            elif node.name in getattr(sig, "inputs_to_buffers", {}):
-                fqn = sig.inputs_to_buffers[node.name]
+    inputs = (
+        ConstantInputs.of(exported_program) if exported_program is not None else None
+    )
 
-            if fqn is not None:
-                tensor = exported_program.state_dict.get(fqn)
-                if isinstance(tensor, torch.Tensor):
-                    tensor_data.append(_get_tensor_data(node, tensor))
+    for node in graph_module.graph.nodes:
+        if (
+            node.op == "placeholder"
+            and exported_program is not None
+            and inputs is not None
+        ):
+            tensor = None
+            if node.name in inputs.parameters:
+                tensor = exported_program.state_dict.get(inputs.parameters[node.name])
+            elif node.name in inputs.buffers:
+                fqn = inputs.buffers[node.name]
+                tensors = (
+                    exported_program.constants
+                    if fqn in inputs.non_persistent_buffers
+                    else exported_program.state_dict
+                )
+                tensor = tensors.get(fqn)
+            elif node.name in inputs.lifted_tensor_constants:
+                tensor = exported_program.constants.get(
+                    inputs.lifted_tensor_constants[node.name]
+                )
+
+            if isinstance(tensor, torch.Tensor):
+                tensor_data.append(_get_tensor_data(node, tensor))
 
         elif node.op == "get_attr":
             node_attr = getattr(node.graph.owning_module, node.target)
