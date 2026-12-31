@@ -722,3 +722,31 @@ class TestFakeTensorArtifacts(unittest.TestCase):
             self.assertIsInstance(tensor, FakeTensor, f"{name} should stay fake")
             self.assertIsInstance(tensor, nn.Parameter, f"{name} stays a Parameter")
         self.assertEqual(torch.uint8, restored.state_dict["codes"].dtype)
+
+    def test_preserve_optional_positional_args_roundtrip(self) -> None:
+        import io
+
+        class Model(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = torch.nn.functional.hardtanh(x, 0.0, 6.0)
+                return y[:, 1:3]
+
+        x = torch.tensor([[-3.0, 0.5, 4.0, 9.0]])
+        edge = to_edge(export(Model(), (x,), strict=True))
+        buf = io.BytesIO()
+        from executorch.exir import load, save
+
+        save(edge.exported_program(), buf)
+        buf.seek(0)
+        restored = load(buf)
+
+        for node in restored.graph_module.graph.nodes:
+            if node.op == "call_function" and "hardtanh" in str(node.target):
+                self.assertEqual(len(node.args), 3)
+                self.assertEqual(node.args[1], 0.0)
+                self.assertEqual(node.args[2], 6.0)
+                self.assertEqual(node.kwargs, {})
+            elif node.op == "call_function" and "slice" in str(node.target):
+                self.assertEqual(len(node.args), 4)
+                self.assertEqual(node.args[1:], (1, 1, 3))
+                self.assertEqual(node.kwargs, {})

@@ -1939,13 +1939,16 @@ class GraphModuleDeserializer:
         }
         args = []
         kwargs = {}
+        positional_contiguous = True
         for schema_arg in schema_args:
-            is_positional = (
-                not schema_arg.has_default_value() and not schema_arg.kwarg_only
-            )
-            if is_positional:
+            if (
+                positional_contiguous
+                and not schema_arg.kwarg_only
+                and schema_arg.name in actual_args
+            ):
                 args.append(actual_args[schema_arg.name])
             else:
+                positional_contiguous = False
                 if schema_arg.name in actual_args:
                     kwargs[schema_arg.name] = actual_args[schema_arg.name]
         return tuple(args), kwargs
