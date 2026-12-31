@@ -5476,7 +5476,7 @@ TEST(GgmlEngineTest, PackedQ4_1CachesStopAtOneConversion) {
 }
 
 // A device without a free-memory report, such as the CPU, grows its K/V
-// storage whatever headroom is asked for.
+// storage directly (never host-staged) whatever headroom is asked for.
 TEST(GgmlEngineTest, KvGrowthWithoutADeviceMemoryReportIsNotChecked) {
   GgmlCellCache cells(
       kv::CacheGeometry{{kv::LayerGeometry{.n_kv_heads = 2, .head_dim = 64}}},
@@ -5515,6 +5515,155 @@ TEST(GgmlEngineTest, KvGrowthFitsTheLargestStepThatLeavesRoom) {
   EXPECT_EQ(fit(1000, 2048, bytes(1024)), 1024);
   EXPECT_EQ(fit(1000, 2048, bytes(1024) - 1), 1000);
   EXPECT_EQ(fit(1000, 2048, bytes(1000) - 1), std::nullopt);
+}
+
+// Growth takes the direct device-to-device path whenever doubling fits in
+// `free - headroom`, and falls back to host staging ONLY when it does not,
+// reclaiming `old_bytes` before allocating the fitted row count.
+TEST(GgmlEngineTest, KvGrowthStagesToHostOnlyWhenDirectGrowthDoesNotFit) {
+  const auto bytes = [](int rows) {
+    return (static_cast<size_t>(rows) * 1000 + 4095) / 4096 * 4096;
+  };
+  constexpr size_t kOld = 128000;
+  constexpr size_t kHeadroom = 50000;
+  const auto plan = [&](size_t free_bytes) {
+    return plan_kv_growth(129, 256, 64, free_bytes, kOld, kHeadroom, bytes);
+  };
+
+  // 1. Direct doubling fits -> Direct, full `most` (256).
+  const auto direct = plan(kHeadroom + bytes(256));
+  ASSERT_TRUE(direct.has_value());
+  EXPECT_EQ(direct->mode, GgmlKvGrowthMode::Direct);
+  EXPECT_EQ(direct->rows, 256);
+
+  // 2. Direct doubling misses by 1 byte, reclaiming old fits 256 -> HostStaged.
+  const auto staged_full = plan(kHeadroom + bytes(256) - 1);
+  ASSERT_TRUE(staged_full.has_value());
+  EXPECT_EQ(staged_full->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_full->rows, 256);
+
+  // 3. Reclaiming old fits 192 (largest multiple of 64) -> HostStaged, 192.
+  const auto staged_step = plan(kHeadroom + bytes(200) - kOld);
+  ASSERT_TRUE(staged_step.has_value());
+  EXPECT_EQ(staged_step->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_step->rows, 192);
+
+  // 4. Reclaiming old fits only exact `least` (129) -> HostStaged, 129.
+  const auto staged_min = plan(kHeadroom + bytes(192) - 1 - kOld);
+  ASSERT_TRUE(staged_min.has_value());
+  EXPECT_EQ(staged_min->mode, GgmlKvGrowthMode::HostStaged);
+  EXPECT_EQ(staged_min->rows, 129);
+
+  // 5. Even reclaiming old cannot fit `least` + headroom -> nullopt (OOM).
+  const auto oom = plan(kHeadroom + bytes(129) - 1 - kOld);
+  EXPECT_FALSE(oom.has_value());
+}
+
+// Host-staged round-trip preserves bytes across mixed F16/Q4_1 flat and ring
+// layers after releasing the old allocation, and rejects incompatible target
+// tensor layouts or layer counts.
+TEST(GgmlEngineTest, KvHostStageRoundTripAndLayoutCheck) {
+  ggml_backend_ptr cpu(
+      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+  ASSERT_NE(cpu, nullptr);
+  ggml_backend_buffer_type_t buft =
+      ggml_backend_get_default_buffer_type(cpu.get());
+
+  auto make_storage = [&](int flat_rows, int head_dim, int n_kv_heads) {
+    GgmlKvPool::Storage storage;
+    storage.rows = flat_rows;
+    storage.context.reset(ggml_init({
+        .mem_size = ggml_tensor_overhead() * 7,
+        .mem_buffer = nullptr,
+        .no_alloc = true,
+    }));
+    EXPECT_NE(storage.context, nullptr);
+    const std::array<std::pair<ggml_type, bool>, 3> specs = {{
+        {GGML_TYPE_F16, false},
+        {GGML_TYPE_Q4_1, false},
+        {GGML_TYPE_F16, true},
+    }};
+    for (const auto& [type, is_ring] : specs) {
+      GgmlKvPool::Layer layer{.ring = is_ring};
+      const int rows = is_ring ? 4 : flat_rows;
+      layer.k = ggml_new_tensor_3d(
+          storage.context.get(), type, head_dim, rows, n_kv_heads);
+      layer.v = ggml_new_tensor_3d(
+          storage.context.get(), type, head_dim, rows, n_kv_heads);
+      storage.layers.push_back(layer);
+    }
+    storage.buffer.reset(
+        ggml_backend_alloc_ctx_tensors_from_buft(storage.context.get(), buft));
+    EXPECT_NE(storage.buffer, nullptr);
+    ggml_backend_buffer_clear(storage.buffer.get(), 0);
+    return storage;
+  };
+
+  std::vector<std::vector<uint8_t>> source_bytes;
+  std::vector<GgmlStagedKvTensor> staged;
+  {
+    auto old_storage = make_storage(/*flat_rows=*/4, /*head_dim=*/64, /*n_kv_heads=*/2);
+    for (const auto& layer : old_storage.layers) {
+      for (ggml_tensor* tensor : {layer.k, layer.v}) {
+        auto& bytes = source_bytes.emplace_back(ggml_nbytes(tensor));
+        const size_t seed = source_bytes.size() * 29;
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          bytes[i] = static_cast<uint8_t>(1 + (seed + i * 17) % 251);
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+      }
+    }
+    staged = stage_kv_storage_to_host(old_storage);
+    // old_storage is released here before allocating the grown buffer.
+  }
+
+  // Happy path: flat layers grow 4 -> 8 rows, ring stays 4 rows.
+  auto grown = make_storage(/*flat_rows=*/8, /*head_dim=*/64, /*n_kv_heads=*/2);
+  EXPECT_NO_THROW(restore_kv_storage_from_host(staged, grown));
+  size_t idx = 0;
+  for (const auto& layer : grown.layers) {
+    for (ggml_tensor* to : {layer.k, layer.v}) {
+      SCOPED_TRACE(idx);
+      const auto& entry = staged[idx];
+      const auto& old_bytes = source_bytes[idx++];
+      const size_t prefix = static_cast<size_t>(entry.ne1) * entry.nb1;
+      std::vector<uint8_t> expected(ggml_nbytes(to), 0);
+      for (int64_t h = 0; h < entry.ne2; ++h) {
+        std::memcpy(
+            expected.data() + static_cast<size_t>(h) * to->nb[2],
+            old_bytes.data() + static_cast<size_t>(h) * entry.nb2,
+            prefix);
+      }
+      std::vector<uint8_t> actual(expected.size());
+      ggml_backend_tensor_get(to, actual.data(), 0, actual.size());
+      EXPECT_EQ(actual, expected);
+    }
+  }
+
+  // 1. Mismatched nb[1] (head_dim 96 vs 64).
+  auto bad_nb1 = make_storage(8, 96, 2);
+  EXPECT_THROW(restore_kv_storage_from_host(staged, bad_nb1), std::runtime_error);
+
+  // 2. Shrunk ne[1] (rows 2 < 4).
+  auto bad_ne1 = make_storage(2, 64, 2);
+  EXPECT_THROW(restore_kv_storage_from_host(staged, bad_ne1), std::runtime_error);
+
+  // 3. Mismatched ne[2] (n_kv_heads 3 != 2).
+  auto bad_ne2 = make_storage(8, 64, 3);
+  EXPECT_THROW(restore_kv_storage_from_host(staged, bad_ne2), std::runtime_error);
+
+  // 4. Insufficient nb[2] (< head_bytes).
+  auto bad_nb2 = make_storage(8, 64, 2);
+  const size_t saved_nb2 = bad_nb2.layers[0].k->nb[2];
+  bad_nb2.layers[0].k->nb[2] =
+      static_cast<size_t>(staged[0].ne1) * staged[0].nb1 - 1;
+  EXPECT_THROW(restore_kv_storage_from_host(staged, bad_nb2), std::runtime_error);
+  bad_nb2.layers[0].k->nb[2] = saved_nb2;
+
+  // 5. Layer count mismatch (staged truncated by 1).
+  auto truncated = staged;
+  truncated.pop_back();
+  EXPECT_THROW(restore_kv_storage_from_host(truncated, grown), std::runtime_error);
 }
 
 // Only where attention converts packed K/V: GPU flash attention reads the
