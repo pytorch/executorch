@@ -54,8 +54,9 @@ print(logits.argmax())
 Models expose `method_names` and `method_info(name)` for input/output shapes and
 NumPy dtypes. `session.run(inputs, method="forward")` returns a list of owned NumPy
 arrays. Input shapes and dtypes must match exactly; noncontiguous inputs are copied
-into the model's layout. Bfloat16 I/O is not supported. Dynamic inputs currently
-use their serialized upper-bound shapes, matching the C++ Model API. Sessions own
+into the model's layout. Bfloat16 I/O is not supported. The Python binding uses
+the serialized upper-bound shapes. C++ `Session::run` accepts input and output
+views at their actual shapes within the method's bounds. Python sessions own
 their model and engine lifetimes, serialize concurrent calls, and release the GIL
 during execution. Returned arrays remain valid after another call or session deletion.
 
