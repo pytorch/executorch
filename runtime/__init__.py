@@ -251,24 +251,24 @@ class Program:
     def load_method(self, name: str) -> Optional[Method]:
         """Loads a method from the program.
 
-        Memory-planned buffers are allocated differently depending on where the
-        program placed them. A method whose buffers are all on the host shares
-        one set of arenas with every other host-only method of this program,
-        sized to the largest of them, so two such methods overwrite each
-        other's intermediate values. By default execute copies its outputs out,
-        so that sharing does not change what it returns. With
+        Each method gets its own arenas for its memory-planned buffers, so the
+        state it keeps between calls, such as a KV cache, is not changed by
+        another method. They are claimed when that method is first loaded and
+        owned by that method until the method itself is released. This program
+        caches every method it loads, so in normal use those arenas live as long
+        as the program does. A missing or exhausted accelerator therefore fails
+        that one load rather than the whole program, but whatever it does claim
+        stays claimed for every method loaded after it. With
         ``clone_outputs=False`` the outputs share that memory, so the next
-        execution of any method of this program may overwrite them. A method
-        with any buffer placed on an accelerator gets its own arenas instead, claimed
-        when that method is first loaded and owned by that method until the
-        method itself is released. This program caches every method it loads,
-        so in normal use those arenas live as long as the program does. A
-        missing or exhausted accelerator therefore fails that one load rather
-        than the whole program, but whatever it does claim stays claimed for
-        every method loaded after it.
+        execution of the method may overwrite them.
 
         A program exported with ``share_mutable_buffers=True`` relies on every
-        method reading its shared mutable state from one allocation. A method
+        method reading its shared mutable state from one allocation, so its
+        host-only methods share one set of arenas, sized to the largest of them.
+        They overwrite each other's intermediate values, and outputs returned
+        with ``clone_outputs=False``, but not the shared state. The shared state
+        is recognized by its place in memory id 2, so a custom memory plan that
+        uses that id also makes the methods share. A method
         with accelerator-placed buffers gets its own arenas instead, so it also
         gets its own copy of that state and will not observe writes made through
         another method. Export without ``share_mutable_buffers`` if a method

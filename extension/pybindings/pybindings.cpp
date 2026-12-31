@@ -4649,10 +4649,22 @@ bool has_device_buffers(const MethodMeta& method_meta) {
   return false;
 }
 
-/// Arenas sized and placed for a single method, used when that method's
-/// buffers cannot come from the program-wide host arenas. Returns nullptr when
-/// every buffer is on the host, so one pass over the metadata answers both
-/// whether the method needs its own arenas and how big they are.
+/// True if the method runs in the program-wide host arenas. Export with
+/// share_mutable_buffers=True keeps the state that methods share in memory id 2
+/// (planned buffer 1), apart from the intermediate values, and needs those
+/// methods to use the same memory. Any other method may keep state of its own
+/// next to its intermediate values, where another method would overwrite it.
+bool uses_program_memory(const MethodMeta& method_meta) {
+  if (method_meta.num_memory_planned_buffers() < 2) {
+    return false;
+  }
+  auto size = method_meta.memory_planned_buffer_size(1);
+  THROW_IF_ERROR(size.error(), "Failed to get size of planned buffer 1");
+  return size.get() > 0 && !has_device_buffers(method_meta);
+}
+
+/// Arenas sized and placed for a single method, used when that method does not
+/// run in the program-wide host arenas.
 std::shared_ptr<ProgramMemory> make_method_memory(
     const MethodMeta& method_meta) {
   const size_t num_buffers = method_meta.num_memory_planned_buffers();
@@ -4672,7 +4684,7 @@ std::shared_ptr<ProgramMemory> make_method_memory(
     devices.push_back(device.get());
   }
   if (!needs_device_memory) {
-    return nullptr;
+    devices.clear();
   }
   return std::make_shared<ProgramMemory>(std::move(sizes), std::move(devices));
 }
@@ -5783,16 +5795,15 @@ struct PyProgram final {
         debug_buffer_size_(debug_buffer_size) {
     state_->event_tracer_ = std::move(tracer);
     // Figure out the size of each non_const layer we need to support every
-    // method in the program. Map will be easier to use than a list because we
-    // dont know how many non_const arenas there will be
+    // method that runs in the program-wide arenas. Map will be easier to use
+    // than a list because we dont know how many non_const arenas there will be
     std::map<size_t, int64_t> non_const_buffer_sizes;
     for (size_t i = 0; i < state_->program_->num_methods(); ++i) {
       auto name = state_->program_->get_method_name(i).get();
       auto method_meta = state_->program_->method_meta(name).get();
-      // A device-planned method gets its own arenas in load_method and never
-      // reads these, so letting its sizes in would only grow the host arenas
-      // the other methods share.
-      if (has_device_buffers(method_meta)) {
+      // The other methods get their own arenas in load_method and never read
+      // these, so letting their sizes in would only grow the shared arenas.
+      if (!uses_program_memory(method_meta)) {
         continue;
       }
       for (size_t j = 0; j < method_meta.num_memory_planned_buffers(); ++j) {
@@ -5896,11 +5907,10 @@ struct PyProgram final {
         method_name.c_str(),
         static_cast<uint32_t>(meta.error()));
     // Device memory is claimed here rather than at program load so that one
-    // accelerator method cannot make the rest of the program unloadable. A
-    // host-only method keeps sharing the program-wide arenas, so its planned
-    // memory is not isolated from the other host-only methods of this program.
-    auto method_memory = make_method_memory(meta.get());
-    auto memory = method_memory ? std::move(method_memory) : memory_;
+    // accelerator method cannot make the rest of the program unloadable.
+    auto memory = uses_program_memory(meta.get())
+        ? memory_
+        : make_method_memory(meta.get());
     Result<Method> res = state_->program_->load_method(
         method_name.c_str(),
         memory->mem_manager(),
