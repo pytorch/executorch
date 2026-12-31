@@ -224,4 +224,28 @@ TEST_F(OpFullLikeTest, HalfSupport) {
   EXPECT_TENSOR_CLOSE(out, tf.full({2, 3}, INFINITY));
 }
 
+TEST_F(OpFullLikeTest, ChannelsLast) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor in = tf.zeros_channels_last({2, 3, 2, 2});
+  Tensor out = tf.zeros_channels_last({2, 3, 2, 2});
+
+  op_full_like_out(in, 2.5, MemoryFormat::Preserve, out);
+  EXPECT_TENSOR_EQ(out, tf.full_channels_last({2, 3, 2, 2}, 2.5));
+
+  op_full_like_out(in, 7, /*memory_format=*/{}, out);
+  EXPECT_TENSOR_EQ(out, tf.full_channels_last({2, 3, 2, 2}, 7));
+}
+
+TEST_F(OpFullLikeTest, MismatchedDimOrderDies) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel can handle mismatched dim orders");
+  TensorFactory<ScalarType::Float> tf;
+  Tensor in = tf.zeros_channels_last({2, 3, 2, 2});
+  Tensor out = tf.zeros({2, 3, 2, 2});
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_full_like_out(in, 2.5, MemoryFormat::Preserve, out));
+}
+
 GENERATE_SCALAR_OVERFLOW_TESTS(OpFullLikeTest)
