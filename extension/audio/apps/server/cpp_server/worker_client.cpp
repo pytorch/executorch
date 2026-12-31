@@ -13,7 +13,9 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include <algorithm>
 
@@ -28,14 +30,20 @@
 #include <thread>
 #include <utility>
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 extern char** environ;
+#endif
 
 namespace executorch::extension::audio::server {
 
 namespace {
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 constexpr const char* kControlFdEnv = "EXECUTORCH_AUDIO_WORKER_CONTROL_FD";
 constexpr double kProcessWaitTimeoutS = 5.0;
+#endif
+
+constexpr int kClosePollMs = 50;
 
 void ignore_sigpipe_once() {
   static std::once_flag once;
@@ -49,6 +57,7 @@ void close_fd(int& fd) {
   }
 }
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 bool set_cloexec(int fd) {
   const int flags = ::fcntl(fd, F_GETFD, 0);
   return flags >= 0 && ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
@@ -72,6 +81,7 @@ bool create_cloexec_pipe(int fds[2]) {
   }
   return true;
 }
+#endif
 
 bool write_all_fd(int fd, std::string_view data) {
   size_t offset = 0;
@@ -89,6 +99,7 @@ bool write_all_fd(int fd, std::string_view data) {
   return true;
 }
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 bool is_executable_file(const std::string& path) {
   struct stat st {};
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
@@ -122,6 +133,7 @@ std::string resolve_executable(const std::string& program) {
   }
   return program;
 }
+#endif
 
 bool check_client_disconnect(int client_fd, bool& watch_pollin) {
   if (client_fd < 0) {
@@ -183,6 +195,7 @@ nlohmann::json decode_json_line(std::string_view line) {
   return msg;
 }
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 void terminate_pid(pid_t pid) {
   if (pid <= 0) {
     return;
@@ -216,6 +229,46 @@ void terminate_pid(pid_t pid) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 }
+
+class ProcessWorkerTransport final : public AudioWorkerTransport {
+ public:
+  explicit ProcessWorkerTransport(pid_t pid) : pid_(pid) {}
+  ~ProcessWorkerTransport() override {
+    terminate(false);
+  }
+
+  bool alive() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (reaped_ || pid_ <= 0) {
+      return false;
+    }
+    int status = 0;
+    const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    if (r == 0) {
+      return true;
+    }
+    if (r == pid_ || (r < 0 && errno == ECHILD)) {
+      reaped_ = true;
+      return false;
+    }
+    return true;
+  }
+
+  void terminate(bool /*wait*/) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (reaped_ || pid_ <= 0) {
+      return;
+    }
+    terminate_pid(pid_);
+    reaped_ = true;
+  }
+
+ private:
+  std::mutex mutex_;
+  pid_t pid_ = -1;
+  bool reaped_ = false;
+};
+#endif
 
 bool read_initial_line(
     int stdout_fd,
@@ -477,15 +530,51 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
   };
 }
 
+std::unique_ptr<AudioWorkerClient> AudioWorkerClient::connect(
+    std::unique_ptr<AudioWorkerTransport> transport,
+    int stdin_fd,
+    int stdout_fd,
+    int control_fd,
+    double cancel_grace_s) {
+  try {
+    std::string ready_line;
+    std::string leftover;
+    if (!read_initial_line(stdout_fd, ready_line, leftover)) {
+      throw WorkerError("worker failed to start (no output; check stderr)");
+    }
+    const nlohmann::json ready_json = decode_json_line(ready_line);
+    WorkerCapabilities caps = parse_worker_capabilities(ready_json);
+    if (!caps.supports_cancel) {
+      close_fd(control_fd);
+    }
+    return std::make_unique<AudioWorkerClient>(
+        std::move(transport),
+        stdin_fd,
+        stdout_fd,
+        control_fd,
+        std::move(caps),
+        cancel_grace_s,
+        std::move(leftover));
+  } catch (...) {
+    close_fd(stdin_fd);
+    close_fd(stdout_fd);
+    close_fd(control_fd);
+    if (transport != nullptr) {
+      transport->terminate(/*wait=*/true);
+    }
+    throw;
+  }
+}
+
 AudioWorkerClient::AudioWorkerClient(
-    pid_t pid,
+    std::unique_ptr<AudioWorkerTransport> transport,
     int stdin_fd,
     int stdout_fd,
     int control_fd,
     WorkerCapabilities capabilities,
     double cancel_grace_s,
     std::string initial_read_buf)
-    : pid_(pid),
+    : transport_(std::move(transport)),
       stdin_fd_(stdin_fd),
       stdout_fd_(stdout_fd),
       control_fd_(control_fd),
@@ -499,23 +588,6 @@ AudioWorkerClient::~AudioWorkerClient() {
   close();
 }
 
-bool AudioWorkerClient::poll_process_alive() {
-  std::lock_guard<std::mutex> lock(proc_mutex_);
-  if (reaped_ || pid_ <= 0) {
-    return false;
-  }
-  int status = 0;
-  const pid_t r = ::waitpid(pid_, &status, WNOHANG);
-  if (r == 0) {
-    return true;
-  }
-  if (r == pid_ || (r < 0 && errno == ECHILD)) {
-    reaped_ = true;
-    return false;
-  }
-  return true;
-}
-
 bool AudioWorkerClient::healthy() {
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -523,7 +595,7 @@ bool AudioWorkerClient::healthy() {
       return false;
     }
   }
-  return poll_process_alive();
+  return transport_ != nullptr && transport_->alive();
 }
 
 uint64_t AudioWorkerClient::allocate_request_id() {
@@ -535,15 +607,6 @@ uint64_t AudioWorkerClient::allocate_request_id() {
     throw *terminal_error_;
   }
   return next_request_id_++;
-}
-
-void AudioWorkerClient::shutdown_process() {
-  std::lock_guard<std::mutex> lock(proc_mutex_);
-  if (reaped_ || pid_ <= 0) {
-    return;
-  }
-  terminate_pid(pid_);
-  reaped_ = true;
 }
 
 WorkerError AudioWorkerClient::record_fatal(WorkerError error) {
@@ -558,7 +621,11 @@ WorkerError AudioWorkerClient::record_fatal(WorkerError error) {
     fd_to_close = std::exchange(control_fd_, -1);
   }
   close_fd(fd_to_close);
-  shutdown_process();
+  close_fd(stdin_fd_);
+  close_fd(stdout_fd_);
+  if (transport_ != nullptr) {
+    transport_->terminate(/*wait=*/false);
+  }
   return *fatal;
 }
 
@@ -797,7 +864,12 @@ SynthesisResult AudioWorkerClient::synthesize(
 
   while (true) {
     std::string line;
-    const LineStatus st = read_line(line, client_fd, watch_client_pollin, -1);
+    const LineStatus st = closed_
+        ? LineStatus::kDisconnected
+        : read_line(line, client_fd, watch_client_pollin, kClosePollMs);
+    if (st == LineStatus::kTimeout) {
+      continue;
+    }
     if (st == LineStatus::kDisconnected) {
       cancel_and_drain(request_id);
       return SynthesisResult{StreamOutcome::kDisconnected, std::nullopt};
@@ -853,19 +925,26 @@ SynthesisResult AudioWorkerClient::synthesize(
 }
 
 void AudioWorkerClient::close() {
-  int fd_to_close = -1;
+  closed_ = true;
+  std::unique_lock<std::timed_mutex> req_lock(request_mutex_, std::try_to_lock);
+  if (!req_lock) {
+    if (!capabilities_.supports_cancel && transport_ != nullptr) {
+      transport_->terminate(/*wait=*/false);
+    }
+    req_lock.lock();
+  }
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    closed_ = true;
-    fd_to_close = std::exchange(control_fd_, -1);
+    close_fd(control_fd_);
   }
-  close_fd(fd_to_close);
-  shutdown_process();
-  std::lock_guard<std::timed_mutex> req_lock(request_mutex_);
   close_fd(stdin_fd_);
   close_fd(stdout_fd_);
+  if (transport_ != nullptr) {
+    transport_->terminate(/*wait=*/true);
+  }
 }
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 // cppcheck-suppress unusedFunction
 std::unique_ptr<AudioWorkerClient> spawn_audio_worker(
     const std::vector<std::string>& cmd,
@@ -999,32 +1078,23 @@ std::unique_ptr<AudioWorkerClient> spawn_audio_worker(
         "': " + std::strerror(exec_errno));
   }
 
-  try {
-    std::string ready_line;
-    std::string leftover;
-    if (!read_initial_line(stdout_pipe[0], ready_line, leftover)) {
-      throw WorkerError("worker failed to start (no output; check stderr)");
-    }
-    const nlohmann::json ready_json = decode_json_line(ready_line);
-    WorkerCapabilities caps = parse_worker_capabilities(ready_json);
-    if (!caps.supports_cancel) {
-      close_fd(control_pipe[1]);
-    }
-    return std::make_unique<AudioWorkerClient>(
-        pid,
-        stdin_pipe[1],
-        stdout_pipe[0],
-        control_pipe[1],
-        std::move(caps),
-        cancel_grace_s,
-        std::move(leftover));
-  } catch (...) {
-    close_fd(stdin_pipe[1]);
-    close_fd(stdout_pipe[0]);
-    close_fd(control_pipe[1]);
-    terminate_pid(pid);
-    throw;
-  }
+  return AudioWorkerClient::connect(
+      std::make_unique<ProcessWorkerTransport>(pid),
+      stdin_pipe[1],
+      stdout_pipe[0],
+      control_pipe[1],
+      cancel_grace_s);
 }
+#else
+// cppcheck-suppress unusedFunction
+std::unique_ptr<AudioWorkerClient> spawn_audio_worker(
+    const std::vector<std::string>&,
+    double,
+    std::optional<std::string>) {
+  throw WorkerError(
+      "This platform can't start a child process. "
+      "Use start_in_process_audio_worker.");
+}
+#endif
 
 } // namespace executorch::extension::audio::server

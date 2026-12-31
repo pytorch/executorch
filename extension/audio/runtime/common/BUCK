@@ -3,8 +3,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "program",
     srcs = ["Program.cpp"],
     exported_headers = ["Program.h"],
@@ -23,8 +22,7 @@ fbcode_target(
     ],
 )
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "common",
     srcs = [
         "ModelIo.cpp",
@@ -48,8 +46,7 @@ fbcode_target(
     visibility = ["//executorch/extension/audio/runtime/..."],
 )
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "pte_program",
     srcs = ["PteProgram.cpp"],
     exported_headers = ["PteProgram.h"],

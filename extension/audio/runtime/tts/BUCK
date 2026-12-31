@@ -3,8 +3,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "tts_model",
     srcs = [
         "TtsModel.cpp",
@@ -22,8 +21,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
 )
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "voices",
     exported_headers = ["Voices.h"],
     exported_deps = [
@@ -33,8 +31,7 @@ fbcode_target(
     visibility = ["//executorch/extension/audio/runtime/..."],
 )
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "tts_models",
     srcs = ["TtsModels.cpp"],
     exported_deps = [":tts_model"],

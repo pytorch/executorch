@@ -3,8 +3,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "pocket_tts",
     srcs = [
         "PocketTtsModel.cpp",

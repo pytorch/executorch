@@ -10,6 +10,9 @@
 #include <executorch/extension/audio/apps/server/cpp_server/protocol.h>
 #include <executorch/extension/audio/apps/server/cpp_server/server.h>
 #include <executorch/extension/audio/apps/server/cpp_server/worker_client.h>
+#ifdef EXECUTORCH_AUDIO_SERVER_TEST_WORKER_LOOP
+#include <executorch/extension/audio/apps/server/cpp/audio_worker_loop.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -20,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -31,6 +35,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -40,6 +45,7 @@
 namespace executorch::extension::audio::server {
 namespace {
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 std::vector<std::string> mock_worker_cmd(
     std::initializer_list<std::string> extra_args = {}) {
   const char* env_bin = std::getenv("MOCK_AUDIO_WORKER");
@@ -50,6 +56,7 @@ std::vector<std::string> mock_worker_cmd(
   cmd.insert(cmd.end(), extra_args.begin(), extra_args.end());
   return cmd;
 }
+#endif
 
 bool wait_until(
     const std::function<bool()>& predicate,
@@ -307,6 +314,7 @@ struct RunningServer {
   }
 };
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 RunningServer start_test_server(
     bool supports_temperature = true,
     bool allow_openai_voice_aliases = false,
@@ -333,6 +341,7 @@ RunningServer start_test_server(
   rs.port = rs.server->bound_port();
   return rs;
 }
+#endif
 
 // cppcheck-suppress syntaxError ; GoogleTest macro
 TEST(ProtocolUnitTest, Base64StrictValidation) {
@@ -410,6 +419,7 @@ TEST(ProtocolUnitTest, NonFiniteSpeedAndTemperatureRejected) {
   }
 }
 
+#if EXECUTORCH_AUDIO_SERVER_CAN_FORK
 TEST(AudioServerContractTest, HealthAndModels) {
   auto rs = start_test_server();
 
@@ -1224,6 +1234,25 @@ TEST(AudioStreamDisconnectTest, StopDoesNotWaitForStalledClientOrStuckWorker) {
   }
 }
 
+TEST(AudioStreamDisconnectTest, CloseDoesNotWaitForStuckWorker) {
+  for (const auto& extra_args :
+       std::vector<std::vector<std::string>>{{}, {"--no-cancel"}}) {
+    auto rs = start_test_server(
+        /*supports_temperature=*/false,
+        /*allow_openai_voice_aliases=*/false,
+        /*max_input_chars=*/4096,
+        /*cancel_grace_s=*/0.2,
+        extra_args);
+    const int client = open_pcm_stream(rs.port, "IGNORE_CANCEL");
+
+    const auto start = std::chrono::steady_clock::now();
+    rs.worker->close();
+    EXPECT_LT(
+        std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+    ::close(client);
+  }
+}
+
 TEST(AudioStreamDisconnectTest, UnresponsiveWorkerTerminatedAfterCancelGrace) {
   auto rs = start_test_server(
       /*supports_temperature=*/false,
@@ -1271,6 +1300,237 @@ TEST(AudioStreamDisconnectTest, UnresponsiveWorkerTerminatedAfterCancelGrace) {
   const auto health = http_get(rs.port, "/health");
   EXPECT_EQ(health.status, 503);
 }
+#endif
+
+#ifdef EXECUTORCH_AUDIO_SERVER_TEST_WORKER_LOOP
+struct InProcessFakeSession final : TtsSession {
+  using Fn = std::function<TtsStatus(const TtsInput&, const AudioCallback&)>;
+  explicit InProcessFakeSession(Fn f) : fn(std::move(f)) {}
+  TtsStatus synthesize(const TtsInput& in, const AudioCallback& cb) override {
+    return fn(in, cb);
+  }
+  Fn fn;
+};
+
+std::unique_ptr<AudioWorkerClient> start_fake_thread_worker(
+    InProcessFakeSession::Fn handler,
+    std::shared_ptr<std::atomic<bool>> exited = nullptr,
+    double cancel_grace_s = 2.0) {
+  return start_in_process_audio_worker(
+      [handler = std::move(handler), exited = std::move(exited)](
+          std::istream& in, std::ostream& out, int control_read_fd) mutable {
+        AudioCancellationController controller(control_read_fd);
+        InProcessFakeSession session(std::move(handler));
+        run_audio_worker_stdio_loop(
+            {"inproc-tts", 16000},
+            {.input = TtsCapabilities::Input::kText, .voices = {"alba"}},
+            session,
+            /*normalizes_text=*/false,
+            in,
+            out,
+            &controller);
+        if (exited != nullptr) {
+          exited->store(true, std::memory_order_release);
+        }
+      },
+      cancel_grace_s);
+}
+
+TEST(InProcessThreadWorkerTest, NormalRequestAndCleanClose) {
+  auto exited = std::make_shared<std::atomic<bool>>(false);
+  auto worker = start_fake_thread_worker(
+      [](const TtsInput&, const AudioCallback& on_audio) {
+        const std::array<float, 3> chunk{0.0f, 0.5f, -0.5f};
+        return on_audio(chunk) ? TtsStatus::kComplete : TtsStatus::kStopped;
+      },
+      exited);
+  AudioServer server(
+      *worker, {.model_id = "ios-tts", .host = "127.0.0.1", .port = 0});
+  server.start_background();
+  const int port = server.bound_port();
+  const std::vector<int16_t> expected = {0, 16384, -16384};
+
+  EXPECT_EQ(http_get(port, "/health").status, 200);
+  const auto wav = http_post_json(
+      port,
+      "/v1/audio/speech",
+      {{"model", "ios-tts"}, {"input", "Hi."}, {"voice", "alba"}});
+  ASSERT_EQ(wav.status, 200);
+  EXPECT_EQ(
+      unpack_s16le(std::span<const uint8_t>(wav.body).subspan(44)), expected);
+  const auto pcm = http_post_json(
+      port,
+      "/v1/audio/speech",
+      {{"model", "ios-tts"},
+       {"input", "Hi."},
+       {"voice", "default"},
+       {"response_format", "pcm"}});
+  ASSERT_EQ(pcm.status, 200);
+  EXPECT_EQ(unpack_s16le(pcm.body), expected);
+
+  server.stop();
+  worker->close();
+  EXPECT_TRUE(exited->load(std::memory_order_acquire));
+}
+
+TEST(InProcessThreadWorkerTest, CancelKeepsWorkerHealthy) {
+  auto saw_stop = std::make_shared<std::atomic<bool>>(false);
+  auto worker = start_fake_thread_worker(
+      [saw_stop](const TtsInput& in, const AudioCallback& on_audio) {
+        const std::array<float, 2> chunk{0.25f, -0.25f};
+        if (std::get<std::string>(in.text) != "WAIT") {
+          return on_audio(chunk) ? TtsStatus::kComplete : TtsStatus::kStopped;
+        }
+        (void)on_audio(chunk);
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < end) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          if (!on_audio({})) {
+            saw_stop->store(true, std::memory_order_release);
+            return TtsStatus::kStopped;
+          }
+        }
+        return TtsStatus::kComplete;
+      });
+  const auto res = worker->synthesize(
+      {.response_format = "pcm", .text = "WAIT"},
+      [](std::span<const uint8_t>) { return false; });
+  EXPECT_EQ(res.outcome, StreamOutcome::kDisconnected);
+  EXPECT_TRUE(saw_stop->load(std::memory_order_acquire));
+  EXPECT_TRUE(worker->healthy());
+  const auto ok = worker->synthesize(
+      {.response_format = "pcm", .text = "ok"},
+      [](std::span<const uint8_t>) { return true; });
+  EXPECT_EQ(ok.outcome, StreamOutcome::kCompleted);
+  worker->close();
+}
+
+TEST(InProcessThreadWorkerTest, FailedStartThrowsAndJoinsThread) {
+  struct Guard {
+    explicit Guard(std::shared_ptr<std::atomic<bool>> flag)
+        : destroyed(std::move(flag)) {}
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    ~Guard() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      destroyed->store(true, std::memory_order_release);
+    }
+    std::shared_ptr<std::atomic<bool>> destroyed;
+  };
+  auto destroyed = std::make_shared<std::atomic<bool>>(false);
+  auto guard = std::make_shared<Guard>(destroyed);
+  ASSERT_FALSE(destroyed->load(std::memory_order_acquire));
+  EXPECT_THROW(
+      (void)start_in_process_audio_worker(
+          [guard = std::move(guard)](std::istream&, std::ostream&, int fd) {
+            ::close(fd);
+            throw std::runtime_error("load failed");
+          }),
+      WorkerError);
+  EXPECT_TRUE(destroyed->load(std::memory_order_acquire));
+}
+
+TEST(InProcessThreadWorkerTest, AbandonedThreadMarksUnhealthyAndUnwinds) {
+  auto release = std::make_shared<std::promise<void>>();
+  auto release_future = release->get_future().share();
+  auto exited = std::make_shared<std::atomic<bool>>(false);
+  auto worker = start_fake_thread_worker(
+      [release_future](const TtsInput&, const AudioCallback& on_audio) {
+        const std::array<float, 2> chunk{0.25f, -0.25f};
+        (void)on_audio(chunk);
+        release_future.wait();
+        (void)on_audio(chunk);
+        return TtsStatus::kComplete;
+      },
+      exited,
+      /*cancel_grace_s=*/0.2);
+
+  const auto res = worker->synthesize(
+      {.response_format = "pcm", .text = "IGNORE"},
+      [](std::span<const uint8_t>) { return false; });
+  EXPECT_EQ(res.outcome, StreamOutcome::kDisconnected);
+  EXPECT_FALSE(worker->healthy());
+  EXPECT_FALSE(exited->load(std::memory_order_acquire));
+  AudioServer server(
+      *worker, {.model_id = "ios-tts", .host = "127.0.0.1", .port = 0});
+  server.start_background();
+  const int port = server.bound_port();
+  EXPECT_EQ(http_get(port, "/health").status, 503);
+  EXPECT_EQ(
+      http_post_json(
+          port,
+          "/v1/audio/speech",
+          {{"model", "ios-tts"}, {"input", "fail"}, {"voice", "default"}})
+          .status,
+      500);
+  server.stop();
+  worker->close();
+  release->set_value();
+  ASSERT_TRUE(
+      wait_until([&]() { return exited->load(std::memory_order_acquire); }));
+}
+
+TEST(InProcessThreadWorkerTest, CloseStopsRunningRequest) {
+  for (const bool ignores_cancel : {false, true}) {
+    SCOPED_TRACE(ignores_cancel);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(!ignores_cancel);
+    auto exited = std::make_shared<std::atomic<bool>>(false);
+    auto worker = start_fake_thread_worker(
+        [started, release](const TtsInput&, const AudioCallback& on_audio) {
+          *started = true;
+          while (on_audio({}) || !*release) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          return TtsStatus::kStopped;
+        },
+        exited,
+        /*cancel_grace_s=*/1.0);
+    auto request = std::async(std::launch::async, [&]() {
+      return worker->synthesize(
+          {.response_format = "pcm", .text = "WAIT"},
+          [](std::span<const uint8_t>) { return true; });
+    });
+    ASSERT_TRUE(wait_until([&]() { return started->load(); }));
+
+    worker->close();
+    EXPECT_EQ(*exited, !ignores_cancel);
+    EXPECT_EQ(request.get().outcome, StreamOutcome::kDisconnected);
+    *release = true;
+    EXPECT_TRUE(wait_until([&]() { return exited->load(); }));
+  }
+}
+
+TEST(
+    InProcessThreadWorkerTest,
+    StopUnblocksInFlightThreadWorkerAndKeepsItHealthy) {
+  auto worker = start_fake_thread_worker(
+      [](const TtsInput&, const AudioCallback& on_audio) {
+        const std::array<float, 2> chunk{0.25f, -0.25f};
+        (void)on_audio(chunk);
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < end) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          if (!on_audio({})) {
+            return TtsStatus::kStopped;
+          }
+        }
+        return TtsStatus::kComplete;
+      });
+  AudioServer server(
+      *worker, {.model_id = "phonon-test", .host = "127.0.0.1", .port = 0});
+  server.start_background();
+  const int client = open_pcm_stream(server.bound_port(), "WAIT");
+
+  const auto start = std::chrono::steady_clock::now();
+  server.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+  EXPECT_TRUE(worker->healthy());
+  ::close(client);
+}
+#endif
 
 } // namespace
 } // namespace executorch::extension::audio::server

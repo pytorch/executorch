@@ -13,15 +13,23 @@ target_link_libraries(
                               nlohmann_json::nlohmann_json Threads::Threads
 )
 
-add_executable(audio_worker audio_worker_main.cpp)
+add_library(audio_worker_runtime STATIC audio_worker.cpp)
 target_link_libraries(
-  audio_worker PRIVATE audio_worker_loop native_ggml_engine
-                       ${_native_runner_gflags}
+  audio_worker_runtime
+  PUBLIC audio_worker_loop
+  PRIVATE native_ggml_engine
 )
 if(EXECUTORCH_BUILD_XNNPACK)
-  target_link_libraries(audio_worker PRIVATE extension_audio_pte)
+  target_link_libraries(audio_worker_runtime PRIVATE extension_audio_pte)
 endif()
-install(TARGETS audio_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  add_executable(audio_worker audio_worker_main.cpp)
+  target_link_libraries(
+    audio_worker PRIVATE audio_worker_runtime ${_native_runner_gflags}
+  )
+  install(TARGETS audio_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 if(EXECUTORCH_BUILD_TESTS)
   add_executable(test_audio_worker_loop test_audio_worker_loop.cpp)

@@ -13,7 +13,7 @@ flowchart TB
 
   dir["Model directory<br/>.ptn or .pte, and assets"]
 
-  subgraph cpp["Worker (audio_worker)"]
+  subgraph cpp["Worker (process or iOS thread)"]
     direction TB
     model("TtsModel<br/>Selected by create_tts_model")
     loop("audio_worker_loop.h<br/>Reads requests, converts<br/>float32 audio to s16le")
@@ -30,7 +30,7 @@ flowchart TB
   end
 
   dir -->|"AudioModelDir or PteModelDir"| model
-  wclient <-->|"JSON lines on stdin and stdout"| loop
+  wclient <-->|"JSON lines over pipes"| loop
   wclient -.->|"Control pipe: ID to cancel"| loop
 
   linkStyle default stroke:#666666,stroke-width:1.5px

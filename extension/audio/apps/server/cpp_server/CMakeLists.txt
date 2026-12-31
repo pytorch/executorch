@@ -25,7 +25,8 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
 endif()
 
 add_library(
-  audio_server_cpp_lib STATIC http_server.cpp server.cpp worker_client.cpp
+  audio_server_cpp_lib STATIC http_server.cpp server.cpp thread_worker.cpp
+                              worker_client.cpp
 )
 target_compile_features(audio_server_cpp_lib PUBLIC cxx_std_20)
 target_include_directories(
@@ -45,15 +46,17 @@ else()
 endif()
 target_compile_options(audio_server_cpp_lib PUBLIC -fexceptions)
 
-add_executable(audio_server main.cpp)
-target_link_libraries(audio_server PRIVATE audio_server_cpp_lib)
-if(TARGET audio_worker)
-  set_target_properties(
-    audio_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY
-                            $<TARGET_FILE_DIR:audio_worker>
-  )
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  add_executable(audio_server main.cpp)
+  target_link_libraries(audio_server PRIVATE audio_server_cpp_lib)
+  if(TARGET audio_worker)
+    set_target_properties(
+      audio_server PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                              $<TARGET_FILE_DIR:audio_worker>
+    )
+  endif()
+  install(TARGETS audio_server RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-install(TARGETS audio_server RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(EXECUTORCH_BUILD_TESTS OR CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(NOT TARGET GTest::gtest_main)
@@ -85,6 +88,17 @@ if(EXECUTORCH_BUILD_TESTS OR CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(
     test_audio_server_cpp PRIVATE audio_server_cpp_lib GTest::gtest_main
   )
+  if(TARGET audio_worker_loop)
+    target_compile_definitions(
+      test_audio_server_cpp PRIVATE EXECUTORCH_AUDIO_SERVER_TEST_WORKER_LOOP
+    )
+    target_link_libraries(test_audio_server_cpp PRIVATE audio_worker_loop)
+  else()
+    message(
+      STATUS
+        "Skipping in-process worker tests in test_audio_server_cpp: audio_worker_loop unavailable"
+    )
+  endif()
   add_dependencies(test_audio_server_cpp mock_audio_worker_cpp)
   add_test(NAME test_audio_server_cpp COMMAND test_audio_server_cpp)
   set_tests_properties(

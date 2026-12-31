@@ -11,13 +11,25 @@
 #include <executorch/extension/audio/apps/server/cpp_server/protocol.h>
 #include <nlohmann/json.hpp>
 
-#include <sys/types.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#ifndef EXECUTORCH_AUDIO_SERVER_CAN_FORK
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define EXECUTORCH_AUDIO_SERVER_CAN_FORK 0
+#else
+#define EXECUTORCH_AUDIO_SERVER_CAN_FORK 1
+#endif
+#endif
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <istream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -69,12 +81,26 @@ std::optional<std::vector<uint8_t>> base64_decode_strict(
 
 WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg);
 
+class AudioWorkerTransport {
+ public:
+  virtual ~AudioWorkerTransport() = default;
+  virtual bool alive() = 0;
+  virtual void terminate(bool wait) = 0;
+};
+
 class AudioWorkerClient {
  public:
   using ChunkCallback = std::function<bool(std::span<const uint8_t>)>;
 
+  static std::unique_ptr<AudioWorkerClient> connect(
+      std::unique_ptr<AudioWorkerTransport> transport,
+      int stdin_fd,
+      int stdout_fd,
+      int control_fd,
+      double cancel_grace_s = 5.0);
+
   AudioWorkerClient(
-      pid_t pid,
+      std::unique_ptr<AudioWorkerTransport> transport,
       int stdin_fd,
       int stdout_fd,
       int control_fd,
@@ -115,8 +141,6 @@ class AudioWorkerClient {
 
   uint64_t allocate_request_id();
   WorkerError record_fatal(WorkerError error);
-  void shutdown_process();
-  bool poll_process_alive();
   LineStatus read_line(
       std::string& out_line,
       int client_fd,
@@ -124,8 +148,7 @@ class AudioWorkerClient {
       int timeout_ms);
   void cancel_and_drain(uint64_t request_id);
 
-  pid_t pid_ = -1;
-  bool reaped_ = false;
+  std::unique_ptr<AudioWorkerTransport> transport_;
   int stdin_fd_ = -1;
   int stdout_fd_ = -1;
   int control_fd_ = -1;
@@ -133,12 +156,11 @@ class AudioWorkerClient {
   double cancel_grace_s_ = 5.0;
 
   mutable std::mutex state_mutex_;
-  std::mutex proc_mutex_;
   std::timed_mutex request_mutex_;
 
   uint64_t next_request_id_ = 1;
   std::optional<WorkerError> terminal_error_;
-  bool closed_ = false;
+  std::atomic<bool> closed_{false};
   std::string read_buf_;
 };
 
@@ -146,5 +168,14 @@ std::unique_ptr<AudioWorkerClient> spawn_audio_worker(
     const std::vector<std::string>& cmd,
     double cancel_grace_s = 5.0,
     std::optional<std::string> cwd = std::nullopt);
+
+// Takes ownership of control_read_fd. May outlive AudioWorkerClient if
+// detached, so captures must own their data.
+using InProcessWorkerFn = std::function<
+    void(std::istream& in, std::ostream& out, int control_read_fd)>;
+
+std::unique_ptr<AudioWorkerClient> start_in_process_audio_worker(
+    InProcessWorkerFn worker_fn,
+    double cancel_grace_s = 5.0);
 
 } // namespace executorch::extension::audio::server

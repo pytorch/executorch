@@ -4,13 +4,26 @@ OpenAI-compatible TTS HTTP server backed by a C++ JSONL `audio_worker`. It
 serves any text-input model in the
 [TTS model registry](../../runtime/tts/TtsModels.cpp), from a `.ptn` package on
 ggml or a `.pte` program on ExecuTorch. The C++ and Python servers have the same
-HTTP API.
+HTTP API. iOS apps can't start a child process, so they embed `AudioServer` and
+run the worker on a thread with `start_in_process_audio_worker`.
 
 ## Architecture
 
 ![ExecuTorch Audio Server Architecture](docs/architecture.png)
 
 Source: [`docs/architecture.mmd`](docs/architecture.mmd) (`npx @mermaid-js/mermaid-cli@11.4.0 -i docs/architecture.mmd -o docs/architecture.png -b white -w 1600 -s 2`).
+
+### In-process worker (iOS)
+
+Pass `start_in_process_audio_worker` a function that calls
+[`run_audio_worker`](cpp/audio_worker.h) with the streams and control descriptor
+it receives.
+
+`AudioWorkerClient::close()` cancels a running request and waits for the worker
+to free its model. A worker thread can't be killed. If it ignores cancellation
+past `cancel_grace_s`, the client detaches it and stays unhealthy: `/health`
+returns `503` and new requests return `500`. The thread keeps its model memory
+until the active call returns. A crash in the worker takes the app down.
 
 ## Build
 

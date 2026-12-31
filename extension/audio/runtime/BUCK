@@ -3,8 +3,7 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "audio_model_dir",
     srcs = ["AudioModelDir.cpp"],
     exported_headers = ["AudioModelDir.h"],
@@ -12,8 +11,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
 )
 
-fbcode_target(
-    _kind = runtime.cxx_library,
+runtime.cxx_library(
     name = "pte_model_dir",
     srcs = ["PteModelDir.cpp"],
     exported_headers = ["PteModelDir.h"],
