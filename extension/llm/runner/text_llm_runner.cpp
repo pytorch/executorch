@@ -125,6 +125,15 @@ Error TextLLMRunner::generate(
 
   const int64_t max_context_len = metadata_.at(kMaxContextLen);
 
+  // Use the configuration's temperature
+  const float resolved_temp =
+      temperature_ == -1.0f ? config.temperature : temperature_;
+  ET_CHECK_OR_RETURN_ERROR(
+      resolved_temp >= 0.0f && resolved_temp <= 1.0f,
+      InvalidArgument,
+      "Temperature must be in [0, 1], got %f",
+      static_cast<double>(resolved_temp));
+
   uint64_t cur_token = 0;
   int num_prompt_tokens = 0;
   std::vector<uint64_t> prompt_tokens;
@@ -187,7 +196,13 @@ Error TextLLMRunner::generate(
     // Prefill first
     // Here feed all tokens to the model and get the next predicted token
     // after the prompt. After that we will enter generate loop.
-    auto prefill_res = text_prefiller_->prefill(prompt_tokens, pos_);
+    // Logit processors don't run on this token. While it is greedy, they can
+    // only miss a banned token that is the likeliest one.
+    auto prefill_res = text_prefiller_->prefill(
+        prompt_tokens,
+        pos_,
+        text_token_generator_->num_logit_processors() > 0 ? 0.0f
+                                                          : resolved_temp);
     ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
     cur_token = prefill_res.get();
     prefill_next_token_.reset();
@@ -244,13 +259,18 @@ Error TextLLMRunner::generate(
   // Set ignore_eos based on config
   text_token_generator_->set_ignore_eos(config.ignore_eos);
 
-  // Use the configuration's temperature
-  float resolved_temp =
-      temperature_ == -1.0f ? config.temperature : temperature_;
+  // Prefill can already end the reply. A warmup must still reach the decode
+  // step.
+  const bool reply_ended = !config.ignore_eos && !config.warming &&
+      text_token_generator_->is_eos(cur_token);
 
   // Generate max_new_tokens - 1 because prefill already generated 1 token.
   auto generate_result = text_token_generator_->generate(
-      prompt_tokens, pos_, max_new_tokens - 1, resolved_temp, wrapped_callback);
+      prompt_tokens,
+      pos_,
+      reply_ended ? 0 : max_new_tokens - 1,
+      resolved_temp,
+      wrapped_callback);
 
   if (!generate_result.ok()) {
     return generate_result.error();

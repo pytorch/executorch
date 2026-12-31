@@ -104,6 +104,10 @@ class MockTextPrefiller : public TextPrefiller {
       prefill,
       (std::vector<uint64_t>&, int64_t&),
       ());
+  Result<uint64_t>
+  prefill(std::vector<uint64_t>& prompt_tokens, int64_t& start_pos, float) {
+    return prefill(prompt_tokens, start_pos);
+  }
   MOCK_METHOD(::executorch::runtime::Error, load, (), ());
   MOCK_METHOD(bool, is_loaded, (), ());
 };
@@ -325,11 +329,12 @@ TEST_F(RunnerTest, WarmupCallsGenerateWithWarmingFlag) {
             std::vector<uint64_t>{1, 2, 3});
       });
 
-  // Set up expectations for the text prefiller
+  // Only an end token from prefill is ignored, a later one stops the warmup
   ON_CALL(*text_prefiller, prefill(_, _))
       .WillByDefault([&](std::vector<uint64_t>&, int64_t&) {
-        return (Result<uint64_t>(4));
+        return (Result<uint64_t>(100));
       });
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(1);
 
   // Set up expectations for load methods
   ON_CALL(*text_prefiller, is_loaded()).WillByDefault(Return(true));
@@ -337,8 +342,13 @@ TEST_F(RunnerTest, WarmupCallsGenerateWithWarmingFlag) {
   std::unique_ptr<executorch::llm::Stats> stats =
       std::make_unique<executorch::llm::Stats>();
   // Create a TextTokenGenerator
-  auto text_token_generator = createTextTokenGenerator(
-      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto text_token_generator = std::make_unique<TextTokenGenerator>(
+      tokenizer.get(),
+      text_decoder_runner.get(),
+      /*use_kv_cache=*/true,
+      std::make_unique<std::unordered_set<uint64_t>>(
+          std::unordered_set<uint64_t>{0, 1, 2, 3, 100}),
+      stats.get());
 
   // Create a Runner with our mocked components
   auto module = std::make_unique<MockModule>();
@@ -841,6 +851,57 @@ TEST_F(RunnerTest, TextTokenGeneratorProcessorChainMasksMultipleTokens) {
   EXPECT_TRUE(result.ok());
   const std::vector<uint64_t> expected(3, 1);
   EXPECT_EQ(generated_tokens, expected);
+}
+
+TEST_F(RunnerTest, StopsIfPrefillEndsReply) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  ON_CALL(*text_prefiller, prefill(_, _))
+      .WillByDefault([](std::vector<uint64_t>&, int64_t&) {
+        return Result<uint64_t>(100);
+      });
+  auto stats = std::make_unique<Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::move(tokenizer),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::move(text_prefiller),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+
+  GenerationConfig config;
+  config.echo = false;
+  config.max_new_tokens = 3;
+  CallbackCounter counter;
+  int64_t num_generated_tokens = -1;
+  auto generate = [&]() {
+    return runner.generate(
+        "test prompt",
+        config,
+        [&](const std::string& token) { counter.callback(token); },
+        [&](const Stats& s) { num_generated_tokens = s.num_generated_tokens; });
+  };
+  EXPECT_EQ(generate(), Error::Ok);
+  EXPECT_EQ(counter.getCount(), 1);
+  EXPECT_EQ(num_generated_tokens, 0);
+
+  config.ignore_eos = true;
+  EXPECT_EQ(generate(), Error::Ok);
+  EXPECT_EQ(counter.getCount(), 4);
+  EXPECT_EQ(num_generated_tokens, 2);
+
+  // An invalid temperature is an error before the first token.
+  config.temperature = 1.5f;
+  EXPECT_EQ(generate(), Error::InvalidArgument);
+  EXPECT_EQ(counter.getCount(), 4);
 }
 
 TEST_F(RunnerTest, TextTokenGeneratorRejectsTemperatureOutOfRange) {

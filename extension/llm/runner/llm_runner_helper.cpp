@@ -10,6 +10,7 @@
 // Implementation of helper utilities for creating and configuring LLM runners
 
 #include <algorithm>
+#include <random>
 
 #include <executorch/extension/llm/runner/image_prefiller.h>
 #include <executorch/extension/llm/runner/llm_runner_helper.h>
@@ -189,6 +190,15 @@ std::unordered_set<uint64_t> get_eos_ids(
   return eos_ids;
 }
 
+// Sampler's default seed is the time, so samplers created in the same second
+// would draw the same random numbers.
+static std::unique_ptr<Sampler> make_sampler(
+    int32_t vocab_size,
+    float temperature) {
+  return std::make_unique<Sampler>(
+      vocab_size, temperature, kTopp, std::random_device{}());
+}
+
 std::unique_ptr<TextLLMRunner> create_text_llm_runner(
     const std::string& model_path,
     std::unique_ptr<::tokenizers::Tokenizer> tokenizer,
@@ -279,7 +289,7 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
   // Read vocab_size for Sampler
   int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
   float init_temp = temperature == -1.0f ? 0.0f : temperature;
-  auto sampler = std::make_unique<Sampler>(vocab_size, init_temp);
+  auto sampler = make_sampler(vocab_size, init_temp);
 
   auto stats = std::make_unique<Stats>();
 
@@ -318,7 +328,7 @@ std::unique_ptr<TextLLMRunner> create_text_llm_runner(
         module.get(),
         io_manager.get(),
         kDecodeMethod,
-        std::make_unique<Sampler>(vocab_size, init_temp),
+        make_sampler(vocab_size, init_temp),
         stats.get(),
         /*enable_dynamic_shape=*/true,
         /*use_model_token_dtype=*/true);
@@ -406,7 +416,7 @@ std::unique_ptr<MultimodalRunner> create_multimodal_runner(
 
   // Read vocab_size for Sampler
   int32_t vocab_size = static_cast<int32_t>(metadata.at(kVocabSize));
-  auto sampler = std::make_unique<Sampler>(vocab_size, 0.0f); // Default temp
+  auto sampler = make_sampler(vocab_size, 0.0f); // Default temp
 
   // Create text_decoder_runner
   auto text_decoder_runner = std::make_unique<MultimodalDecoderRunner>(

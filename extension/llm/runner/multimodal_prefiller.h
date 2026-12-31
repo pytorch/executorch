@@ -41,13 +41,15 @@ class ET_EXPERIMENTAL MultimodalPrefiller {
    * @param input The multimodal input (image or audio) to the multimodal LLM.
    * @param start_pos The starting position in KV cache of the input in the LLM.
    * It's passed as reference and will be updated inside this function.
+   * @param temperature The temperature used to sample the next token.
    * @return The next token of the LLM Module after prefill.
    */
   virtual Result<uint64_t> prefill(
       const MultimodalInput& input,
       int64_t& start_pos,
       int32_t bos = 0,
-      int32_t eos = 0);
+      int32_t eos = 0,
+      float temperature = 0.0f);
 
   virtual Error load();
   virtual bool is_method_loaded();

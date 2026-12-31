@@ -192,7 +192,7 @@ val genConfig = LlmGenerationConfig.create()
 module.generate("Once upon a time", genConfig, callback)
 ```
 
-`LlmGenerationConfig` exposes `echo`, `maxNewTokens`, `seqLen`, `temperature`, `numBos`, `numEos`, and `warming`. For text-only models, omitting `temperature` uses the `LlmModule` temperature when decoding after prefill (0.8f by default with `LlmModuleConfig`). Set `.temperature(0.8f)` to override the module temperature for those tokens. The first generated token is selected greedily during prefill regardless of this setting. Previously, omitting the generation temperature selected 0.8f for decoding even when the module had a different temperature. The other defaults match the C++ `GenerationConfig` documented in [Running LLMs with C++](run-with-c-plus-plus.md).
+`LlmGenerationConfig` exposes `echo`, `maxNewTokens`, `seqLen`, `temperature`, `numBos`, `numEos`, and `warming`. For text-only models, omitting `temperature` uses the `LlmModule` temperature (0.8f by default with `LlmModuleConfig`). Set `.temperature(0.8f)` to override the module temperature. When `generate()` continues an earlier prefill call with an empty prompt, the first token is still selected greedily. Previously, omitting the generation temperature selected 0.8f for decoding even when the module had a different temperature. The other defaults match the C++ `GenerationConfig` documented in [Running LLMs with C++](run-with-c-plus-plus.md).
 
 #### Stopping Generation
 

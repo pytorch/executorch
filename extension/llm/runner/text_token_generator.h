@@ -44,6 +44,8 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     ignore_eos_ = ignore_eos;
   }
 
+  /// Processors don't run on the first token of a reply, which comes from
+  /// prefill. The runners keep that token greedy while any are registered.
   void add_logit_processor(std::shared_ptr<LogitProcessor> processor) {
     if (processor) {
       logit_processors_.push_back(std::move(processor));
@@ -132,6 +134,10 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    */
   bool inline is_loaded() const {
     return tokenizer_->is_loaded() && text_decoder_runner_->is_method_loaded();
+  }
+
+  bool is_eos(uint64_t token) const {
+    return eos_ids_->find(token) != eos_ids_->end();
   }
 
  private:
@@ -237,7 +243,7 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       }
 
       // data-dependent terminating condition: we have n_eos_ number of EOS
-      if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
+      if (!ignore_eos_ && is_eos(cur_token)) {
         printf("\n");
         ET_LOG(Info, "\nReached to the end of generation");
         break;

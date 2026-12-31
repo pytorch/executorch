@@ -35,13 +35,15 @@ MultimodalPrefiller::MultimodalPrefiller(
  * @param input The multimodal input (text, image or audio) to the multimodal
  * LLM.
  * @param start_pos The starting position in KV cache of the input in the LLM
+ * @param temperature The temperature used to sample the next token.
  * @return logits of the prefill.
  */
 Result<uint64_t> MultimodalPrefiller::prefill(
     const MultimodalInput& input,
     int64_t& start_pos,
     int32_t bos,
-    int32_t eos) {
+    int32_t eos,
+    float temperature) {
   // 1. Run encoder model.
   ::executorch::runtime::EValue encoder_output;
   if (input.is_image()) {
@@ -277,7 +279,7 @@ Result<uint64_t> MultimodalPrefiller::prefill(
   start_pos += seq_len;
 
   return static_cast<uint64_t>(
-      text_decoder_runner_->logits_to_token(outputs_res));
+      text_decoder_runner_->logits_to_token(outputs_res, temperature));
 }
 
 /**

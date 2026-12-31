@@ -62,7 +62,9 @@ struct GenerationConfig {
   // details.
   int32_t seq_len = -1;
 
-  // Temperature for sampling (higher = more random)
+  // Temperature for sampling (higher = more random). The first token of a reply
+  // stays greedy if it comes from an earlier prefill() call or if logit
+  // processors are registered.
   float temperature = 0.8f;
 
   // Number of eos and bos to add to the prompt

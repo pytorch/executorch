@@ -33,10 +33,11 @@ class ET_EXPERIMENTAL TextPrefiller {
    * tokenizer.
    * @param start_pos The starting position in KV cache of the input in the LLM
    * Module.
-   * Equivalent to `prefill(prompt_tokens, start_pos, 0.0f)`.
+   * Equivalent to `prefill(prompt_tokens, start_pos, 0.0f)`. Not virtual, so
+   * subclasses override the overload with a temperature.
    * @return The next token of the LLM Module after prefill.
    */
-  virtual ::executorch::runtime::Result<uint64_t> prefill(
+  ::executorch::runtime::Result<uint64_t> prefill(
       std::vector<uint64_t>& prompt_tokens,
       int64_t& start_pos);
 
