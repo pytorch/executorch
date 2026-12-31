@@ -6,6 +6,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import cProfile
+import random
 import unittest
 from itertools import product
 
@@ -14,12 +16,15 @@ import torch.nn as nn
 from executorch.exir import EdgeCompileConfig, memory, to_edge
 from executorch.exir.capture._config import ExecutorchBackendConfig
 from executorch.exir.dialects._ops import ops
+from executorch.exir.inplace_aliasing import verify_inplace_result_aliases
 from executorch.exir.passes import MemoryPlanningPass, ToOutVarPass
 from executorch.exir.passes.normalize_view_copy_base_pass import (
     NormalizeViewCopyBasePass,
 )
 from executorch.exir.passes.reinplace import reinplace_pass
 from executorch.exir.passes.replace_view_copy_with_view_pass import (
+    _find_view_copies_to_replace,
+    is_copy_to_view_safe,
     ReplaceViewCopyWithViewPass,
 )
 from executorch.exir.passes.spec_prop_pass import SpecPropPass
@@ -457,3 +462,81 @@ class TestRemoveViewCopy(unittest.TestCase):
         self.assertFalse(any(n.target == memory.view for n in graph_module.graph.nodes))
         self.assertTrue(torch.equal(expected[0], actual[0]))
         self.assertTrue(torch.equal(expected[1], actual[1]))
+
+    def test_safe_copies_become_views(self) -> None:
+        add_ = torch.ops.aten.add_.Tensor
+        view_copy = torch.ops.aten.view_copy.default
+
+        def writes(node):
+            return node.target == add_ or "_share_alloc_with_arg_idx" in node.meta
+
+        def storage(node):
+            aliased = node.target == memory.view or writes(node)
+            return storage(node.args[0]) if aliased else node
+
+        def reads(node):
+            inputs = node.all_input_nodes if node.target != memory.view else []
+            return [storage(n) for n in inputs]
+
+        def is_safe(node):
+            base, copied = storage(node.args[0]), storage(node)
+            nodes = list(graph.nodes)
+            later = nodes[nodes.index(node) + 1 :]
+            # No write into one storage at or before a read of the other one.
+            return base is copied or not any(
+                writes(write) and storage(write) is a and b in reads(read)
+                for a, b in ((base, copied), (copied, base))
+                for i, write in enumerate(later)
+                for read in later[i:]
+            )
+
+        rng = random.Random(0)
+        for _ in range(300):
+            graph = torch.fx.Graph()
+            tensors = [graph.placeholder("x")]
+            for _ in range(8):
+                op = rng.choice((add_, memory.view, view_copy, view_copy, view_copy))
+                other = rng.choice(tensors) if op is add_ else [4, 3]
+                tensors.append(graph.call_function(op, (rng.choice(tensors), other)))
+                # reinplace_pass marks an op that writes its result over its input.
+                if rng.random() < 0.1:
+                    tensors[-1].meta["_share_alloc_with_arg_idx"] = 0
+            for node in tensors:
+                node.meta["val"] = torch.zeros(4, 3)
+            output = graph.output(rng.choice(tensors))
+
+            found, expected = _find_view_copies_to_replace(graph), []
+            for node in reversed(tensors):
+                if node.target == view_copy and output not in node.users:
+                    self.assertEqual(is_copy_to_view_safe(node), is_safe(node))
+                    # An aliasing op has the storage of its input already.
+                    self.assertTrue(is_copy_to_view_safe(node, (view_copy,)))
+                    if is_safe(node):
+                        node.target = memory.view
+                        expected.append(node)
+            self.assertEqual(found, expected)
+
+    def test_cost_grows_linearly(self) -> None:
+        relu, relu_ = torch.ops.aten.relu.default, torch.ops.aten.relu_.default
+        view_copy = torch.ops.aten.view_copy.default
+
+        def count_calls(size: int) -> int:
+            graph = torch.fx.Graph()
+            node = graph.placeholder("x")
+            node.meta["val"] = torch.rand(4, 3)
+            for _ in range(size):
+                # This one stays a copy, because it is read after the write.
+                kept = graph.call_function(view_copy, (node, [12]))
+                node = graph.call_function(relu_, (node,))
+                base = graph.call_function(relu, (kept,))
+                view = graph.call_function(view_copy, (base, [4, 3]))
+                graph.call_function(relu_, (view,))
+            graph.output(node)
+            graph_module = SpecPropPass()(torch.fx.GraphModule({}, graph)).graph_module
+            with cProfile.Profile() as profile:
+                ReplaceViewCopyWithViewPass()(graph_module)
+            verify_inplace_result_aliases(graph_module)
+            return sum(entry.callcount for entry in profile.getstats())
+
+        # More in-place writes in a row than the recursion limit of Python.
+        self.assertLess(count_calls(1200), 2.5 * count_calls(600))

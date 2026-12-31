@@ -149,6 +149,45 @@ def _is_alias_only_node(node: torch.fx.Node, aliasing_ops: FrozenSet[Any]) -> bo
     )
 
 
+def _find_safe_copies(
+    graph: torch.fx.Graph,
+    copies: Set[torch.fx.Node],
+    aliasing_ops: FrozenSet[Any],
+) -> List[torch.fx.Node]:
+    """Return the copies that is_copy_to_view_safe allows, from last to first.
+
+    Each copy in the result counts as an alias for the copies before it.
+    """
+    nodes = list(graph.nodes)
+    # From the first node on, because _alias_root recurses through missing nodes.
+    roots: Dict[torch.fx.Node, torch.fx.Node] = {}
+    for node in nodes:
+        _alias_root(node, aliasing_ops, roots)
+    last_read = dict.fromkeys(roots.values(), -1)
+    next_write = dict.fromkeys(roots.values(), len(nodes))
+    safe: List[torch.fx.Node] = []
+    # Backwards, so last_read and next_write hold only the uses after the node.
+    for index, node in reversed(list(enumerate(nodes))):
+        base_root = roots[node.args[0]] if node in copies else None
+        copy_root = roots[node]
+        if base_root is not None and (
+            base_root is copy_root
+            or next_write[copy_root] > last_read[base_root]
+            and next_write[base_root] > last_read[copy_root]
+        ):
+            safe.append(node)
+            # One storage now. No earlier node uses the copy, so roots can stay.
+            last_read[base_root] = max(last_read[base_root], last_read[copy_root])
+            next_write[base_root] = min(next_write[base_root], next_write[copy_root])
+        elif not _is_alias_only_node(node, aliasing_ops):
+            for input_node in node.all_input_nodes:
+                root = roots[input_node]
+                last_read[root] = max(last_read[root], index)
+        for input_node in _mutated_inputs(node):
+            next_write[roots[input_node]] = index
+    return safe
+
+
 def is_copy_to_view_safe(
     node: torch.fx.Node,
     aliasing_ops: Optional[Iterable[Any]] = None,
@@ -166,39 +205,20 @@ def is_copy_to_view_safe(
     aliases = (
         frozenset(aliasing_ops) if aliasing_ops is not None else frozenset({_VIEW_OP})
     )
-    roots: Dict[torch.fx.Node, torch.fx.Node] = {}
-    base_root = _alias_root(node.args[0], aliases, roots)
-    copy_root = _alias_root(node, aliases, roots)
-    if base_root is copy_root:
-        return True
+    return bool(_find_safe_copies(node.graph, {node}, aliases))
 
-    nodes = list(node.graph.nodes)
-    copy_index = nodes.index(node)
-    last_base_read = copy_index
-    last_copy_read = copy_index
 
-    for index, current in enumerate(nodes):
-        if _is_alias_only_node(current, aliases):
-            continue
-        input_roots = {
-            _alias_root(input_node, aliases, roots)
-            for input_node in current.all_input_nodes
-        }
-        if base_root in input_roots:
-            last_base_read = index
-        if copy_root in input_roots:
-            last_copy_read = index
-
-    for index, current in enumerate(nodes[copy_index + 1 :], copy_index + 1):
-        mutated_roots = {
-            _alias_root(input_node, aliases, roots)
-            for input_node in _mutated_inputs(current)
-        }
-        if copy_root in mutated_roots and index <= last_base_read:
-            return False
-        if base_root in mutated_roots and index <= last_copy_read:
-            return False
-    return True
+def _find_view_copies_to_replace(graph: torch.fx.Graph) -> List[torch.fx.Node]:
+    # Note: We only replace view_copy nodes that are not output, since
+    # the output pointer could be modified at runtime (T187925929)
+    copies = {
+        node
+        for node in graph.nodes
+        if _is_view_copy(node)
+        and all(u.op != "output" for u in node.users)
+        and is_contiguous_or_false(node.args[0].meta["val"])
+    }
+    return _find_safe_copies(graph, copies, frozenset({_VIEW_OP}))
 
 
 class _Guard:
@@ -444,45 +464,36 @@ class ReplaceViewCopyWithViewPass(PassBase):
         for module in graph_module.modules():
             if not isinstance(module, torch.fx.GraphModule):
                 continue
-            # Process consumers before producers so nested view copies are
-            # analyzed with their final aliasing behavior.
-            for node in reversed(module.graph.nodes):
-                # Note: We only replace view_copy nodes that are not output, since
-                # the output pointer could be modified at runtime (T187925929)
-                if (
-                    _is_view_copy(node)
-                    and all(u.op != "output" for u in node.users)
-                    and is_contiguous_or_false(node.args[0].meta["val"])
-                    and is_copy_to_view_safe(node)
-                ):
-                    base, _ = node.args
-                    node.target = _VIEW_OP
+            new_specs: Dict[TensorSpec, TensorSpec] = {}
+            for node in _find_view_copies_to_replace(module.graph):
+                base, _ = node.args
+                node.target = _VIEW_OP
 
-                    # Create spec for the node.
-                    # _ViewSpec gives a view into its base spec for non-size
-                    # related information.
+                # Create spec for the node.
+                # _ViewSpec gives a view into its base spec for non-size
+                # related information.
 
-                    # the shape is not the same as node.args[1] because node.args[1]
-                    # can have an inferred sizes (-1).
-                    shape = node.meta["val"].shape
-                    old_spec = node.meta.get("spec")
-                    view_spec = _ViewSpec(base.meta["spec"], shape)
-                    node.meta["spec"] = view_spec
+                # the shape is not the same as node.args[1] because node.args[1]
+                # can have an inferred sizes (-1).
+                shape = node.meta["val"].shape
+                old_spec = node.meta.get("spec")
+                view_spec = _ViewSpec(base.meta["spec"], shape)
+                node.meta["spec"] = view_spec
+                if old_spec is not None:
+                    new_specs[old_spec] = view_spec
+                n_replaced += 1
 
-                    if old_spec is not None:
-                        # SpecPropPass may have propagated this spec to results of
-                        # in-place consumers, getitems, and outputs. Preserve those
-                        # aliases when replacing the view node's spec object.
-                        for other_node in module.graph.nodes:
-                            if "spec" in other_node.meta:
-                                other_node.meta["spec"] = pytree.tree_map(
-                                    lambda spec, old=old_spec, new=view_spec: (
-                                        new if spec is old else spec
-                                    ),
-                                    other_node.meta["spec"],
-                                )
-
-                    n_replaced += 1
+            if new_specs:
+                # SpecPropPass may have propagated an old spec to results of
+                # in-place consumers, getitems, and outputs. Preserve those
+                # aliases when replacing the view node's spec object.
+                for node in module.graph.nodes:
+                    if "spec" in node.meta:
+                        node.meta["spec"] = pytree.tree_map_only(
+                            TensorSpec,
+                            lambda spec, new=new_specs: new.get(spec, spec),
+                            node.meta["spec"],
+                        )
 
             module.recompile()
 
@@ -493,15 +504,8 @@ class ReplaceViewCopyWithViewPass(PassBase):
         for module in graph_module.modules():
             if not isinstance(module, torch.fx.GraphModule):
                 continue
+            assert not _find_view_copies_to_replace(module.graph)
             for node in module.graph.nodes:
-                # Note: We only replace view_copy nodes that are not output, since
-                # the output pointer could be modified at runtime (T187925929)
-                assert not (
-                    _is_view_copy(node)
-                    and all(u.op != "output" for u in node.users)
-                    and is_contiguous_or_false(node.args[0].meta["val"])
-                    and is_copy_to_view_safe(node)
-                )
                 if node.op == "call_function" and node.target == _VIEW_OP:
                     assert isinstance(node.meta["spec"], _ViewSpec)
 
