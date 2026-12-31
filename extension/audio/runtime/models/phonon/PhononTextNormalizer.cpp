@@ -19,10 +19,13 @@ std::string PhononTextNormalizer::normalize(
   if (out.empty()) {
     return out;
   }
-  if (out[0] >= 'a' && out[0] <= 'z') {
-    out[0] = static_cast<char>(out[0] - 'a' + 'A');
+  capitalize(out);
+  uint32_t last = 0;
+  for (size_t end = 0; end < out.size();) {
+    last = next_code_point(out, end);
   }
-  if (is_ascii_alnum(out.back())) {
+  if (is_ascii_alnum(out.back()) || last == U'ª' || last == U'º' ||
+      (last >= 0xc0 && last <= 0xff && last != 0xd7 && last != 0xf7)) {
     out += '.';
   }
   return out;

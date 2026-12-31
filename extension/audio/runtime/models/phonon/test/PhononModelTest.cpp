@@ -32,8 +32,9 @@ TEST(PhononModelTest, NormalizesText) {
   EXPECT_EQ(normalizer.normalize("   ", ""), "");
   EXPECT_EQ(normalizer.normalize("  hello   world ", ""), "Hello world.");
   EXPECT_EQ(normalizer.normalize("one two?", ""), "One two?");
-  EXPECT_EQ(normalizer.normalize("élan", ""), "élan.");
-  EXPECT_EQ(normalizer.normalize("café", ""), "Café");
+  EXPECT_EQ(normalizer.normalize("élan", ""), "Élan.");
+  EXPECT_EQ(normalizer.normalize("él llegó al café", ""), "Él llegó al café.");
+  EXPECT_EQ(normalizer.normalize("3º", ""), "3º.");
 }
 
 TEST(PhononModelTest, SplitsSentencesIntoChunks) {

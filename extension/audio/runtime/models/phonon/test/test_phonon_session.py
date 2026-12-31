@@ -36,6 +36,11 @@ class VoiceEmbed(torch.nn.Module):
         return voice + 1
 
 
+class RectangularVoiceEmbed(torch.nn.Module):
+    def forward(self, voice):
+        return voice[..., : fixture.DIM] + 1
+
+
 class VoiceAwareFlowLm(fixture.FlowLm):
     def __init__(self, eos_position):
         super().__init__(eos_position)
@@ -55,6 +60,11 @@ class MimiWithWrongState(fixture.MimiWithState):
     def forward(self, latent, frames):
         pcm, frames = super().forward(latent, frames)
         return pcm, frames.repeat(2)
+
+
+def save_default_voice(directory, voice):
+    save_file({"speaker_wavs": voice}, str(directory / "voice-default.safetensors"))
+    fixture.write_voice_catalog(directory, ["default"], "en")
 
 
 class PhononSessionTest(unittest.TestCase):
@@ -84,10 +94,7 @@ class PhononSessionTest(unittest.TestCase):
                 frame_rate,
                 **metadata,
             )
-            save_file(
-                {"speaker_wavs": torch.zeros(1, fixture.DIM, VOICE_FRAMES)},
-                str(directory / "default-voice.safetensors"),
-            )
+            save_default_voice(directory, torch.zeros(1, fixture.DIM, VOICE_FRAMES))
             return directory
 
         cls.short_start = VOICE_FRAMES + len(cls.tokens.encode(SHORT))
@@ -116,6 +123,8 @@ class PhononSessionTest(unittest.TestCase):
             pte=True,
             bos_embeds=torch.full((1, 1, fixture.DIM + 1), fixture.BOS),
         )
+        cls.no_catalog = package("no_catalog", 0, 1.0)
+        (cls.no_catalog / "voices.json").unlink()
         cls.scalar_bos = package("scalar_bos", 0, 1.0, pte=True, bos_embeds=1)
         cls.bad_flag = package("bad_flag", 0, 1.0, pte=True, mimi_state_in_program=2)
         latent = torch.zeros(1, 1, fixture.LATENT_DIM)
@@ -148,14 +157,94 @@ class PhononSessionTest(unittest.TestCase):
             fixture.save_package(directory, "phonon", programs, frame_rate=10.0)
             voice = torch.arange(fixture.DIM * VOICE_FRAMES, dtype=torch.float16)
             voice = voice.reshape(1, fixture.DIM, VOICE_FRAMES)
-            save_file(
-                {"speaker_wavs": voice}, str(directory / "default-voice.safetensors")
-            )
+            save_default_voice(directory, voice)
             pcm, _ = fixture.synthesize(directory, SHORT, temperature=0)
         expected = fixture.frames(0, self.short_start, 6)
         projected = voice[0, 1, -1].item() + 1
         expected[:, 2] += projected + np.cumsum(expected[:, 2])
         np.testing.assert_array_equal(pcm, expected)
+
+    def test_selects_named_voice_with_a_wider_prompt_than_the_backbone(self):
+        voice_dim = fixture.DIM + 2
+        frames = torch.export.Dim("frames", min=1, max=fixture.MAX_PREFILL)
+        extra = {
+            "voice_embed": (
+                RectangularVoiceEmbed(),
+                (torch.zeros(1, 2, voice_dim),),
+                ({1: frames},),
+            )
+        }
+        for pte in (False, True):
+            directory = Path(self.temp.name) / f"named-{pte}"
+            directory.mkdir()
+            save = fixture.save_pte_package if pte else fixture.save_package
+            save(
+                directory,
+                "phonon",
+                fixture.export_programs(0, extra, pte=pte, flow_lm=VoiceAwareFlowLm),
+                10.0,
+            )
+            fixture.write_voice_catalog(directory, ["first", "alt", "easton"], "es")
+            voices = {
+                "first": torch.rand(
+                    1,
+                    voice_dim,
+                    VOICE_FRAMES,
+                    generator=torch.Generator().manual_seed(3),
+                ),
+                "alt": torch.rand(
+                    1,
+                    voice_dim,
+                    VOICE_FRAMES,
+                    generator=torch.Generator().manual_seed(5),
+                ),
+            }
+            for choice, voice in voices.items():
+                save_file(
+                    {"speaker_wavs": voice},
+                    str(directory / f"voice-{choice}.safetensors"),
+                )
+            for choice, voice in voices.items():
+                with self.subTest(pte=pte, voice=choice):
+                    flags = (
+                        ["--language=es"]
+                        if choice == "first"
+                        else ["--language=es", "--voice=alt"]
+                    )
+                    pcm, status = fixture.synthesize(
+                        directory, SHORT, temperature=0, flags=flags
+                    )
+                    self.assertEqual(status, "complete")
+                    expected = fixture.frames(0, self.short_start, 4)
+                    expected[:, 2] += (
+                        voice[0, 1, -1].item() + 1 + np.cumsum(expected[:, 2])
+                    )
+                    np.testing.assert_allclose(pcm, expected, atol=1e-5)
+            save_file(
+                {
+                    "speaker_wavs": torch.full(
+                        (1, voice_dim, VOICE_FRAMES), float("nan")
+                    )
+                },
+                str(directory / "voice-alt.safetensors"),
+            )
+            fixture.synthesize(directory, SHORT, temperature=0)
+            for flag, message in (
+                ("--language=en", 'Unknown language "en"'),
+                (
+                    "--voice=alt",
+                    "voice-alt.safetensors: speaker_wavs contains non-finite values",
+                ),
+                (
+                    "--voice=easton",
+                    'Voice "easton" isn\'t installed. Add voice-easton.safetensors',
+                ),
+            ):
+                with self.subTest(pte=pte, flag=flag), self.assertRaises(
+                    subprocess.CalledProcessError
+                ) as error:
+                    fixture.synthesize(directory, SHORT, temperature=0, flags=[flag])
+                self.assertIn(message, error.exception.stderr)
 
     def test_generates_until_three_frames_after_end_of_speech(self):
         for eos in (self.eos, self.eos_pte):
@@ -234,6 +323,7 @@ class PhononSessionTest(unittest.TestCase):
 
     def test_names_what_the_package_gets_wrong(self):
         for package, message in [
+            (self.no_catalog, "Missing model asset voices.json"),
             (self.missing_model, "Package lacks metadata model"),
             (self.empty_model, "Package metadata model must be a nonempty string"),
             (self.bad_model, "Package metadata model must be a nonempty string"),
@@ -267,13 +357,26 @@ class PhononSessionTest(unittest.TestCase):
                     fixture.synthesize(package, SHORT)
                 self.assertIn(message, error.exception.stderr)
 
-    def test_rejects_pronunciation_chunks(self):
+    def test_rejects_empty_text_and_pronunciation_chunks(self):
         for eos in (self.eos, self.eos_pte):
-            with self.subTest(package=eos.name):
-                with self.assertRaises(subprocess.CalledProcessError) as error:
-                    fixture.synthesize(eos, phonemes="hˈaɪ\n")
-                self.assertIn("raw text", error.exception.stderr)
+            for text, phonemes, message in (
+                (" \t ", None, "Text is empty"),
+                (None, "hˈaɪ\n", "raw text"),
+            ):
+                with self.subTest(package=eos.name, message=message):
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        fixture.synthesize(eos, text, phonemes=phonemes)
+                    self.assertIn(message, error.exception.stderr)
 
     def test_rejects_unsupported_options(self):
         for package in (self.eos, self.eos_pte):
-            fixture.assert_rejects_unsupported_options(self, package, SHORT)
+            fixture.assert_rejects_unsupported_options(
+                self,
+                package,
+                SHORT,
+                {
+                    "--voice=alba": 'Unknown voice "alba"; choose from default',
+                    "--language=fr": 'Unknown language "fr"; choose from en',
+                    "--speed=1.5": "no speed control",
+                },
+            )

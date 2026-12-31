@@ -94,8 +94,9 @@ def _make_model(directory: Path, *, pte: bool, sample_rate: int) -> None:
     )
     save_file(
         {"speaker_wavs": torch.zeros(1, fixture.DIM, VOICE_FRAMES)},
-        str(directory / "default-voice.safetensors"),
+        str(directory / "voice-default.safetensors"),
     )
+    fixture.write_voice_catalog(directory, ["default"], "en")
 
 
 @contextmanager

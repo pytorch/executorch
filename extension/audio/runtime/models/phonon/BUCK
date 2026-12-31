@@ -19,6 +19,7 @@ fbcode_target(
         "//executorch/extension/audio/runtime/common:common",
         "//executorch/extension/audio/runtime/models/components/flow_lm:flow_lm",
         "//executorch/extension/audio/runtime/models/components/mimi:mimi",
+        "//executorch/extension/audio/runtime/tts:voices",
     ],
     visibility = ["//executorch/extension/audio/runtime/..."],
 )

@@ -10,9 +10,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include <executorch/backends/native/runtime/api/SafeTensors.h>
 #include <executorch/extension/audio/runtime/common/ModelIo.h>
@@ -21,6 +24,7 @@
 #include <executorch/extension/audio/runtime/models/components/flow_lm/FlowLm.h>
 #include <executorch/extension/audio/runtime/models/components/mimi/Mimi.h>
 #include <executorch/extension/audio/runtime/models/phonon/PhononTextNormalizer.h>
+#include <executorch/extension/audio/runtime/tts/Voices.h>
 
 namespace executorch::extension::audio::phonon {
 namespace {
@@ -63,7 +67,13 @@ Voice load_voice(const std::string& path, int64_t dim, int64_t max_prefill) {
         ", frames] with at most " + std::to_string(max_prefill) + " frames");
   }
   const int64_t frames = shape[2];
+  require(
+      wavs.dtype == ptn::kFloat || wavs.dtype == ptn::kHalf ||
+          wavs.dtype == ptn::kBFloat16,
+      path + ": speaker_wavs must be F32, F16 or BF16, got " +
+          ptn::scalar_type_name(wavs.dtype));
   const std::vector<float> values = to_floats(wavs);
+  require_finite(values, path + ": speaker_wavs");
   Voice voice{std::vector<float>(values.size()), frames};
   for (int64_t d = 0; d < dim; ++d) {
     for (int64_t t = 0; t < frames; ++t) {
@@ -78,27 +88,44 @@ struct Chunk {
   flow_lm::Limits limits;
 };
 
+int64_t voice_input_width(ProgramRef program, const flow_lm::Config& flow_lm) {
+  require_method(program, "voice_embed");
+  const auto method = program.signature("voice_embed");
+  require(
+      method && method->inputs.size() == 1 &&
+          method->inputs[0].sizes.size() == 3,
+      "voice_embed must take one [1, frames, voice_width] tensor");
+  const auto width = method->inputs[0].sizes[2];
+  require(
+      width > 0 && width <= (1 << 16),
+      "voice_embed input width must be in [1, 65536], got " +
+          std::to_string(width));
+  const int64_t d = flow_lm.dim, p = flow_lm.max_prefill;
+  require_signature(
+      program,
+      "voice_embed",
+      {{ptn::kFloat, {1, p, width}, {1, 1, width}}},
+      {{ptn::kFloat, {1, p, d}, {1, 1, d}}});
+  return width;
+}
+
 class PhononModel final : public TtsModel {
  public:
   PhononModel(const AudioModelFiles& files, ProgramRef program)
       : flow_lm_(flow_lm::Config::load(program)),
         mimi_(mimi::Config::load(program)),
-        tokenizer_(load_sentencepiece(files)) {
-    const int64_t d = flow_lm_.dim, p = flow_lm_.max_prefill;
-    require_signature(
-        program,
-        "voice_embed",
-        {{ptn::kFloat, {1, p, d}, {1, 1, d}}},
-        {{ptn::kFloat, {1, p, d}, {1, 1, d}}});
-    const auto voice = files.asset("default-voice.safetensors");
-    require(
-        voice.has_value(),
-        "Needs default-voice.safetensors in the model directory");
-    voice_ = load_voice(voice->string(), d, p);
-  }
+        tokenizer_(load_sentencepiece(files)),
+        voice_dim_(voice_input_width(program, flow_lm_)),
+        voices_(
+            files,
+            [dim = voice_dim_, max_prefill = flow_lm_.max_prefill](
+                const std::filesystem::path& path) {
+              return load_voice(path.string(), dim, max_prefill);
+            }) {}
 
   TtsCapabilities capabilities() const override {
-    return {.input = TtsCapabilities::Input::kText, .temperature = true};
+    return voices_.capabilities(
+        {.input = TtsCapabilities::Input::kText, .temperature = true});
   }
 
   const TextNormalizer* text_normalizer() const override {
@@ -115,20 +142,29 @@ class PhononModel final : public TtsModel {
   const mimi::Config& mimi() const {
     return mimi_;
   }
-  const Voice& voice() const {
-    return voice_;
+  const Voices<Voice>& voices() const {
+    return voices_;
+  }
+  int64_t voice_dim() const {
+    return voice_dim_;
   }
 
   std::vector<Chunk> chunks(
       const std::string& text,
+      const std::optional<std::string>& requested_language,
       const TextNormalizer* normalizer) const {
+    const auto& languages = voices_.catalog.languages;
+    const auto language =
+        requested_language.value_or(languages.empty() ? "" : languages.front());
     const auto count_tokens = [this](const std::string& sentence) {
       return encode(*tokenizer_, sentence).size();
     };
     std::vector<Chunk> chunks;
     for (const std::string& piece : split_sentences(
-             normalize(normalizer, text, ""), count_tokens, kMaxChunkTokens)) {
-      const std::string chunk = normalize(normalizer, piece, "");
+             normalize(normalizer, text, language),
+             count_tokens,
+             kMaxChunkTokens)) {
+      const std::string chunk = normalize(normalizer, piece, language);
       const int frames_after_eos = split_words(chunk).size() <= 4 ? 3 : 1;
       std::vector<int64_t> tokens = encode(*tokenizer_, chunk);
       const int64_t max_frames = frame_budget(tokens.size(), mimi_.frame_rate);
@@ -142,7 +178,8 @@ class PhononModel final : public TtsModel {
   mimi::Config mimi_;
   std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
   PhononTextNormalizer normalizer_;
-  Voice voice_;
+  int64_t voice_dim_;
+  Voices<Voice> voices_;
 };
 
 class PhononSession final : public TtsSession {
@@ -160,15 +197,27 @@ class PhononSession final : public TtsSession {
   TtsStatus synthesize(const TtsInput& input, const AudioCallback& on_audio)
       override {
     check_input(input, model_.capabilities());
+    const auto chunks = model_.chunks(
+        std::get<std::string>(input.text),
+        input.language,
+        input.normalize_text ? normalizer_ : nullptr);
+    if (chunks.empty()) {
+      throw std::invalid_argument("Text is empty");
+    }
     NoiseGenerator noise(input.seed);
     const double stddev =
         std::sqrt(input.temperature.value_or(model_.flow_lm().temperature));
-    const int64_t voice_end = flow_lm_.prefill(embed_voice(), 0);
+    const int64_t voice_end = voice_
+                                  .apply(
+                                      model_.voices(),
+                                      input.voice,
+                                      [&](const Voice& voice) {
+                                        flow_lm_.prefill(embed_voice(voice), 0);
+                                      })
+                                  .frames;
     mimi_.reset();
     TtsStatus status = TtsStatus::kComplete;
-    for (const Chunk& chunk : model_.chunks(
-             std::get<std::string>(input.text),
-             input.normalize_text ? normalizer_ : nullptr)) {
+    for (const Chunk& chunk : chunks) {
       const int64_t pos = flow_lm_.prefill_text(chunk.tokens, voice_end);
       const flow_lm::Stop stop = flow_lm_.generate(
           pos, chunk.limits, noise, stddev, [&](std::span<const float> latent) {
@@ -185,14 +234,13 @@ class PhononSession final : public TtsSession {
   }
 
  private:
-  std::vector<float> embed_voice() {
-    const Voice& voice = model_.voice();
+  std::vector<float> embed_voice(const Voice& voice) {
     const int64_t dim = model_.flow_lm().dim;
-    std::vector<float> embeds(voice.latents.size());
+    std::vector<float> embeds(voice.frames * dim);
     run(runner_,
         "voice_embed",
         {{ptn::kFloat,
-          {1, voice.frames, dim},
+          {1, voice.frames, model_.voice_dim()},
           const_cast<float*>(voice.latents.data())}},
         {{ptn::kFloat, {1, voice.frames, dim}, embeds.data()}});
     return embeds;
@@ -203,6 +251,7 @@ class PhononSession final : public TtsSession {
   const TextNormalizer* normalizer_;
   flow_lm::FlowLm flow_lm_;
   mimi::Decoder mimi_;
+  Voices<Voice>::Cache voice_;
 };
 
 std::unique_ptr<TtsSession> PhononModel::create_session(

@@ -152,6 +152,9 @@ class TextNormalizerTest : public ::testing::Test {
     constexpr int64_t kDim = FakeFlowTts::kDim;
     save_zeros(
         dir_ / "default-voice.safetensors", "speaker_wavs", {1, kDim, 1});
+    std::ofstream(dir_ / "voices.json")
+        << R"({"languages":["en"],"voices":[)"
+        << R"({"name":"narrator","file":"default-voice.safetensors"}]})";
     files_ = {{"phonon", 24000}, dir_, AudioModelFiles::Format::kPte};
     model_ = create_tts_model(*files_, ProgramRef(program_));
     tokenizer_ = load_sentencepiece(*files_);

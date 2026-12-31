@@ -246,10 +246,12 @@ UNSUPPORTED_OPTIONS = {
 }
 
 
-def assert_rejects_unsupported_options(test, directory, text):
+def assert_rejects_unsupported_options(
+    test, directory, text, options=UNSUPPORTED_OPTIONS
+):
     output = Path(directory) / "output.f32"
     output.write_bytes(b"existing audio")
-    for flag, message in UNSUPPORTED_OPTIONS.items():
+    for flag, message in options.items():
         with test.subTest(package=Path(directory).name, flag=flag):
             with test.assertRaises(subprocess.CalledProcessError) as error:
                 synthesize(directory, text, flags=[flag])
