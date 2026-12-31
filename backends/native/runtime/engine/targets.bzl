@@ -96,6 +96,7 @@ def define_common_targets():
             visibility = [
                 "//executorch/backends/native/...",
                 "//executorch/examples/models/muse-glimmer/...",
+                "//executorch/extension/audio/apps/cli/...",
             ],
             **compat
         )
