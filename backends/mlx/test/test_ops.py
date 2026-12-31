@@ -8885,6 +8885,22 @@ class TopKDynamicKModel(nn.Module):
         return torch.topk(x, k, dim=self.dim, largest=self.largest)[0]
 
 
+class TopKDynamicKBothModel(nn.Module):
+    """TopK with dynamic k returning both values and indices."""
+
+    def __init__(self, dim: int, largest: bool = True):
+        super().__init__()
+        self.dim = dim
+        self.largest = largest
+
+    def forward(
+        self, x: torch.Tensor, k_source: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        k = k_source.shape[0]
+        values, indices = torch.topk(x, k, dim=self.dim, largest=self.largest)
+        return values, indices
+
+
 @register_test
 class TopKTest(OpTestCase):
     name = "topk"
@@ -8908,6 +8924,30 @@ class TopKTest(OpTestCase):
         self.name = f"topk_k{k}_dim{dim}_{output}_{shape_str}"
         if not largest:
             self.name += "_smallest"
+        if output in ("values", "dynamic_k"):
+            self.expected_node_counts = {
+                "PartitionNode": 1,
+                "ArgPartitionNode": 0,
+                "SortNode": 1,
+                "ArgsortNode": 0,
+                "TakeAlongAxisNode": 0,
+            }
+        elif output == "indices":
+            self.expected_node_counts = {
+                "PartitionNode": 0,
+                "ArgPartitionNode": 1,
+                "SortNode": 0,
+                "ArgsortNode": 1,
+                "TakeAlongAxisNode": 2,
+            }
+        else:
+            self.expected_node_counts = {
+                "PartitionNode": 0,
+                "ArgPartitionNode": 1,
+                "SortNode": 0,
+                "ArgsortNode": 1,
+                "TakeAlongAxisNode": 3,
+            }
 
     @classmethod
     def get_test_configs(cls) -> List["TopKTest"]:
@@ -8920,13 +8960,17 @@ class TopKTest(OpTestCase):
             cls(shape=(4, 8), k=3, dim=-1, output="indices"),
             # Both values and indices
             cls(shape=(4, 8), k=3, dim=-1, output="both"),
+            cls(shape=(2, 5, 8), k=3, dim=1, output="both"),
             # Smallest values and indices
             cls(shape=(16,), k=5, dim=0, output="values", largest=False),
             cls(shape=(4, 8), k=3, dim=-1, output="indices", largest=False),
             cls(shape=(4, 8), k=3, dim=-1, output="both", largest=False),
+            cls(shape=(2, 5, 8), k=3, dim=1, output="both", largest=False),
             # Dynamic k
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k"),
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k", largest=False),
+            cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k_both"),
+            cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k_both", largest=False),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8936,17 +8980,19 @@ class TopKTest(OpTestCase):
             return TopKIndicesModel(self.k, self.dim, self.largest)
         elif self.output == "dynamic_k":
             return TopKDynamicKModel(self.dim, self.largest)
+        elif self.output == "dynamic_k_both":
+            return TopKDynamicKBothModel(self.dim, self.largest)
         else:
             return TopKBothModel(self.k, self.dim, self.largest)
 
     def get_dynamic_shapes(self) -> Optional[Dict[str, any]]:
-        if self.output == "dynamic_k":
+        if self.output in ("dynamic_k", "dynamic_k_both"):
             k_dim = Dim("k", min=1, max=self.shape[self.dim])
             return {"x": None, "k_source": {0: k_dim}}
         return None
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
-        if self.output == "dynamic_k":
+        if self.output in ("dynamic_k", "dynamic_k_both"):
             return (torch.randn(self.shape), torch.randn(self.k))
         return (torch.randn(self.shape),)
 
