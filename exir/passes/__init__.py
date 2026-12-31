@@ -72,6 +72,7 @@ from executorch.exir.passes.sym_to_tensor_pass import SymToTensorPass
 from executorch.exir.passes.to_device_pass import ToDevicePass
 from executorch.exir.passes.weights_to_outputs_pass import weights_to_outputs_pass
 from executorch.exir.sym_util import eval_shape_upper_bound
+from executorch.exir.tensor import TensorSpec
 from torch import fx
 from torch._subclasses import FakeTensor
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
@@ -288,17 +289,32 @@ def make_alloc_node(
         List[Optional[TensorMetadata]],
         Tuple[Optional[TensorMetadata]],
     ],
+    spec: Optional[object] = None,
 ) -> torch.fx.Node:
     """
     Note: tensor_metadata is only used in the case of a Tensor subclass, since
     fakifying a tensor subclass is not supported right now
+
+    spec is the node's TensorSpec (or a list/tuple of them, matching val). Its
+    shape, as concretized by the sym shape eval pass, is used for a size whose
+    upper bound cannot be evaluated from val alone, e.g. one bounded by
+    ConstraintBasedSymShapeEvalPass(unbacked_upper_bound=...).
     """
 
     def materialize_alloc_spec(
         shape: Union[torch.Size, Tuple[int, ...], List[int]],
         dtype: torch.dtype,
+        spec: Optional[object] = None,
     ) -> memory.AllocSpec:
-        concrete_shape = eval_shape_upper_bound(shape)
+        try:
+            concrete_shape = eval_shape_upper_bound(shape)
+        except RuntimeError:
+            if not (
+                isinstance(spec, TensorSpec)
+                and all(isinstance(dim, int) for dim in spec.shape)
+            ):
+                raise
+            concrete_shape = list(spec.shape)
         if any(not isinstance(dim, int) for dim in concrete_shape):
             raise RuntimeError(
                 "Memory allocator node requires concrete upper-bounded dimensions. "
@@ -309,22 +325,25 @@ def make_alloc_node(
     if val is None:
         if tensor_meta is not None:
             assert isinstance(tensor_meta, TensorMetadata)
-            alloc_spec = materialize_alloc_spec(tensor_meta.shape, tensor_meta.dtype)
+            alloc_spec = materialize_alloc_spec(
+                tensor_meta.shape, tensor_meta.dtype, spec
+            )
         else:
             raise InternalError(
                 "Memory allocator node needs FakeTensor val or TensorMetadata to proceed"
             )
     elif isinstance(val, FakeTensor):
-        alloc_spec = materialize_alloc_spec(val.shape, val.dtype)
+        alloc_spec = materialize_alloc_spec(val.shape, val.dtype, spec)
     else:
         assert isinstance(val, list) or isinstance(val, tuple)
         assert isinstance(tensor_meta, list) or isinstance(tensor_meta, tuple)
         alloc_spec: List[memory.AllocSpec] = []
-        for v, t in zip(val, tensor_meta):
+        specs = spec if isinstance(spec, (list, tuple)) else [None] * len(val)
+        for v, t, s in zip(val, tensor_meta, specs):
             if v is not None:
-                alloc_spec.append(materialize_alloc_spec(v.shape, v.dtype))
+                alloc_spec.append(materialize_alloc_spec(v.shape, v.dtype, s))
             elif t is not None:
-                alloc_spec.append(materialize_alloc_spec(t.shape, t.dtype))
+                alloc_spec.append(materialize_alloc_spec(t.shape, t.dtype, s))
             else:
                 raise InternalError(
                     "Memory allocator node needs FakeTensor val or TensorMetadata to proceed"
@@ -394,6 +413,7 @@ class ToOutVarPass(PassBase):
                                 graph_module,
                                 node.meta["val"],
                                 node.meta["tensor_meta"],
+                                node.meta.get("spec"),
                             )
                         out.replace_all_uses_with(alloc)
                         graph_module.graph.erase_node(out)
@@ -428,7 +448,10 @@ class ToOutVarPass(PassBase):
             with graph_module.graph.inserting_before(node):
                 if len(out_args_names) == 1:
                     alloc_node = make_alloc_node(
-                        graph_module, node.meta["val"], node.meta["tensor_meta"]
+                        graph_module,
+                        node.meta["val"],
+                        node.meta["tensor_meta"],
+                        node.meta.get("spec"),
                     )
                     out_var_kwargs[out_args_names[0]] = alloc_node
                     if len(out_var_target._schema.returns) == 0:
@@ -444,15 +467,18 @@ class ToOutVarPass(PassBase):
                     assert len(out_args_names) == len(
                         fake_tensor_list
                     ), f"Expected {len(out_args_names)} tensor specs, but got {len(node.meta['val'])}"
-                    for out_arg_name, val, tensor_meta in zip(
-                        out_args_names, fake_tensor_list, tensor_metadatas
+                    out_specs = node.meta.get("spec")
+                    if not isinstance(out_specs, (list, tuple)):
+                        out_specs = [None] * len(fake_tensor_list)
+                    for out_arg_name, val, tensor_meta, out_spec in zip(
+                        out_args_names, fake_tensor_list, tensor_metadatas, out_specs
                     ):
                         if val is None:
                             out_var_kwargs[out_arg_name] = None
                             continue
                         assert isinstance(val, FakeTensor)
                         out_var_kwargs[out_arg_name] = make_alloc_node(
-                            graph_module, val, tensor_meta
+                            graph_module, val, tensor_meta, out_spec
                         )
 
             node.target = out_var_target

@@ -13,6 +13,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 import sympy
 
 import torch
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 
@@ -172,15 +173,77 @@ def _enumerated_upper_bound(
     return largest
 
 
+def _unbacked_fallback_bound(
+    expr: sympy.Expr,
+    var_range: ValueRanges,  # pyre-ignore[24]
+    unbacked_upper_bound: Optional[int],
+) -> Optional[int]:
+    """
+    Return unbacked_upper_bound for a size that depends on an unbacked symbol,
+    or None when the option is unset or the size has no unbacked symbol.
+    """
+    if unbacked_upper_bound is None or not free_unbacked_symbols(expr):
+        return None
+    lower = var_range.lower
+    if isinstance(lower, sympy.Integer) and int(lower) > unbacked_upper_bound:
+        raise ValueError(
+            f"The size {expr} is at least {int(lower)}, which is larger than "
+            f"unbacked_upper_bound={unbacked_upper_bound}."
+        )
+    return unbacked_upper_bound
+
+
+def _eval_int_oo_upper_bound(
+    maybe_symint: torch.SymInt,
+    var_range: ValueRanges,  # pyre-ignore[24]
+    budget: Optional[EnumerationBudget],
+    unbacked_upper_bound: Optional[int],
+) -> int:
+    """
+    Upper bound for a size whose interval bound is int_oo.
+    Interval arithmetic gives no bound when a size divides by a range that
+    contains 0, even when every symbol is bounded, and the trace hint below
+    is then often too small. So unlike tightening a finite bound, this is
+    not left to what the budget has left, and when the values below the
+    minimum push the size over the cap or fail, it is tried with fewer of them.
+    """
+    node = maybe_symint.node
+    expr = node.expr
+    var_to_range = node.shape_env.var_to_range
+    if budget is not None:
+        for below_minimum in (2, 1, 0):
+            enumeration = _enumeration_ranges(expr, var_to_range, below_minimum)
+            if enumeration is not None:
+                largest, _ = _max_over_points(expr, enumeration[0], None)
+                if largest is not None:
+                    return largest
+    fallback = _unbacked_fallback_bound(expr, var_range, unbacked_upper_bound)
+    if fallback is not None:
+        return fallback
+    hint = eval_expr(maybe_symint)
+    if hint is not None:
+        return hint
+    raise RuntimeError(
+        f"Cannot evaluate a finite upper bound for symbolic expression {expr} "
+        "(int_oo) and no trace hint is available. If it depends on a "
+        "data-dependent value, bound it with torch._check(), or pass "
+        "ConstraintBasedSymShapeEvalPass(unbacked_upper_bound=...) as "
+        "ExecutorchBackendConfig.sym_shape_eval_pass."
+    )
+
+
 def eval_upper_bound(
     maybe_symint: Union[int, torch.SymInt],
     budget: Optional[EnumerationBudget] = None,
+    unbacked_upper_bound: Optional[int] = None,
 ) -> int:
     """
     Evaluate a symint to its uppper bound value. Returns None if symint's symoblic expr's
     upper bound can not be evaluated to valid integer according to the constraints in shape_env.
     With a budget, a finite bound is tightened by enumeration as far as the budget
     allows, and a size with no interval bound is enumerated outside the budget.
+    With unbacked_upper_bound, a size that depends on an unbacked symbol and still
+    has no finite bound gets that value as its bound.
     """
     if isinstance(maybe_symint, int):
         return maybe_symint
@@ -217,26 +280,8 @@ def eval_upper_bound(
         ), f"Expect upper bound to be a concrete int but got {concrete_upper}"
         return concrete_upper
     elif int_oo is not None and upper_bound is int_oo:
-        # Interval arithmetic gives no bound when a size divides by a range that
-        # contains 0, even when every symbol is bounded, and the trace hint below
-        # is then often too small. So unlike tightening a finite bound, this is
-        # not left to what the budget has left, and when the values below the
-        # minimum push the size over the cap or fail, it is tried with fewer of them.
-        if budget is not None:
-            for below_minimum in (2, 1, 0):
-                enumeration = _enumeration_ranges(
-                    expr, shape_env.var_to_range, below_minimum
-                )
-                if enumeration is not None:
-                    largest, _ = _max_over_points(expr, enumeration[0], None)
-                    if largest is not None:
-                        return largest
-        hint = eval_expr(maybe_symint)
-        if hint is not None:
-            return hint
-        raise RuntimeError(
-            f"Cannot evaluate a finite upper bound for symbolic expression {expr} "
-            "(int_oo) and no trace hint is available."
+        return _eval_int_oo_upper_bound(
+            maybe_symint, var_range, budget, unbacked_upper_bound
         )
     else:
         raise RuntimeError(

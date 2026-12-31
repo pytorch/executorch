@@ -273,13 +273,32 @@ class ConstraintBasedSymShapeEvalPass(PassBase):
             to tighten the upper bounds of sizes that use // or %. 0 keeps the
             interval bounds. A size with no interval bound is enumerated without
             using the budget.
+        unbacked_upper_bound: If set, the upper bound to plan for each size that
+            depends on a data-dependent value (an unbacked SymInt, e.g. from
+            .item()) and has no finite upper bound otherwise, such as n // d. It
+            applies to each such size on its own: sizes that already have a bound
+            keep it, and n * m is planned at this value, not its square. At
+            runtime, a size larger than this fails when its tensor is resized. If
+            not set, such sizes raise an error. It only applies where this pass
+            instance runs, e.g. as ExecutorchBackendConfig.sym_shape_eval_pass in
+            to_executorch(), not to the instances that delegates or other passes
+            create themselves (such as Vulkan's preprocess).
     """
 
     # The budget caps how much time tightening finite bounds can add to an export.
     # Spending all of it takes a few seconds, while swin_v2_t uses about 2,000.
-    def __init__(self, enumeration_budget: int = 64 * 1024) -> None:
+    def __init__(
+        self,
+        enumeration_budget: int = 64 * 1024,
+        unbacked_upper_bound: Optional[int] = None,
+    ) -> None:
         super().__init__()
+        if unbacked_upper_bound is not None and unbacked_upper_bound < 0:
+            raise ValueError(
+                f"unbacked_upper_bound must be non-negative, got {unbacked_upper_bound}"
+            )
         self.enumeration_budget = enumeration_budget
+        self.unbacked_upper_bound = unbacked_upper_bound
 
     def call(self, graph_module: GraphModule):
         budget = EnumerationBudget(self.enumeration_budget)
@@ -291,12 +310,22 @@ class ConstraintBasedSymShapeEvalPass(PassBase):
                     # Node for function like aten.sym_size does not have spec
                     if isinstance(spec, TensorSpec):
                         concrete_shape = [
-                            eval_upper_bound(s, budget=budget) for s in spec.shape
+                            eval_upper_bound(
+                                s,
+                                budget=budget,
+                                unbacked_upper_bound=self.unbacked_upper_bound,
+                            )
+                            for s in spec.shape
                         ]
                         # Only shapes feed memory planning and serialization, and
                         # strides would take most of the enumeration time, so strides
                         # get no budget and are never enumerated.
-                        concrete_stride = [eval_upper_bound(s) for s in spec.stride]
+                        concrete_stride = [
+                            eval_upper_bound(
+                                s, unbacked_upper_bound=self.unbacked_upper_bound
+                            )
+                            for s in spec.stride
+                        ]
                         if any(not isinstance(s, int) for s in concrete_shape) or any(
                             not isinstance(s, int) for s in concrete_stride
                         ):

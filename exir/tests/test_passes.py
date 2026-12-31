@@ -1032,6 +1032,92 @@ class TestPasses(unittest.TestCase):
         et = edge.to_executorch()
         self.assertIsNotNone(et)
 
+    def test_unbacked_upper_bound(self) -> None:
+        """A size with no upper bound that depends on data-dependent values
+        (u0 // u1) can only be memory planned when
+        ConstraintBasedSymShapeEvalPass(unbacked_upper_bound=...) gives one, and
+        that bound applies to the size itself, not to the symbols in it."""
+
+        class M(torch.nn.Module):
+            def forward(self, x, total, block):
+                n, d = total.item(), block.item()
+                torch._check(n >= 0)
+                torch._check(d >= 1)
+                return torch.zeros(n // d, x.shape[-1]) + x[:1]
+
+        inputs = (torch.randn(4, 8), torch.tensor(12), torch.tensor(4))
+
+        # Without the option, there is still no upper bound to plan with.
+        with self.assertRaisesRegex(RuntimeError, "finite upper bound"):
+            to_edge(export(M(), inputs)).to_executorch()
+
+        def lower(model, inputs, bound=1024):
+            return to_edge(export(model, inputs)).to_executorch(
+                ExecutorchBackendConfig(
+                    sym_shape_eval_pass=ConstraintBasedSymShapeEvalPass(
+                        unbacked_upper_bound=bound
+                    )
+                )
+            )
+
+        et = lower(M(), inputs)
+        output_spec = (
+            next(n for n in et.exported_program().graph.nodes if n.op == "output")
+            .args[0][0]
+            .meta["spec"]
+        )
+        self.assertEqual(list(output_spec.shape), [1024, 8])
+
+        program = _load_for_executorch_from_buffer(et.buffer)
+        for total, block in ((12, 4), (40, 3), (0, 5), (1024, 1)):
+            args = (torch.randn(4, 8), torch.tensor(total), torch.tensor(block))
+            expected = M()(*args)
+            actual = program.forward(args)[0]
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertTrue(torch.allclose(actual, expected))
+        # One row past the bound fails at runtime instead of overflowing.
+        with self.assertRaises(RuntimeError):
+            program.forward((torch.randn(4, 8), torch.tensor(1025), torch.tensor(1)))
+
+        # A divisor only checked to be >= 0 still has no interval bound.
+        class NonNegativeDivisor(torch.nn.Module):
+            def forward(self, total, block):
+                n, d = total.item(), block.item()
+                torch._check(n >= 0)
+                torch._check(d >= 0)
+                return torch.zeros(n // d)
+
+        et = lower(NonNegativeDivisor(), (torch.tensor(12), torch.tensor(4)))
+        self.assertIsNotNone(et.buffer)
+
+        # Sizes that already have a bound keep it, and a product of unbacked
+        # sizes is bounded as a whole, not per factor.
+        class Others(torch.nn.Module):
+            def forward(self, a, b):
+                n, m = a.item(), b.item()
+                torch._check(n >= 0)
+                torch._check(m >= 0)
+                return torch.zeros(torch.sym_min(n, 4096)), torch.zeros(n * m)
+
+        et = lower(Others(), (torch.tensor(3), torch.tensor(5)))
+        outputs = next(
+            n for n in et.exported_program().graph.nodes if n.op == "output"
+        ).args[0]
+        self.assertEqual(
+            [list(o.meta["spec"].shape) for o in outputs], [[4096], [1024]]
+        )
+
+        # A size whose lower bound is above the bound is an error, not a
+        # silently fixed size.
+        class LargeMinimum(torch.nn.Module):
+            def forward(self, a):
+                n = a.item()
+                torch._check(n >= 2048)
+                return torch.zeros(n)
+
+        with self.assertRaisesRegex(ValueError, "unbacked_upper_bound"):
+            lower(LargeMinimum(), (torch.tensor(4096),))
+
     def test_compile_fix_broken_ops(self) -> None:
         class ExportableLoop(nn.Module):
             def __init__(self, hidden_size, out_channels):
