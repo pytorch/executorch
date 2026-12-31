@@ -81,7 +81,9 @@ Tensor& add_out(
           op_name,
           utils::SupportedTensorDtypes::REALHBBF16>(
           [val_alpha](const auto& val_a, const auto& val_b) {
-            return val_a + val_alpha * val_b;
+            return executorch::math::internal::wrapping_add(
+                val_a,
+                executorch::math::internal::wrapping_mul(val_alpha, val_b));
           },
           ctx,
           a,
@@ -131,16 +133,15 @@ Tensor& add_scalar_out(
     CTYPE_COMPUTE val_alpha;
     ET_KERNEL_CHECK(
         ctx, utils::extract_scalar(alpha, &val_alpha), InvalidArgument, );
-    auto val_alpha_times_b = val_alpha * val_b;
+    auto val_alpha_times_b =
+        executorch::math::internal::wrapping_mul(val_alpha, val_b);
     utils::apply_unitensor_elementwise_fn<
         CTYPE_COMPUTE,
         op_name,
         utils::SupportedTensorDtypes::SAME_AS_COMMON>(
         [val_alpha_times_b](const auto& val_a) {
-          // Cast here supports vectorization; either it does nothing
-          // or it casts from CTYPE_COMPUTE to
-          // Vectorized<CTYPE_COMPUTE>.
-          return val_a + decltype(val_a)(val_alpha_times_b);
+          return executorch::math::internal::wrapping_add(
+              val_a, val_alpha_times_b);
         },
         ctx,
         a,

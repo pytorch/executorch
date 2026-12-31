@@ -15,6 +15,9 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
+#include <cstdint>
+#include <limits>
+
 #include <gtest/gtest.h>
 
 using namespace ::testing;
@@ -1014,6 +1017,315 @@ TEST_F(OpAddOutKernelTest, DynamicShapeUpperBoundLargerThanExpected) {
   EXPECT_TENSOR_CLOSE(out, expected_result);
 }
 
+TEST_F(OpAddOutKernelTest, SignedIntegerOverflowWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+    Tensor a = tf.make({5}, {kMax, kMin, kMin, 1000000000, kMax});
+    Tensor b = tf.make({5}, {1, -1, kMin, 2000000000, kMax});
+    Tensor out = tf.zeros({5});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/1, out),
+        tf.make({5}, {kMin, kMax, 0, -1294967296, -2}));
+
+    Tensor a_neg = tf.make({5}, {0, kMax, kMin, 1, 100});
+    Tensor b_neg = tf.make({5}, {kMin, kMin, 1, kMin, kMax});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_neg, b_neg, /*alpha=*/-1, out),
+        tf.make({5}, {kMin, -1, kMax, -2147483647, -2147483547}));
+
+    Tensor a_mul = tf.make({5}, {0, 1, kMax, kMin, 10});
+    Tensor b_mul = tf.make({5}, {kMax, 67108865, kMax, 2, 100000000});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_mul, b_mul, /*alpha=*/60, out),
+        tf.make({5}, {-60, -268435395, 2147483587, -2147483528, 1705032714}));
+
+    // Exercise the full vectorized main loop and tail on >= 16 elements.
+    Tensor a_vec = tf.full({18}, kMax);
+    Tensor b_vec = tf.full({18}, kMax);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/1, out_vec), tf.full({18}, -2));
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/60, out_vec),
+        tf.full({18}, 2147483587));
+  }
+
+  {
+    TensorFactory<ScalarType::Long> tf;
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kPocAlpha = 9218868437227405312LL;
+    Tensor a = tf.make({5}, {kMax, kMin, kMin, 1LL << 62, kMax});
+    Tensor b = tf.make({5}, {1, -1, kMin, 1LL << 62, kMax});
+    Tensor out = tf.zeros({5});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/1, out),
+        tf.make({5}, {kMin, kMax, 0, kMin, -2}));
+
+    Tensor a_neg = tf.make({4}, {0, kMax, kMin, 1});
+    Tensor b_neg = tf.make({4}, {kMin, kMin, 1, kMin});
+    Tensor out4 = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_neg, b_neg, /*alpha=*/-1, out4),
+        tf.make({4}, {kMin, -1, kMax, -9223372036854775807LL}));
+
+    Tensor a_poc = tf.make({4}, {0, kMax, kMin, 1});
+    Tensor b_poc = tf.make({4}, {1648, 1648, 1648, 2});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_poc, b_poc, /*alpha=*/kPocAlpha, out4),
+        tf.make(
+            {4},
+            {-7421932185906577408LL,
+             1801439850948198399LL,
+             1801439850948198400LL,
+             -9007199254740991LL}));
+
+    Tensor a_vec = tf.full({18}, kMax);
+    Tensor b_vec = tf.full({18}, 1648);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/kPocAlpha, out_vec),
+        tf.full({18}, 1801439850948198399LL));
+  }
+
+  {
+    TensorFactory<ScalarType::Short> tf;
+    constexpr int16_t kMin = std::numeric_limits<int16_t>::min();
+    constexpr int16_t kMax = std::numeric_limits<int16_t>::max();
+    Tensor a = tf.make({5}, {kMax, 0, kMin, 100, -1});
+    Tensor b = tf.make({5}, {200, 200, kMin, 200, 200});
+    Tensor out = tf.zeros({5});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/200, out),
+        tf.make({5}, {7231, -25536, kMin, -25436, -25537}));
+
+    // Exercise the full vectorized main loop and tail on >= 32 elements.
+    Tensor a_vec = tf.full({34}, kMax);
+    Tensor b_vec = tf.full({34}, 200);
+    Tensor out_vec = tf.zeros({34});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/200, out_vec), tf.full({34}, 7231));
+  }
+
+  {
+    TensorFactory<ScalarType::Char> tf;
+    constexpr int8_t kMin = std::numeric_limits<int8_t>::min();
+    constexpr int8_t kMax = std::numeric_limits<int8_t>::max();
+    Tensor a = tf.make({5}, {kMax, 0, kMin, 10, -1});
+    Tensor b = tf.make({5}, {100, 100, kMin, 100, 100});
+    Tensor out = tf.zeros({5});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/100, out),
+        tf.make({5}, {-113, 16, kMin, 26, 15}));
+
+    // Exercise the full vectorized main loop and tail on >= 64 elements.
+    Tensor a_vec = tf.full({66}, kMax);
+    Tensor b_vec = tf.full({66}, 100);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/100, out_vec), tf.full({66}, -113));
+  }
+
+  {
+    TensorFactory<ScalarType::Byte> tf;
+    Tensor a = tf.make({4}, {255, 0, 128, 16});
+    Tensor b = tf.make({4}, {200, 200, 2, 16});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/200, out), tf.make({4}, {63, 64, 16, 144}));
+
+    Tensor a_vec = tf.full({66}, 255);
+    Tensor b_vec = tf.full({66}, 200);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a_vec, b_vec, /*alpha=*/200, out_vec), tf.full({66}, 63));
+  }
+
+  {
+    // Verify bool + bool preserves logical OR semantics for both Bool and Int
+    // outputs.
+    TensorFactory<ScalarType::Bool> tf_bool;
+    TensorFactory<ScalarType::Int> tf_int;
+    Tensor a = tf_bool.make({4}, {true, true, false, false});
+    Tensor b = tf_bool.make({4}, {true, false, true, false});
+    Tensor out_bool = tf_bool.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/true, out_bool),
+        tf_bool.make({4}, {true, true, true, false}));
+    Tensor out_int = tf_int.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(a, b, /*alpha=*/true, out_int),
+        tf_int.make({4}, {1, 1, 1, 0}));
+  }
+}
+
+TEST_F(OpAddOutKernelTest, SignedIntegerOverflowBroadcastAndMixedDtypeWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+
+    // Scalar-tensor broadcast in both operand orders (scalar_left and
+    // scalar_right).
+    Tensor scalar_max = tf.make({1}, {kMax});
+    Tensor scalar_min = tf.make({1}, {kMin});
+    Tensor vec_b = tf.make({4}, {1, kMax, kMin, 67108865});
+    Tensor vec_a = tf.make({4}, {0, 1, kMax, kMin});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(scalar_max, vec_b, /*alpha=*/60, out),
+        tf.make({4}, {-2147483589, 2147483587, kMax, 1879048251}));
+    EXPECT_TENSOR_EQ(
+        op_add_out(vec_a, scalar_max, /*alpha=*/60, out),
+        tf.make({4}, {-60, -59, 2147483587, 2147483588}));
+    EXPECT_TENSOR_EQ(
+        op_add_out(vec_a, scalar_min, /*alpha=*/-1, out),
+        tf.make({4}, {kMin, -2147483647, -1, 0}));
+
+    // Vectorized scalar-tensor broadcast on >= 16 elements in both orders.
+    Tensor vec18 = tf.full({18}, kMax);
+    Tensor out18 = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_add_out(scalar_max, vec18, /*alpha=*/60, out18),
+        tf.full({18}, 2147483587));
+    EXPECT_TENSOR_EQ(
+        op_add_out(vec18, scalar_max, /*alpha=*/60, out18),
+        tf.full({18}, 2147483587));
+
+    // 2D-by-1D broadcasts in both operand orders.
+    Tensor mat = tf.make({2, 4}, {kMax, kMin, 1, 100, kMin, kMax, 2, -1});
+    Tensor row = tf.make({4}, {1, kMin, kMax, 67108865});
+    Tensor out_2d = tf.zeros({2, 4});
+    EXPECT_TENSOR_EQ(
+        op_add_out(mat, row, /*alpha=*/60, out_2d),
+        tf.make(
+            {2, 4},
+            {-2147483589,
+             kMin,
+             -59,
+             -268435296,
+             -2147483588,
+             kMax,
+             -58,
+             -268435397}));
+    EXPECT_TENSOR_EQ(
+        op_add_out(row, mat, /*alpha=*/60, out_2d),
+        tf.make(
+            {2, 4},
+            {-59,
+             kMin,
+             -2147483589,
+             67114865,
+             1,
+             2147483588,
+             -2147483529,
+             67108805}));
+
+    // Last-dim broadcasts in both operand orders.
+    Tensor col = tf.make({2, 1}, {kMax, kMin});
+    EXPECT_TENSOR_EQ(
+        op_add_out(mat, col, /*alpha=*/60, out_2d),
+        tf.make({2, 4}, {2147483587, 2147483588, -59, 40, kMin, kMax, 2, -1}));
+    EXPECT_TENSOR_EQ(
+        op_add_out(col, mat, /*alpha=*/60, out_2d),
+        tf.make(
+            {2, 4},
+            {2147483587,
+             kMax,
+             -2147483589,
+             -2147477649,
+             kMin,
+             2147483588,
+             -2147483528,
+             2147483588}));
+
+    // ND-by-ND middle-dim broadcasts in both operand orders.
+    Tensor nd_a = tf.make({2, 2, 2}, {kMax, kMin, 1, 100, kMin, kMax, 2, -1});
+    Tensor nd_b = tf.make({2, 1, 2}, {1, kMin, kMax, 67108865});
+    Tensor out_nd = tf.zeros({2, 2, 2});
+    EXPECT_TENSOR_EQ(
+        op_add_out(nd_a, nd_b, /*alpha=*/60, out_nd),
+        tf.make(
+            {2, 2, 2},
+            {-2147483589,
+             kMin,
+             61,
+             100,
+             2147483588,
+             1879048251,
+             -58,
+             -268435397}));
+    EXPECT_TENSOR_EQ(
+        op_add_out(nd_b, nd_a, /*alpha=*/60, out_nd),
+        tf.make(
+            {2, 2, 2},
+            {-59,
+             kMin,
+             61,
+             -2147477648,
+             kMax,
+             67108805,
+             -2147483529,
+             67108805}));
+
+    // Non-contiguous channels-last broadcast fallback.
+    Tensor cl_a =
+        tf.channels_last_like(tf.make({1, 2, 1, 2}, {kMax, kMin, 1, 100}));
+    Tensor cl_b = tf.channels_last_like(tf.make({1, 2, 1, 1}, {kMax, kMin}));
+    Tensor cl_out = tf.zeros_channels_last({1, 2, 1, 2});
+    Tensor cl_expected = tf.channels_last_like(
+        tf.make({1, 2, 1, 2}, {2147483587, 2147483588, 1, 100}));
+    EXPECT_TENSOR_EQ(op_add_out(cl_a, cl_b, /*alpha=*/60, cl_out), cl_expected);
+  }
+
+  {
+    // Mixed-dtype fallbacks: Long + Short -> Char/Long (exact PoC pattern),
+    // Short + Int -> Int, and Int + Long -> Long.
+    TensorFactory<ScalarType::Char> tf_char;
+    TensorFactory<ScalarType::Short> tf_short;
+    TensorFactory<ScalarType::Int> tf_int;
+    TensorFactory<ScalarType::Long> tf_long;
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+    constexpr int64_t kLongMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kLongMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kPocAlpha = 9218868437227405312LL;
+
+    Tensor l_in = tf_long.make({2, 2}, {0, kLongMax, kLongMin, 1});
+    Tensor s_in = tf_short.make({2, 2}, {1648, 1648, 1648, 2});
+    Tensor c_out = tf_char.zeros({2, 2});
+    EXPECT_TENSOR_EQ(
+        op_add_out(l_in, s_in, /*alpha=*/kPocAlpha, c_out),
+        tf_char.make({2, 2}, {0, -1, 0, 1}));
+
+    Tensor l_out = tf_long.zeros({2, 2});
+    EXPECT_TENSOR_EQ(
+        op_add_out(l_in, s_in, /*alpha=*/kPocAlpha, l_out),
+        tf_long.make(
+            {2, 2},
+            {-7421932185906577408LL,
+             1801439850948198399LL,
+             1801439850948198400LL,
+             -9007199254740991LL}));
+
+    Tensor s = tf_short.make({3}, {20000, -1, 2});
+    Tensor i = tf_int.make({3}, {kIntMax, kIntMin, kIntMax});
+    Tensor out_i = tf_int.zeros({3});
+    EXPECT_TENSOR_EQ(
+        op_add_out(s, i, /*alpha=*/60, out_i),
+        tf_int.make({3}, {19940, -1, -58}));
+
+    Tensor i_long = tf_int.make({2}, {2, -1});
+    Tensor l = tf_long.make({2}, {kLongMax, kLongMin});
+    Tensor out_l = tf_long.zeros({2});
+    EXPECT_TENSOR_EQ(
+        op_add_out(i_long, l, /*alpha=*/-1, out_l),
+        tf_long.make({2}, {-9223372036854775805LL, kLongMax}));
+  }
+}
+
 // DISABLED: Dynamic shape not supported
 TEST_F(OpAddOutKernelTest, DISABLED_DynamicShapeUnbound) {
   TensorFactory<ScalarType::Float> tf;
@@ -1074,6 +1386,112 @@ TEST_F(OpAddScalarOutKernelTest, OptimizedSanityCheck) {
 
   // Check that it matches the expected output.
   EXPECT_TENSOR_CLOSE(out, tf.make(sizes, {6.62, 7.42, 9.92, 13.52}));
+}
+
+TEST_F(OpAddScalarOutKernelTest, SignedIntegerOverflowWraps) {
+  {
+    TensorFactory<ScalarType::Int> tf;
+    constexpr int32_t kMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kMax = std::numeric_limits<int32_t>::max();
+    Tensor a = tf.make({4}, {0, 1, kMax, kMin});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, kMin, /*alpha=*/-1, out),
+        tf.make({4}, {kMin, -2147483647, -1, 0}));
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, kMax, /*alpha=*/60, out),
+        tf.make({4}, {-60, -59, 2147483587, 2147483588}));
+    Tensor a_inc = tf.make({4}, {kMax, kMin, -1, 0});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_inc, 1, /*alpha=*/1, out),
+        tf.make({4}, {kMin, -2147483647, 0, 1}));
+
+    // Exercise the full vectorized main loop and tail on >= 16 elements.
+    Tensor a_vec = tf.full({18}, kMax);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_vec, kMax, /*alpha=*/60, out_vec),
+        tf.full({18}, 2147483587));
+  }
+
+  {
+    TensorFactory<ScalarType::Long> tf;
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kPocAlpha = 9218868437227405312LL;
+    Tensor a = tf.make({4}, {0, 1, kMax, kMin});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, 1648, /*alpha=*/kPocAlpha, out),
+        tf.make(
+            {4},
+            {-7421932185906577408LL,
+             -7421932185906577407LL,
+             1801439850948198399LL,
+             1801439850948198400LL}));
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, kMin, /*alpha=*/-1, out),
+        tf.make({4}, {kMin, -9223372036854775807LL, -1, 0}));
+    Tensor a_inc = tf.make({4}, {kMax, kMin, -1, 0});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_inc, 1, /*alpha=*/1, out),
+        tf.make({4}, {kMin, -9223372036854775807LL, 0, 1}));
+
+    Tensor a_vec = tf.full({18}, kMax);
+    Tensor out_vec = tf.zeros({18});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_vec, 1648, /*alpha=*/kPocAlpha, out_vec),
+        tf.full({18}, 1801439850948198399LL));
+  }
+
+  {
+    TensorFactory<ScalarType::Short> tf;
+    constexpr int16_t kMin = std::numeric_limits<int16_t>::min();
+    constexpr int16_t kMax = std::numeric_limits<int16_t>::max();
+    Tensor a = tf.make({3}, {0, kMax, kMin});
+    Tensor out = tf.zeros({3});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, 200, /*alpha=*/200, out),
+        tf.make({3}, {-25536, 7231, 7232}));
+
+    Tensor a_vec = tf.full({34}, kMax);
+    Tensor out_vec = tf.zeros({34});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_vec, 200, /*alpha=*/200, out_vec),
+        tf.full({34}, 7231));
+  }
+
+  {
+    TensorFactory<ScalarType::Char> tf;
+    constexpr int8_t kMin = std::numeric_limits<int8_t>::min();
+    constexpr int8_t kMax = std::numeric_limits<int8_t>::max();
+    Tensor a = tf.make({3}, {0, kMax, kMin});
+    Tensor out = tf.zeros({3});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, 100, /*alpha=*/100, out),
+        tf.make({3}, {16, -113, -112}));
+
+    Tensor a_vec = tf.full({66}, kMax);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_vec, 100, /*alpha=*/100, out_vec),
+        tf.full({66}, -113));
+  }
+
+  {
+    TensorFactory<ScalarType::Byte> tf;
+    Tensor a = tf.make({4}, {0, 255, 128, 16});
+    Tensor out = tf.zeros({4});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a, 200, /*alpha=*/200, out),
+        tf.make({4}, {64, 63, 192, 80}));
+
+    Tensor a_vec = tf.full({66}, 255);
+    Tensor out_vec = tf.zeros({66});
+    EXPECT_TENSOR_EQ(
+        op_add_scalar_out(a_vec, 200, /*alpha=*/200, out_vec),
+        tf.full({66}, 63));
+  }
 }
 
 TEST_F(OpAddScalarOutKernelTest, DtypeTest_float16_bool_int_float16) {
