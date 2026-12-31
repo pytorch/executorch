@@ -1,0 +1,61 @@
+# ExecuTorch audio runtime
+
+The [TTS interface](tts/TtsModel.h) streams mono PCM to a callback.
+Return `false` to stop synthesis. Copy any samples you need after the callback
+returns.
+
+## Model directories
+
+Place the model's assets beside its program. The [Native loader](AudioModelDir.h)
+reads the model name from the single `.ptn` package in the directory.
+The [ExecuTorch loader](PteModelDir.h) requires a nonempty `model` string
+constant in the single `.pte` program. You can rename the program without
+changing which model the runner selects. The loader reads external weights
+from all `.ptd` files in the directory.
+
+## Shared components
+
+Models inspect metadata and signatures through [`ProgramRef`](common/Program.h).
+Components run methods on contiguous buffers through `RunnerRef`. For `.ptn`,
+these refer to a `ptn::Model` and a `ptn::Session`, respectively. For `.pte`,
+both refer to a `PteProgram`, which implements `Program` using ExecuTorch's
+`Module`.
+
+The [Phonon session](models/phonon/PhononModel.cpp) uses FlowLM to generate
+latents and Mimi to decode them into audio.
+
+![Phonon model, session and components for .ptn and .pte](docs/architecture.png)
+
+Run this command from the runtime directory to regenerate the image.
+[Mermaid source](docs/architecture.mmd)
+
+```bash
+npx @mermaid-js/mermaid-cli@10 -i docs/architecture.mmd -o docs/architecture.png \
+  -b white -w 1600 -s 2
+```
+
+## Public API
+
+Depend on `tts:tts_models` for speech synthesis and add `:pte_model_dir` for
+`.pte` programs. Pass the loaded directory and its `ProgramRef` to
+`create_tts_model`. The [TTS registry](tts/TtsModels.cpp) selects the factory
+by model name.
+
+Query the model's capabilities, then call `create_session` with a `RunnerRef`
+for the same program. Each `TtsSession` borrows its runner exclusively.
+Keep the model and runner alive for the session's lifetime.
+
+- For `.ptn`, create a separate `ptn::Session` for each stream. Keep the
+  engine host alive until all its sessions have been destroyed.
+- For `.pte`, use the same `PteProgram` for validation and execution.
+  A loaded `.pte` program serves one session at a time.
+
+See the [TTS interface](tts/TtsModel.h) and [example caller](../apps/cli/et_audio.cpp).
+
+## Compatibility
+
+The C++ API supports source compatibility. Rebuild callers when updating
+the runtime. Each model checks the methods, metadata and assets it needs
+when loading a directory.
+
+See the [contributor guide](CONTRIBUTING.md) to implement and test a model.
