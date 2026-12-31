@@ -25,13 +25,14 @@ where ``pair(a, b)`` is ``cat([a[..., None], b[..., None]], -1)``. Views,
 copies, indexing, repeats, splits, concatenation and stacking act on both
 parts alike, so they keep their op, with the dims they name counted in the
 complex tensor. A cast of a real tensor to complex gets zero imaginary parts.
-A complex constant, parameter or buffer is stored in the real layout too. A
-decomposition table cannot do this, since a decomposition returns the dtype of
-the op it replaces.
+A complex constant, parameter or buffer is stored in the real layout too.
+Supported complex user inputs keep their original dtype and are converted
+inside the graph. A decomposition table cannot do this, since a decomposition
+returns the dtype of the op it replaces.
 
 ``to_edge_transform_and_lower`` runs the pass on every ATen program before it
-becomes an Edge program, so every backend that lowers through it gets real
-numbers. ``to_edge`` does not run it. The CUDA backend runs it again on the
+becomes an Edge program, so backends can lower the rewritten arithmetic on
+real numbers. ``to_edge`` does not run it. The CUDA backend runs it again on the
 Edge program it lowers, which can still rewrite its part when the whole
 program cannot be rewritten.
 
@@ -54,6 +55,7 @@ from torch._export.passes.replace_view_ops_with_view_copy_ops_pass import (
     get_view_copy_of_view_op,
 )
 from torch.export import ExportedProgram
+from torch.export.graph_signature import InputKind, TensorArgument
 from torch.fx import Graph, Node
 
 logger = logging.getLogger(__name__)
@@ -397,8 +399,40 @@ def _store_as_real(exported_program: ExportedProgram, node: Node) -> None:
     node.meta["val"] = torch.view_as_real(node.meta["val"].resolve_conj())
 
 
+def _complex_user_inputs(
+    exported_program: ExportedProgram, complex_nodes: Set[Node]
+) -> Set[Node]:
+    if not complex_nodes or exported_program.dialect != "ATEN":
+        return set()
+
+    user_input_names = {
+        spec.arg.name
+        for spec in exported_program.graph_signature.input_specs
+        if spec.kind == InputKind.USER_INPUT and isinstance(spec.arg, TensorArgument)
+    }
+    inputs = set()
+    for node in complex_nodes:
+        if node.op != "placeholder" or node.name not in user_input_names:
+            continue
+        value = node.meta["val"]
+        if (
+            isinstance(value, torch.Tensor)
+            and value.dtype == torch.complex64
+            and value.device.type == "cpu"
+            and value.layout == torch.strided
+            and value.is_contiguous()
+            and not value.is_conj()
+            and not value.is_neg()
+        ):
+            inputs.add(node)
+    return inputs
+
+
 def _reason_to_keep(
-    exported_program: ExportedProgram, complex_nodes: Set[Node], affected: Set[Node]
+    exported_program: ExportedProgram,
+    complex_nodes: Set[Node],
+    affected: Set[Node],
+    user_inputs: Set[Node],
 ) -> Optional[str]:
     """Why the pass must leave the program as it is, if it must."""
     graph_module = exported_program.graph_module
@@ -411,7 +445,10 @@ def _reason_to_keep(
         if node not in affected:
             continue
         if node.op == "placeholder":
-            supported = _constant_name(exported_program, node) is not None
+            supported = (
+                node in user_inputs
+                or _constant_name(exported_program, node) is not None
+            )
         else:
             supported = _can_rewrite(node, complex_nodes)
         if not supported:
@@ -444,7 +481,8 @@ class ReplaceComplexWithRealPass:
         affected = complex_nodes | {
             user for node in complex_nodes for user in node.users
         }
-        reason = _reason_to_keep(exported_program, complex_nodes, affected)
+        user_inputs = _complex_user_inputs(exported_program, complex_nodes)
+        reason = _reason_to_keep(exported_program, complex_nodes, affected, user_inputs)
         if reason is not None:
             # Programs with complex ops that some kernels support, such as an
             # FFT, can still lower.
@@ -459,7 +497,13 @@ class ReplaceComplexWithRealPass:
 
         rw = _Rewriter(graph, complex_nodes)
         order = [node for node in graph.nodes if node in affected]
+        first_op = next(node for node in graph.nodes if node.op != "placeholder")
         for node in order:
+            if node in user_inputs:
+                rw.source = node
+                with graph.inserting_before(first_op):
+                    rw.replacements[node] = rw.call(_aten.view_as_real.default, node)
+                continue
             if node.op == "placeholder":
                 _store_as_real(exported_program, node)
                 rw.replacements[node] = node
@@ -469,6 +513,9 @@ class ReplaceComplexWithRealPass:
                 rw.replacements[node] = _REWRITES[_edge_op(node.target)](rw, node)
         signature = exported_program.graph_signature
         for node in reversed(order):
+            if node in user_inputs:
+                # The conversion still reads the original placeholder.
+                continue
             replacement = rw.replacements[node]
             if replacement is None:
                 graph.erase_node(node)
