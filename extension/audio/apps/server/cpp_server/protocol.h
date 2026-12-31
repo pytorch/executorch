@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -62,6 +63,7 @@ struct WorkerCapabilities {
   std::string model;
   int sample_rate = 0;
   std::vector<std::string> voices;
+  std::map<std::string, std::string> missing_voices;
   std::vector<std::string> languages;
   std::string input_kind;
   bool supports_temperature = false;
@@ -148,6 +150,7 @@ inline std::string join_strings(const std::vector<std::string>& values) {
 inline std::optional<std::string> resolve_voice(
     std::string_view requested,
     const std::vector<std::string>& supported_voices,
+    const std::map<std::string, std::string>& missing_voices,
     bool allow_openai_voice_aliases) {
   if (contains_str(supported_voices, requested)) {
     return std::string(requested);
@@ -161,6 +164,12 @@ inline std::optional<std::string> resolve_voice(
   }
   if (requested == "default") {
     return std::nullopt;
+  }
+  if (const auto it = missing_voices.find(std::string(requested));
+      it != missing_voices.end()) {
+    throw make_invalid_value(
+        "Voice '" + std::string(requested) + "' isn't installed. Add " +
+        it->second + " to the model directory.");
   }
   if (!supported_voices.empty()) {
     throw make_invalid_value(
@@ -370,7 +379,10 @@ inline ValidatedSpeechRequest validate_speech_request(
   }
 
   std::optional<std::string> voice = detail::resolve_voice(
-      req.voice, capabilities.voices, allow_openai_voice_aliases);
+      req.voice,
+      capabilities.voices,
+      capabilities.missing_voices,
+      allow_openai_voice_aliases);
   std::optional<std::string> language =
       detail::resolve_language(req.language, capabilities.languages);
   std::string fmt = detail::validate_formats(req);

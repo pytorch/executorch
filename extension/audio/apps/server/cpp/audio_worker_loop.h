@@ -584,6 +584,7 @@ inline nlohmann::json audio_worker_ready_message(
       {"model", contract.model},
       {"sample_rate", contract.sample_rate},
       {"voices", capabilities.voices},
+      {"missing_voices", capabilities.missing_voices},
       {"languages", capabilities.languages},
       {"input_kind",
        capabilities.input == TtsCapabilities::Input::kPhonemeChunks

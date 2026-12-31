@@ -13,8 +13,9 @@ import logging
 import os
 import subprocess
 import threading
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import anyio
@@ -84,10 +85,20 @@ def _parse_string_list(msg: dict[str, Any], key: str) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _parse_string_map(msg: dict[str, Any], key: str) -> Mapping[str, str]:
+    raw = msg.get(key, {})
+    if not isinstance(raw, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items()
+    ):
+        raise WorkerError(f"invalid worker {key} map: {raw!r}")
+    return MappingProxyType(dict(raw))
+
+
 def _parse_capabilities(msg: dict[str, Any]) -> WorkerCapabilities:
     if not msg.get("ready"):
         raise WorkerError(f"worker did not report ready: {msg}")
     voices = _parse_string_list(msg, "voices")
+    missing_voices = _parse_string_map(msg, "missing_voices")
     languages = _parse_string_list(msg, "languages")
     sample_rate = msg.get("sample_rate")
     if (
@@ -101,6 +112,7 @@ def _parse_capabilities(msg: dict[str, Any]) -> WorkerCapabilities:
         model=str(msg.get("model", "")),
         sample_rate=sample_rate,
         voices=voices,
+        missing_voices=missing_voices,
         languages=languages,
         input_kind=str(msg.get("input_kind", "text")),
         supports_temperature=bool(msg.get("supports_temperature", False)),

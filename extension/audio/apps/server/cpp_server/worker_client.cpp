@@ -398,7 +398,31 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
     return result;
   };
 
+  auto parse_string_map =
+      [&](const char* key) -> std::map<std::string, std::string> {
+    std::map<std::string, std::string> result;
+    const auto it = msg.find(key);
+    if (it == msg.end()) {
+      return result;
+    }
+    if (!it->is_object()) {
+      throw WorkerError(
+          std::string("invalid worker ") + key + " map: " + it->dump());
+    }
+    for (const auto& [name, value] : it->items()) {
+      if (name.empty() || !value.is_string() ||
+          value.get_ref<const std::string&>().empty()) {
+        throw WorkerError(
+            std::string("invalid worker ") + key + " map: " + it->dump());
+      }
+      result.emplace(name, value.get<std::string>());
+    }
+    return result;
+  };
+
   std::vector<std::string> voices = parse_string_list("voices");
+  std::map<std::string, std::string> missing_voices =
+      parse_string_map("missing_voices");
   std::vector<std::string> languages = parse_string_list("languages");
 
   if (!msg.contains("sample_rate")) {
@@ -442,6 +466,7 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
       .model = get_str("model", ""),
       .sample_rate = static_cast<int>(sr),
       .voices = std::move(voices),
+      .missing_voices = std::move(missing_voices),
       .languages = std::move(languages),
       .input_kind = get_str("input_kind", "text"),
       .supports_temperature = get_bool("supports_temperature", false),

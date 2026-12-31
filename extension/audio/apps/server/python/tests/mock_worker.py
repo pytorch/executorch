@@ -47,6 +47,7 @@ def main() -> None:
     parser.add_argument("--supports-speed", action="store_true")
     parser.add_argument("--normalizes-text", action="store_true")
     parser.add_argument("--voices", default="")
+    parser.add_argument("--missing-voices", default="{}")
     parser.add_argument("--languages", default="")
     parser.add_argument("--sample-rate", type=int, default=24000)
     parser.add_argument("--marker", default="")
@@ -66,6 +67,7 @@ def main() -> None:
         "model": "mock-tts",
         "sample_rate": args.sample_rate,
         "voices": _parse_csv(args.voices),
+        "missing_voices": json.loads(args.missing_voices),
         "languages": _parse_csv(args.languages),
         "input_kind": args.input_kind,
         "supports_temperature": args.supports_temperature,

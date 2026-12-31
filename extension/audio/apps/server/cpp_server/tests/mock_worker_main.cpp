@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
   std::string marker_path;
   std::string record_request_path;
   std::vector<std::string> voices;
+  nlohmann::json missing_voices = nlohmann::json::object();
   std::vector<std::string> languages;
 
   for (int i = 1; i < argc; ++i) {
@@ -178,6 +179,8 @@ int main(int argc, char** argv) {
     } else if (parse_kv("--record-request", record_request_path)) {
     } else if (parse_kv("--voices", csv)) {
       voices = parse_csv(csv);
+    } else if (parse_kv("--missing-voices", csv)) {
+      missing_voices = nlohmann::json::parse(csv);
     } else if (parse_kv("--languages", csv)) {
       languages = parse_csv(csv);
     } else if (parse_kv("--sample-rate", sr_str)) {
@@ -197,6 +200,7 @@ int main(int argc, char** argv) {
       {"model", "mock-tts"},
       {"sample_rate", sample_rate},
       {"voices", voices},
+      {"missing_voices", missing_voices},
       {"languages", languages},
       {"input_kind", input_kind},
       {"supports_temperature", supports_temperature},

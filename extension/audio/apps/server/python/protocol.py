@@ -10,7 +10,8 @@ import io
 import math
 import time
 import wave
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -53,6 +54,7 @@ class WorkerCapabilities:
     normalizes_text: bool
     supports_cancel: bool
     max_sessions: int = 1
+    missing_voices: Mapping[str, str] = field(default_factory=dict)
 
 
 class SpeechRequest(BaseModel):
@@ -116,6 +118,7 @@ def build_wav(sample_rate: int, pcm_s16le: bytes) -> bytes:
 def _resolve_voice(
     requested: str,
     supported_voices: tuple[str, ...],
+    missing_voices: Mapping[str, str],
     allow_openai_voice_aliases: bool,
 ) -> str | None:
     if requested in supported_voices:
@@ -126,6 +129,10 @@ def _resolve_voice(
             return requested
     if requested == "default":
         return None
+    if (missing := missing_voices.get(requested)) is not None:
+        raise InvalidValue(
+            f"Voice '{requested}' isn't installed. Add {missing} to the model directory."
+        )
     if supported_voices:
         supported = ", ".join(supported_voices)
         raise InvalidValue(
@@ -185,7 +192,12 @@ def validate_speech_request(
             code="input_too_long",
         )
 
-    voice = _resolve_voice(req.voice, capabilities.voices, allow_openai_voice_aliases)
+    voice = _resolve_voice(
+        req.voice,
+        capabilities.voices,
+        capabilities.missing_voices,
+        allow_openai_voice_aliases,
+    )
     language = _resolve_language(req.language, capabilities.languages)
     fmt = _validate_formats(req)
 

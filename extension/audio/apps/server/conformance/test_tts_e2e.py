@@ -96,7 +96,7 @@ def _make_model(directory: Path, *, pte: bool, sample_rate: int) -> None:
         {"speaker_wavs": torch.zeros(1, fixture.DIM, VOICE_FRAMES)},
         str(directory / "voice-default.safetensors"),
     )
-    fixture.write_voice_catalog(directory, ["default"], "en")
+    fixture.write_voice_catalog(directory, ["default", "anna"], "en")
 
 
 @contextmanager
@@ -183,7 +183,14 @@ class TtsServerE2ETest(unittest.TestCase):
                     run_server(model_dir) as url,
                 ):
                     wav_pcm, streamed_pcm, served_rate = run_conformance_checks(
-                        self, url, MODEL_ID
+                        self,
+                        url,
+                        MODEL_ID,
+                        missing_voice=(
+                            "anna",
+                            "Voice 'anna' isn't installed. Add voice-anna.safetensors "
+                            "to the model directory.",
+                        ),
                     )
                     self.assertEqual(served_rate, sample_rate)
                     self.assertEqual(wav_pcm, expected_pcm)

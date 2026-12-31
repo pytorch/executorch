@@ -386,6 +386,7 @@ class AudioServerContractTest(unittest.TestCase):
                 allow_openai_voice_aliases=True,
                 extra_worker_args=(
                     "--voices=alba,marius",
+                    '--missing-voices={"anna":"voice-anna.safetensors"}',
                     "--languages=en,fr",
                     "--supports-speed",
                     "--normalizes-text",
@@ -467,6 +468,21 @@ class AudioServerContractTest(unittest.TestCase):
             )
             self.assertEqual(bad_voice.status_code, 400)
             self.assertEqual(bad_voice.json()["error"]["code"], "invalid_value")
+
+            missing_voice = client.post(
+                "/v1/audio/speech",
+                json={
+                    "model": "phonon-test",
+                    "input": "Missing.",
+                    "voice": "anna",
+                },
+            )
+            self.assertEqual(missing_voice.status_code, 400)
+            self.assertEqual(missing_voice.json()["error"]["code"], "invalid_value")
+            self.assertEqual(
+                missing_voice.json()["error"]["message"],
+                "Voice 'anna' isn't installed. Add voice-anna.safetensors to the model directory.",
+            )
 
             bad_lang = client.post(
                 "/v1/audio/speech",

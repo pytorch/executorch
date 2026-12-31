@@ -738,6 +738,7 @@ TEST(AudioServerContractTest, ReportsAndForwardsModelOptions) {
       /*max_input_chars=*/4096,
       /*cancel_grace_s=*/5.0,
       {"--voices=alba,marius",
+       R"(--missing-voices={"anna":"voice-anna.safetensors"})",
        "--languages=en,fr",
        "--supports-speed",
        "--normalizes-text",
@@ -805,6 +806,17 @@ TEST(AudioServerContractTest, ReportsAndForwardsModelOptions) {
       {{"model", "phonon-test"}, {"input", "Unknown."}, {"voice", "javert"}});
   EXPECT_EQ(bad_voice.status, 400);
   EXPECT_EQ(bad_voice.json().at("error").at("code"), "invalid_value");
+
+  const auto missing_voice = http_post_json(
+      rs.port,
+      "/v1/audio/speech",
+      {{"model", "phonon-test"}, {"input", "Missing."}, {"voice", "anna"}});
+  EXPECT_EQ(missing_voice.status, 400);
+  EXPECT_EQ(missing_voice.json().at("error").at("code"), "invalid_value");
+  EXPECT_EQ(
+      missing_voice.json().at("error").at("message"),
+      "Voice 'anna' isn't installed. Add voice-anna.safetensors to the model "
+      "directory.");
 
   const auto bad_lang = http_post_json(
       rs.port,

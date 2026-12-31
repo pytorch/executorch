@@ -135,6 +135,7 @@ TEST(AudioWorkerLoopTest, ReadyHandshakeAndMultiChunkS16leOutput) {
   EXPECT_EQ(ready.at("model"), "phonon");
   EXPECT_EQ(ready.at("sample_rate"), 24000);
   EXPECT_EQ(ready.at("voices"), nlohmann::json::array());
+  EXPECT_EQ(ready.at("missing_voices"), nlohmann::json::object());
   EXPECT_EQ(ready.at("languages"), nlohmann::json::array());
   EXPECT_EQ(ready.at("input_kind"), "text");
   EXPECT_TRUE(ready.at("supports_temperature").get<bool>());
@@ -184,6 +185,7 @@ TEST(AudioWorkerLoopTest, ReportsAndForwardsModelOptions) {
       .temperature = false,
       .speed = true,
       .voices = {"alba", "marius"},
+      .missing_voices = {{"anna", "voice-anna.safetensors"}},
       .languages = {"en", "fr"},
   };
   std::vector<TtsInput> seen;
@@ -206,6 +208,9 @@ TEST(AudioWorkerLoopTest, ReportsAndForwardsModelOptions) {
   ASSERT_EQ(frames.size(), 3u);
   const auto& ready = frames[0];
   EXPECT_EQ(ready.at("voices"), nlohmann::json::array({"alba", "marius"}));
+  EXPECT_EQ(
+      ready.at("missing_voices"),
+      nlohmann::json({{"anna", "voice-anna.safetensors"}}));
   EXPECT_EQ(ready.at("languages"), nlohmann::json::array({"en", "fr"}));
   EXPECT_TRUE(ready.at("supports_speed").get<bool>());
   EXPECT_TRUE(ready.at("normalizes_text").get<bool>());

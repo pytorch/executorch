@@ -19,6 +19,8 @@ def run_conformance_checks(
     test_case: unittest.TestCase,
     base_url: str,
     model_id: str,
+    *,
+    missing_voice: tuple[str, str] | None = None,
 ) -> tuple[bytes, bytes, int]:
     base = base_url.rstrip("/")
 
@@ -102,6 +104,21 @@ def run_conformance_checks(
         ) as resp:
             test_case.assertEqual(resp.status, 200)
             test_case.assertEqual(resp.read(), streamed_pcm)
+
+    if missing_voice is not None:
+        voice_name, expected_message = missing_voice
+        with test_case.assertRaises(urllib.error.HTTPError) as ctx:
+            post_speech(
+                {
+                    "model": model_id,
+                    "input": "Hi there.",
+                    "voice": voice_name,
+                }
+            )
+        test_case.assertEqual(ctx.exception.code, 400)
+        err = json.loads(ctx.exception.read())["error"]
+        test_case.assertEqual(err["code"], "invalid_value")
+        test_case.assertEqual(err["message"], expected_message)
 
     with test_case.assertRaises(urllib.error.HTTPError) as ctx:
         post_speech(
