@@ -11,7 +11,9 @@ reads the model name from the single `.ptn` package in the directory.
 The [ExecuTorch loader](PteModelDir.h) requires a nonempty `model` string
 constant in the single `.pte` program. You can rename the program without
 changing which model the runner selects. The loader reads external weights
-from all `.ptd` files in the directory.
+from all `.ptd` files in the directory. If the exporter set the
+`methods_share_state` constant, methods share the memory of their mutable
+buffers.
 
 ## Shared components
 

@@ -29,8 +29,11 @@ PteModelDir PteModelDir::load(const std::string& dir) {
     }
   }
   std::sort(data_files.begin(), data_files.end());
-  auto program =
-      std::make_shared<PteProgram>(package.string(), std::move(data_files));
+  auto program = std::make_shared<PteProgram>(package.string(), data_files);
+  if (program->metadata_int("methods_share_state").value_or(0) != 0) {
+    program = std::make_shared<PteProgram>(
+        package.string(), std::move(data_files), /*share_memory_arenas=*/true);
+  }
   AudioContract contract{
       program->model_name(),
       require_int(

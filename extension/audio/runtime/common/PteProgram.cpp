@@ -76,8 +76,16 @@ TensorShape shape_of(runtime::Result<runtime::TensorInfo> result) {
 
 PteProgram::PteProgram(
     const std::string& path,
-    std::vector<std::string> data_files)
-    : module_(path, std::move(data_files), Module::LoadMode::Mmap) {
+    std::vector<std::string> data_files,
+    bool share_memory_arenas)
+    : module_(
+          path,
+          std::move(data_files),
+          Module::LoadMode::Mmap,
+          nullptr,
+          nullptr,
+          nullptr,
+          share_memory_arenas) {
   if (const auto error = module_.load(); error != runtime::Error::Ok) {
     throw std::runtime_error(
         "Could not load " + path + ": " + runtime::to_string(error));
@@ -100,7 +108,8 @@ std::string PteProgram::model_name() const {
   }
   if (values->size() != 1 || !values->front().isString() ||
       values->front().toString().empty()) {
-    throw std::runtime_error("Package metadata model must be a nonempty string");
+    throw std::runtime_error(
+        "Package metadata model must be a nonempty string");
   }
   return std::string(values->front().toString());
 }

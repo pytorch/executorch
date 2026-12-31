@@ -22,7 +22,8 @@ class PteProgram final : public Program {
  public:
   explicit PteProgram(
       const std::string& path,
-      std::vector<std::string> data_files = {});
+      std::vector<std::string> data_files = {},
+      bool share_memory_arenas = false);
 
   std::string model_name() const;
 

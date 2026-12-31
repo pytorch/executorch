@@ -89,8 +89,8 @@ In `<family>/adapter.py`, implement `AudioAdapter.load()` to turn a resolved
 checkpoint into an eager model. Put checkpoint-specific weight mapping with
 the family. Both checkpoint and in-memory exports call `prepare()`. If
 preparation rewrites modules or weights, isolate those changes from the
-caller's model. Wrappers can share read-only parameters and must own any
-buffers they mutate.
+caller's model. Wrappers can share read-only parameters. Give each its
+own copy of any buffer it updates, unless the methods share that state.
 
 If a rewrite moves state into or out of the program, derive the method's
 inputs, outputs and metadata from the rewritten module.
@@ -102,6 +102,19 @@ Keep the wrapper, example inputs, shape constraints and public I/O description
 together. Use `dynamic_shapes=None` for a static method. If a later call
 consumes state returned by the previous one, a `follow_up_calls` callable
 can build its inputs from those outputs. [Adapter and method contract](adapter.py)
+
+To [share state](adapter.py), register the same tensor under the same fully
+qualified buffer name in each method. List writers before readers in
+`methods`. The exporter records their examples as one sequence in that order.
+
+The export fails when the program would silently change a buffer that a method
+updates:
+
+- Another method has a different buffer with the same name. A `.ptn` always
+  merges the two, and a `.pte` does when its methods share any buffer.
+- The buffer doesn't start at zero. A `.pte` drops the starting value of every
+  updated buffer, and a `.ptn` drops it for non-persistent ones.
+- Methods share the buffer in a `.pte`, but a delegate would keep its own copy.
 
 If only some linear layers should be quantized by default, set the bundle's
 `default_linear_filter(method, path)`. The path is relative to the method

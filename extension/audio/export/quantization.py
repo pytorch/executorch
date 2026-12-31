@@ -348,7 +348,9 @@ def _weight_selections(bundle, resolved: _ResolvedQuantPlan, observed):
     return chosen
 
 
-def _quantize_method(method: PreparedMethod, name, selections, bf16, precision_types):
+def _quantize_method(
+    method: PreparedMethod, name, selections, bf16, precision_types, state
+):
     original = method.module
     device = next((p.device for p, _ in selections.values() if p.device), None)
     shared_parameters = {}
@@ -363,7 +365,7 @@ def _quantize_method(method: PreparedMethod, name, selections, bf16, precision_t
             for p in original.parameters()
             if id(p) not in selected_parameter_ids
         }
-    module = deepcopy(original, shared_parameters)
+    module = deepcopy(original, shared_parameters | state)
     if device:
         module.to(device)
         method = replace(
@@ -419,12 +421,17 @@ class _ResolvedQuantPlan:
         observed = inspect_quantization(bundle)
         chosen = _weight_selections(bundle, self, observed)
         methods = bundle.methods.copy()
+        state = {id(buffer): buffer.clone() for buffer in bundle.shared_state}
         bf16 = self.effective_dtype == "bf16"
         for name, method in methods.items():
             selections = chosen.get(name, {})
-            if selections or bf16:
+            if (
+                selections
+                or bf16
+                or (state and any(id(b) in state for b in method.module.buffers()))
+            ):
                 methods[name], converted = _quantize_method(
-                    method, name, selections, bf16, bundle.precision_types
+                    method, name, selections, bf16, bundle.precision_types, state
                 )
                 if converted:
                     observed.setdefault(name, {}).update(converted)

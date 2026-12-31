@@ -110,6 +110,18 @@ class AudioExportBundle:
     def modules(self) -> dict[str, nn.Module]:
         return {name: method.module for name, method in self.methods.items()}
 
+    @property
+    def shared_state(self) -> set[Tensor]:
+        seen = set()
+        shared = set()
+        for method in self.methods.values():
+            for name, buffer in method.module.named_buffers():
+                key = (name, id(buffer))
+                if key in seen:
+                    shared.add(buffer)
+                seen.add(key)
+        return shared
+
 
 Model = TypeVar("Model", bound=nn.Module)
 Options = TypeVar("Options")

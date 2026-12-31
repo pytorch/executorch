@@ -259,6 +259,194 @@ class AudioExportTest(unittest.TestCase):
                     )
                 torch.testing.assert_close(method.module.previous, torch.zeros(1, 2))
 
+    def test_shared_buffer_examples_preserve_call_order_and_isolate_state(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        class Accumulator(torch.nn.Module):
+            def __init__(self, total):
+                super().__init__()
+                self.register_buffer("total", total, persistent=False)
+
+            def forward(self, value):
+                return self.total.add_(value).clone()
+
+        total = torch.zeros(1)
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("portable"),
+            {
+                name: PreparedMethod(Accumulator(total), (torch.ones(1),), None, {})
+                for name in ("start", "finish")
+            },
+            {},
+        )
+        [sequence] = record_test_vectors(bundle).samples
+        self.assertEqual([c.method for c in sequence.calls], ["start", "finish"])
+        self.assertEqual([c.outputs[0].item() for c in sequence.calls], [1, 2])
+        for module in bundle.modules.values():
+            self.assertEqual(module.total.item(), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = publish(lower(bundle), out_dir=Path(tmp))
+            program = _load_program_from_buffer(path.read_bytes())
+            for call in sequence.calls:
+                [output] = program.load_method(call.method)(call.inputs)
+                torch.testing.assert_close(torch.from_dlpack(output), call.outputs[0])
+            self.assertEqual(program.load_method("methods_share_state")([]), [1])
+
+        independent = replace(
+            bundle,
+            methods={
+                name: replace(method, module=Accumulator(total.clone()))
+                for name, method in bundle.methods.items()
+            },
+        )
+        first, second = record_test_vectors(independent).samples
+        self.assertEqual(first.calls[0].outputs[0].item(), 1)
+        self.assertEqual(second.calls[0].outputs[0].item(), 1)
+        self.assertNotIn(
+            "methods_share_state", lower(independent).description["constants"]
+        )
+
+    def test_rejects_different_mutable_buffers_with_one_name(self):
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        class Accumulator(torch.nn.Module):
+            def __init__(self, total, scale=1.0, write=True):
+                super().__init__()
+                self.write = write
+                self.register_buffer("total", total, persistent=False)
+                self.register_buffer("scale", torch.tensor([scale]), persistent=False)
+
+            def forward(self, value):
+                if self.write:
+                    self.total.add_(value)
+                return self.total * self.scale * value
+
+        def lower_methods(backend, **modules):
+            methods = {
+                name: PreparedMethod(module, (torch.ones(1),), None, {})
+                for name, module in modules.items()
+            }
+            target = TargetProfile.for_backend(backend)
+            return lower(AudioExportBundle("small", target, methods, {}))
+
+        total = torch.zeros(1)
+        shared = {"start": Accumulator(total), "finish": Accumulator(total, scale=2.0)}
+        program = _load_program_from_buffer(
+            lower_methods("portable", **shared).program.get_pte_buffer()
+        )
+        for name, expected in (("start", 1.0), ("finish", 4.0)):
+            [output] = program.load_method(name)((torch.ones(1),))
+            self.assertEqual(torch.from_dlpack(output).item(), expected)
+
+        lower_methods("native", **shared)
+
+        for backend in ("portable", "native"):
+            for write in (True, False):
+                other = Accumulator(torch.zeros(1), write=write)
+                with (
+                    self.subTest(backend=backend, write=write),
+                    self.assertRaisesRegex(
+                        ValueError, "start, finish, other .*'total'"
+                    ),
+                ):
+                    lower_methods(backend, **shared, other=other)
+
+        independent = {
+            name: Accumulator(torch.zeros(1)) for name in ("start", "finish")
+        }
+        lower_methods("portable", **independent)
+        with self.assertRaisesRegex(ValueError, "start, finish .*'total'"):
+            lower_methods("native", **independent)
+
+    def test_rejects_shared_state_inside_a_delegate(self):
+        class Shared(torch.nn.Module):
+            def __init__(self, cache, write):
+                super().__init__()
+                self.write = write
+                self.register_buffer("cache", cache, persistent=False)
+
+            def forward(self, x):
+                if self.write:
+                    self.cache.copy_(x + x)
+                return x + self.cache
+
+        cache = torch.zeros(1, 4)
+        methods = {
+            name: PreparedMethod(Shared(cache, write), (torch.ones(1, 4),), None, {})
+            for name, write in (("write", True), ("read", False))
+        }
+        target = TargetProfile.for_backend("xnnpack")
+        with self.assertRaisesRegex(ValueError, "write, read share buffer .cache."):
+            lower(AudioExportBundle("small", target, methods, {}))
+        methods["read"] = replace(
+            methods["read"], module=Shared(torch.zeros(1, 4), write=False)
+        )
+        lower(AudioExportBundle("small", target, methods, {}))
+
+    def test_rejects_state_that_does_not_start_at_zero(self):
+        class Accumulator(torch.nn.Module):
+            def __init__(self, persistent):
+                super().__init__()
+                self.register_buffer("total", torch.ones(1), persistent=persistent)
+
+            def forward(self, value):
+                return self.total.add_(value).clone()
+
+        for backend, persistent in (
+            ("portable", False),
+            ("portable", True),
+            ("native", False),
+        ):
+            method = PreparedMethod(Accumulator(persistent), (torch.ones(1),), None, {})
+            target = TargetProfile.for_backend(backend)
+            with (
+                self.subTest(backend=backend, persistent=persistent),
+                self.assertRaisesRegex(ValueError, "'total' in method step"),
+            ):
+                lower(AudioExportBundle("small", target, {"step": method}, {}))
+
+        method = PreparedMethod(Accumulator(True), (torch.ones(1),), None, {})
+        target = TargetProfile.for_backend("native")
+        lower(AudioExportBundle("small", target, {"step": method}, {}))
+
+    def test_scoped_quantization_preserves_shared_state(self):
+        class Accumulator(torch.nn.Module):
+            def __init__(self, cache):
+                super().__init__()
+                self.proj = torch.nn.Linear(32, 32, bias=False)
+                self.register_buffer("cache", cache, persistent=False)
+
+            def forward(self, x):
+                return self.cache.add_(self.proj(x)).clone()
+
+        cache = torch.zeros(1, 32)
+        bundle = AudioExportBundle(
+            "small",
+            TargetProfile.for_backend("native"),
+            {
+                name: PreparedMethod(Accumulator(cache), (x,), None, {})
+                for name, x in (
+                    ("first", torch.ones_like(cache)),
+                    ("second", cache.clone()),
+                )
+            },
+            {},
+        )
+        result = quantize(bundle, QuantPlan(linear="8w", methods={"first"}))
+        self.assertEqual(set(result.method_quant), {"first"})
+        first, second = result.bundle.modules.values()
+        self.assertIs(first.cache, second.cache)
+        self.assertIsNot(first.cache, cache)
+        [sequence] = record_test_vectors(result.bundle).samples
+        start, finish = sequence.calls
+        torch.testing.assert_close(start.outputs, finish.outputs)
+        self.assertEqual(first.cache.count_nonzero().item(), 0)
+
     def test_publish_float_and_quantized_results_in_reverse_order(self):
         from executorch.extension.pybindings.portable_lib import (
             _load_for_executorch_from_buffer,
