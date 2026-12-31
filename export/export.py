@@ -83,7 +83,9 @@ def export(
                       Optional when model is ExportedProgram (not needed).
         export_recipe: Contains the configuration for the export process
         name: Optional name for the export
-        dynamic_shapes: Optional dynamic shape specifications
+        dynamic_shapes: Optional dynamic shape specifications. A dictionary must map
+                      method names to the specification for each method. Any other
+                      value is the specification for the "forward" method.
         constant_methods: Optional dictionary of constant methods
         artifact_dir: Optional directory to store artifacts
         generate_etrecord: Optional flag to generate an etrecord
@@ -160,7 +162,9 @@ class ExportSession:
                           Optional when model is ExportedProgram (not needed).
             export_recipe: Contains the configuration for the export process
             name: Optional name for the export
-            dynamic_shapes: Optional dynamic shape specifications
+            dynamic_shapes: Optional dynamic shape specifications. A dictionary must map
+                          method names to the specification for each method. Any other
+                          value is the specification for the "forward" method.
             constant_methods: Optional dictionary of constant methods
             artifact_dir: Optional directory to store artifacts
             generate_etrecord: Optional flag to generate an etrecord. Can also be provided by the ExportRecipe.
@@ -202,6 +206,14 @@ class ExportSession:
                 self._dynamic_shapes = dynamic_shapes
             else:
                 self._dynamic_shapes = {"forward": dynamic_shapes}
+        unknown_methods = [m for m in self._dynamic_shapes if m not in self._model]
+        if unknown_methods:
+            raise ValueError(
+                f"dynamic_shapes has entries for {unknown_methods}, which are not "
+                f"methods of the model. The methods are {list(self._model)}. A dict "
+                "must map method names to dynamic shapes, for example "
+                '{"forward": {"x": {0: dim}}}.'
+            )
 
         self._export_recipe = export_recipe
 

@@ -549,6 +549,32 @@ class TestExportSessionErrorHandling(unittest.TestCase):
             session.get_example_input("nonexistent_method")
         self.assertIn("Method name 'nonexistent_method' not found", str(cm.exception))
 
+    def test_dynamic_shapes_for_unknown_method(self) -> None:
+        """dynamic_shapes must not be silently ignored."""
+        shapes = {"x": {0: torch.export.Dim("batch", min=2, max=8)}}
+        for method_name, dynamic_shapes in (
+            ("forward", shapes),
+            ("forward", {"fwd": shapes}),
+            ("encode", (shapes["x"],)),
+        ):
+            with self.subTest(method=method_name, dynamic_shapes=dynamic_shapes):
+                with self.assertRaisesRegex(ValueError, "not methods of the model"):
+                    ExportSession(
+                        model={method_name: self.model},
+                        example_inputs={method_name: self.example_inputs},
+                        export_recipe=self.recipe,
+                        dynamic_shapes=dynamic_shapes,
+                    )
+
+        for dynamic_shapes in ({"forward": shapes}, (shapes["x"],), {}, None):
+            with self.subTest(dynamic_shapes=dynamic_shapes):
+                ExportSession(
+                    model=self.model,
+                    example_inputs=self.example_inputs,
+                    export_recipe=self.recipe,
+                    dynamic_shapes=dynamic_shapes,
+                )
+
     def test_empty_example_inputs_list(self) -> None:
         """Test error handling for empty example inputs."""
         session = ExportSession(
