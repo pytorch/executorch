@@ -384,6 +384,19 @@ class Bmm(torch.nn.Module):
         return torch.matmul(x, y)
 
 
+class BucketizePositionEmbed(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.position_embedding = torch.nn.Embedding(16, 8)
+
+    def forward(self, x):
+        positions = torch.arange(16, dtype=torch.float32)
+        position_ids = torch.full((1, 16), fill_value=0)
+        mask = torch.ones(1, 16, dtype=torch.bool)
+        position_ids[mask] = torch.bucketize(positions, positions)
+        return x + self.position_embedding(position_ids)
+
+
 class Cast(torch.nn.Module):
     def __init__(self):
         super().__init__()
