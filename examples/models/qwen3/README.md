@@ -68,5 +68,34 @@ Note that you have to apply the chat template manually for the C++ runner.
 
 To run the model on an example iOS or Android app, see the Llama README's [Step 5: Build Mobile apps](../llama/README.md#step-5-build-mobile-apps) section.
 
+### Compare base and LoRA generation in Python
+
+Use this helper to inspect token IDs for your own prompts through the Python
+runtime. The [multimethod CI test](../../../.ci/scripts/test_lora_multimethod.sh)
+checks expected text prefixes with the C++ runner on a fixed prompt.
+
+After exporting the multimethod XNNPACK program as described in
+[the export example](https://github.com/pytorch/executorch/blob/ac3b7b99922b69080138f4fc194676f2945191cc/examples/models/qwen3/README.md#compare-base-and-lora-inference-on-cpu),
+run this command in the same Bash session. `$out` holds the exported program
+and `$base` is the Qwen3-0.6B snapshot directory.
+
+```bash
+python -m executorch.examples.models.qwen3.compare_lora_baseline \
+  --pte "$out/multimethod.pte" \
+  --tokenizer "$base/tokenizer.json" \
+  --tokenizer_config "$base/tokenizer_config.json" \
+  --prompt $'<|im_start|>user\nCalculate 15% of 80?<|im_end|>\n<|im_start|>assistant\n' \
+  --max_len 100 -kv
+```
+
+The helper runs each method in a fresh Python runner and reports greedy
+token IDs and decoded text. Use `--require_difference` to fail on identical
+IDs for a known adapter-sensitive prompt. Changed logits can yield identical
+tokens, and different tokens alone do not establish numerical correctness.
+
+The runner supplies int64 tokens and positions. It reads KV-cache mode and
+vocabulary size from the program when available. Floating-point logits must
+match the vocabulary width. Padded projections are unsupported.
+
 ### FAQ
 For more help with exporting or running this model, feel free to ask in our [discord channel](https://discord.gg/UEjkY9Zs).

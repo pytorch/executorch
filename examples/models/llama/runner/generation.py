@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -39,6 +41,8 @@ def sample_top_p(probs, p):
 
 
 def next_token(logits: torch.Tensor, temperature: float, top_p: float) -> int:
+    if logits.ndim == 3:
+        logits = logits[:, -1, :]
     if temperature > 0:
         probs = torch.softmax(logits / temperature, dim=-1)
         return sample_top_p(probs, top_p).item()
@@ -120,6 +124,9 @@ class LlamaRunner(ABC):
             )
         return logits
 
+    context_limit: Optional[int] = None
+    step_limit: Optional[int] = None
+
     def generate(  # noqa: C901
         self,
         prompt_tokens: List[int],
@@ -129,14 +136,33 @@ class LlamaRunner(ABC):
         echo: bool = False,
         pos_base: int = 0,
     ) -> List[int]:
+        if self.step_limit is not None:
+            if self.enable_dynamic_shape or not self.use_kv_cache:
+                if len(prompt_tokens) > self.step_limit:
+                    raise ValueError(
+                        f"Prefill exceeds the forward step limit of {self.step_limit} tokens"
+                    )
+            if not self.use_kv_cache:
+                # Each call consumes the entire prefix and predicts one more token.
+                max_seq_len = min(max_seq_len, self.step_limit + 1)
+        if self.use_kv_cache and self.context_limit is not None:
+            max_seq_len = min(max_seq_len, self.context_limit - pos_base)
+        if len(prompt_tokens) >= max_seq_len:
+            raise ValueError(
+                f"Tokenized prompt length ({len(prompt_tokens)}) must be less than "
+                f"the available token budget ({max_seq_len}) to leave room for generation."
+            )
         # Prefill
         prefill_start = time.time()
         logits = self._prefill_chunk(prompt_tokens, pos_base)
         prefill_time = time.time() - prefill_start
 
         current_token = next_token(logits, temperature, top_p)
-        print(f"{self.tokenizer.decode_token(current_token)}", end="", flush=True)
         tokens = prompt_tokens + [current_token]
+        if self._is_stop_token(current_token):
+            print(f"\nPrefill time: {prefill_time}")
+            return tokens if echo else [current_token]
+        print(f"{self.tokenizer.decode_token(current_token)}", end="", flush=True)
 
         generate_start = time.time()
         while len(tokens) < max_seq_len:
@@ -156,14 +182,10 @@ class LlamaRunner(ABC):
                     tokens=torch.tensor([tokens], dtype=torch.long, device=self.device),
                 )
 
-            # If the logits aren't already clipped to only contain the last logit, clip them.
             current_token = next_token(logits, temperature, top_p)
             tokens.append(current_token)
 
-            if current_token == self.tokenizer.eos_id or (
-                hasattr(self.tokenizer, "stop_tokens")
-                and current_token in self.tokenizer.stop_tokens
-            ):
+            if self._is_stop_token(current_token):
                 break
 
             print(f"{self.tokenizer.decode_token(current_token)}", end="", flush=True)
@@ -174,6 +196,11 @@ class LlamaRunner(ABC):
         print(f"Generation tok/s: {len(tokens) / generate_time}")
 
         return tokens if echo else tokens[len(prompt_tokens) :]
+
+    def _is_stop_token(self, token: int) -> bool:
+        return token == self.tokenizer.eos_id or token in getattr(
+            self.tokenizer, "stop_tokens", ()
+        )
 
     def text_completion(
         self,
