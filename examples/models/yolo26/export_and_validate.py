@@ -8,6 +8,7 @@
 
 
 import argparse
+import re
 from itertools import islice
 from typing import Any, Dict, Iterator, Optional, Tuple
 
@@ -89,12 +90,29 @@ def lower_to_openvino(
             sample = transform_fn(sample)
             return pad_to_target(sample, target_input_dims)
 
+        # Keep the one-to-one Detect head in FP32: ignore everything from the
+        # first node of each of its branches to the output. Newer ultralytics no
+        # longer puts detach nodes in front of these branches, so find them by module.
+        model = aten_dialect.module()
+        head_inputs = {}
+        for node in model.graph.nodes:
+            for path, _ in node.meta.get("nn_module_stack", {}).values():
+                if node.op == "call_function" and re.fullmatch(
+                    r".+\.one2one_cv[23]\.\d+", path
+                ):
+                    head_inputs.setdefault(path, node.name)
+        # yolo26 has a box and a class branch on each of its three levels.
+        if len(head_inputs) != 6:
+            raise RuntimeError(
+                "Expected 6 one-to-one Detect head branches, "
+                f"found {sorted(head_inputs)}."
+            )
         quantizer = OpenVINOQuantizer(mode=QuantizationMode.INT8_MIXED)
         quantizer.set_ignored_scope(
-            subgraphs=[(["detach", "detach_1", "detach_2"], ["output"])]
+            subgraphs=[(list(head_inputs.values()), ["output"])]
         )
         quantized_model = quantize_pt2e(
-            aten_dialect.module(),
+            model,
             quantizer,
             nncf.Dataset(calibration_dataset, ext_transform_fn),
             subset_size=subset_size,
@@ -232,12 +250,19 @@ def main(
     else:
         calibration_dataset = None
 
-    # Setup pre-processing
+    # Setup pre-processing. nms=False selects the NMS-free head; since
+    # ultralytics 8.4.140 predict() runs on a copy of the model, so export that
+    # fused, warmed-up copy (see YOLO26Model) instead of the cold original.
     np_dummy_tensor = np.ones((input_dims[0], input_dims[1], 3))
-    model.predict(np_dummy_tensor, imgsz=((input_dims[0], input_dims[1])), device="cpu")
+    model.predict(
+        np_dummy_tensor,
+        imgsz=((input_dims[0], input_dims[1])),
+        device="cpu",
+        nms=False,
+    )
 
-    # ultralytics 8.4.133-8.4.139 switch to channels_last in predict(); undo it.
-    pt_model = model.model.to(
+    # predict() converts the copy to channels_last on x86 CPUs; undo it.
+    pt_model = model.predictor.model.model.to(
         torch.device("cpu"), memory_format=torch.contiguous_format
     )
 
@@ -247,6 +272,9 @@ def main(
 
     example_args = (transform_fn(np_dummy_tensor),)
     with torch.no_grad():
+        output = pt_model(*example_args)[0]
+        if output.shape[-1] != 6:
+            raise RuntimeError(f"Expected [1, N, 6] output, got {list(output.shape)}.")
         aten_dialect = torch.export.export(pt_model, args=example_args)
 
     if backend == "openvino":
