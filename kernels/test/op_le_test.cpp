@@ -112,6 +112,25 @@ TEST_F(OpLeScalarOutTest, AllRealInputBoolOutputSupport) {
 #undef TEST_ENTRY
 }
 
+TEST_F(OpLeScalarOutTest, ScalarRoundedToTensorDtype) {
+  TensorFactory<ScalarType::Half> tf_half;
+  TensorFactory<ScalarType::BFloat16> tf_bf16;
+  TensorFactory<ScalarType::Bool> tf_bool;
+  // None of these is exact in Half or BFloat16. Like ATen, the kernel compares
+  // with the rounded scalar, which the tensor element equals.
+  for (const double value : {0.1, 0.3, 1.3, 2049.0, 1e6}) {
+    SCOPED_TRACE(::testing::Message() << "value=" << value);
+    Scalar other = value;
+    Tensor out = tf_bool.zeros({1});
+    op_le_scalar_out(tf_half.full({1}, value), other, out);
+    EXPECT_TENSOR_EQ(out, tf_bool.ones({1}));
+
+    out = tf_bool.zeros({1});
+    op_le_scalar_out(tf_bf16.full({1}, value), other, out);
+    EXPECT_TENSOR_EQ(out, tf_bool.ones({1}));
+  }
+}
+
 TEST_F(OpLeScalarOutTest, BoolInputDtype) {
   TensorFactory<ScalarType::Bool> tf_bool;
 
