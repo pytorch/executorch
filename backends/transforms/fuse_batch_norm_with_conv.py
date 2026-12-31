@@ -85,7 +85,7 @@ class FuseBatchNormWithConvPass(ExportPass):
                 get_param_tensor(self.exported_program, arg) for arg in args
             )
             with unset_fake_temporarily(), torch.no_grad():
-                fused_weight, fused_bias = self._fuse_conv_bn_weights(
+                fused_weight, fused_bias = self.fuse_conv_bn_weights(
                     weight,
                     bias,
                     mean,
@@ -178,7 +178,7 @@ class FuseBatchNormWithConvPass(ExportPass):
         return True
 
     @staticmethod
-    def _fuse_conv_bn_weights(
+    def fuse_conv_bn_weights(
         conv_weight: torch.Tensor,
         conv_bias: torch.Tensor | None,
         running_mean: torch.Tensor,
