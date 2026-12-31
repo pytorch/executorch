@@ -6,7 +6,10 @@
 import torch
 from executorch.backends.qualcomm.builders.node_visitor import dq_ops, q_ops
 from executorch.backends.qualcomm.builders.utils import is_parameter
-from executorch.backends.qualcomm.utils.constants import QCOM_BYPASS_NODE
+from executorch.backends.qualcomm.utils.constants import (
+    QCOM_BYPASS_NODE,
+    QCOM_DEQUANTIZE_BEFORE_CAST,
+)
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -16,6 +19,11 @@ class FoldQDQ(ExportedProgramPassBase):
     """
     Erase QDQ pattern.
     """
+
+    _CAST_OPS = {
+        exir_ops.edge.aten._to_copy.default,
+        exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+    }
 
     def __init__(self, force_fold=False):
         super().__init__()
@@ -42,6 +50,15 @@ class FoldQDQ(ExportedProgramPassBase):
                 self._annotate_bypass(n)
             else:
                 for user_n in user_list:
+                    # Record this on the cast, since the same Q can feed
+                    # both a cast of the codes and a cast of the values.
+                    if (
+                        user_n.target in self._CAST_OPS
+                        and user_n.meta["val"].dtype == torch.int32
+                        and n.args[0].target in q_ops
+                        and n.args[0].meta["val"].dtype in (torch.uint8, torch.int8)
+                    ):
+                        user_n.meta[QCOM_DEQUANTIZE_BEFORE_CAST] = True
                     user_n.replace_input_with(n, n.args[0])
                 graph_module.graph.erase_node(n)
 
