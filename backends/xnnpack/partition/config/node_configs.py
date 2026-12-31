@@ -90,7 +90,7 @@ class MaxDimConfig(XNNPartitionerConfig):
 
     def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
         # We support max_dim as long as we don't return indices
-        supported_dtypes = {torch.float32, torch.float16, torch.int8, torch.qint8}
+        supported_dtypes = {torch.float32, torch.float16}
         node_val = node.meta.get("val")
         output_0 = node_val[0]
 
