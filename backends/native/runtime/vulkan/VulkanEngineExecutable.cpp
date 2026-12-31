@@ -225,9 +225,10 @@ bool is_width_packed_op(std::string_view key) {
   return std::ranges::find(kOps, key) != kOps.end();
 }
 
-// Ops whose activation input is converted to the storage of their output.
+// Ops whose activation inputs are converted to the storage of their output.
 bool converts_activation_storage(std::string_view key) {
-  return key == "aten.linear.default" ||
+  return key == "aten.addmm.default" || key == "aten.bmm.default" ||
+      key == "aten.linear.default" || key == "aten.mm.default" ||
       key == "et_vk.linear_dq8ca_q4gsw.default" ||
       key == "et_vk.linear_q4gsw.default" ||
       key == "et_vk.apply_rotary_emb_hf.default" ||
@@ -243,6 +244,10 @@ bool is_activation_input(std::string_view key, std::string_view input) {
   }
   if (key == "llama.custom_sdpa.default") {
     return input == "query";
+  }
+  if (key == "aten.addmm.default" || key == "aten.bmm.default" ||
+      key == "aten.mm.default") {
+    return input == "mat1" || input == "mat2" || input == "self";
   }
   return input == "input";
 }
@@ -274,6 +279,7 @@ bool binds_output_storage(std::string_view key) {
 bool reads_self_as_output(std::string_view key) {
   return key == "aten.constant_pad_nd.default" ||
       key == "aten.permute_copy.default" || key == "aten.repeat.default" ||
+      key == "aten.select_copy.int" || key == "aten.slice_copy.Tensor" ||
       vkcompute::uses_unary_kernel(key);
 }
 

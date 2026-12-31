@@ -282,6 +282,67 @@ TEST(VulkanEngineTest, StandaloneRopeReplaysDistinctQueryAndKeyPositions) {
     }
   }
 }
+TEST(VulkanEngineTest, RopeBufferNeighboursConvertStorage) {
+  // RoPE pins q and its output to buffers, so the slice reads a texture and
+  // the bmm reads a buffer operand for a texture output.
+  CallProgram p;
+  p.input("qkv", {1, 2, 3, 8});
+  p.input("pos", {1, 3}, fbs::ScalarType::LONG);
+  p.input("keys", {2, 4, 5});
+  p.constant("freq", {2});
+  p.call(
+      "q",
+      "torch.ops.aten.slice_copy.Tensor",
+      {1, 2, 3, 4},
+      {p.tensor_arg("self", "qkv"),
+       p.int_arg("dim", 3),
+       p.int_arg("start", 0),
+       p.int_arg("end", 4),
+       p.int_arg("step", 1)});
+  p.call("rope", "torch.ops.native.rope.default", {1, 2, 3, 4}, rope_args(p, "q", "pos"));
+  p.call(
+      "flat",
+      "torch.ops.aten.view.default",
+      {2, 3, 4},
+      {p.tensor_arg("self", "rope"), p.ints_arg("size", {2, 3, 4})},
+      "rope");
+  p.call(
+      "scores",
+      "torch.ops.aten.bmm.default",
+      {2, 3, 5},
+      {p.tensor_arg("self", "flat"), p.tensor_arg("mat2", "keys")});
+  auto compiled = compile_program(
+      p.finish({"scores"}), stored_floats({{"freq", {2}, {1.0f, 0.25f}}}));
+
+  std::vector<float> qkv(48);
+  std::vector<float> keys(40);
+  for (size_t i = 0; i < qkv.size(); ++i) {
+    qkv[i] = (static_cast<int>(i % 11) - 5) / 16.0f;
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = (static_cast<int>(i % 7) - 3) / 8.0f;
+  }
+  const std::vector<int64_t> zero_positions = {0, 0, 0};
+  compiled.executable->set_input(0, qkv.data(), qkv.size(), ScalarType::Float);
+  compiled.executable->set_input(
+      1, zero_positions.data(), zero_positions.size(), ScalarType::Long);
+  compiled.executable->set_input(2, keys.data(), keys.size(), ScalarType::Float);
+  compiled.executable->execute();
+
+  std::vector<float> out(30);
+  compiled.executable->get_output(0, out.data(), out.size(), ScalarType::Float);
+  for (int h = 0; h < 2; ++h) {
+    for (int s = 0; s < 3; ++s) {
+      for (int n = 0; n < 5; ++n) {
+        float expected = 0;
+        for (int d = 0; d < 4; ++d) {
+          expected += qkv[(h * 3 + s) * 8 + d] * keys[(h * 4 + d) * 5 + n];
+        }
+        EXPECT_NEAR(out[(h * 3 + s) * 5 + n], expected, 1e-3);
+      }
+    }
+  }
+}
 // cppcheck-suppress-end syntaxError
 
 } // namespace
