@@ -103,6 +103,49 @@ class OpCumSumOutTest : public OperatorTest {
   }
 };
 
+// @remedimate-generated T247578460
+TEST_F(OpCumSumOutTest, UnsupportedInputDtypeDies) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel has different dtype support");
+  TensorFactory<ScalarType::UInt16> tf_in;
+  TensorFactory<ScalarType::Byte> tf_out;
+
+  Tensor in = tf_in.make({1, 3}, {1, 2, 3});
+  Tensor out = tf_out.full({1, 3}, 7);
+
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_cumsum_out(in, 1, ScalarType::Byte, out));
+  EXPECT_EQ(context_.failure_state(), torch::executor::Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(out, tf_out.full({1, 3}, 7));
+}
+
+// @remedimate-generated T247578460
+TEST_F(OpCumSumOutTest, UnsupportedScalarInputDtypeDies) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel has different dtype support");
+  TensorFactory<ScalarType::UInt16> tf_in;
+  TensorFactory<ScalarType::Byte> tf_out;
+
+  Tensor in = tf_in.make({}, {1});
+  Tensor out = tf_out.full({}, 7);
+
+  ET_EXPECT_KERNEL_FAILURE(context_, op_cumsum_out(in, 0, {}, out));
+  EXPECT_EQ(context_.failure_state(), torch::executor::Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(out, tf_out.full({}, 7));
+}
+
+// @remedimate-generated T247578460
+TEST_F(OpCumSumOutTest, SupportedInputDtypePasses) {
+  TensorFactory<ScalarType::Float> tf;
+
+  Tensor in = tf.make({1, 3}, {1, 2, 3});
+  Tensor out = tf.zeros({1, 3});
+  op_cumsum_out(in, /*dim=*/1, ScalarType::Float, out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({1, 3}, {1, 3, 6}));
+}
+
 TEST_F(OpCumSumOutTest, MismatchedDimensionsDies) {
   ET_SKIP_IF(
       torch::executor::testing::SupportedFeatures::get()->is_aten,
