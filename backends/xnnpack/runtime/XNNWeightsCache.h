@@ -331,29 +331,28 @@ class XNNWeightsCache {
   // Function pointers to override XNNPACK's default xnn_weights_cache_provider
   // functions.
   static size_t look_up(
-      XNNWeightsCache* context,
+      void* context,
       const xnn_weights_cache_look_up_key* cache_key);
 
-  static void* reserve_space(XNNWeightsCache* context, size_t n);
+  static void* reserve_space(void* context, size_t n);
 
   // Heap-backed allocation path. Used when the mmap path is not configured
   // or has failed for this allocation.
   void* reserve_space_heap(size_t n);
 
   static size_t look_up_or_insert(
-      XNNWeightsCache* context,
+      void* context,
       const xnn_weights_cache_look_up_key* cache_key,
       void* ptr,
       size_t size);
 
-  static bool is_finalized(XNNWeightsCache* context);
+  static bool is_finalized(void* context);
 
-  static void* offset_to_addr(XNNWeightsCache* context, size_t offset);
+  static void* offset_to_addr(void* context, size_t offset);
 
-  static enum xnn_status delete_cache(XNNWeightsCache* context);
+  static enum xnn_status delete_cache(void* context);
 
-  static enum xnn_status
-  alias_data(XNNWeightsCache* context, void* alias, void* original);
+  static enum xnn_status alias_data(void* context, void* alias, void* original);
 };
 
 } // namespace delegate

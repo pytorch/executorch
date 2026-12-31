@@ -34,20 +34,13 @@ using executorch::runtime::MemoryAllocator;
 
 XNNWeightsCache::XNNWeightsCache() {
   weights_cache_.context = this;
-  weights_cache_.look_up = (size_t(*)(
-      void*, const xnn_weights_cache_look_up_key*))XNNWeightsCache::look_up;
-  weights_cache_.reserve_space =
-      (void* (*)(void*, size_t))XNNWeightsCache::reserve_space;
-  weights_cache_.look_up_or_insert =
-      (size_t(*)(void*, const xnn_weights_cache_look_up_key*, void*, size_t))
-          XNNWeightsCache::look_up_or_insert;
-  weights_cache_.is_finalized = (bool (*)(void*))XNNWeightsCache::is_finalized;
-  weights_cache_.offset_to_addr =
-      (void* (*)(void*, size_t))XNNWeightsCache::offset_to_addr;
-  weights_cache_.delete_cache =
-      (enum xnn_status(*)(void*))XNNWeightsCache::delete_cache;
-  weights_cache_.alias_data =
-      (enum xnn_status(*)(void*, void*, void*))XNNWeightsCache::alias_data;
+  weights_cache_.look_up = XNNWeightsCache::look_up;
+  weights_cache_.reserve_space = XNNWeightsCache::reserve_space;
+  weights_cache_.look_up_or_insert = XNNWeightsCache::look_up_or_insert;
+  weights_cache_.is_finalized = XNNWeightsCache::is_finalized;
+  weights_cache_.offset_to_addr = XNNWeightsCache::offset_to_addr;
+  weights_cache_.delete_cache = XNNWeightsCache::delete_cache;
+  weights_cache_.alias_data = XNNWeightsCache::alias_data;
 }
 
 XNNWeightsCache::~XNNWeightsCache() {
@@ -503,8 +496,9 @@ Error XNNWeightsCache::delete_packed_data(
 }
 
 size_t XNNWeightsCache::look_up(
-    XNNWeightsCache* context,
+    void* context_ptr,
     const xnn_weights_cache_look_up_key* cache_key) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
   const void* unpacked_weights_ptr = cache_key->kernel;
   const void* unpacked_bias_ptr = cache_key->bias;
   context->last_lookup_seed_mismatch_ = false;
@@ -546,7 +540,8 @@ size_t XNNWeightsCache::look_up(
   return packed_weight_entry->second.offset;
 }
 
-void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
+void* XNNWeightsCache::reserve_space(void* context_ptr, size_t n) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
 #ifndef _WIN32
   // XNNPACK also re-packs for a different runtime context by calling
   // reserve_space with no preceding look_up, so consume the flag here:
@@ -659,10 +654,11 @@ void* XNNWeightsCache::reserve_space_heap(size_t n) {
 }
 
 size_t XNNWeightsCache::look_up_or_insert(
-    XNNWeightsCache* context,
+    void* context_ptr,
     const xnn_weights_cache_look_up_key* cache_key,
     void* ptr,
     size_t size) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
   size_t offset = context->look_up(context, cache_key);
 
   // XNNPACK calls with ptr==nullptr after a cache hit (no packing
@@ -713,22 +709,23 @@ size_t XNNWeightsCache::look_up_or_insert(
   return next_offset;
 }
 
-bool XNNWeightsCache::is_finalized(XNNWeightsCache* context) {
+bool XNNWeightsCache::is_finalized(void* context_ptr) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
   return context->is_finalized_;
 }
 
-void* XNNWeightsCache::offset_to_addr(XNNWeightsCache* context, size_t offset) {
+void* XNNWeightsCache::offset_to_addr(void* context_ptr, size_t offset) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
   return context->packed_data_ptrs_[offset];
 }
 
-enum xnn_status XNNWeightsCache::delete_cache(XNNWeightsCache* context) {
+enum xnn_status XNNWeightsCache::delete_cache(void* context) {
   return xnn_status_success;
 }
 
-enum xnn_status XNNWeightsCache::alias_data(
-    XNNWeightsCache* context,
-    void* alias,
-    void* original) {
+enum xnn_status
+XNNWeightsCache::alias_data(void* context_ptr, void* alias, void* original) {
+  auto* context = static_cast<XNNWeightsCache*>(context_ptr);
   // XNNPACK packs a converted copy of a named constant (for example the fp32
   // version of a bf16 weight it has no bf16 kernel for). Name the copy after
   // the original so the packed result is shared and ref counted like any
