@@ -348,6 +348,21 @@ def _sum_op_counts(counter: Counter | None) -> int | None:
     return sum(counter.values()) if counter is not None else None
 
 
+def _output_error_fields(
+    output_idx: int, stats: ErrorStatistics
+) -> dict[str, str | None]:
+    # Metrics are unavailable when the output and reference shapes differ.
+    metrics = (
+        ("Error Max", stats.error_max),
+        ("Error MAE", stats.error_mae),
+        ("SNR", stats.sqnr),
+    )
+    return {
+        f"Output {output_idx} {name}": f"{value:.3f}" if value is not None else None
+        for name, value in metrics
+    }
+
+
 def _serialize_params(params: dict[str, Any] | None) -> str:
     if params is not None:
         # Convert values to strings - JSON conversion doesn't like dtypes.
@@ -412,9 +427,7 @@ def write_csv_row(record: TestCaseSummary, output: TextIO):
             )
             break
 
-        row[f"Output {output_idx} Error Max"] = f"{error_stats.error_max:.3f}"
-        row[f"Output {output_idx} Error MAE"] = f"{error_stats.error_mae:.3f}"
-        row[f"Output {output_idx} SNR"] = f"{error_stats.sqnr:.3f}"
+        row.update(_output_error_fields(output_idx, error_stats))
 
     row["Delegated Nodes"] = _sum_op_counts(record.delegated_op_counts)
     row["Undelegated Nodes"] = _sum_op_counts(record.undelegated_op_counts)
