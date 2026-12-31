@@ -1,0 +1,11 @@
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+runtime.cxx_library(
+    name = "host_helpers",
+    srcs = ["text_processor.cpp", "unicode_token_table.cpp"],
+    headers = ["unicode_token_table.h"],
+    exported_headers = ["text_processor.h"],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)

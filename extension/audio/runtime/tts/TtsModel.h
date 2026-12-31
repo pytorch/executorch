@@ -59,8 +59,9 @@ struct TtsCapabilities {
 
 void check_input(const TtsInput& input, const TtsCapabilities& capabilities);
 
-// Mono PCM at the contract's sample rate; the span expires on return. Return
-// false to stop. Models call this on the synthesis thread and must not keep it.
+// Mono PCM at the contract's sample rate; the span expires on return. An empty
+// span only polls for cancellation. Return false to stop. Models call this on
+// the synthesis thread and must not keep it.
 using AudioCallback = std::function<bool(std::span<const float> pcm)>;
 
 // One active synthesis per session.

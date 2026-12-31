@@ -8,19 +8,11 @@
 
 #pragma once
 
-#include <cstdint>
-#include <string>
-#include <vector>
+#include "text_processor.h"
 
 namespace supertonic {
 
-struct TextBatch {
-  std::vector<int64_t> ids;
-  std::vector<float> mask;
-  std::vector<int64_t> shape;
-};
-
-void validate_language(const std::string& language);
+UnicodeProcessor load_apple_unicode_processor(const std::string& indexer_path);
 std::string preprocess_text(
     const std::string& text,
     const std::string& language);
@@ -28,19 +20,5 @@ std::vector<std::string> chunk_text(const std::string& text, size_t max_length);
 std::vector<std::string> chunk_text_for_language(
     const std::string& text,
     const std::string& language);
-
-class UnicodeProcessor {
- public:
-  explicit UnicodeProcessor(const std::string& indexer_path);
-
-  void configure_vocabulary(int64_t vocabulary_size);
-  TextBatch process(
-      const std::vector<std::string>& texts,
-      const std::vector<std::string>& languages) const;
-
- private:
-  std::vector<int64_t> indexer_;
-  int64_t vocabulary_size_ = 0;
-};
 
 } // namespace supertonic

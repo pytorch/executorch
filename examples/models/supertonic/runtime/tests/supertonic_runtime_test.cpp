@@ -6,9 +6,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include "../apple_text_processor.h"
 #include "../style_loader.h"
 #include "../supertonic_runner.h"
-#include "../text_processor.h"
 #include "../wav_writer.h"
 
 #include <nlohmann/json.hpp>
@@ -180,7 +180,7 @@ void test_preprocessing() {
 
   const auto indexer = temp_path("indexer.json");
   write_ascii_indexer(indexer);
-  UnicodeProcessor processor(indexer.string());
+  auto processor = load_apple_unicode_processor(indexer.string());
   processor.configure_vocabulary(1024);
   auto batch = processor.process({"A", "Hi!"}, {"en", "en"});
   check(batch.shape == std::vector<int64_t>({2, 12}), "text shape mismatch");
@@ -199,7 +199,7 @@ void test_preprocessing() {
     values[65] = -1;
     std::ofstream(unsupported_indexer) << values;
   }
-  UnicodeProcessor unsupported(unsupported_indexer.string());
+  auto unsupported = load_apple_unicode_processor(unsupported_indexer.string());
   unsupported.configure_vocabulary(1024);
   check_throws(
       [&] { (void)unsupported.process({"A"}, {"en"}); },
@@ -217,7 +217,9 @@ void test_preprocessing() {
     std::ofstream(invalid_type_indexer) << values;
   }
   check_throws(
-      [&] { UnicodeProcessor invalid(invalid_type_indexer.string()); },
+      [&] {
+        (void)load_apple_unicode_processor(invalid_type_indexer.string());
+      },
       "tokens must be integers");
 
   std::filesystem::remove(indexer);

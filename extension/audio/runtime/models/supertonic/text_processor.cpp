@@ -8,14 +8,12 @@
 
 #include "text_processor.h"
 
-#include <CoreFoundation/CoreFoundation.h>
-#include <nlohmann/json.hpp>
+#include "unicode_token_table.h"
 
 #include <algorithm>
-#include <cctype>
-#include <fstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 namespace supertonic {
 namespace {
@@ -27,37 +25,33 @@ const std::unordered_set<std::string> kLanguages = {
 
 std::u32string decode_utf8(const std::string& text) {
   std::u32string result;
-  for (size_t index = 0; index < text.size();) {
-    const auto first = static_cast<unsigned char>(text[index]);
-    char32_t codepoint;
-    size_t count;
+  for (size_t pos = 0; pos < text.size();) {
+    const auto first = static_cast<unsigned char>(text[pos++]);
     if (first < 0x80) {
-      codepoint = first;
-      count = 1;
-    } else if ((first & 0xe0) == 0xc0) {
-      codepoint = first & 0x1f;
-      count = 2;
-    } else if ((first & 0xf0) == 0xe0) {
-      codepoint = first & 0x0f;
-      count = 3;
-    } else if ((first & 0xf8) == 0xf0) {
-      codepoint = first & 0x07;
-      count = 4;
-    } else {
+      result.push_back(first);
+      continue;
+    }
+    const size_t count = first >= 0xc2 && first <= 0xdf ? 1
+        : first >= 0xe0 && first <= 0xef                ? 2
+        : first >= 0xf0 && first <= 0xf4                ? 3
+                                                        : 0;
+    if (count == 0 || count > text.size() - pos) {
       throw std::runtime_error("text is not valid UTF-8");
     }
-    if (index + count > text.size()) {
-      throw std::runtime_error("text is not valid UTF-8");
-    }
-    for (size_t offset = 1; offset < count; ++offset) {
-      const auto next = static_cast<unsigned char>(text[index + offset]);
+    char32_t point = first & (0x7f >> (count + 1));
+    for (size_t i = 0; i < count; ++i) {
+      const auto next = static_cast<unsigned char>(text[pos++]);
       if ((next & 0xc0) != 0x80) {
         throw std::runtime_error("text is not valid UTF-8");
       }
-      codepoint = (codepoint << 6) | (next & 0x3f);
+      point = (point << 6) | (next & 0x3f);
     }
-    result.push_back(codepoint);
-    index += count;
+    constexpr char32_t kMinimum[] = {0, 0x80, 0x800, 0x10000};
+    if (point < kMinimum[count] || point > 0x10ffff ||
+        (point >= 0xd800 && point <= 0xdfff)) {
+      throw std::runtime_error("text is not valid UTF-8");
+    }
+    result.push_back(point);
   }
   return result;
 }
@@ -84,33 +78,6 @@ std::string encode_utf8(const std::u32string& text) {
   return result;
 }
 
-std::string normalize_nfkd(const std::string& text) {
-  CFStringRef source = CFStringCreateWithBytes(
-      kCFAllocatorDefault,
-      reinterpret_cast<const UInt8*>(text.data()),
-      text.size(),
-      kCFStringEncodingUTF8,
-      false);
-  if (source == nullptr) {
-    throw std::runtime_error("text is not valid UTF-8");
-  }
-  CFMutableStringRef normalized =
-      CFStringCreateMutableCopy(kCFAllocatorDefault, 0, source);
-  CFRelease(source);
-  CFStringNormalize(normalized, kCFStringNormalizationFormKD);
-  const CFIndex length = CFStringGetLength(normalized);
-  const CFIndex capacity =
-      CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
-  std::vector<char> output(static_cast<size_t>(capacity));
-  if (!CFStringGetCString(
-          normalized, output.data(), capacity, kCFStringEncodingUTF8)) {
-    CFRelease(normalized);
-    throw std::runtime_error("failed to encode normalized text");
-  }
-  CFRelease(normalized);
-  return output.data();
-}
-
 bool is_emoji(char32_t value) {
   return (value >= 0x1f300 && value <= 0x1f64f) ||
       (value >= 0x1f680 && value <= 0x1f6ff) ||
@@ -119,18 +86,13 @@ bool is_emoji(char32_t value) {
       (value >= 0x1f1e6 && value <= 0x1f1ff);
 }
 
-bool is_unicode_whitespace(char32_t value) {
-  return CFCharacterSetIsLongCharacterMember(
-      CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline),
-      static_cast<UTF32Char>(value));
-}
-
 std::string canonicalize_whitespace(
     const std::string& value,
-    bool preserve_newlines) {
+    bool preserve_newlines,
+    const UnicodeData& data) {
   auto decoded = decode_utf8(value);
   for (char32_t& codepoint : decoded) {
-    if (is_unicode_whitespace(codepoint) &&
+    if (data.whitespace(codepoint) &&
         !(preserve_newlines && codepoint == U'\n')) {
       codepoint = U' ';
     }
@@ -149,24 +111,26 @@ void replace_all(
   }
 }
 
-std::string trim(const std::string& value) {
+std::string trim(const std::string& value, const UnicodeData& data) {
   const auto decoded = decode_utf8(value);
   size_t first = 0;
-  while (first < decoded.size() && is_unicode_whitespace(decoded[first])) {
+  while (first < decoded.size() && data.whitespace(decoded[first])) {
     ++first;
   }
   size_t last = decoded.size();
-  while (last > first && is_unicode_whitespace(decoded[last - 1])) {
+  while (last > first && data.whitespace(decoded[last - 1])) {
     --last;
   }
   return encode_utf8(decoded.substr(first, last - first));
 }
 
-std::string collapse_whitespace(const std::string& value) {
+std::string collapse_whitespace(
+    const std::string& value,
+    const UnicodeData& data) {
   std::u32string result;
   bool pending_space = false;
   for (char32_t character : decode_utf8(value)) {
-    if (is_unicode_whitespace(character)) {
+    if (data.whitespace(character)) {
       pending_space = !result.empty();
     } else {
       if (pending_space) {
@@ -184,45 +148,54 @@ bool has_terminal_punctuation(const std::u32string& text) {
   return !text.empty() && terminals.find(text.back()) != std::u32string::npos;
 }
 
-bool is_abbreviation(const std::string& prefix) {
-  static const std::vector<std::string> suffixes = {
-      "Mr.",
-      "Mrs.",
-      "Ms.",
-      "Dr.",
-      "Prof.",
-      "Sr.",
-      "Jr.",
-      "Ph.D.",
-      "etc.",
-      "e.g.",
-      "i.e.",
-      "vs.",
-      "Inc.",
-      "Ltd.",
-      "Co.",
-      "Corp.",
-      "St.",
-      "Ave.",
-      "Blvd."};
-  for (const auto& suffix : suffixes) {
+bool is_abbreviation(std::u32string_view prefix, const UnicodeData& data) {
+  static constexpr std::u32string_view kSuffixes[] = {
+      U"Mr.",
+      U"Mrs.",
+      U"Ms.",
+      U"Dr.",
+      U"Prof.",
+      U"Sr.",
+      U"Jr.",
+      U"Ph.D.",
+      U"etc.",
+      U"e.g.",
+      U"i.e.",
+      U"vs.",
+      U"Inc.",
+      U"Ltd.",
+      U"Co.",
+      U"Corp.",
+      U"St.",
+      U"Ave.",
+      U"Blvd."};
+  for (const auto suffix : kSuffixes) {
     if (prefix.size() >= suffix.size() &&
-        prefix.compare(prefix.size() - suffix.size(), suffix.size(), suffix) ==
-            0) {
+        prefix.substr(prefix.size() - suffix.size()) == suffix) {
       return true;
     }
   }
-  return prefix.size() >= 2 && prefix.back() == '.' &&
-      std::isupper(static_cast<unsigned char>(prefix[prefix.size() - 2])) &&
-      (prefix.size() == 2 ||
-       !std::isalpha(static_cast<unsigned char>(prefix[prefix.size() - 3])));
+  if (prefix.size() < 2 || prefix.back() != U'.') {
+    return false;
+  }
+  const char32_t initial = prefix[prefix.size() - 2];
+  if (initial < U'A' || initial > U'Z') {
+    return false;
+  }
+  if (prefix.size() == 2) {
+    return true;
+  }
+  const char32_t previous = prefix[prefix.size() - 3];
+  return !data.word(previous);
 }
 
 bool is_cjk_sentence_terminal(char32_t character) {
   return character == U'。' || character == U'！' || character == U'？';
 }
 
-std::vector<std::string> split_sentences(const std::string& paragraph) {
+std::vector<std::string> split_sentences(
+    const std::string& paragraph,
+    const UnicodeData& data) {
   const std::u32string decoded = decode_utf8(paragraph);
   std::vector<std::string> result;
   size_t start = 0;
@@ -234,9 +207,9 @@ std::vector<std::string> split_sentences(const std::string& paragraph) {
     if (!ascii_terminal && !cjk_terminal) {
       continue;
     }
-    const std::string prefix =
-        encode_utf8(decoded.substr(start, index - start + 1));
-    if (ascii_terminal && is_abbreviation(prefix)) {
+    const auto prefix =
+        std::u32string_view(decoded).substr(start, index - start + 1);
+    if (ascii_terminal && is_abbreviation(prefix, data)) {
       continue;
     }
     size_t next = index + 1;
@@ -245,34 +218,25 @@ std::vector<std::string> split_sentences(const std::string& paragraph) {
       continue;
     }
     if (ascii_terminal &&
-        (next == decoded.size() || !is_unicode_whitespace(decoded[next]))) {
+        (next == decoded.size() || !data.whitespace(decoded[next]))) {
       continue;
     }
-    while (next < decoded.size() && is_unicode_whitespace(decoded[next])) {
+    while (next < decoded.size() && data.whitespace(decoded[next])) {
       ++next;
     }
-    result.push_back(trim(prefix));
+    result.push_back(trim(encode_utf8(std::u32string(prefix)), data));
     start = next;
     index = next == 0 ? 0 : next - 1;
   }
   if (start < decoded.size()) {
-    result.push_back(trim(encode_utf8(decoded.substr(start))));
+    result.push_back(trim(encode_utf8(decoded.substr(start)), data));
   }
   return result;
 }
 
-} // namespace
+std::string clean_text_impl(const std::string& text, const UnicodeData& data) {
+  const auto values = data.normalize(decode_utf8(text));
 
-void validate_language(const std::string& language) {
-  if (kLanguages.count(language) == 0) {
-    throw std::invalid_argument("Invalid language: " + language);
-  }
-}
-
-std::string preprocess_text(
-    const std::string& text,
-    const std::string& language) {
-  std::u32string values = decode_utf8(normalize_nfkd(text));
   std::u32string cleaned;
   for (char32_t value : values) {
     if (is_emoji(value) || value == U'♥' || value == U'☆' || value == U'♡' ||
@@ -323,18 +287,25 @@ std::string preprocess_text(
   while (result.find("''") != std::string::npos) {
     replace_all(result, "''", "'");
   }
-  result = collapse_whitespace(result);
+  result = collapse_whitespace(result, data);
   if (!has_terminal_punctuation(decode_utf8(result))) {
     result.push_back('.');
   }
-  validate_language(language);
-  return "<" + language + ">" + result + "</" + language + ">";
+  return result;
 }
 
-std::vector<std::string> chunk_text(
+std::string add_language_tags(
     const std::string& text,
-    size_t max_length) {
-  const std::string normalized_text = canonicalize_whitespace(text, true);
+    const std::string& language) {
+  validate_language(language);
+  return "<" + language + ">" + text + "</" + language + ">";
+}
+
+std::vector<std::string> chunk_text_impl(
+    const std::string& text,
+    size_t max_length,
+    const UnicodeData& data) {
+  const std::string normalized_text = canonicalize_whitespace(text, true, data);
   std::vector<std::string> paragraphs;
   size_t start = 0;
   for (size_t index = 0; index < normalized_text.size();) {
@@ -352,7 +323,8 @@ std::vector<std::string> chunk_text(
       ++next;
     }
     if (newlines >= 2) {
-      const auto paragraph = trim(normalized_text.substr(start, index - start));
+      const auto paragraph =
+          trim(normalized_text.substr(start, index - start), data);
       if (!paragraph.empty()) {
         paragraphs.push_back(paragraph);
       }
@@ -360,7 +332,7 @@ std::vector<std::string> chunk_text(
     }
     index = next;
   }
-  const auto final_paragraph = trim(normalized_text.substr(start));
+  const auto final_paragraph = trim(normalized_text.substr(start), data);
   if (!final_paragraph.empty()) {
     paragraphs.push_back(final_paragraph);
   }
@@ -368,68 +340,108 @@ std::vector<std::string> chunk_text(
   std::vector<std::string> chunks;
   for (const auto& paragraph : paragraphs) {
     std::string current;
-    for (const auto& sentence : split_sentences(paragraph)) {
+    for (const auto& sentence : split_sentences(paragraph, data)) {
       const size_t packed_length =
           decode_utf8(current).size() + decode_utf8(sentence).size() + 1;
       if (packed_length <= max_length) {
         current += (current.empty() ? "" : " ") + sentence;
       } else {
         if (!current.empty()) {
-          chunks.push_back(trim(current));
+          chunks.push_back(trim(current, data));
         }
         current = sentence;
       }
     }
     if (!current.empty()) {
-      chunks.push_back(trim(current));
+      chunks.push_back(trim(current, data));
     }
   }
   return chunks;
 }
 
-std::vector<std::string> chunk_text_for_language(
-    const std::string& text,
-    const std::string& language) {
-  return chunk_text(text, language == "ko" || language == "ja" ? 120 : 300);
+size_t chunk_limit(const std::string& language) {
+  return language == "ko" || language == "ja" ? 120 : 300;
 }
 
-UnicodeProcessor::UnicodeProcessor(const std::string& indexer_path) {
-  std::ifstream file(indexer_path);
-  if (!file) {
-    throw std::runtime_error("failed to open Unicode indexer: " + indexer_path);
+} // namespace
+
+void validate_language(const std::string& language) {
+  if (kLanguages.count(language) == 0) {
+    throw std::invalid_argument("Invalid language: " + language);
   }
-  const nlohmann::json data = nlohmann::json::parse(file);
-  if (!data.is_array()) {
-    throw std::runtime_error("Unicode indexer must be a JSON array");
+}
+
+std::string clean_text(const std::string& text, const UnicodeData& data) {
+  return clean_text_impl(text, data);
+}
+
+std::string preprocess_text(
+    const std::string& text,
+    const std::string& language,
+    const UnicodeData& data) {
+  return add_language_tags(clean_text_impl(text, data), language);
+}
+
+std::vector<std::string> chunk_text(
+    const std::string& text,
+    size_t max_length,
+    const UnicodeData& data) {
+  return chunk_text_impl(text, max_length, data);
+}
+
+std::vector<std::string> chunk_text_for_language(
+    const std::string& text,
+    const std::string& language,
+    const UnicodeData& data) {
+  return chunk_text_impl(text, chunk_limit(language), data);
+}
+
+UnicodeProcessor::UnicodeProcessor(std::shared_ptr<const UnicodeData> data)
+    : data_(std::move(data)) {
+  if (!data_) {
+    throw std::invalid_argument("Unicode data must not be null");
   }
-  indexer_.reserve(data.size());
-  for (const auto& token : data) {
-    if (!token.is_number_integer()) {
-      throw std::runtime_error("Unicode indexer tokens must be integers");
-    }
-    indexer_.push_back(token.get<int64_t>());
-  }
+}
+
+UnicodeProcessor UnicodeProcessor::from_token_table(const std::string& path) {
+  return UnicodeProcessor(std::make_shared<UnicodeTokenTable>(path));
+}
+
+std::string UnicodeProcessor::clean(const std::string& text) const {
+  return clean_text_impl(text, *data_);
+}
+
+std::string UnicodeProcessor::preprocess(
+    const std::string& text,
+    const std::string& language) const {
+  return preprocess_text(text, language, *data_);
+}
+
+std::vector<std::string> UnicodeProcessor::chunks(
+    const std::string& text,
+    const std::string& language) const {
+  return chunk_text_impl(text, chunk_limit(language), *data_);
 }
 
 void UnicodeProcessor::configure_vocabulary(int64_t vocabulary_size) {
   if (vocabulary_size <= 0) {
     throw std::invalid_argument("text vocabulary size must be positive");
   }
-  for (int64_t token_id : indexer_) {
-    if (token_id < -1 || token_id >= vocabulary_size) {
-      throw std::runtime_error(
-          "Unicode indexer contains a token outside the text vocabulary");
-    }
-  }
+  data_->validate_vocabulary(vocabulary_size);
   vocabulary_size_ = vocabulary_size;
+}
+
+TextBatch UnicodeProcessor::tokenize(
+    const std::string& text,
+    const std::string& language) const {
+  const auto normalized = canonicalize_whitespace(
+      encode_utf8(data_->normalize(decode_utf8(text))), false, *data_);
+  return batch({decode_utf8(add_language_tags(normalized, language))});
 }
 
 TextBatch UnicodeProcessor::process(
     const std::vector<std::string>& texts,
     const std::vector<std::string>& languages) const {
-  if (vocabulary_size_ <= 0) {
-    throw std::runtime_error("Unicode processor vocabulary is not configured");
-  }
   if (texts.size() != languages.size()) {
     throw std::invalid_argument(
         "texts and languages must have the same cardinality");
@@ -438,26 +450,31 @@ TextBatch UnicodeProcessor::process(
     throw std::invalid_argument("expected at least one text and language");
   }
   std::vector<std::u32string> processed;
-  size_t max_length = 0;
   for (size_t index = 0; index < texts.size(); ++index) {
     processed.push_back(
-        decode_utf8(preprocess_text(texts[index], languages[index])));
-    max_length = std::max(max_length, processed.back().size());
+        decode_utf8(preprocess(texts[index], languages[index])));
+  }
+  return batch(processed);
+}
+
+TextBatch UnicodeProcessor::batch(
+    const std::vector<std::u32string>& texts) const {
+  if (vocabulary_size_ <= 0) {
+    throw std::runtime_error("Unicode processor vocabulary is not configured");
+  }
+  size_t max_length = 0;
+  for (const auto& text : texts) {
+    max_length = std::max(max_length, text.size());
   }
   TextBatch batch;
   batch.shape = {
       static_cast<int64_t>(texts.size()), static_cast<int64_t>(max_length)};
   batch.ids.assign(texts.size() * max_length, 0);
   batch.mask.assign(texts.size() * max_length, 0.0f);
-  for (size_t row = 0; row < processed.size(); ++row) {
-    for (size_t column = 0; column < processed[row].size(); ++column) {
-      const auto codepoint = static_cast<size_t>(processed[row][column]);
-      if (codepoint >= indexer_.size()) {
-        throw std::runtime_error(
-            "Unicode indexer has no entry for codepoint " +
-            std::to_string(codepoint));
-      }
-      const int64_t token_id = indexer_[codepoint];
+  for (size_t row = 0; row < texts.size(); ++row) {
+    for (size_t column = 0; column < texts[row].size(); ++column) {
+      const char32_t codepoint = texts[row][column];
+      const int64_t token_id = data_->token(codepoint);
       if (token_id < 0) {
         throw std::invalid_argument(
             "unsupported Unicode codepoint " + std::to_string(codepoint));

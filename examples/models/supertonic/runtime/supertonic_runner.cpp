@@ -7,6 +7,7 @@
  */
 
 #include "supertonic_runner.h"
+#include "apple_text_processor.h"
 
 #include <algorithm>
 #include <chrono>
@@ -530,7 +531,7 @@ TensorView domain_view(
 class SupertonicRunner::Impl {
  public:
   Impl(const std::string& pte_path, const std::string& unicode_indexer_path)
-      : processor_(unicode_indexer_path),
+      : processor_(load_apple_unicode_processor(unicode_indexer_path)),
         module_(std::make_unique<Module>(
             pte_path,
             Module::LoadMode::MmapUseMlockIgnoreErrors)) {
