@@ -8,8 +8,11 @@
 package org.pytorch.executorch
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.apache.commons.io.FileUtils
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -158,6 +161,77 @@ class AsrModuleInstrumentationTest {
     }
   }
 
+  @Test(timeout = 30_000)
+  fun testTranscribeUnusableReadableWavsThrows() {
+    val modelFile = provisionModelFile()
+    val tokenizerFile = provisionTokenizerFile()
+    assumeNotNull("Test resource $MODEL_FILE_NAME not available", modelFile)
+    assumeNotNull("Test resource $TOKENIZER_FILE_NAME not available", tokenizerFile)
+    val module = AsrModule(modelFile!!.absolutePath, tokenizerFile!!.absolutePath)
+    val wav = File(getTestFilePath("/unusable-asr.wav"))
+    try {
+      fun expectError(code: Int) {
+        try {
+          module.transcribe(wav.absolutePath)
+          fail("Expected WAV error $code")
+        } catch (e: ExecutorchRuntimeException) {
+          assertEquals(code, e.errorCode)
+        }
+      }
+
+      wav.writeBytes(byteArrayOf())
+      expectError(ExecutorchRuntimeException.ACCESS_FAILED)
+
+      val header = emptyWavHeader()
+      wav.writeBytes(header.array())
+      expectError(ExecutorchRuntimeException.NOT_SUPPORTED)
+
+      header.putShort(20, 1) // PCM with an empty data chunk
+      wav.writeBytes(header.array())
+      expectError(ExecutorchRuntimeException.INVALID_ARGUMENT)
+    } finally {
+      wav.delete()
+      module.close()
+    }
+  }
+
+  @Test(timeout = 120_000)
+  fun testTranscribeValidWavAfterUnusableWavs() {
+    val args = InstrumentationRegistry.getArguments()
+    val modelPath = args.getString("asrModelPath")
+    val tokenizerPath = args.getString("asrTokenizerPath")
+    val wavPath = args.getString("asrWavPath")
+    assumeNotNull(modelPath, tokenizerPath, wavPath)
+    val module =
+        AsrModule(
+            modelPath!!,
+            tokenizerPath!!,
+            dataPath = args.getString("asrDataPath"),
+            preprocessorPath = args.getString("asrPreprocessorPath"),
+        )
+    val wav = File(getTestFilePath("/unusable-asr-recovery.wav"))
+    try {
+      for ((bytes, code) in
+          listOf(
+              byteArrayOf() to ExecutorchRuntimeException.ACCESS_FAILED,
+              emptyWavHeader().array() to ExecutorchRuntimeException.NOT_SUPPORTED,
+          )) {
+        wav.writeBytes(bytes)
+        try {
+          module.transcribe(wav.absolutePath)
+          fail("Expected WAV error $code")
+        } catch (e: ExecutorchRuntimeException) {
+          assertEquals(code, e.errorCode)
+        }
+      }
+      assertTrue(
+          "Expected a transcription after WAV errors", module.transcribe(wavPath!!).isNotEmpty())
+    } finally {
+      wav.delete()
+      module.close()
+    }
+  }
+
   // ─── AsrTranscribeConfig ────────────────────────────────────────────────────
 
   @Test
@@ -223,6 +297,22 @@ class AsrModuleInstrumentationTest {
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────────────
+
+  private fun emptyWavHeader(): ByteBuffer =
+      ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+        put("RIFF".toByteArray())
+        putInt(36)
+        put("WAVEfmt ".toByteArray())
+        putInt(16)
+        putShort(6) // Unsupported A-law encoding
+        putShort(1)
+        putInt(16000)
+        putInt(32000)
+        putShort(2)
+        putShort(16)
+        put("data".toByteArray())
+        putInt(0)
+      }
 
   @Throws(IOException::class)
   private fun provisionModelFile(): File? {
