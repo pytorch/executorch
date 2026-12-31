@@ -53,7 +53,7 @@ fs::path find_package(const fs::path& dir) {
 
 } // namespace
 
-std::optional<fs::path> AudioModelDir::asset(std::string_view name) const {
+std::optional<fs::path> AudioModelFiles::asset(std::string_view name) const {
   fs::path path = dir / name;
   if (fs::is_regular_file(path)) {
     return path;
@@ -76,7 +76,7 @@ AudioModelDir AudioModelDir::load(const std::string& dir) {
         "Package metadata sample_rate must be positive, got " +
         std::to_string(contract.sample_rate));
   }
-  return {std::move(model), std::move(contract), dir};
+  return {{std::move(contract), dir}, std::move(model)};
 }
 
 } // namespace executorch::extension::audio

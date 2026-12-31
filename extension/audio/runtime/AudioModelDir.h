@@ -24,13 +24,16 @@ struct AudioContract {
   int64_t sample_rate = 0;
 };
 
-struct AudioModelDir {
-  ptn::Model model;
+struct AudioModelFiles {
   AudioContract contract;
   std::filesystem::path dir;
 
   // Only regular files qualify as assets.
   std::optional<std::filesystem::path> asset(std::string_view name) const;
+};
+
+struct AudioModelDir : AudioModelFiles {
+  ptn::Model model;
 
   // Requires exactly one .ptn with model and sample_rate metadata.
   static AudioModelDir load(const std::string& dir);
