@@ -93,8 +93,10 @@ wrong behavior: `n` (> 1), `reasoning_effort` and OpenRouter `reasoning`
 `"required"` or a specific-function choice
 (forcing/restricting a call needs constrained decoding, not implemented),
 `response_format` other than `{"type": "text"}` (no constrained JSON),
-`logprobs`/`top_logprobs` (not returned), and `parallel_tool_calls: false`
-(single-call can't be guaranteed without constraining). Unknown fields that
+`logprobs`/`top_logprobs` (not returned). `parallel_tool_calls: false` is
+accepted: after generation, the server returns only the first parsed tool call
+and omits the rest (the omitted calls still cost generation tokens). Unknown
+fields that
 don't affect the output (e.g. `user`, `store`, `metadata`) are accepted and
 ignored.
 

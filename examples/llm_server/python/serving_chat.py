@@ -855,6 +855,8 @@ class ServingChat:
             context.incomplete = parsed.incomplete
             if parsed.calls:
                 tool_calls = [self._to_openai_tool_call(c) for c in parsed.calls]
+                if req.parallel_tool_calls is False:
+                    tool_calls = tool_calls[:1]
             text = parsed.normal_text
         else:
             reasoning, text = self._split_reasoning(raw_text)
@@ -1255,8 +1257,8 @@ class ServingChat:
         client relying on e.g. penalties/logprobs would otherwise get wrong
         behavior). Only the no-op/default value of each passes: penalties 0;
         response_format type "text"; tool_choice none/auto/unset;
-        parallel_tool_calls true (false can't be guaranteed without
-        constraining); logprobs are not returned at all."""
+        parallel_tool_calls true or false (false keeps only the first parsed
+        call after generation); logprobs are not returned at all."""
         rf = req.response_format
         flags = [
             (req.thinking_token_budget is not None, "thinking_token_budget"),
@@ -1311,7 +1313,6 @@ class ServingChat:
             ),
             (bool(req.logprobs), "logprobs"),
             (req.top_logprobs is not None, "top_logprobs"),
-            (req.parallel_tool_calls is False, "parallel_tool_calls=false"),
             (
                 req.tool_choice not in (None, "none", "auto"),
                 "tool_choice (only 'none' or 'auto')",
