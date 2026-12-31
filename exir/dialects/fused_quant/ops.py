@@ -2929,6 +2929,13 @@ for _name, _inputs, _extras, _aten_op in (
         "Scalar negative_slope=0.01",
         torch.ops.aten.leaky_relu.default,
     ),
+    ("prelu", ("inp",), "Tensor weight", torch.ops.aten.prelu.default),
+    (
+        "prelu_channels_last",
+        ("inp",),
+        "Tensor weight",
+        torch.ops.aten._prelu_kernel.default,
+    ),
     (
         "elu",
         ("inp",),

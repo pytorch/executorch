@@ -243,3 +243,73 @@ class ToChannelsFirstTest(unittest.TestCase):
         self.assertEqual(permute.target, exir_ops.edge.aten.permute_copy.default)
         self.assertIs(permute.args[0], claimed)
         self.assertIsNone(get_claim(permute))
+
+    def test_prelu(self) -> None:
+        for shape, num_permutes in (((2, 4, 5, 3), 2), ((2, 3), 0)):
+            with self.subTest(shape=shape):
+                inp = torch.randint(-128, 128, shape, dtype=torch.int8)
+                weight = torch.tensor([-0.5, 0.0, 1.5])
+                builder = ProgramBuilder()
+                prelu = builder.call_operator(
+                    exir_ops.edge.fused_quant.prelu_channels_last.default,
+                    args=(
+                        builder.placeholder("inp", inp),
+                        *create_per_tensor_qparams(builder, dtype=torch.float32),
+                        *create_per_tensor_qparams(builder, scale=2.0),
+                        builder.placeholder("weight", weight),
+                    ),
+                )
+                builder.output([prelu])
+                program = builder.get_program()
+                expected = program.module()(inp, weight)
+
+                result = ToChannelsFirst().call(program.graph_module)
+
+                self.assertTrue(result.modified)
+                self.assert_bit_exact(expected, program.module()(inp, weight))
+                for target, count in (
+                    (exir_ops.edge.fused_quant.prelu_channels_last.default, 0),
+                    (exir_ops.edge.fused_quant.prelu.default, 1),
+                    (exir_ops.edge.aten.permute_copy.default, num_permutes),
+                ):
+                    nodes = program.graph.find_nodes(op="call_function", target=target)
+                    self.assertEqual(len(nodes), count)
+
+    def test_prelu_slope_shapes(self) -> None:
+        # prelu_channels_last broadcasts its slopes, but aten.prelu takes a scalar
+        # or one slope per channel.
+        for inp_shape, shape, convertible in (
+            ((3,), (), True),
+            ((3,), (1,), True),
+            ((3,), (3,), False),
+            ((2, 4, 5, 3), (), True),
+            ((2, 4, 5, 3), (1,), True),
+            ((2, 4, 5, 3), (1, 1, 1, 1), True),
+            ((2, 4, 5, 3), (1, 3), True),
+            ((2, 4, 5, 3), (1, 1, 1, 3), True),
+            ((2, 4, 5, 3), (5, 1), False),
+            ((2, 4, 5, 3), (4, 5, 3), False),
+            ((2, 4, 5, 3), (1, 2, 4, 5, 3), False),
+        ):
+            with self.subTest(inp_shape=inp_shape, shape=shape):
+                inp = torch.randint(-128, 128, inp_shape, dtype=torch.int8)
+                weight = torch.rand(shape) - 0.5
+                builder = ProgramBuilder()
+                prelu = builder.call_operator(
+                    exir_ops.edge.fused_quant.prelu_channels_last.default,
+                    args=(
+                        builder.placeholder("inp", inp),
+                        *create_per_tensor_qparams(builder, dtype=torch.float32),
+                        *create_per_tensor_qparams(builder, scale=2.0),
+                        builder.placeholder("weight", weight),
+                    ),
+                )
+                builder.output([prelu])
+                program = builder.get_program()
+                if not convertible:
+                    with self.assertRaisesRegex(ValueError, "one slope per channel"):
+                        ToChannelsFirst().call(program.graph_module)
+                    continue
+                expected = program.module()(inp, weight)
+                ToChannelsFirst().call(program.graph_module)
+                self.assert_bit_exact(expected, program.module()(inp, weight))

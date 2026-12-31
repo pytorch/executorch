@@ -224,6 +224,10 @@ _CASES: list[_Case] = [
             ("leaky_relu", {"negative_slope": 0.1}),
         )
     ),
+    *(
+        _Case(op, {"inp": _int8(*shape), "weight": _float(3)}, frozenset({"inp"}))
+        for op, shape in (("prelu", (2, 3, 4)), ("prelu_channels_last", (2, 4, 3)))
+    ),
     # Positive operands, so the results stay finite.
     *(
         _Case(name, {"inp": _positive_int8(2, 4)}, frozenset({"inp"}))

@@ -189,6 +189,55 @@ def _convert_upsample_nearest2d_to_channels_first(node: fx.Node) -> None:
     graph.erase_node(node)
 
 
+def _convert_prelu_to_channels_first(node: fx.Node) -> None:
+    graph = node.graph
+    inp = get_arg(node, "inp", fx.Node)
+    weight = get_arg(node, "weight", fx.Node)
+    ndim = inp.meta["val"].ndim
+    slope_shape = weight.meta["val"].shape
+    if (
+        len(slope_shape) > ndim
+        or any(size != 1 for size in slope_shape[:-1])
+        # aten.prelu treats an input of rank 0 or 1 as a single channel.
+        or (ndim < 2 and slope_shape.numel() != 1)
+    ):
+        raise ValueError(
+            f"Cannot convert {node.name} to channels-first: aten.prelu takes a scalar "
+            f"or one slope per channel, got slopes of shape {tuple(slope_shape)} for a "
+            f"rank {ndim} input"
+        )
+    to_channels_first = list(range(ndim))
+    if ndim > 2:
+        to_channels_first.insert(1, to_channels_first.pop())
+    to_channels_last = [0, *range(2, ndim), 1]
+
+    with graph.inserting_before(node):
+        if len(slope_shape) > 1:
+            weight = insert_op_with_source_meta(
+                node,
+                exir_ops.edge.aten.view_copy.default,
+                (weight, [slope_shape[-1]]),
+                inherit_source_identity=False,
+            )
+        # Up to rank 2, the channels are in the same dim either way.
+        output = insert_op_with_source_meta(
+            node,
+            exir_ops.edge.fused_quant.prelu.default,
+            (
+                insert_permute_copy(node, inp, to_channels_first) if ndim > 2 else inp,
+                *_permute_qparams(node, "inp", to_channels_first),
+                *_permute_qparams(node, "out", to_channels_first),
+                weight,
+            ),
+            inherit_source_identity=True,
+        )
+        if ndim > 2:
+            output = insert_permute_copy(node, output, to_channels_last)
+
+    node.replace_all_uses_with(output)
+    graph.erase_node(node)
+
+
 class ToChannelsFirst(PassBase):
     """Canonicalize channels-last fused ops to channels-first fused ops."""
 
@@ -210,6 +259,10 @@ class ToChannelsFirst(PassBase):
             (
                 exir_ops.edge.fused_quant.upsample_nearest2d_channels_last.default,
                 _convert_upsample_nearest2d_to_channels_first,
+            ),
+            (
+                exir_ops.edge.fused_quant.prelu_channels_last.default,
+                _convert_prelu_to_channels_first,
             ),
         )
 
