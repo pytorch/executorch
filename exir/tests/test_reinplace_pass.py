@@ -112,6 +112,43 @@ class TestReinplacePass(unittest.TestCase):
                 for actual, expected in zip(loaded.forward(inputs), model(*inputs)):
                     torch.testing.assert_close(actual, expected)
 
+    def test_annotated_op_keeps_its_inputs_live(self) -> None:
+        """An op without an in-place variant only shares the memory of its input
+        if no other op needs the values that the two ops read."""
+
+        class TwoUpdates(torch.nn.Module):
+            def forward(self, x, a, b):
+                y = x + 1
+                first = torch.slice_scatter(y, a, 0, 0, 1)
+                second = torch.slice_scatter(y, b, 0, 1, 2)
+                return first, second
+
+        class UpdatedSource(torch.nn.Module):
+            def forward(self, x, a, b):
+                source = x + 1
+                updated = torch.slice_scatter(source, a, 0, 0, 1)
+                return updated, torch.slice_scatter(x + b, source, 0, 0, 4)
+
+        inputs = (torch.zeros(4), torch.tensor([10.0]), torch.tensor([20.0]))
+        for model in (TwoUpdates(), UpdatedSource()):
+            with self.subTest(model=type(model).__name__):
+                et = to_edge(export(model, inputs, strict=True)).to_executorch(
+                    ExecutorchBackendConfig(
+                        reinplace_extra_ops=frozenset(
+                            {edge_ops.edge.aten.slice_scatter.default}
+                        )
+                    )
+                )
+                # Only the last op still shares the memory of its input.
+                shared = [
+                    "_share_alloc_with_arg_idx" in node.meta
+                    for node in _find_nodes(et.exported_program(), "slice_scatter")
+                ]
+                self.assertEqual(shared, [False, True])
+                actual = _load_for_executorch_from_buffer(et.buffer).forward(inputs)
+                for a, e in zip(actual, model(*inputs)):
+                    torch.testing.assert_close(a, e)
+
     def test_nested_output_keeps_original_live(self) -> None:
         class ReturnsNested(torch.nn.Module):
             def forward(self, x, indices, values):
