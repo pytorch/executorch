@@ -49,6 +49,16 @@ def eliminate_dq_q(
                 user.replace_all_uses_with(replacement)
 
 
+def _is_returned_copy_of_input(node: torch.fx.Node) -> bool:
+    """
+    The input can be a buffer or a user input that is mutated later. Its copy
+    then holds the old value, so the two cannot share one graph output.
+    """
+    return node.args[0].op == "placeholder" and any(
+        user.op == "output" for user in node.users
+    )
+
+
 class RemoveNoopPass(ExportPass):
     """
     Removes noops that pass through arguments.
@@ -106,7 +116,10 @@ class RemoveNoopPass(ExportPass):
                 node.replace_all_uses_with(node.args[0])
                 continue
 
-            if node.target == torch.ops.aten.slice_copy.Tensor:
+            if (
+                node.target == torch.ops.aten.slice_copy.Tensor
+                and not _is_returned_copy_of_input(node)
+            ):
                 output_tensor = node.meta["val"]
                 # Only do this check if all dims are static on both sides.
                 # The output may contain unbacked SymInts (e.g. from
@@ -150,6 +163,7 @@ class RemoveToCopyPass(ExportPass):
                 and orig_tensor.device == node.meta["val"].device
                 and orig_tensor.shape == node.meta["val"].shape
                 and orig_tensor.stride() == node.meta["val"].stride()
+                and not _is_returned_copy_of_input(node)
             ):
                 node.replace_all_uses_with(node.args[0])
 
