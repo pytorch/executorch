@@ -2094,6 +2094,9 @@ class CudaBackend(AotiBackend, BackendDetails):
             "max_autotune_gemm_backends": "TRITON",
             # Use TRITON backend for convolution operations tuning only to avoid using operators in libtorch
             "max_autotune_conv_backends": "TRITON",
+            # Inductor only offers its Triton templates while it tunes these
+            # operations, so keep that on when a compile spec turns max_autotune off
+            "max_autotune_gemm": True,
             "aot_inductor.emit_multi_arch_kernel": emit_multi_arch_kernel,
             # With torch 2.16, slice_scatter_chunking fails when a tensor filled in
             # slices feeds a slice of another one.
