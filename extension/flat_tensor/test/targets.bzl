@@ -27,6 +27,7 @@ def define_common_targets(is_fbcode=False):
             "//executorch/extension/flat_tensor/serialize:generated_headers",
             "//executorch/extension/flat_tensor/serialize:flat_tensor_header",
             "//executorch/extension/tensor:tensor",
+            "//executorch/extension/testing_util:temp_file",
         ],
     )
 

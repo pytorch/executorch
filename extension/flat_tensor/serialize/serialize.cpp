@@ -46,10 +46,18 @@ runtime::Error save_ptd(
     const std::map<std::string, executorch::aten::Tensor>& tensor_map,
     const size_t tensor_alignment) {
   // Create File
-  std::ofstream file;
-  file.open(path);
+  std::ofstream file(path, std::ios::binary);
+  if (!file) {
+    ET_LOG(Error, "Failed to open %s for writing", path.c_str());
+    return runtime::Error::AccessFailed;
+  }
   runtime::Error e = save_ptd(file, tensor_map, tensor_alignment);
+  // Closing flushes the buffered data, which can fail too.
   file.close();
+  if (e == runtime::Error::Ok && !file) {
+    ET_LOG(Error, "Failed to write %s", path.c_str());
+    return runtime::Error::AccessFailed;
+  }
   return e;
 }
 
@@ -197,6 +205,10 @@ runtime::Error save_ptd(
       write_nulls(out, padding_required(tensor.nbytes(), tensor_alignment));
     }
     i--;
+  }
+  if (!out) {
+    ET_LOG(Error, "Failed to write the .ptd data");
+    return runtime::Error::AccessFailed;
   }
   return runtime::Error::Ok;
 }

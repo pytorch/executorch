@@ -39,10 +39,17 @@ set(test_env
 )
 
 set(_test_srcs flat_tensor_data_map_test.cpp flat_tensor_header_test.cpp)
+set(_test_libs extension_flat_tensor extension_data_loader)
+
+# test_serialize.cpp creates its tensors with extension_tensor, which is
+# optional in a test build.
+if(EXECUTORCH_BUILD_EXTENSION_TENSOR)
+  list(APPEND _test_srcs test_serialize.cpp)
+  list(APPEND _test_libs extension_tensor)
+endif()
 
 et_cxx_test(
-  extension_flat_tensor_test SOURCES ${_test_srcs} EXTRA_LIBS
-  extension_flat_tensor extension_data_loader
+  extension_flat_tensor_test SOURCES ${_test_srcs} EXTRA_LIBS ${_test_libs}
 )
 
 add_dependencies(
