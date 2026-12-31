@@ -13,6 +13,7 @@
 #include <executorch/runtime/kernel/thread_parallel_interface.h>
 #include <cstring>
 #include <tuple>
+#include <utility>
 
 namespace torch {
 namespace executor {
@@ -604,6 +605,52 @@ CTYPE_OUT map_reduce_over_dim_list(
     const size_t out_ix) {
   MapReduceOverDimListPlan plan(in, dim_list);
   return plan.execute<CTYPE_IN, CTYPE_OUT>(map_fun, reduce_fun, out_ix);
+}
+
+/**
+ * Returns the mean of the elements that `plan` reduces into the output element
+ * at index `out_ix`, and the sum of their squared deviations from it, using
+ * ATen's Welford update in double. `to_double` converts each element.
+ *
+ * var and var_mean use it when their divisor is zero: the variance is then
+ * +inf or NaN depending only on whether that sum is zero, which a
+ * single-precision two-pass sum can get wrong through rounding or underflow.
+ */
+template <typename CTYPE_IN, typename ToDouble>
+std::pair<double, double> welford_mean_and_m2(
+    const ApplyOverDimListPlan& plan,
+    const ToDouble& to_double,
+    const size_t out_ix) {
+  const CTYPE_IN* const in_data =
+      plan.get_input_tensor().const_data_ptr<CTYPE_IN>();
+  double n = 0;
+  double mean = 0;
+  double m2 = 0;
+  plan.execute(
+      [&](const size_t in_ix) {
+        const double v = to_double(in_data[in_ix]);
+        n += 1;
+        const double delta = v - mean;
+        mean += delta / n;
+        m2 += delta * (v - mean);
+      },
+      out_ix);
+  return {mean, m2};
+}
+
+/**
+ * Returns where in `out`'s data the output element at logical row-major index
+ * `out_ix`, the order in which reduction plans number outputs, is stored.
+ */
+inline size_t reduction_out_offset(
+    const executorch::aten::Tensor& out,
+    size_t out_ix) {
+  size_t offset = 0;
+  for (int64_t d = out.dim() - 1; d >= 0; --d) {
+    offset += (out_ix % out.size(d)) * out.strides()[d];
+    out_ix /= out.size(d);
+  }
+  return offset;
 }
 
 /**
