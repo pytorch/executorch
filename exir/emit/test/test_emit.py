@@ -958,6 +958,124 @@ class TestEmit(unittest.TestCase):
             f"Stacked outputs mismatch: {et_outputs[1]} vs {eager_outputs[1]}",
         )
 
+    def test_run_emit_scan_view_of_carry_and_buffer(self) -> None:
+        """Views of the carry and of a captured buffer read the values bound to them."""
+        from torch._higher_order_ops.scan import scan
+
+        class ScanViews(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("w", torch.arange(1.0, 5.0))
+
+            def forward(self, xs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                def combine_fn(carry, x):
+                    new_carry = carry.view(2, 2).sum(0).repeat(2) + (
+                        x.unsqueeze(0) * self.w.view(4, 1)
+                    ).sum(0)
+                    return new_carry, new_carry.clone()
+
+                return scan(combine_fn, torch.ones(4), xs)
+
+        f = ScanViews()
+        inputs = (torch.arange(12).float().reshape(3, 4),)
+
+        module = to_edge(
+            export(f, inputs, strict=True),
+            compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+        ).to_executorch(exir.ExecutorchBackendConfig(remove_view_copy=True))
+        op_names = [
+            op.name for op in module.executorch_program.execution_plan[0].operators
+        ]
+        self.assertIn("executorch_prim::et_view", op_names)
+
+        loaded_model = _load_for_executorch_from_buffer(module.buffer)
+        et_outputs = loaded_model(inputs)
+        eager_outputs = f(*inputs)
+        self.assertTrue(
+            torch.allclose(et_outputs[0], eager_outputs[0]),
+            f"Final carry mismatch: {et_outputs[0]} vs {eager_outputs[0]}",
+        )
+        self.assertTrue(
+            torch.allclose(et_outputs[1], eager_outputs[1]),
+            f"Stacked outputs mismatch: {et_outputs[1]} vs {eager_outputs[1]}",
+        )
+
+    def test_run_emit_map_view_of_operand_and_buffer(self) -> None:
+        """Views of a map operand and of a captured buffer read the values bound to them."""
+
+        class MapViews(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("w", torch.arange(1.0, 5.0))
+
+            def forward(self, xs: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                def map_fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                    return x + (y.view(2, 2) * self.w.view(2, 2)).sum(0).repeat(2)
+
+                return torch_map(map_fn, xs, y)
+
+        f = MapViews()
+        inputs = (torch.arange(12).float().reshape(3, 4), torch.arange(4.0))
+
+        module = to_edge(
+            export(f, inputs, strict=True),
+            compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+        ).to_executorch(exir.ExecutorchBackendConfig(remove_view_copy=True))
+        op_names = [
+            op.name for op in module.executorch_program.execution_plan[0].operators
+        ]
+        self.assertIn("executorch_prim::et_view", op_names)
+
+        loaded_model = _load_for_executorch_from_buffer(module.buffer)
+        et_output = loaded_model(inputs)[0]
+        eager_output = f(*inputs)
+        self.assertTrue(
+            torch.allclose(et_output, eager_output),
+            f"Mismatch: {et_output} vs {eager_output}",
+        )
+
+    def test_emit_view_of_sliced_input_is_elided(self) -> None:
+        """The sliced input of scan and map is written every iteration, so its views are elided."""
+        from torch._higher_order_ops.scan import scan
+
+        class ScanSliceView(torch.nn.Module):
+            def forward(self, xs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                def combine_fn(carry, x):
+                    new_carry = carry + x.view(2, 2).sum(0).repeat(2)
+                    return new_carry, new_carry.clone()
+
+                return scan(combine_fn, torch.zeros(4), xs)
+
+        class MapSliceView(torch.nn.Module):
+            def forward(self, xs: torch.Tensor) -> torch.Tensor:
+                def map_fn(x: torch.Tensor) -> torch.Tensor:
+                    return x.view(2, 2).sum(0).repeat(2)
+
+                return torch_map(map_fn, xs)
+
+        inputs = (torch.arange(12).float().reshape(3, 4),)
+        for f in (ScanSliceView(), MapSliceView()):
+            with self.subTest(model=type(f).__name__):
+                module = to_edge(
+                    export(f, inputs, strict=True),
+                    compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+                ).to_executorch(exir.ExecutorchBackendConfig(remove_view_copy=True))
+                op_names = [
+                    op.name
+                    for op in module.executorch_program.execution_plan[0].operators
+                ]
+                self.assertNotIn("executorch_prim::et_view", op_names)
+
+                et_outputs = _load_for_executorch_from_buffer(module.buffer)(inputs)
+                eager_outputs = f(*inputs)
+                if isinstance(eager_outputs, torch.Tensor):
+                    eager_outputs = (eager_outputs,)
+                for i, eager_output in enumerate(eager_outputs):
+                    self.assertTrue(
+                        torch.allclose(et_outputs[i], eager_output),
+                        f"Output {i} mismatch: {et_outputs[i]} vs {eager_output}",
+                    )
+
     def test_emit_scan_add_mul(self) -> None:
         """Test scan with add operation in combine_fn."""
         from torch._higher_order_ops.scan import scan
