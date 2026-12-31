@@ -57,7 +57,9 @@ Tensor& opt_mul_out(
 
           using Vec = at::vec::Vectorized<CTYPE>;
           at::vec::map<CTYPE>(
-              [b_casted](Vec x) { return x * Vec(b_casted); },
+              [b_casted](Vec x) {
+                return utils::internal::wrapping_mul(x, Vec(b_casted));
+              },
               out.mutable_data_ptr<CTYPE>(),
               a.const_data_ptr<CTYPE>(),
               out.numel());
@@ -88,7 +90,7 @@ Tensor& opt_mul_out(
       ET_SWITCH_REALB_TYPES(out_type, ctx, op_name, CTYPE, [&]() {
         using Vec = at::vec::Vectorized<CTYPE>;
         at::vec::map2<CTYPE>(
-            [](Vec x, Vec y) { return x * y; },
+            [](Vec x, Vec y) { return utils::internal::wrapping_mul(x, y); },
             out.mutable_data_ptr<CTYPE>(),
             a.const_data_ptr<CTYPE>(),
             b.const_data_ptr<CTYPE>(),
@@ -108,7 +110,9 @@ Tensor& opt_mul_out(
       });
     } else {
       ET_SWITCH_REALB_TYPES(out_type, ctx, op_name, CTYPE, [&]() {
-        auto mul_lambda = [](auto x, auto y) { return x * y; };
+        auto mul_lambda = [](auto x, auto y) {
+          return utils::internal::wrapping_mul(x, y);
+        };
         torch::executor::
             handle_broadcast_elementwise<CTYPE, /*kCommutative=*/true>(
                 ctx, mul_lambda, a, b, out, selected_optimized_path);
@@ -136,7 +140,9 @@ Tensor& opt_mul_out(
             CTYPE_COMPUTE,
             op_name,
             utils::SupportedTensorDtypes::REALHBBF16>(
-            [](const auto val_a, const auto val_b) { return val_a * val_b; },
+            [](const auto val_a, const auto val_b) {
+              return utils::internal::wrapping_mul(val_a, val_b);
+            },
             ctx,
             a,
             utils::SupportedTensorDtypes::REALHBBF16,
@@ -177,7 +183,9 @@ Tensor& opt_mul_scalar_out(
 
       using Vec = at::vec::Vectorized<CTYPE>;
       at::vec::map<CTYPE>(
-          [b_casted](Vec x) { return x * Vec(b_casted); },
+          [b_casted](Vec x) {
+            return utils::internal::wrapping_mul(x, Vec(b_casted));
+          },
           out.mutable_data_ptr<CTYPE>(),
           a.const_data_ptr<CTYPE>(),
           out.numel());
@@ -191,7 +199,9 @@ Tensor& opt_mul_scalar_out(
           CTYPE_COMPUTE,
           op_name,
           utils::SupportedTensorDtypes::SAME_AS_COMMON>(
-          [val_b](const auto val_a) { return val_a * val_b; },
+          [val_b](const auto val_a) {
+            return utils::internal::wrapping_mul(val_a, val_b);
+          },
           ctx,
           a,
           utils::SupportedTensorDtypes::REALHBBF16,
