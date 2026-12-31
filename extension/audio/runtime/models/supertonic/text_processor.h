@@ -60,6 +60,7 @@ class UnicodeProcessor {
   std::vector<std::string> chunks(
       const std::string& text,
       const std::string& language) const;
+  std::vector<std::string> sentences(const std::string& text) const;
   void configure_vocabulary(int64_t vocabulary_size);
   // Tokenizes one text without cleaning it up.
   TextBatch tokenize(const std::string& text, const std::string& language)

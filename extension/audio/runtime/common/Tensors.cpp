@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+
+#include <executorch/extension/audio/runtime/common/ModelIo.h>
 
 namespace executorch::extension::audio {
 namespace {
@@ -65,6 +68,22 @@ std::vector<float> to_floats(const ptn::OwnedTensor& tensor) {
     values[k] = tensor.dtype == ptn::kHalf ? half_to_float(bits)
                                            : bfloat16_to_float(bits);
   }
+  return values;
+}
+
+std::vector<float> load_f32_tensor(
+    const std::filesystem::path& path,
+    std::string_view key,
+    const std::vector<int64_t>& shape) {
+  const auto file = path.string();
+  const auto tensor = ptn::load_safetensor(file, std::string(key));
+  require(
+      tensor.dtype == ptn::kFloat && tensor.sizes == shape,
+      file + ": " + std::string(key) + " must be F32 " + shape_string(shape) +
+          ", got " + ptn::scalar_type_name(tensor.dtype) + " " +
+          shape_string(tensor.sizes));
+  auto values = to_floats(tensor);
+  require_finite(values, file + ": " + std::string(key));
   return values;
 }
 

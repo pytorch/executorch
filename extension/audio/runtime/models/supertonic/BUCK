@@ -1,3 +1,4 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -8,4 +9,49 @@ runtime.cxx_library(
     headers = ["unicode_token_table.h"],
     exported_headers = ["text_processor.h"],
     visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+runtime.cxx_library(
+    name = "supertonic",
+    srcs = ["SupertonicModel.cpp"],
+    exported_headers = [
+        "SupertonicModel.h",
+        "SupertonicTextNormalizer.h",
+    ],
+    exported_deps = [
+        ":host_helpers",
+        "//executorch/extension/audio/runtime/tts:tts_model",
+    ],
+    deps = [
+        "//executorch/extension/audio/runtime/common:common",
+        "//executorch/extension/audio/runtime/tts:voices",
+    ],
+    visibility = ["//executorch/extension/audio/runtime/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "supertonic_model_test",
+    srcs = ["test/SupertonicModelTest.cpp"],
+    deps = [
+        ":supertonic",
+        ":host_helpers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_supertonic_session",
+    srcs = ["test/test_supertonic_session.py"],
+    env = {
+        "ET_AUDIO": "$(location //executorch/extension/audio/apps/cli:et_audio)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir:lib",
+        "//executorch/exir/native:native",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
 )

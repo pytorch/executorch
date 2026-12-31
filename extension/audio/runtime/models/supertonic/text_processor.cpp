@@ -423,6 +423,11 @@ std::vector<std::string> UnicodeProcessor::chunks(
   return chunk_text_impl(text, chunk_limit(language), *data_);
 }
 
+std::vector<std::string> UnicodeProcessor::sentences(
+    const std::string& text) const {
+  return chunk_text_impl(text, 0, *data_);
+}
+
 void UnicodeProcessor::configure_vocabulary(int64_t vocabulary_size) {
   if (vocabulary_size <= 0) {
     throw std::invalid_argument("text vocabulary size must be positive");

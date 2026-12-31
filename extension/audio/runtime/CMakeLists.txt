@@ -31,6 +31,9 @@ add_library(
   models/pocket_tts/PocketTtsModel.cpp
   models/pocket_tts/PocketTtsText.cpp
   models/pocket_tts/PocketTtsTextNormalizer.cpp
+  models/supertonic/SupertonicModel.cpp
+  models/supertonic/text_processor.cpp
+  models/supertonic/unicode_token_table.cpp
   tts/TtsModel.cpp
   tts/TtsModels.cpp
   tts/TtsProfile.cpp
@@ -103,6 +106,7 @@ if(EXECUTORCH_BUILD_TESTS)
     models/pocket_tts/test/PocketTtsModelTest.cpp
     models/pocket_tts/test/PocketTtsSessionTest.cpp
     models/pocket_tts/test/PocketTtsTextTest.cpp
+    models/supertonic/test/SupertonicModelTest.cpp
     tts/test/TextNormalizerTest.cpp
     tts/test/TtsModelTest.cpp
     tts/test/TtsProfileTest.cpp
