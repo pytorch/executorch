@@ -12,7 +12,7 @@ from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from huggingface_hub import hf_hub_download, HfApi, snapshot_download
+from huggingface_hub import hf_hub_download, HfApi, ModelInfo, snapshot_download
 from huggingface_hub.constants import HF_HUB_OFFLINE
 
 from .spec import HubFile, ModelOptions, ModelSpec
@@ -61,6 +61,14 @@ class CheckpointSource:
             self.repo_id, revision=self.revision, allow_patterns=sorted(patterns)
         )
         return Checkpoint(Path(directory), spec, self.revision, self.hub_files)
+
+
+def hub_files(repo_id: str, info: ModelInfo) -> dict[str, HubFile]:
+    return {
+        f.rfilename: HubFile(repo_id, info.sha, f.rfilename, f.lfs.size, f.lfs.sha256)
+        for f in info.siblings
+        if f.lfs is not None
+    }
 
 
 def _select(
@@ -137,16 +145,11 @@ def inspect_checkpoint(
         else None
     )
     spec = _select(available, family, config, files, source)
-    hub_files = {
-        f.rfilename: HubFile(repo_id, info.sha, f.rfilename, f.lfs.size, f.lfs.sha256)
-        for f in info.siblings
-        if f.lfs is not None
-    }
     return CheckpointSource(
         spec,
         config.parent if config is not None else None,
         repo_id,
         info.sha,
         files,
-        hub_files,
+        hub_files(repo_id, info),
     )

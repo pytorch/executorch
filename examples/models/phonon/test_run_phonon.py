@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from executorch.examples.audio.flow_lm_programs import ExecuTorchPrograms
 from executorch.examples.models.phonon.run_phonon import (
+    default_voice_path,
     frame_budget,
     NoiseGenerator,
     PhononRunner,
@@ -29,15 +30,28 @@ from executorch.extension.audio.export.tests.flow_lm_fixtures import (
 
 
 class TestHost(unittest.TestCase):
+    def test_default_voice_is_the_first_packaged_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "voices.json").write_text(
+                '{"voices":[{"file":"voice-first.safetensors"},'
+                '{"file":"voice-alt.safetensors"}]}'
+            )
+            self.assertEqual(default_voice_path(root), root / "voice-first.safetensors")
+            (root / "voice-alt.safetensors").touch()
+            self.assertEqual(default_voice_path(root), root / "voice-alt.safetensors")
+
     def test_prepare_text(self):
         self.assertEqual(prepare_text("  hello   world "), ("Hello world.", 3))
         self.assertEqual(
             prepare_text("one two three four five?"), ("One two three four five?", 1)
         )
 
-    def test_prepare_text_uses_ascii_rules(self):
-        self.assertEqual(prepare_text("élan"), ("élan.", 3))
-        self.assertEqual(prepare_text("café"), ("Café", 3))
+    def test_prepare_text_handles_latin_1_letters(self):
+        self.assertEqual(prepare_text("élan"), ("Élan.", 3))
+        self.assertEqual(prepare_text("él llegó al café"), ("Él llegó al café.", 3))
+        self.assertEqual(prepare_text("3º"), ("3º.", 3))
+        self.assertEqual(prepare_text("÷ ×"), ("÷ ×", 3))
 
     def test_noise_generator(self):
         # The first splitmix64 output for seed 0.

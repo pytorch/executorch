@@ -95,7 +95,8 @@ def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None
     g = torch.Generator().manual_seed(0)
     seq = torch.export.Dim("seq", min=1, max=cfg.max_prefill)
     length = 5
-    voice_inputs = torch.randn(1, length, d, generator=g)
+    voice_dim = voice_embed.input_dim if voice_embed is not None else d
+    voice_inputs = torch.randn(1, length, voice_dim, generator=g)
     embeds = torch.randn(1, length, d, generator=g)
     noise = torch.zeros(1, ld)
     positions = torch.arange(length)
@@ -118,7 +119,7 @@ def prepare_methods(model, *, text_embed, flow_lm, mimi_decode, voice_embed=None
             (voice_inputs,),
             ({1: seq},),
             {
-                "inputs": [tensor_spec("voice", [1, "S", d])],
+                "inputs": [tensor_spec("voice", [1, "S", voice_dim])],
                 "outputs": [tensor_spec("embeds", [1, "S", d])],
             },
         )

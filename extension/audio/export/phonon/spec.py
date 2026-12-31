@@ -10,7 +10,7 @@ from ..spec import Asset, ModelSpec
 
 def assets(runtime):
     return (
-        Asset("tokenizer.model"),
+        Asset("tokenizer.model", role="sentencepiece_tokenizer"),
         Asset("default-voice.safetensors", role="default_voice"),
         Asset("tokenizer.json", role="tokenizer", optional=runtime == "ptn"),
     )

@@ -34,7 +34,7 @@ python -m executorch.examples.models.phonon.run_phonon \
 
 Export downloads `gradium/phonon-31m-en` at a pinned revision (or reads
 a local directory supplied to `--model`) and writes `phonon.pte`, `phonon.json` (the inputs and
-outputs of its four methods), the tokenizer and the default voice.
+outputs of its four methods), the tokenizer, `voices.json` and the default voice.
 `--voice` takes another voice from
 [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices);
 `--temperature` (0.3 by default, 0 for no noise) and `--seed` control sampling.
@@ -112,8 +112,21 @@ The Transformers release loads the FlowLM weights through
 streaming Mimi decoder from the bundled codec weights. Older checkpoints with
 a `flow_lm` and `mimi` config also support the original loader.
 
-Phonon reads English only. Spell out numbers and symbols. The export tests compare
-a small random model with a reference implementation of the official runtime.
+`--model` also takes `gradium/phonon-40m-en`, `gradium/phonon-40m-es` and
+`gradium/phonon-13.3m-en`. These are gated and licensed for non-commercial use
+only (CC BY-NC 4.0), so accept the terms on the model page and run `hf auth login`
+first. Spell out numbers and symbols.
+
+The package's `voices.json` lists the bundled voice, which is the default, and the
+[Gradium presets](https://huggingface.co/gradium/phonon-voices) for the
+checkpoint's language. To add a preset such as `easton`, save its `source` file in
+the package under the name in `file`. Then choose it with `--voice=easton` in
+[`et_audio`](../../../extension/audio/apps/cli/et_audio.cpp). A local checkpoint or
+offline export lists only the bundled voice, and so does one that can't reach the
+preset repository.
+
+The export tests compare a small random model with a reference implementation
+of the official runtime.
 The runner tests exercise its text handling, noise and streaming state.
 
 ```bash

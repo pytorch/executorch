@@ -33,6 +33,12 @@ You can also pass an eager model to `export_audio`. Set `family` to its model
 family and `assets_dir` to the directory containing its tokenizer and other
 required files.
 
+## Model-specific options
+
+See [Phonon](../../../examples/models/phonon/README.md) and
+[Pocket TTS](../../../examples/models/pocket_tts/README.md) for their voice and
+language options.
+
 ## Quantization
 
 Weight quantization can shrink an export by storing weights at lower precision.

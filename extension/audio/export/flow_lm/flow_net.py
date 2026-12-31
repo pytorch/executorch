@@ -65,12 +65,21 @@ class FinalLayer(nn.Module):
 
 
 class FlowNet(nn.Module):
-    """Predicts the latent velocity for a flow-matching step."""
-
-    def __init__(self, dim: int, latent_dim: int, depth: int):
+    def __init__(
+        self,
+        dim: int,
+        latent_dim: int,
+        depth: int,
+        *,
+        condition_dim: int | None = None,
+        drifting: bool = False,
+    ):
         super().__init__()
-        self.time_embed = nn.ModuleList([TimestepEmbedder(dim), TimestepEmbedder(dim)])
-        self.cond_embed = nn.Linear(dim, dim)
+        self.drifting = drifting
+        self.time_embed = nn.ModuleList(
+            [] if drifting else [TimestepEmbedder(dim), TimestepEmbedder(dim)]
+        )
+        self.cond_embed = nn.Linear(condition_dim or dim, dim)
         self.input_proj = nn.Linear(latent_dim, dim)
         self.res_blocks = nn.ModuleList(AdaLNResBlock(dim) for _ in range(depth))
         self.final_layer = FinalLayer(dim, latent_dim)
@@ -81,10 +90,14 @@ class FlowNet(nn.Module):
         return (self.time_embed[0](s) + self.time_embed[1](t)) / 2
 
     def forward(
-        self, c: torch.Tensor, x: torch.Tensor, t_cond: torch.Tensor
+        self, c: torch.Tensor, x: torch.Tensor, t_cond: torch.Tensor | None
     ) -> torch.Tensor:
         x = self.input_proj(x)
-        y = t_cond + self.cond_embed(c)
+        y = self.cond_embed(c)
+        if not self.drifting:
+            if t_cond is None:
+                raise ValueError("LSD flow requires a time condition")
+            y = t_cond + y
         for block in self.res_blocks:
             x = block(x, y)
         return self.final_layer(x, y)

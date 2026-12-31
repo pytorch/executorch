@@ -29,7 +29,7 @@ def mimi_state_spec(
     if rope_offset:
         spec.append(("rope_offset", (1,)))
     mult = 2 ** len(cfg.ratios)
-    spec.append(("init_conv_prev", (1, cfg.mimi_dim, cfg.kernel_size - 1)))
+    spec.append(("init_conv_prev", (1, cfg.mimi_hidden_dim, cfg.kernel_size - 1)))
     for j, ratio in enumerate(cfg.ratios, 1):
         c = mult * cfg.n_filters // 2
         spec += [
@@ -87,6 +87,7 @@ class MimiDecodeStep(nn.Module):
                 self.register_buffer(name, value)
         self.quantizer = mimi.quantizer
         self.upsample = mimi.upsample
+        self.transformer_input_proj = mimi.decoder_transformer.input_proj
         # CUDA shares weights by name, so this must differ from FlowLMStep.layers.
         self.transformer_layers = mimi.decoder_transformer.transformer.layers
         self.decoder = mimi.decoder.model
@@ -105,7 +106,7 @@ class MimiDecodeStep(nn.Module):
             cfg.mimi_context,
             cfg.mimi_heads,
             cfg.mimi_head_dim,
-            cfg.mimi_dim,
+            cfg.mimi_hidden_dim,
         )
         qkv = layer.self_attn.in_proj(layer.norm1(x))
         q = qkv[:, :d].reshape(1, t, h, hd)
@@ -147,14 +148,14 @@ class MimiDecodeStep(nn.Module):
         x, up_partial = self.upsample(x, up_partial)
 
         seen_all = torch.cat([seen, self.ones_seen], 3)
-        x = x.reshape(cfg.mimi_dim, t).transpose(0, 1)
+        x = self.transformer_input_proj(x.reshape(cfg.mimi_dim, t).transpose(0, 1))
         new_kv = []
         for i, layer in enumerate(self.transformer_layers):
             x, k, v = self._attention(
                 layer, x, kv[2 * i], kv[2 * i + 1], seen_all, positions
             )
             new_kv += [k, v]
-        x = x.transpose(0, 1).reshape(1, cfg.mimi_dim, t)
+        x = x.transpose(0, 1).reshape(1, cfg.mimi_hidden_dim, t)
 
         m = self.decoder
         new_convs = []

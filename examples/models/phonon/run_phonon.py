@@ -16,6 +16,7 @@ head, the end-of-speech rule, and feeding next_embeds and the Mimi state back.
 """
 
 import argparse
+import json
 import math
 import re
 import time
@@ -36,7 +37,7 @@ def prepare_text(text: str) -> Tuple[str, int]:
     letter or digit. Returns the text and how many frames to keep generating
     after the end-of-speech logit fires (3 for texts of up to 4 words, else 1).
 
-    Only ASCII letters and digits count. Numbers, symbols,
+    Only ASCII letters and digits and Latin-1 letters count. Numbers, symbols,
     abbreviations, URLs and other non-word input are not normalized (the
     official runtime has English rules for them)."""
     words = text.split()
@@ -44,9 +45,9 @@ def prepare_text(text: str) -> Tuple[str, int]:
     if not text:
         return text, 3
     frames_after_eos = 3 if len(words) <= 4 else 1
-    if "a" <= text[0] <= "z":
+    if re.match("[a-zà-öø-þ]", text):
         text = text[0].upper() + text[1:]
-    if text[-1].isascii() and text[-1].isalnum():
+    if re.search("[0-9A-Za-zªºÀ-ÖØ-öø-ÿ]$", text):
         text += "."
     return text, frames_after_eos
 
@@ -226,6 +227,12 @@ def write_wav(path: str | Path, pcm: np.ndarray, sample_rate: int) -> None:
         f.writeframes(pcm16.astype("<i2").tobytes())
 
 
+def default_voice_path(model_dir: Path) -> Path:
+    voices = json.loads((model_dir / "voices.json").read_text())["voices"]
+    paths = [model_dir / voice["file"] for voice in voices]
+    return next((path for path in paths if path.is_file()), paths[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="phonon.pte")
@@ -235,8 +242,7 @@ def main():
     )
     parser.add_argument(
         "--voice",
-        help="Voice .safetensors with speaker_wavs (default: default-voice.safetensors "
-        "next to the model)",
+        help="Voice .safetensors with speaker_wavs (default: the bundled voice)",
     )
     parser.add_argument("--text", required=True)
     parser.add_argument("--output", default="phonon.wav")
@@ -255,7 +261,7 @@ def main():
         load_tokenizer(args.tokenizer or model_dir / "tokenizer.json"),
     )
     load_s = time.perf_counter() - t0
-    voice = load_voice(args.voice or model_dir / "default-voice.safetensors")
+    voice = load_voice(args.voice or default_voice_path(model_dir))
     t0 = time.perf_counter()
     pcm, info = runner.synthesize(args.text, voice, args.temperature, args.seed)
     synth_s = time.perf_counter() - t0

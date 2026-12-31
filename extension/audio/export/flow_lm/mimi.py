@@ -93,7 +93,7 @@ class SEANetDecoder(nn.Module):
         super().__init__()
         mult = 2 ** len(cfg.ratios)
         layers: List[nn.Module] = [
-            StreamingConv1d(cfg.mimi_dim, mult * cfg.n_filters, cfg.kernel_size)
+            StreamingConv1d(cfg.mimi_hidden_dim, mult * cfg.n_filters, cfg.kernel_size)
         ]
         for ratio in cfg.ratios:
             cin = mult * cfg.n_filters
@@ -110,8 +110,13 @@ class SEANetDecoder(nn.Module):
 class MimiTransformer(nn.Module):
     def __init__(self, cfg: MimiConfig):
         super().__init__()
+        self.input_proj = (
+            nn.Linear(cfg.mimi_dim, cfg.mimi_hidden_dim, bias=False)
+            if cfg.mimi_dim != cfg.mimi_hidden_dim
+            else nn.Identity()
+        )
         self.transformer = Transformer(
-            cfg.mimi_layers, cfg.mimi_dim, cfg.mimi_ffn_dim, True
+            cfg.mimi_layers, cfg.mimi_hidden_dim, cfg.mimi_ffn_dim, True
         )
 
 

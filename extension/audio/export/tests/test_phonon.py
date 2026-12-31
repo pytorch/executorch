@@ -8,8 +8,13 @@ import copy
 import json
 import tempfile
 import unittest
+import warnings
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import httpx
 import torch
 from executorch.exir import to_edge_transform_and_lower
 from executorch.extension.audio.export.adapter import TargetProfile
@@ -22,7 +27,9 @@ from executorch.extension.audio.export.flow_lm.step import FlowLMStep
 from executorch.extension.audio.export.lowering import lower
 from executorch.extension.audio.export.phonon.adapter import Adapter
 from executorch.extension.audio.export.phonon.model import Phonon, PhononConfig
+from executorch.extension.audio.export.phonon.voices import VOICE_DIM, VOICES_REVISION
 from executorch.extension.audio.export.quantization import quantize, QuantPlan
+from executorch.extension.audio.export.spec import HubFile
 
 from executorch.extension.audio.export.tests.flow_lm_fixtures import (
     random_model,
@@ -40,6 +47,9 @@ from executorch.extension.audio.export.transforms import (
     LayerNormFromRMSNorm,
     SiLUFromSigmoid,
 )
+from executorch.extension.pybindings.portable_lib import _load_for_executorch
+from huggingface_hub.hf_api import BlobLfsInfo, RepoSibling
+from safetensors.torch import save_file
 from torch.export import export
 
 TINY = tiny_config("phonon")
@@ -122,9 +132,41 @@ def max_diff(a: torch.Tensor, b: torch.Tensor) -> float:
 class TestConfig(unittest.TestCase):
     def test_official_config_matches_defaults(self):
         cfg = PhononConfig.from_dict(official_config())
-        self.assertEqual(cfg, PhononConfig())
+        self.assertEqual(
+            cfg,
+            PhononConfig(
+                flow_dim=512,
+                audio_prompt_dim=512,
+                mimi_transformer_dim=512,
+                languages=("en",),
+            ),
+        )
         self.assertEqual(cfg.frame_samples, 1920)
         self.assertEqual(cfg.upsample_stride, 16)
+
+    def test_drifting_checkpoint_config_uses_separate_widths(self):
+        data = official_config()
+        data["audio_prompt_dim"] = 64
+        data["flow_lm"].update(
+            d_model=48,
+            num_heads=3,
+            lut_dim=48,
+            flow_dim=24,
+            flow_type="drifting",
+            flow_decode="direct",
+        )
+        data["mimi"].update(
+            dimension=48,
+            transformer_d_model=24,
+            decoder_dimension=24,
+            transformer_num_heads=2,
+        )
+        cfg = PhononConfig.from_dict(data)
+        self.assertTrue(cfg.drifting)
+        self.assertEqual((cfg.dim, cfg.flow_dim, cfg.audio_prompt_dim), (48, 24, 64))
+        self.assertEqual(
+            (cfg.mimi_dim, cfg.mimi_hidden_dim, cfg.mimi_head_dim), (48, 24, 12)
+        )
 
     def test_rejects_unsupported_variant(self):
         data = official_config()
@@ -158,6 +200,146 @@ class TestPrograms(unittest.TestCase):
                 self.assertLess(max_diff(latent, ref_latent.view(1, -1)), 1e-4)
                 self.assertLess(max_diff(eos, ref_eos), 1e-4)
                 prev, pos = ref_latent, pos + 1
+
+    def test_drifting_exports_independent_prompt_and_mimi_widths(self):
+        cfg = replace(
+            TINY,
+            flow_dim=TINY.dim // 2,
+            drifting=True,
+            audio_prompt_dim=TINY.dim + 8,
+            mimi_transformer_dim=TINY.mimi_dim // 2,
+        )
+        reference_model = random_model(cfg)
+        model = copy.deepcopy(reference_model).to_half_split_rope()
+        self.assertIn("mimi_decode", lower(prepare(model, "native")).program.methods)
+        program = lower(prepare(model, "xnnpack")).program.get_pte_buffer()
+        flow = FlowLMReference(reference_model)
+        mimi = MimiReference(reference_model)
+        gen = torch.Generator().manual_seed(0)
+        prompt = torch.randn(1, 4, cfg.audio_prompt_dim, generator=gen)
+        want = reference_model.voice_embedding()(prompt)
+        flow.prompt(want)
+        state = mimi_zero_state(cfg)
+        with tempfile.TemporaryDirectory() as directory, torch.no_grad():
+            path = Path(directory) / "phonon.pte"
+            path.write_bytes(program)
+            runner = _load_for_executorch(str(path))
+            embeds = runner.run_method("voice_embed", (prompt,))[0]
+            torch.testing.assert_close(embeds, want)
+            runner.run_method(
+                "flow_lm", (embeds, torch.arange(4), torch.zeros(1, cfg.latent_dim))
+            )
+            embeds = model.flow_lm.bos_embeds()
+            prev = None
+            for pos in range(4, 6):
+                noise = torch.randn(1, cfg.latent_dim, generator=gen)
+                latent, eos, embeds = runner.run_method(
+                    "flow_lm", (embeds, torch.tensor([pos]), noise)
+                )
+                prev, want_eos = flow.step(prev, noise)
+                torch.testing.assert_close(latent, prev[:, 0], atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(eos, want_eos, atol=1e-4, rtol=1e-4)
+                pcm, *state = runner.run_method(
+                    "mimi_decode", (latent[:, None], *state)
+                )
+                torch.testing.assert_close(pcm, mimi.decode(prev), atol=1e-4, rtol=1e-4)
+                state = [value.clone() for value in state]
+
+    def test_lists_presets_for_the_checkpoint_language(self):
+        model = random_model(
+            replace(
+                TINY,
+                languages=("en",),
+                audio_prompt_dim=VOICE_DIM,
+            )
+        )
+        target = TargetProfile.for_backend("native")
+        presets = {
+            "samples/en/en-us/male/1_easton_LMDIYE0Oa377Qh6Z.ogg": "LMDIYE0Oa377Qh6Z",
+            "samples/31m/en/characters/old_mortlake_lX3LavMNdlIbgEHH/line_1.ogg": "lX3LavMNdlIbgEHH",
+            "samples/es/es-es/male/5_izan_Ejb29qHnSOK0cIHY.ogg": "Ejb29qHnSOK0cIHY",
+        }
+        info = SimpleNamespace(
+            sha=VOICES_REVISION,
+            siblings=[
+                *(RepoSibling(rfilename=path) for path in presets),
+                *(
+                    RepoSibling(
+                        rfilename=f"voices/{name}.safetensors",
+                        lfs=BlobLfsInfo(size=9, sha256=name * 4, pointer_size=1),
+                    )
+                    for name in presets.values()
+                ),
+            ],
+        )
+        easton = {"easton": "voices/LMDIYE0Oa377Qh6Z.safetensors"}
+        mortlake = {"old_mortlake": "voices/lX3LavMNdlIbgEHH.safetensors"}
+        lookup = "executorch.extension.audio.export.phonon.voices.HfApi.model_info"
+        failure = httpx.ConnectError("offline")
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "default-voice.safetensors"
+            save_file({"speaker_wavs": torch.ones(1, VOICE_DIM, 3)}, str(path))
+            for case, bundled_sha256, result, expected in (
+                ("preset", "LMDIYE0Oa377Qh6Z" * 4, info, easton | mortlake),
+                ("other voice", "a" * 64, info, {"default": None} | easton | mortlake),
+                ("failed lookup", "a" * 64, failure, {"default": None}),
+                ("local", None, info, {"default": None}),
+            ):
+                hub_files = bundled_sha256 and {
+                    path.name: HubFile(
+                        "org/model", "f" * 40, path.name, 1, bundled_sha256
+                    )
+                }
+                with (
+                    self.subTest(case),
+                    patch(lookup, side_effect=[result]),
+                    warnings.catch_warnings(record=True) as caught,
+                ):
+                    warnings.simplefilter("always")
+                    prepared = Adapter(hub_files).prepare(model, target)
+                self.assertEqual(
+                    any("Couldn't list the voices" in str(w.message) for w in caught),
+                    result is failure,
+                )
+                assets = {asset.filename: asset for asset in prepared.assets}
+                voice = f"voice-{next(iter(expected))}.safetensors"
+                self.assertEqual(
+                    [name for name in assets if name.startswith("voice-")], [voice]
+                )
+                catalog = json.loads(assets["voices.json"].resolve(directory))
+                self.assertEqual(catalog["languages"], ["en"])
+                self.assertEqual(
+                    {
+                        voice["name"]: voice.get("source", {}).get("path")
+                        for voice in catalog["voices"]
+                    },
+                    expected,
+                )
+                self.assertEqual(catalog["voices"][0]["file"], voice)
+            self.assertEqual(assets[voice].resolve(directory), path)
+            validate = assets[voice].validate
+            validate(path)
+            for voice in (
+                torch.ones(1, VOICE_DIM + 1, 3),
+                torch.ones(1, VOICE_DIM, 3, dtype=torch.float64),
+            ):
+                save_file({"speaker_wavs": voice}, str(path))
+                with self.assertRaisesRegex(ValueError, "F32, F16 or BF16"):
+                    validate(path)
+
+    def test_checkpoint_without_languages_lists_only_the_bundled_voice(self):
+        checkpoint = HubFile("org/model", "f" * 40, "model.safetensors", 1, "a")
+        model = random_model(replace(TINY, audio_prompt_dim=VOICE_DIM))
+        assets = Adapter({checkpoint.path: checkpoint}).package_assets(
+            model, None, "ptn"
+        )
+        catalog = next(asset for asset in assets if asset.filename == "voices.json")
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "default-voice.safetensors").write_bytes(b"voice")
+            contents = json.loads(catalog.resolve(Path(folder)))
+        self.assertEqual(contents["languages"], [])
+        self.assertEqual([voice["name"] for voice in contents["voices"]], ["default"])
 
     def test_flow_lm_custom_sdpa_matches_reference(self):
         self._check_flow_lm(prepare(self.model, "xnnpack").modules["flow_lm"])
@@ -294,7 +476,6 @@ class TestPrograms(unittest.TestCase):
 
 class TestCheckpoint(unittest.TestCase):
     def test_strict_load_drops_only_training_tensors(self):
-        from safetensors.torch import save_file
 
         model = random_model(TINY, seed=0)
         state = {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}

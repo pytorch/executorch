@@ -68,7 +68,12 @@ class FlowLMStep(nn.Module):
         self.input_linear, self.flow_net = lm.input_linear, lm.flow_net
         with torch.no_grad():
             self.register_buffer("cond", lm.summed_conditions().clone())
-            self.register_buffer("t_cond", lm.flow_net.lsd_time_condition().clone())
+            time = (
+                None
+                if lm.flow_net.drifting
+                else lm.flow_net.lsd_time_condition().clone()
+            )
+            self.register_buffer("t_cond", time)
         self.register_buffer(
             "rope_inv_freq", rope_inv_freq(cfg.head_dim, cfg.max_period)
         )
@@ -93,7 +98,8 @@ class FlowLMStep(nn.Module):
         x = self._decode(embeds, cache_position)
         h = self.out_norm(x[:, -1, :])
         # Delegates can require outputs in computation order.
-        latent = noise + self.flow_net(h, noise, self.t_cond)
+        update = self.flow_net(h, noise, self.t_cond)
+        latent = update if self.flow_net.drifting else noise + update
         eos_logit = self.out_eos(h)
         next_embeds = self.input_linear(latent).reshape(1, 1, self.cfg.dim) + self.cond
         return latent, eos_logit, next_embeds

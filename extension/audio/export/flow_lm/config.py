@@ -33,6 +33,7 @@ class MimiConfig:
     sample_rate: int = 24000
     frame_rate: float = 12.5
     mimi_dim: int = 512
+    mimi_transformer_dim: int | None = None
     n_filters: int = 64
     ratios: tuple[int, ...] = (6, 5, 4)
     kernel_size: int = 7
@@ -46,8 +47,12 @@ class MimiConfig:
     mimi_max_period: float = 10000.0
 
     @property
+    def mimi_hidden_dim(self) -> int:
+        return self.mimi_transformer_dim or self.mimi_dim
+
+    @property
     def mimi_head_dim(self) -> int:
-        return self.mimi_dim // self.mimi_heads
+        return self.mimi_hidden_dim // self.mimi_heads
 
     @property
     def hop_length(self) -> int:
