@@ -89,6 +89,12 @@ add_executable(
   executorch_pico main.cpp ${MODEL_PTE_C} # Use the full path to be explicit
 )
 
+option(USE_MOBILENET_V2 "Classify photos with MobileNetV2, not digits" OFF)
+if(USE_MOBILENET_V2)
+  target_sources(executorch_pico PRIVATE mobilenet_v2.cpp)
+  target_compile_definitions(executorch_pico PRIVATE USE_MOBILENET_V2)
+endif()
+
 # Ensure model data is injected before building
 add_dependencies(executorch_pico inject_model_data)
 
