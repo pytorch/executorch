@@ -52,6 +52,13 @@ Keep the model and runner alive for the session's lifetime.
 - For `.pte`, use the same `PteProgram` for validation and execution.
   A loaded `.pte` program serves one session at a time.
 
+Some models clean up the text before they split it, such as its punctuation and
+capitals. To replace a model's rules, pass a
+[`TextNormalizer`](tts/TextNormalizer.h) to `create_session` and keep it alive as
+long as the session. To skip cleanup, set `TtsInput::normalize_text` to `false`.
+This also skips it for the pieces of a long sentence, which then get no capital or
+final period.
+
 See the [TTS interface](tts/TtsModel.h) and [example caller](../apps/cli/et_audio.cpp).
 
 ### Building the CLI with CMake

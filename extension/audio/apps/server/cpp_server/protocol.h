@@ -66,6 +66,7 @@ struct WorkerCapabilities {
   std::string input_kind;
   bool supports_temperature = false;
   bool supports_speed = false;
+  bool normalizes_text = false;
   bool supports_cancel = false;
   int max_sessions = 1;
 };
@@ -83,6 +84,7 @@ struct SpeechRequest {
   std::optional<std::string> response_format = std::string("wav");
   std::optional<std::string> stream_format = std::string("audio");
   std::optional<double> speed;
+  std::optional<bool> normalize_text;
   std::optional<std::string> instructions;
   std::optional<double> temperature;
   std::optional<SeedInput> seed;
@@ -92,6 +94,7 @@ struct ValidatedSpeechRequest {
   std::optional<std::string> voice;
   std::optional<std::string> language;
   std::optional<double> speed;
+  bool normalize_text = true;
   std::string response_format;
   std::optional<double> temperature;
   uint64_t seed = 0;
@@ -242,6 +245,20 @@ inline std::optional<double> parse_optional_number(
   return it->get<double>();
 }
 
+inline std::optional<bool> parse_optional_bool(
+    const nlohmann::json& obj,
+    const char* field) {
+  const auto it = obj.find(field);
+  if (it == obj.end() || it->is_null()) {
+    return std::nullopt;
+  }
+  if (!it->is_boolean()) {
+    throw make_validation_error(
+        std::string("body.") + field, "Input should be a valid boolean");
+  }
+  return it->get<bool>();
+}
+
 inline std::optional<SeedInput> parse_optional_seed(const nlohmann::json& obj) {
   const auto it = obj.find("seed");
   if (it == obj.end() || it->is_null()) {
@@ -274,7 +291,7 @@ inline SpeechRequest parse_speech_request(const nlohmann::json& body) {
     throw make_validation_error("body", "Input should be a valid dictionary");
   }
 
-  static constexpr std::array<std::string_view, 12> kAllowedFields = {
+  static constexpr std::array<std::string_view, 13> kAllowedFields = {
       "model",
       "input",
       "voice",
@@ -282,6 +299,7 @@ inline SpeechRequest parse_speech_request(const nlohmann::json& body) {
       "response_format",
       "stream_format",
       "speed",
+      "normalize_text",
       "instructions",
       "temperature",
       "seed",
@@ -325,6 +343,7 @@ inline SpeechRequest parse_speech_request(const nlohmann::json& body) {
   req.stream_format = detail::parse_optional_string(
       body, "stream_format", std::string("audio"));
   req.speed = detail::parse_optional_number(body, "speed");
+  req.normalize_text = detail::parse_optional_bool(body, "normalize_text");
   req.instructions =
       detail::parse_optional_string(body, "instructions", std::nullopt);
   req.temperature = detail::parse_optional_number(body, "temperature");
@@ -397,6 +416,7 @@ inline ValidatedSpeechRequest validate_speech_request(
       .voice = std::move(voice),
       .language = std::move(language),
       .speed = speed,
+      .normalize_text = req.normalize_text.value_or(true),
       .response_format = std::move(fmt),
       .temperature = req.temperature,
       .seed = seed,
@@ -461,6 +481,7 @@ inline nlohmann::json build_model_list_json(
                {"voices", caps.voices},
                {"languages", caps.languages},
                {"supports_speed", caps.supports_speed},
+               {"normalizes_text", caps.normalizes_text},
            },
        })},
   };

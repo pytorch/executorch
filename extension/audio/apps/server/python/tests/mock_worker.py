@@ -45,6 +45,7 @@ def main() -> None:
     parser.add_argument("--supports-temperature", action="store_true")
     parser.add_argument("--no-cancel", action="store_true")
     parser.add_argument("--supports-speed", action="store_true")
+    parser.add_argument("--normalizes-text", action="store_true")
     parser.add_argument("--voices", default="")
     parser.add_argument("--languages", default="")
     parser.add_argument("--sample-rate", type=int, default=24000)
@@ -69,6 +70,7 @@ def main() -> None:
         "input_kind": args.input_kind,
         "supports_temperature": args.supports_temperature,
         "supports_speed": args.supports_speed,
+        "normalizes_text": args.normalizes_text,
         "supports_cancel": control_fd is not None,
         "max_sessions": 1,
     }

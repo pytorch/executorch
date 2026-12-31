@@ -6,8 +6,14 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.cxx_library,
     name = "pocket_tts",
-    srcs = ["PocketTtsModel.cpp"],
-    exported_headers = ["PocketTtsModel.h"],
+    srcs = [
+        "PocketTtsModel.cpp",
+        "PocketTtsTextNormalizer.cpp",
+    ],
+    exported_headers = [
+        "PocketTtsModel.h",
+        "PocketTtsTextNormalizer.h",
+    ],
     exported_deps = ["//executorch/extension/audio/runtime/tts:tts_model"],
     deps = [
         "//executorch/extension/audio/runtime/common:common",

@@ -105,6 +105,7 @@ def _parse_capabilities(msg: dict[str, Any]) -> WorkerCapabilities:
         input_kind=str(msg.get("input_kind", "text")),
         supports_temperature=bool(msg.get("supports_temperature", False)),
         supports_speed=bool(msg.get("supports_speed", False)),
+        normalizes_text=bool(msg.get("normalizes_text", False)),
         supports_cancel=bool(msg.get("supports_cancel", False)),
         max_sessions=int(msg.get("max_sessions", 1)),
     )
@@ -321,6 +322,7 @@ class AudioWorkerClient:
                 "voice": req.voice,
                 "language": req.language,
                 "speed": req.speed,
+                "normalize_text": req.normalize_text,
                 "temperature": req.temperature,
                 "seed": req.seed,
                 "text": req.text,

@@ -27,7 +27,9 @@ add_library(
   models/components/flow_lm/FlowLm.cpp
   models/components/mimi/Mimi.cpp
   models/phonon/PhononModel.cpp
+  models/phonon/PhononTextNormalizer.cpp
   models/pocket_tts/PocketTtsModel.cpp
+  models/pocket_tts/PocketTtsTextNormalizer.cpp
   tts/TtsModel.cpp
   tts/TtsModels.cpp
   tts/TtsProfile.cpp
@@ -98,6 +100,7 @@ if(EXECUTORCH_BUILD_TESTS)
     common/test/TextTest.cpp
     models/phonon/test/PhononModelTest.cpp
     models/pocket_tts/test/PocketTtsModelTest.cpp
+    tts/test/TextNormalizerTest.cpp
     tts/test/TtsModelTest.cpp
     tts/test/TtsProfileTest.cpp
     tts/testing/test/PcmComparisonTest.cpp
@@ -114,5 +117,11 @@ if(EXECUTORCH_BUILD_TESTS)
   add_dependencies(extension_audio_runtime_test native_graph_schema_gen)
   add_test(NAME extension_audio_runtime_test
            COMMAND extension_audio_runtime_test
+  )
+  set_tests_properties(
+    extension_audio_runtime_test
+    PROPERTIES
+      ENVIRONMENT
+      "TOKENIZER_RESOURCES=${EXECUTORCH_ROOT}/extension/llm/tokenizers/test/resources"
   )
 endif()

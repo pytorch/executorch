@@ -50,6 +50,7 @@ class WorkerCapabilities:
     input_kind: str
     supports_temperature: bool
     supports_speed: bool
+    normalizes_text: bool
     supports_cancel: bool
     max_sessions: int = 1
 
@@ -64,6 +65,7 @@ class SpeechRequest(BaseModel):
     response_format: str | None = Field(default="wav", strict=True)
     stream_format: str | None = Field(default="audio", strict=True)
     speed: float | None = Field(default=None, strict=True)
+    normalize_text: bool | None = Field(default=None, strict=True)
     instructions: str | None = Field(default=None, strict=True)
     temperature: float | None = Field(default=None, strict=True)
     seed: int | None = Field(default=None, strict=True)
@@ -76,6 +78,7 @@ class ValidatedSpeechRequest:
     voice: str | None
     language: str | None
     speed: float | None
+    normalize_text: bool
     response_format: str
     temperature: float | None
     seed: int
@@ -92,6 +95,7 @@ class AudioModelCard(BaseModel):
     voices: list[str]
     languages: list[str]
     supports_speed: bool
+    normalizes_text: bool
 
 
 class ModelList(BaseModel):
@@ -211,6 +215,7 @@ def validate_speech_request(
         voice=voice,
         language=language,
         speed=speed,
+        normalize_text=req.normalize_text is not False,
         response_format=fmt,
         temperature=req.temperature,
         seed=seed,

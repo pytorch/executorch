@@ -7,11 +7,11 @@
  */
 
 #include <executorch/extension/audio/runtime/models/phonon/PhononModel.h>
+#include <executorch/extension/audio/runtime/models/phonon/PhononTextNormalizer.h>
 
 #include <iterator>
 #include <sstream>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -27,19 +27,17 @@ size_t count_words(const std::string& text) {
 }
 
 // cppcheck-suppress syntaxError ; GoogleTest macro
-TEST(PhononModelTest, PreparesText) {
-  EXPECT_EQ(prepare_text("   "), std::make_pair(std::string(), 3));
-  EXPECT_EQ(
-      prepare_text("  hello   world "),
-      std::make_pair(std::string("Hello world."), 3));
-  EXPECT_EQ(
-      prepare_text("one two three four five?"),
-      std::make_pair(std::string("One two three four five?"), 1));
-  EXPECT_EQ(prepare_text("élan"), std::make_pair(std::string("élan."), 3));
-  EXPECT_EQ(prepare_text("café"), std::make_pair(std::string("Café"), 3));
+TEST(PhononModelTest, NormalizesText) {
+  const PhononTextNormalizer normalizer;
+  EXPECT_EQ(normalizer.normalize("   ", ""), "");
+  EXPECT_EQ(normalizer.normalize("  hello   world ", ""), "Hello world.");
+  EXPECT_EQ(normalizer.normalize("one two?", ""), "One two?");
+  EXPECT_EQ(normalizer.normalize("élan", ""), "élan.");
+  EXPECT_EQ(normalizer.normalize("café", ""), "Café");
 }
 
 TEST(PhononModelTest, SplitsSentencesIntoChunks) {
+  EXPECT_EQ(split_sentences(" ", count_words, 4), std::vector<std::string>{});
   const std::string text = "One two three. Four five six seven. Eight.";
   EXPECT_EQ(
       split_sentences(text, count_words, 4),

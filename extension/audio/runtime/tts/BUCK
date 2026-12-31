@@ -11,6 +11,7 @@ fbcode_target(
         "TtsProfile.cpp",
     ],
     exported_headers = [
+        "TextNormalizer.h",
         "TtsModel.h",
         "TtsProfile.h",
     ],
@@ -31,6 +32,19 @@ fbcode_target(
         "//executorch/extension/audio/runtime/models/pocket_tts:pocket_tts",
     ],
     visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "text_normalizer_test",
+    srcs = ["test/TextNormalizerTest.cpp"],
+    env = {
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+    },
+    deps = [
+        ":tts_models",
+        "//executorch/extension/audio/runtime/common:common",
+    ],
 )
 
 fbcode_target(

@@ -109,12 +109,17 @@ class PocketTtsSessionTest(unittest.TestCase):
                     )
                     self.assertEqual(status, "complete")
 
-    def test_capitalizes_and_punctuates_the_text(self):
+    def test_cleans_up_the_text_unless_told_not_to(self):
         for package in (self.eos, self.eos_pte):
-            with self.subTest(package=package.name):
-                pcm, _ = fixture.synthesize(package, "hi there", temperature=0)
-
-                np.testing.assert_array_equal(pcm, self.eos_frames(SHORT, 5))
+            for flags, received in (
+                ((), SHORT),
+                (("--normalize_text=false",), "hi there"),
+            ):
+                with self.subTest(package=package.name, received=received):
+                    pcm, _ = fixture.synthesize(
+                        package, "hi there", temperature=0, flags=flags
+                    )
+                    np.testing.assert_array_equal(pcm, self.eos_frames(received, 5))
 
     def test_preserves_sentencepiece_byte_fallback(self):
         text = "Hi 🙂."
@@ -201,13 +206,14 @@ class PocketTtsSessionTest(unittest.TestCase):
 
     def test_rejects_empty_text_and_pronunciation_chunks(self):
         for eos in (self.eos, self.eos_pte):
-            for text, phonemes, message in [
-                (" \t ", None, "Text is empty"),
-                (None, "hˈaɪ\n", "raw text"),
+            for text, phonemes, flags, message in [
+                (" \t ", None, (), "Text is empty"),
+                (" \t ", None, ("--normalize_text=false",), "Text is empty"),
+                (None, "hˈaɪ\n", (), "raw text"),
             ]:
-                with self.subTest(package=eos.name, message=message):
+                with self.subTest(package=eos.name, message=message, flags=flags):
                     with self.assertRaises(subprocess.CalledProcessError) as error:
-                        fixture.synthesize(eos, text, phonemes=phonemes)
+                        fixture.synthesize(eos, text, phonemes=phonemes, flags=flags)
                     self.assertIn(message, error.exception.stderr)
 
     def test_rejects_unsupported_options(self):

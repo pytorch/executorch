@@ -20,6 +20,7 @@
 #include <executorch/extension/audio/runtime/common/Text.h>
 #include <executorch/extension/audio/runtime/models/components/flow_lm/FlowLm.h>
 #include <executorch/extension/audio/runtime/models/components/mimi/Mimi.h>
+#include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsTextNormalizer.h>
 
 namespace executorch::extension::audio::pocket_tts {
 namespace {
@@ -113,7 +114,13 @@ class PocketTtsModel final : public TtsModel {
     return {.input = TtsCapabilities::Input::kText, .temperature = true};
   }
 
-  std::unique_ptr<TtsSession> create_session(RunnerRef runner) const override;
+  const TextNormalizer* text_normalizer() const override {
+    return &normalizer_;
+  }
+
+  std::unique_ptr<TtsSession> create_session(
+      RunnerRef runner,
+      const TextNormalizer* normalizer) const override;
 
   const flow_lm::Config& flow_lm() const {
     return flow_lm_;
@@ -125,8 +132,14 @@ class PocketTtsModel final : public TtsModel {
     return voice_;
   }
 
-  std::vector<Chunk> chunks(const std::string& text) const {
-    const std::vector<int64_t> tokens = encode(*tokenizer_, prepare_text(text));
+  std::vector<Chunk> chunks(
+      const std::string& text,
+      const TextNormalizer* normalizer) const {
+    const std::string cleaned = normalize(normalizer, text, "");
+    if (strip(cleaned).empty()) {
+      throw std::invalid_argument("Text is empty");
+    }
+    const std::vector<int64_t> tokens = encode(*tokenizer_, cleaned);
     const auto decode_tokens = [this](std::span<const int64_t> span) {
       return decode(*tokenizer_, span);
     };
@@ -148,21 +161,27 @@ class PocketTtsModel final : public TtsModel {
   mimi::Config mimi_;
   std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
   std::vector<int64_t> sentence_ends_;
+  PocketTtsTextNormalizer normalizer_;
   std::vector<float> voice_;
 };
 
 class PocketTtsSession final : public TtsSession {
  public:
-  PocketTtsSession(const PocketTtsModel& model, RunnerRef runner)
+  PocketTtsSession(
+      const PocketTtsModel& model,
+      RunnerRef runner,
+      const TextNormalizer* normalizer)
       : model_(model),
+        normalizer_(normalizer),
         flow_lm_(runner, model.flow_lm()),
         mimi_(runner, model.mimi()) {}
 
   TtsStatus synthesize(const TtsInput& input, const AudioCallback& on_audio)
       override {
     check_input(input, model_.capabilities());
-    const std::vector<Chunk> chunks =
-        model_.chunks(std::get<std::string>(input.text));
+    const std::vector<Chunk> chunks = model_.chunks(
+        std::get<std::string>(input.text),
+        input.normalize_text ? normalizer_ : nullptr);
     NoiseGenerator noise(input.seed);
     const double stddev =
         std::sqrt(input.temperature.value_or(model_.flow_lm().temperature));
@@ -187,13 +206,15 @@ class PocketTtsSession final : public TtsSession {
 
  private:
   const PocketTtsModel& model_;
+  const TextNormalizer* normalizer_;
   flow_lm::FlowLm flow_lm_;
   mimi::Decoder mimi_;
 };
 
 std::unique_ptr<TtsSession> PocketTtsModel::create_session(
-    RunnerRef runner) const {
-  return std::make_unique<PocketTtsSession>(*this, runner);
+    RunnerRef runner,
+    const TextNormalizer* normalizer) const {
+  return std::make_unique<PocketTtsSession>(*this, runner, normalizer);
 }
 
 } // namespace
@@ -205,70 +226,33 @@ std::unique_ptr<TtsModel> create_model(
   return std::make_unique<PocketTtsModel>(files, program);
 }
 
-std::string prepare_text(const std::string& text) {
-  std::string spaced = strip(text);
-  if (spaced.empty()) {
-    throw std::invalid_argument("Text is empty");
-  }
-  std::replace_if(
-      spaced.begin(),
-      spaced.end(),
-      [](char c) { return c == '\n' || c == '\r'; },
-      ' ');
-  // Match Python's single pass of str.replace("  ", " ").
-  std::string out;
-  for (size_t i = 0; i < spaced.size(); ++i) {
-    out += spaced[i];
-    if (spaced[i] == ' ' && i + 1 < spaced.size() && spaced[i + 1] == ' ') {
-      ++i;
-    }
-  }
-  if (out[0] >= 'a' && out[0] <= 'z') {
-    out[0] = static_cast<char>(out[0] - 'a' + 'A');
-  }
-  if (is_ascii_alnum(out.back())) {
-    out += '.';
-  }
-  return out;
-}
-
 std::vector<std::string> split_sentences(
     std::span<const int64_t> tokens,
     std::span<const int64_t> sentence_ends,
     const std::function<std::string(std::span<const int64_t>)>& decode,
     size_t max_tokens) {
-  std::vector<std::string> chunks;
-  std::string current;
-  size_t current_tokens = 0;
-  const auto add_sentence = [&](size_t start, size_t end) {
-    std::string sentence = decode(tokens.subspan(start, end - start));
-    const size_t count = end - start;
-    if (!current.empty() && current_tokens + count <= max_tokens) {
-      current += " " + sentence;
-      current_tokens += count;
-      return;
-    }
-    if (!current.empty()) {
-      chunks.push_back(strip(current));
-    }
-    current = std::move(sentence);
-    current_tokens = count;
-  };
-  size_t start = 0;
+  std::vector<size_t> starts{0};
   bool after_end = false;
   for (size_t i = 0; i < tokens.size(); ++i) {
     const bool is_end =
         std::ranges::find(sentence_ends, tokens[i]) != sentence_ends.end();
     if (after_end && !is_end) {
-      add_sentence(start, i);
-      start = i;
+      starts.push_back(i);
     }
     after_end = is_end;
   }
-  add_sentence(start, tokens.size());
-  if (!current.empty()) {
-    chunks.push_back(strip(current));
+  starts.push_back(tokens.size());
+
+  std::vector<std::string> sentences;
+  for (size_t i = 1; i < starts.size(); ++i) {
+    sentences.push_back(
+        decode(tokens.subspan(starts[i - 1], starts[i] - starts[i - 1])));
   }
+  auto chunks = group_segments(sentences, [&](size_t begin, size_t end) {
+    return starts[end] - starts[begin] <= max_tokens;
+  });
+  std::erase(chunks, "");
+  std::ranges::transform(chunks, chunks.begin(), strip);
   return chunks;
 }
 

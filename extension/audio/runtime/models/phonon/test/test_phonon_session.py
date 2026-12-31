@@ -20,6 +20,7 @@ from safetensors.torch import save_file
 
 VOICE_FRAMES = 3
 SHORT = "Hi there."
+FIVE_WORDS = "One two three four five."
 FIRST = (
     "The quick brown fox jumps over the lazy dog while the small cat sleeps "
     "quietly in the warm afternoon sun near the old red barn."
@@ -165,6 +166,27 @@ class PhononSessionTest(unittest.TestCase):
                     pcm, fixture.frames(0, self.short_start, 6)
                 )
                 self.assertEqual(status, "complete")
+
+    def test_keeps_one_frame_after_end_of_speech_for_longer_text(self):
+        start = VOICE_FRAMES + len(self.tokens.encode(FIVE_WORDS))
+        self.assertGreater(start, self.short_start + 1)
+        for eos in (self.eos, self.eos_pte):
+            with self.subTest(package=eos.name):
+                pcm, _ = fixture.synthesize(eos, FIVE_WORDS, temperature=0)
+                np.testing.assert_array_equal(pcm, fixture.frames(0, start, 2))
+
+    def test_cleans_up_the_text_unless_told_not_to(self):
+        for eos in (self.eos, self.eos_pte):
+            for flags, received in (
+                ((), SHORT),
+                (("--normalize_text=false",), "hi there"),
+            ):
+                with self.subTest(package=eos.name, received=received):
+                    pcm, _ = fixture.synthesize(
+                        eos, "hi there", temperature=0, flags=flags
+                    )
+                    start = VOICE_FRAMES + len(self.tokens.encode(received))
+                    self.assertEqual(pcm[0, 1], start)
 
     def test_profiling_preserves_pcm_and_times_mimi(self):
         expected = fixture.frames(0, self.short_start, 6)

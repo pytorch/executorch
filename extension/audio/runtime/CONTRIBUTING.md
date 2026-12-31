@@ -21,6 +21,12 @@ Implement [`TtsModel` and `TtsSession`](tts/TtsModel.h). Report the model's
 capabilities and call `check_input` at the start of `synthesize`. Keep the
 synthesis loop in the session.
 
+Put text cleanup in a [`TextNormalizer`](tts/TextNormalizer.h) and return it
+from `text_normalizer()`. Each session must use the normalizer passed to
+`create_session` instead, and none when `normalize_text` is `false`. Splitting
+text into pieces needs the tokenizer and the model's limits, so keep it in the
+model.
+
 Use one factory for both `.ptn` and `.pte`, as in
 [Phonon](models/phonon/PhononModel.cpp). Load assets from `AudioModelFiles`
 and validate the program through `ProgramRef`. In `create_session`, pass the

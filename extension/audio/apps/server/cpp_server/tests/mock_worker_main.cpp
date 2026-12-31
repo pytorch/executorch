@@ -142,6 +142,7 @@ int main(int argc, char** argv) {
   bool supports_temperature = false;
   bool supports_cancel = true;
   bool supports_speed = false;
+  bool normalizes_text = false;
   int sample_rate = 24000;
   std::string marker_path;
   std::string record_request_path;
@@ -169,6 +170,8 @@ int main(int argc, char** argv) {
       supports_cancel = false;
     } else if (arg == "--supports-speed") {
       supports_speed = true;
+    } else if (arg == "--normalizes-text") {
+      normalizes_text = true;
     } else if (parse_kv("--task", task)) {
     } else if (parse_kv("--input-kind", input_kind)) {
     } else if (parse_kv("--marker", marker_path)) {
@@ -198,6 +201,7 @@ int main(int argc, char** argv) {
       {"input_kind", input_kind},
       {"supports_temperature", supports_temperature},
       {"supports_speed", supports_speed},
+      {"normalizes_text", normalizes_text},
       {"supports_cancel", supports_cancel && control_fd >= 0},
       {"max_sessions", 1},
   });

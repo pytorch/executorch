@@ -7,10 +7,10 @@
  */
 
 #include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsModel.h>
+#include <executorch/extension/audio/runtime/models/pocket_tts/PocketTtsTextNormalizer.h>
 
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -34,12 +34,13 @@ std::string decode(std::span<const int64_t> tokens) {
 }
 
 // cppcheck-suppress syntaxError ; GoogleTest macro
-TEST(PocketTtsModelTest, PreparesTextLikePocketTts) {
-  EXPECT_EQ(prepare_text("  hello world "), "Hello world.");
-  EXPECT_EQ(prepare_text("one\ntwo\r\nthree?"), "One two three?");
-  EXPECT_EQ(prepare_text("a   b    c"), "A  b  c.");
-  EXPECT_EQ(prepare_text("\"Quoted\""), "\"Quoted\"");
-  EXPECT_THROW(prepare_text(" \n "), std::invalid_argument);
+TEST(PocketTtsModelTest, NormalizesTextLikePocketTts) {
+  const PocketTtsTextNormalizer normalizer;
+  EXPECT_EQ(normalizer.normalize("  hello world ", ""), "Hello world.");
+  EXPECT_EQ(normalizer.normalize("one\ntwo\r\nthree?", ""), "One two three?");
+  EXPECT_EQ(normalizer.normalize("a   b    c", ""), "A  b  c.");
+  EXPECT_EQ(normalizer.normalize("\"Quoted\"", ""), "\"Quoted\"");
+  EXPECT_EQ(normalizer.normalize(" \n ", ""), "");
 }
 
 TEST(PocketTtsModelTest, MergesSentencesUpToTheTokenLimit) {

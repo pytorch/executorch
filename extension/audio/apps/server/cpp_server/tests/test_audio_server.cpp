@@ -432,6 +432,7 @@ TEST(AudioServerContractTest, HealthAndModels) {
   EXPECT_EQ(card.at("voices"), nlohmann::json::array());
   EXPECT_EQ(card.at("languages"), nlohmann::json::array());
   EXPECT_FALSE(card.at("supports_speed").get<bool>());
+  EXPECT_FALSE(card.at("normalizes_text").get<bool>());
 
   rs.worker->close();
   const auto down = http_get(rs.port, "/health");
@@ -594,6 +595,10 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
        {"input", "hi"},
        {"voice", "default"},
        {"language", 123}},
+      {{"model", "phonon-test"},
+       {"input", "hi"},
+       {"voice", "default"},
+       {"normalize_text", "no"}},
       {{"model", 123}, {"input", "hi"}, {"voice", "default"}},
       {{"model", "phonon-test"}, {"input", "hi"}},
       nlohmann::json::array({1, 2, 3}),
@@ -620,6 +625,7 @@ TEST(AudioServerContractTest, StrictValidation422And404And400) {
           {"voice", "default"},
           {"speed", 1.0},
           {"language", nullptr},
+          {"normalize_text", nullptr},
           {"response_format", nullptr},
           {"stream_format", nullptr},
           {"instructions", nullptr},
@@ -714,7 +720,7 @@ TEST(AudioServerContractTest, VoiceAliasesOptInAndNegativeTemperature) {
   EXPECT_EQ(neg_temp.json().at("error").at("code"), "invalid_value");
 }
 
-TEST(AudioServerContractTest, VoicesLanguagesAndSpeedReportingAndForwarding) {
+TEST(AudioServerContractTest, ReportsAndForwardsModelOptions) {
   namespace fs = std::filesystem;
   const fs::path tmp_dir = fs::temp_directory_path() /
       ("et_cpp_audio_srv_test_" + std::to_string(::getpid()) + "_caps");
@@ -734,12 +740,14 @@ TEST(AudioServerContractTest, VoicesLanguagesAndSpeedReportingAndForwarding) {
       {"--voices=alba,marius",
        "--languages=en,fr",
        "--supports-speed",
+       "--normalizes-text",
        "--record-request=" + recorded.string()});
 
   const auto card = http_get(rs.port, "/v1/models").json().at("data").at(0);
   EXPECT_EQ(card.at("voices"), nlohmann::json::array({"alba", "marius"}));
   EXPECT_EQ(card.at("languages"), nlohmann::json::array({"en", "fr"}));
   EXPECT_TRUE(card.at("supports_speed").get<bool>());
+  EXPECT_TRUE(card.at("normalizes_text").get<bool>());
 
   const auto def_resp = http_post_json(
       rs.port,
@@ -750,6 +758,7 @@ TEST(AudioServerContractTest, VoicesLanguagesAndSpeedReportingAndForwarding) {
   EXPECT_TRUE(def_req.at("voice").is_null());
   EXPECT_TRUE(def_req.at("language").is_null());
   EXPECT_TRUE(def_req.at("speed").is_null());
+  EXPECT_TRUE(def_req.at("normalize_text").get<bool>());
 
   const auto unit_speed_resp = http_post_json(
       rs.port,
@@ -774,12 +783,14 @@ TEST(AudioServerContractTest, VoicesLanguagesAndSpeedReportingAndForwarding) {
           {"voice", "marius"},
           {"language", "fr"},
           {"speed", 1.25},
+          {"normalize_text", false},
       });
   ASSERT_EQ(explicit_resp.status, 200);
   const auto explicit_req = read_recorded();
   EXPECT_EQ(explicit_req.at("voice"), "marius");
   EXPECT_EQ(explicit_req.at("language"), "fr");
   EXPECT_DOUBLE_EQ(explicit_req.at("speed").get<double>(), 1.25);
+  EXPECT_FALSE(explicit_req.at("normalize_text").get<bool>());
 
   const auto alias_resp = http_post_json(
       rs.port,

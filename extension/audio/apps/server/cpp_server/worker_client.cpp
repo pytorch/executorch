@@ -446,6 +446,7 @@ WorkerCapabilities parse_worker_capabilities(const nlohmann::json& msg) {
       .input_kind = get_str("input_kind", "text"),
       .supports_temperature = get_bool("supports_temperature", false),
       .supports_speed = get_bool("supports_speed", false),
+      .normalizes_text = get_bool("normalizes_text", false),
       .supports_cancel = get_bool("supports_cancel", false),
       .max_sessions = get_int("max_sessions", 1),
   };
@@ -757,6 +758,7 @@ SynthesisResult AudioWorkerClient::synthesize(
        req.language ? nlohmann::json(*req.language) : nlohmann::json(nullptr)},
       {"speed",
        req.speed ? nlohmann::json(*req.speed) : nlohmann::json(nullptr)},
+      {"normalize_text", req.normalize_text},
       {"temperature",
        req.temperature ? nlohmann::json(*req.temperature)
                        : nlohmann::json(nullptr)},

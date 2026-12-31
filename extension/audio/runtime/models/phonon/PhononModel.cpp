@@ -8,7 +8,9 @@
 
 #include <executorch/extension/audio/runtime/models/phonon/PhononModel.h>
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 
@@ -18,17 +20,12 @@
 #include <executorch/extension/audio/runtime/common/Text.h>
 #include <executorch/extension/audio/runtime/models/components/flow_lm/FlowLm.h>
 #include <executorch/extension/audio/runtime/models/components/mimi/Mimi.h>
+#include <executorch/extension/audio/runtime/models/phonon/PhononTextNormalizer.h>
 
 namespace executorch::extension::audio::phonon {
 namespace {
 
 constexpr size_t kMaxChunkTokens = 50;
-
-using audio::join;
-
-std::string join(const std::string& a, const std::string& b) {
-  return a.empty() ? b : b.empty() ? a : a + " " + b;
-}
 
 std::vector<std::string> split_at_sentence_ends(const std::string& text) {
   std::vector<std::string> sentences;
@@ -40,26 +37,10 @@ std::vector<std::string> split_at_sentence_ends(const std::string& text) {
       start = i + 1;
     }
   }
-  sentences.push_back(text.substr(start));
-  return sentences;
-}
-
-std::vector<std::string> split_long_sentence(
-    const std::string& sentence,
-    const std::function<size_t(const std::string&)>& count_tokens,
-    size_t max_tokens) {
-  std::vector<std::string> pieces;
-  std::string piece;
-  for (const auto& word : split_words(sentence)) {
-    std::string candidate = join(piece, word);
-    if (!piece.empty() && count_tokens(candidate) > max_tokens) {
-      pieces.push_back(piece);
-      candidate = word;
-    }
-    piece = std::move(candidate);
+  if (start < text.size()) {
+    sentences.push_back(text.substr(start));
   }
-  pieces.push_back(piece);
-  return pieces;
+  return sentences;
 }
 
 int64_t frame_budget(size_t num_tokens, double frame_rate) {
@@ -120,7 +101,13 @@ class PhononModel final : public TtsModel {
     return {.input = TtsCapabilities::Input::kText, .temperature = true};
   }
 
-  std::unique_ptr<TtsSession> create_session(RunnerRef runner) const override;
+  const TextNormalizer* text_normalizer() const override {
+    return &normalizer_;
+  }
+
+  std::unique_ptr<TtsSession> create_session(
+      RunnerRef runner,
+      const TextNormalizer* normalizer) const override;
 
   const flow_lm::Config& flow_lm() const {
     return flow_lm_;
@@ -132,15 +119,18 @@ class PhononModel final : public TtsModel {
     return voice_;
   }
 
-  std::vector<Chunk> chunks(const std::string& text) const {
+  std::vector<Chunk> chunks(
+      const std::string& text,
+      const TextNormalizer* normalizer) const {
     const auto count_tokens = [this](const std::string& sentence) {
       return encode(*tokenizer_, sentence).size();
     };
     std::vector<Chunk> chunks;
-    for (const std::string& chunk : split_sentences(
-             prepare_text(text).first, count_tokens, kMaxChunkTokens)) {
-      const auto [prepared, frames_after_eos] = prepare_text(chunk);
-      std::vector<int64_t> tokens = encode(*tokenizer_, prepared);
+    for (const std::string& piece : split_sentences(
+             normalize(normalizer, text, ""), count_tokens, kMaxChunkTokens)) {
+      const std::string chunk = normalize(normalizer, piece, "");
+      const int frames_after_eos = split_words(chunk).size() <= 4 ? 3 : 1;
+      std::vector<int64_t> tokens = encode(*tokenizer_, chunk);
       const int64_t max_frames = frame_budget(tokens.size(), mimi_.frame_rate);
       chunks.push_back({std::move(tokens), {frames_after_eos, max_frames}});
     }
@@ -151,14 +141,19 @@ class PhononModel final : public TtsModel {
   flow_lm::Config flow_lm_;
   mimi::Config mimi_;
   std::unique_ptr<tokenizers::SPTokenizer> tokenizer_;
+  PhononTextNormalizer normalizer_;
   Voice voice_;
 };
 
 class PhononSession final : public TtsSession {
  public:
-  PhononSession(const PhononModel& model, RunnerRef runner)
+  PhononSession(
+      const PhononModel& model,
+      RunnerRef runner,
+      const TextNormalizer* normalizer)
       : model_(model),
         runner_(runner),
+        normalizer_(normalizer),
         flow_lm_(runner, model.flow_lm()),
         mimi_(runner, model.mimi()) {}
 
@@ -171,8 +166,9 @@ class PhononSession final : public TtsSession {
     const int64_t voice_end = flow_lm_.prefill(embed_voice(), 0);
     mimi_.reset();
     TtsStatus status = TtsStatus::kComplete;
-    for (const Chunk& chunk :
-         model_.chunks(std::get<std::string>(input.text))) {
+    for (const Chunk& chunk : model_.chunks(
+             std::get<std::string>(input.text),
+             input.normalize_text ? normalizer_ : nullptr)) {
       const int64_t pos = flow_lm_.prefill_text(chunk.tokens, voice_end);
       const flow_lm::Stop stop = flow_lm_.generate(
           pos, chunk.limits, noise, stddev, [&](std::span<const float> latent) {
@@ -204,63 +200,46 @@ class PhononSession final : public TtsSession {
 
   const PhononModel& model_;
   RunnerRef runner_;
+  const TextNormalizer* normalizer_;
   flow_lm::FlowLm flow_lm_;
   mimi::Decoder mimi_;
 };
 
 std::unique_ptr<TtsSession> PhononModel::create_session(
-    RunnerRef runner) const {
-  return std::make_unique<PhononSession>(*this, runner);
+    RunnerRef runner,
+    const TextNormalizer* normalizer) const {
+  return std::make_unique<PhononSession>(*this, runner, normalizer);
 }
 
 } // namespace
 
+// cppcheck-suppress unusedFunction
 std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program) {
   return std::make_unique<PhononModel>(files, program);
 }
 
-std::pair<std::string, int> prepare_text(const std::string& text) {
-  const auto words = split_words(text);
-  std::string out = join(words);
-  if (out.empty()) {
-    return {out, 3};
-  }
-  const int frames_after_eos = words.size() <= 4 ? 3 : 1;
-  if (out[0] >= 'a' && out[0] <= 'z') {
-    out[0] = static_cast<char>(out[0] - 'a' + 'A');
-  }
-  if (is_ascii_alnum(out.back())) {
-    out += '.';
-  }
-  return {out, frames_after_eos};
-}
-
 std::vector<std::string> split_sentences(
     const std::string& text,
     const std::function<size_t(const std::string&)>& count_tokens,
     size_t max_tokens) {
-  std::vector<std::string> chunks;
-  std::string current;
-  for (const auto& sentence : split_at_sentence_ends(join(split_words(text)))) {
-    std::vector<std::string> pieces{sentence};
-    if (count_tokens(sentence) > max_tokens) {
-      pieces = split_long_sentence(sentence, count_tokens, max_tokens);
-    }
-    for (const auto& piece : pieces) {
-      std::string candidate = join(current, piece);
-      if (!current.empty() && count_tokens(candidate) > max_tokens) {
-        chunks.push_back(current);
-        candidate = piece;
-      }
-      current = std::move(candidate);
+  const auto group = [&](std::span<const std::string> segments) {
+    return group_segments(segments, [&](size_t begin, size_t end) {
+      return count_tokens(join(segments.subspan(begin, end - begin))) <=
+          max_tokens;
+    });
+  };
+  std::vector<std::string> pieces;
+  for (auto& sentence : split_at_sentence_ends(join(split_words(text)))) {
+    if (count_tokens(sentence) <= max_tokens) {
+      pieces.push_back(std::move(sentence));
+    } else {
+      std::ranges::move(
+          group(split_words(sentence)), std::back_inserter(pieces));
     }
   }
-  if (!current.empty()) {
-    chunks.push_back(current);
-  }
-  return chunks;
+  return group(pieces);
 }
 
 } // namespace executorch::extension::audio::phonon

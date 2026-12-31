@@ -25,6 +25,7 @@ TEST(TextTest, SplitsAndStripsWithPythonWhitespace) {
   EXPECT_EQ(strip(" \n "), "");
 }
 
+// cppcheck-suppress syntaxError ; GoogleTest macro
 TEST(TextTest, RecognizesUnicodeWhitespace) {
   for (const std::string space : {"\u0085", "\u00a0", "\u2028", "\u3000"}) {
     EXPECT_EQ(strip(space + "a" + space), "a");
@@ -42,6 +43,17 @@ TEST(TextTest, AdvancesOneByteOnMalformedUtf8) {
     EXPECT_EQ(strip(" " + bytes + " "), bytes);
     EXPECT_EQ(split_words(bytes), std::vector<std::string>{bytes});
   }
+}
+
+TEST(TextTest, GroupsSegmentsUntilTheNextOneDoesNotFit) {
+  const std::vector<std::string> segments{"a", "b", "cccc", "d", "e"};
+  const auto at_most_two = [](size_t begin, size_t end) {
+    return end - begin <= 2 && end != 3;
+  };
+  EXPECT_EQ(
+      group_segments(segments, at_most_two),
+      (std::vector<std::string>{"a b", "cccc d", "e"}));
+  EXPECT_EQ(group_segments({}, at_most_two), std::vector<std::string>{});
 }
 
 TEST(TextTest, OnlyAsciiLettersAndDigitsAreAlphanumeric) {

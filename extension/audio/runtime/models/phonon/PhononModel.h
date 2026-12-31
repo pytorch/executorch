@@ -12,7 +12,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <executorch/extension/audio/runtime/tts/TtsModel.h>
@@ -22,9 +21,6 @@ namespace executorch::extension::audio::phonon {
 std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program);
-
-// Returns {text, extra frames after EOS}.
-std::pair<std::string, int> prepare_text(const std::string& text);
 
 // A word is never split, even if it exceeds max_tokens.
 std::vector<std::string> split_sentences(

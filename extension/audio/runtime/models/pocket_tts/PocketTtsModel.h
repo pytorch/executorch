@@ -24,8 +24,6 @@ std::unique_ptr<TtsModel> create_model(
     const AudioModelFiles& files,
     ProgramRef program);
 
-std::string prepare_text(const std::string& text);
-
 // A sentence longer than max_tokens stays whole.
 std::vector<std::string> split_sentences(
     std::span<const int64_t> tokens,

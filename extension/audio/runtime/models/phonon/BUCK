@@ -6,8 +6,14 @@ oncall("executorch")
 fbcode_target(
     _kind = runtime.cxx_library,
     name = "phonon",
-    srcs = ["PhononModel.cpp"],
-    exported_headers = ["PhononModel.h"],
+    srcs = [
+        "PhononModel.cpp",
+        "PhononTextNormalizer.cpp",
+    ],
+    exported_headers = [
+        "PhononModel.h",
+        "PhononTextNormalizer.h",
+    ],
     exported_deps = ["//executorch/extension/audio/runtime/tts:tts_model"],
     deps = [
         "//executorch/extension/audio/runtime/common:common",

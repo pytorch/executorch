@@ -70,7 +70,7 @@ std::vector<std::string> split_words(const std::string& text) {
 }
 
 // cppcheck-suppress unusedFunction
-std::string join(const std::vector<std::string>& words) {
+std::string join(std::span<const std::string> words) {
   std::string out;
   for (const auto& word : words) {
     if (!out.empty()) {
@@ -79,6 +79,21 @@ std::string join(const std::vector<std::string>& words) {
     out += word;
   }
   return out;
+}
+
+// cppcheck-suppress unusedFunction
+std::vector<std::string> group_segments(
+    std::span<const std::string> segments,
+    const std::function<bool(size_t begin, size_t end)>& fits) {
+  std::vector<std::string> groups;
+  size_t begin = 0;
+  for (size_t end = 1; end <= segments.size(); ++end) {
+    if (end == segments.size() || !fits(begin, end + 1)) {
+      groups.push_back(join(segments.subspan(begin, end - begin)));
+      begin = end;
+    }
+  }
+  return groups;
 }
 
 // cppcheck-suppress unusedFunction

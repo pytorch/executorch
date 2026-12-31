@@ -57,6 +57,11 @@ DEFINE_double(
     -1,
     "Speaking rate relative to normal, for models that support it; negative uses "
     "the model's default");
+DEFINE_bool(
+    normalize_text,
+    true,
+    "Let the model clean up the text; false also skips cleanup of the pieces it "
+    "splits a long sentence into");
 #ifndef ET_AUDIO_USE_VULKAN
 DEFINE_int32(threads, 4, "Number of CPU threads");
 #endif
@@ -167,7 +172,10 @@ int main(int argc, char** argv) {
       throw std::invalid_argument(
           "Supply --model_dir, --output and either --text or --phonemes_stdin");
     }
-    audio::TtsInput input{.text = FLAGS_text, .seed = FLAGS_seed};
+    audio::TtsInput input{
+        .text = FLAGS_text,
+        .seed = FLAGS_seed,
+        .normalize_text = FLAGS_normalize_text};
     if (FLAGS_temperature >= 0) {
       input.temperature = static_cast<float>(FLAGS_temperature);
     }

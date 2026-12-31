@@ -40,6 +40,7 @@ def run_conformance_checks(
     test_case.assertIsInstance(voices, list)
     test_case.assertIsInstance(languages, list)
     test_case.assertIsInstance(card["supports_speed"], bool)
+    test_case.assertIsInstance(card["normalizes_text"], bool)
 
     def post_speech(
         payload: dict, content_type: str = "application/json"

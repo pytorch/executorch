@@ -9,7 +9,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -23,7 +25,14 @@ uint32_t next_code_point(const std::string& text, size_t& i);
 // split_words and strip use Python's whitespace rules.
 std::vector<std::string> split_words(const std::string& text);
 
-std::string join(const std::vector<std::string>& words);
+std::string join(std::span<const std::string> words);
+
+// Joins segments, in order, into groups that each hold as many as fit. fits
+// says whether segments [begin, end) can be one group. A segment that doesn't
+// fit on its own is still a group.
+std::vector<std::string> group_segments(
+    std::span<const std::string> segments,
+    const std::function<bool(size_t begin, size_t end)>& fits);
 
 std::string strip(const std::string& text);
 

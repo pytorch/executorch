@@ -496,6 +496,13 @@ inline TtsInput parse_synthesize_input(
     input.speed = static_cast<float>(speed_val.get<double>());
   }
 
+  if (req.contains("normalize_text") && !req.at("normalize_text").is_null()) {
+    if (!req.at("normalize_text").is_boolean()) {
+      throw std::invalid_argument("normalize_text must be a boolean");
+    }
+    input.normalize_text = req.at("normalize_text").get<bool>();
+  }
+
   if (req.contains("temperature") && !req.at("temperature").is_null()) {
     const auto& temp_val = req.at("temperature");
     if (temp_val.is_boolean() || !temp_val.is_number()) {
@@ -569,7 +576,8 @@ inline const char* tts_status_to_string(TtsStatus status) {
 inline nlohmann::json audio_worker_ready_message(
     const AudioContract& contract,
     const TtsCapabilities& capabilities,
-    bool supports_cancel) {
+    bool supports_cancel,
+    bool normalizes_text) {
   return nlohmann::json{
       {"ready", true},
       {"task", "tts"},
@@ -583,6 +591,7 @@ inline nlohmann::json audio_worker_ready_message(
            : "text"},
       {"supports_temperature", capabilities.temperature},
       {"supports_speed", capabilities.speed},
+      {"normalizes_text", normalizes_text},
       {"supports_cancel", supports_cancel},
       {"max_sessions", 1},
   };
@@ -684,6 +693,7 @@ inline void run_audio_worker_stdio_loop(
     const AudioContract& contract,
     const TtsCapabilities& capabilities,
     TtsSession& session,
+    bool normalizes_text,
     std::istream& in = std::cin,
     std::ostream& out = std::cout,
     AudioCancellationController* controller_override = nullptr) {
@@ -697,7 +707,7 @@ inline void run_audio_worker_stdio_loop(
   audio_worker_emit(
       out,
       audio_worker_ready_message(
-          contract, capabilities, controller->supported()));
+          contract, capabilities, controller->supported(), normalizes_text));
 
   std::string line;
   while (std::getline(in, line)) {

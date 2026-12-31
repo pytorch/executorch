@@ -19,6 +19,7 @@
 
 #include <executorch/extension/audio/runtime/AudioModelDir.h>
 #include <executorch/extension/audio/runtime/common/Program.h>
+#include <executorch/extension/audio/runtime/tts/TextNormalizer.h>
 #include <executorch/extension/audio/runtime/tts/TtsProfile.h>
 
 namespace executorch::extension::audio {
@@ -32,6 +33,8 @@ struct TtsInput {
   std::optional<std::string> voice;
   std::optional<std::string> language;
   std::optional<float> speed;
+  // False skips text cleanup, also for the pieces of a long sentence.
+  bool normalize_text = true;
   // Set by synthesize_profiled. Don't retain it after the call.
   TtsProfile* profile = nullptr;
 };
@@ -78,10 +81,20 @@ class TtsModel {
 
   virtual TtsCapabilities capabilities() const = 0;
 
+  virtual const TextNormalizer* text_normalizer() const {
+    return nullptr;
+  }
+
   // The session exclusively borrows a runner for the program used at load time.
-  // Both the runner and the model must outlive the session.
+  // The runner, the model and the normalizer must outlive the session. A null
+  // normalizer turns text cleanup off.
   virtual std::unique_ptr<TtsSession> create_session(
-      RunnerRef runner) const = 0;
+      RunnerRef runner,
+      const TextNormalizer* normalizer) const = 0;
+
+  std::unique_ptr<TtsSession> create_session(RunnerRef runner) const {
+    return create_session(runner, text_normalizer());
+  }
 };
 
 std::unique_ptr<TtsModel> create_tts_model(

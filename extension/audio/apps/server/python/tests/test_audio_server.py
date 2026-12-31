@@ -85,6 +85,7 @@ class AbandonedStreamTest(unittest.TestCase):
                     language=None,
                     response_format="pcm",
                     speed=None,
+                    normalize_text=True,
                     temperature=None,
                     seed=0,
                     text=text,
@@ -158,6 +159,7 @@ class AudioServerContractTest(unittest.TestCase):
         self.assertEqual(card["voices"], [])
         self.assertEqual(card["languages"], [])
         self.assertFalse(card["supports_speed"])
+        self.assertFalse(card["normalizes_text"])
 
         worker.close()
         down = client.get("/health")
@@ -276,6 +278,12 @@ class AudioServerContractTest(unittest.TestCase):
                 "voice": "default",
                 "language": 123,
             },
+            {
+                "model": "phonon-test",
+                "input": "hi",
+                "voice": "default",
+                "normalize_text": "no",
+            },
         ]
         for payload in bad_422:
             with self.subTest(payload=payload):
@@ -371,7 +379,7 @@ class AudioServerContractTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "phoneme_chunks"):
             build_app(worker, model_id="kokoro-test")
 
-    def test_voices_languages_and_speed_reporting_and_forwarding(self) -> None:
+    def test_reports_and_forwards_model_options(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             recorded = Path(tmp) / "req.json"
             client, _ = self._make_client(
@@ -380,6 +388,7 @@ class AudioServerContractTest(unittest.TestCase):
                     "--voices=alba,marius",
                     "--languages=en,fr",
                     "--supports-speed",
+                    "--normalizes-text",
                     f"--record-request={recorded}",
                 ),
             )
@@ -388,6 +397,7 @@ class AudioServerContractTest(unittest.TestCase):
             self.assertEqual(card["voices"], ["alba", "marius"])
             self.assertEqual(card["languages"], ["en", "fr"])
             self.assertTrue(card["supports_speed"])
+            self.assertTrue(card["normalizes_text"])
 
             resp = client.post(
                 "/v1/audio/speech",
@@ -402,6 +412,7 @@ class AudioServerContractTest(unittest.TestCase):
             self.assertIsNone(req["voice"])
             self.assertIsNone(req["language"])
             self.assertIsNone(req["speed"])
+            self.assertTrue(req["normalize_text"])
 
             resp = client.post(
                 "/v1/audio/speech",
@@ -425,6 +436,7 @@ class AudioServerContractTest(unittest.TestCase):
                     "voice": "marius",
                     "language": "fr",
                     "speed": 1.25,
+                    "normalize_text": False,
                 },
             )
             self.assertEqual(resp.status_code, 200)
@@ -432,6 +444,7 @@ class AudioServerContractTest(unittest.TestCase):
             self.assertEqual(req["voice"], "marius")
             self.assertEqual(req["language"], "fr")
             self.assertEqual(req["speed"], 1.25)
+            self.assertFalse(req["normalize_text"])
 
             resp = client.post(
                 "/v1/audio/speech",

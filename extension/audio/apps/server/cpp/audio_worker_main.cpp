@@ -37,7 +37,10 @@ void run_worker(
   const auto model = audio::create_tts_model(files, program);
   auto session = model->create_session(runner);
   audio::run_audio_worker_stdio_loop(
-      files.contract, model->capabilities(), *session);
+      files.contract,
+      model->capabilities(),
+      *session,
+      model->text_normalizer() != nullptr);
 }
 
 } // namespace
