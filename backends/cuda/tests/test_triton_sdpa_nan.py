@@ -182,7 +182,7 @@ class TestTritonSdpaNan(unittest.TestCase):
         )
 
     def test_non_pow2_head_dim_with_bool_mask(self):
-        """Non-pow2 HEAD_DIM with sparse bool mask exercises _sdpa_fwd_kernel_non_pow2.
+        """Non-pow2 HEAD_DIM with sparse bool mask exercises _sdpa_fwd_kernel_padded.
 
         Tests both the safe_diff/safe_alpha_diff NaN guards and the other=False
         fix for out-of-bounds mask positions. Uses D=80 (non-pow2, BLOCK_D=128,

@@ -19,8 +19,10 @@ Usage:
 """
 
 import contextlib
+import copy
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -229,6 +231,15 @@ class TestOutputStrideRearrange(unittest.TestCase):
 
         self._check_sdpa(SDPASparseMask().eval(), (q, k, v), "sparse-mask")
 
+    def test_masked_sdpa_of_split_heads(self):
+        """The values match eager, on ROCm too."""
+        torch.manual_seed(0)
+        module = _Attention(4, 64).cuda().eval()
+        x = torch.randn(2, 8, 64, dtype=torch.bfloat16, device="cuda")
+        mask = torch.ones(2, 1, 8, 8, dtype=torch.bool, device="cuda").tril()
+
+        self._check_sdpa(module, (x, mask), "split-heads")
+
     def test_simple_add_no_rearrange(self):
         """Simple add — fast path, no stride mismatch."""
 
@@ -333,6 +344,41 @@ class _HostFlag(nn.Module):
         return (picked,)
 
 
+class _ShiftedKeys(nn.Module):
+    """Attention reads a buffer through a transpose, then the call writes the
+    buffer."""
+
+    def __init__(self):
+        super().__init__()
+        keys = torch.randn(2, 8, 4, 16, dtype=torch.bfloat16)
+        self.register_buffer("keys", keys, persistent=False)
+
+    def forward(self, x):
+        k = self.keys.transpose(1, 2)
+        y = F.scaled_dot_product_attention(x.transpose(1, 2), k, k)
+        self.keys.copy_(torch.cat((self.keys[:, 1:], x), 1))
+        return y
+
+
+class _Attention(nn.Module):
+    """Heads split from one projection and joined again, or with ``decode`` the
+    heads of the last token."""
+
+    def __init__(self, heads, width, decode=False):
+        super().__init__()
+        self.qkv = nn.Linear(width, 3 * width, dtype=torch.bfloat16)
+        self.heads = heads
+        self.decode = decode
+
+    def forward(self, x, mask=None):
+        qkv = self.qkv(x).view(2, -1, 3, self.heads, x.shape[2] // self.heads)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        if self.decode:
+            return F.scaled_dot_product_attention(q[:, :, -1:], k, v)
+        y = F.scaled_dot_product_attention(q, k, v, mask)
+        return y.transpose(1, 2).reshape(x.shape)
+
+
 class _Double(nn.Module):
     def __init__(self, memory_format):
         super().__init__()
@@ -397,6 +443,7 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             pte = os.path.join(tmpdir, "model.pte")
             with open(pte, "wb") as f:
                 program.write_to_file(f)
+            self.kernels = set(re.findall(rb"(?:triton|_sdpa)_\w+", program.buffer))
             program.write_tensor_data_to_file(tmpdir)
             ptd = glob.glob(os.path.join(tmpdir, "*.ptd"))[0]
             runtime.backend_registry.set_option("CudaBackend", {option: "forward"})
@@ -519,6 +566,39 @@ class TestStridedOutputWithCudaGraph(unittest.TestCase):
             with self.subTest(call=i):
                 self.assertIsInstance(out, torch.Tensor)
                 torch.testing.assert_close(out, module(*args))
+
+    def test_attention_reads_views_in_a_graph(self):
+        torch.manual_seed(0)
+        tokens = ({1: torch.export.Dim("tokens", min=2, max=64)},)
+        decoded, padded = _Attention(4, 64, decode=True), _Attention(3, 60)
+        # A view of a buffer is read before the write. Inductor pads a projection to
+        # 180 values, not one to 120. Views of a padded one would be wrong.
+        for module, shape, dynamic_shapes in (
+            (_ShiftedKeys(), (2, 1, 4, 16), None),
+            (decoded, (2, 256, 64), None),
+            (_Attention(20, 40), (2, 5, 40), tokens),
+            (padded, (2, 5, 60), tokens),
+        ):
+            eager = copy.deepcopy(module.cuda().eval())
+            inputs = [torch.randn(shape, dtype=torch.bfloat16) for _ in range(7)]
+            if dynamic_shapes:
+                # The capture is the first call with this length.
+                inputs[:3] = [x[:, :3].contiguous() for x in inputs[:3]]
+            padding = torch._inductor.config.patch(force_shape_pad=bool(dynamic_shapes))
+            with _RuntimeLog() as log, padding:
+                outputs = self._run_with_cuda_graph(
+                    module, (inputs[-1].cuda(),), inputs, dynamic_shapes
+                )
+            self.assertIn("captured and instantiated for 'forward'", log.text)
+            split_k = any(b"splitk" in k for k in self.kernels)
+            self.assertEqual(split_k, module is decoded)
+            copies = re.compile(rb"triton_poi_.*(permute|transpose)")
+            copied = any(copies.match(k) for k in self.kernels)
+            self.assertEqual(copied, module is padded)
+            for i, (x, out) in enumerate(zip(inputs, outputs)):
+                with self.subTest(shape=shape, call=i), torch.no_grad():
+                    expected = eager(x.cuda()).cpu()
+                    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
     def test_mask_retry_updates_state_once(self):
         # The capture call runs again without a graph, so its update to the
