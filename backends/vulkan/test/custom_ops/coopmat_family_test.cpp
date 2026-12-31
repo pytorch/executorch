@@ -26,9 +26,9 @@ namespace {
 using T = CoopmatComponentType;
 
 // VkDriverId values used below.
-constexpr uint32_t kDriverMesaRadv = 3;
 constexpr uint32_t kDriverIntelWindows = 5;
 constexpr uint32_t kDriverMesaLlvmpipe = 13;
+constexpr uint32_t kDriverAmdvlk = 2; // VK_DRIVER_ID_AMD_OPEN_SOURCE
 constexpr uint32_t kDriverMesaNvk = 24;
 
 CoopmatDeviceKey base_key(const uint32_t sg_min, const uint32_t sg_max) {
@@ -85,11 +85,15 @@ CoopmatDeviceKey llvmpipe_key() {
   return d;
 }
 
-// AMD RDNA3 under RADV: no family yet.
-CoopmatDeviceKey radv_key() {
+// AMD RDNA3 under RADV: a family on integrated GPUs (Radeon 780M), none on
+// discrete ones.
+CoopmatDeviceKey radv_key(
+    const bool integrated = true,
+    const uint32_t driver = kDriverIdMesaRadv) {
   CoopmatDeviceKey d = base_key(32, 64);
-  d.vendor_id = 0x1002;
-  d.driver_id = kDriverMesaRadv;
+  d.vendor_id = kVendorIdAmd;
+  d.driver_id = driver;
+  d.integrated_gpu = integrated;
   d.coopmat_shapes = {
       {16, 16, 16, T::kFp16, T::kFp16},
       {16, 16, 16, T::kFp16, T::kFp32},
@@ -166,6 +170,19 @@ std::string nvidia_rule(const WmmaShape& s) {
   return kD + "rowmajor_t128x128k64g24s32mk32";
 }
 
+std::string radv_integrated_rule(const WmmaShape& s) {
+  if (s.op != WmmaOp::kQ4gsw || s.output != WmmaStorage::kTexture3D) {
+    return "";
+  }
+  // M a multiple of 256.
+  if (s.N < 1536 || s.N > 8192) {
+    return kQ + "unrolled_t256x128k32g24s32";
+  }
+  return kQ +
+      (s.N >= 4096 ? "unrolled_t256x128k32g24s32sl"
+                   : "unrolled_t256x128k32g24s32s");
+}
+
 std::string none_rule(const WmmaShape&) {
   return "";
 }
@@ -191,10 +208,14 @@ void check_llama_shapes(
 TEST(CoopmatFamilyTest, FamilyKey) {
   EXPECT_EQ(coopmat_family(xe2_key()), CoopmatFamily::kXe2);
   EXPECT_EQ(coopmat_family(nvidia_key()), CoopmatFamily::kNvidia);
+  EXPECT_EQ(coopmat_family(radv_key()), CoopmatFamily::kRadvIntegrated);
 
   // Same silicon under another driver: no family.
   EXPECT_EQ(coopmat_family(xe2_key(kDriverIntelWindows)), CoopmatFamily::kNone);
   EXPECT_EQ(coopmat_family(nvidia_key(kDriverMesaNvk)), CoopmatFamily::kNone);
+  EXPECT_EQ(
+      coopmat_family(radv_key(/*integrated=*/true, kDriverAmdvlk)),
+      CoopmatFamily::kNone);
 
   // The int8 shape is part of the key.
   CoopmatDeviceKey no_int8 = nvidia_key();
@@ -213,8 +234,9 @@ TEST(CoopmatFamilyTest, FamilyKey) {
   xe2_no_control.subgroup_size_control = false;
   EXPECT_EQ(coopmat_family(xe2_no_control), CoopmatFamily::kNone);
 
-  // No family for vendors without validated kernels.
-  EXPECT_EQ(coopmat_family(radv_key()), CoopmatFamily::kNone);
+  // No family for devices without validated kernels: discrete AMD GPUs.
+  EXPECT_EQ(
+      coopmat_family(radv_key(/*integrated=*/false)), CoopmatFamily::kNone);
 
   // No cooperative matrix at all.
   CoopmatDeviceKey no_coopmat = xe2_key();
@@ -345,7 +367,8 @@ TEST(CoopmatFamilyTest, LlvmpipeHasNoFamily) {
 }
 
 TEST(CoopmatFamilyTest, UnmatchedKeysSelectNothing) {
-  check_llama_shapes("radv", radv_key(), none_rule);
+  check_llama_shapes(
+      "radv-discrete", radv_key(/*integrated=*/false), none_rule);
   check_llama_shapes("xe2-windows", xe2_key(kDriverIntelWindows), none_rule);
   check_llama_shapes("nvk", nvidia_key(kDriverMesaNvk), none_rule);
 }
@@ -411,6 +434,78 @@ TEST(CoopmatFamilyTest, NvidiaRows) {
   EXPECT_EQ(selected(d, g32), "");
 }
 
+TEST(CoopmatFamilyTest, RadvIntegratedRows) {
+  check_llama_shapes("radv_integrated", radv_key(), radv_integrated_rule);
+  const CoopmatDeviceKey d = radv_key();
+  struct Edge {
+    int64_t M, K, N;
+    const char* want; // nullptr: existing kernels
+  };
+  const Edge edges[] = {
+      // M not a multiple of 256 after rounding up to 128: the 128-row tiles.
+      {1304, 4096, 4096, "t128x256k32g42s32btf32c"},
+      {1304, 3072, 8192, "t128x256k32g42s32btf32c"},
+      {1304, 2048, 8192, "t128x128k32g24s32btf32c"},
+      {1304, 4096, 512, "t128x128k32g24s32btf32c"},
+      {1304, 3072, 1920, "t128x128k32g24s32btf32c"},
+      {128, 2048, 2048, "t128x128k32g24s32btf32c"},
+      // M a multiple of 256 after rounding up to 128.
+      {129, 2048, 2048, "unrolled_t256x128k32g24s32s"},
+      {2047, 4096, 4096, "unrolled_t256x128k32g24s32sl"},
+      // The limits of the variants in N.
+      {2048, 2048, 1408, "unrolled_t256x128k32g24s32"},
+      {2048, 2048, 1536, "unrolled_t256x128k32g24s32s"},
+      {2048, 2048, 3968, "unrolled_t256x128k32g24s32s"},
+      {2048, 2048, 4096, "unrolled_t256x128k32g24s32sl"},
+      {2048, 2048, 8192, "unrolled_t256x128k32g24s32sl"},
+      {2048, 2048, 8320, "unrolled_t256x128k32g24s32"},
+      // Fewer than 8 tiles of 256 x 128 keep the 128-row tiles.
+      {256, 2048, 512, "t128x128k32g24s32btf32c"},
+      {256, 4096, 896, "t128x128k32g24s32btf32c"},
+      {512, 2048, 384, "t128x128k32g24s32btf32c"},
+      {256, 2048, 1024, "unrolled_t256x128k32g24s32"},
+      {512, 2048, 512, "unrolled_t256x128k32g24s32"},
+      // N not a multiple of the 128-column tile, and M below the limit of the
+      // partial tile.
+      {2048, 2048, 4160, nullptr},
+      {19, 2048, 2048, nullptr},
+  };
+  for (const Edge& e : edges) {
+    const WmmaShape s =
+        prefill(WmmaOp::kQ4gsw, e.M, e.K, e.N, WmmaStorage::kTexture3D);
+    EXPECT_EQ(selected(d, s), e.want == nullptr ? "" : kQ + e.want)
+        << "M=" << e.M << " K=" << e.K << " N=" << e.N;
+  }
+  // Buffer IO and 8da4w keep the existing kernels.
+  EXPECT_EQ(
+      selected(
+          d, prefill(WmmaOp::kQ4gsw, 512, 2048, 512, WmmaStorage::kBuffer)),
+      "");
+  EXPECT_EQ(
+      selected(
+          d,
+          prefill(
+              WmmaOp::kDq8caQ4gsw, 512, 2048, 512, WmmaStorage::kTexture3D)),
+      "");
+  // Group sizes down to the K tile.
+  WmmaShape g32 =
+      prefill(WmmaOp::kQ4gsw, 2048, 2048, 2048, WmmaStorage::kTexture3D);
+  g32.group_size = 32;
+  EXPECT_EQ(selected(d, g32), radv_integrated_rule(g32));
+  // The 256-row and 256-column tiles declare 61440 bytes of shared memory; a
+  // device with 48 KiB gets the 128 x 128 tile (40960) instead.
+  CoopmatDeviceKey small = d;
+  small.max_shared_bytes = 49152;
+  for (const auto& kn : kShapes) {
+    EXPECT_EQ(
+        selected(
+            small,
+            prefill(
+                WmmaOp::kQ4gsw, 2048, kn[0], kn[1], WmmaStorage::kTexture3D)),
+        kQ + "t128x128k32g24s32btf32c");
+  }
+}
+
 TEST(CoopmatFamilyTest, ShapesThatKeepTheExistingKernels) {
   for (const CoopmatDeviceKey& d : {xe2_key(), nvidia_key()}) {
     for (const WmmaOp op : {WmmaOp::kQ4gsw, WmmaOp::kDq8caQ4gsw}) {
@@ -418,9 +513,9 @@ TEST(CoopmatFamilyTest, ShapesThatKeepTheExistingKernels) {
           prefill(op, 2048, 4096, 4096, WmmaStorage::kTexture3D);
       ASSERT_FALSE(selected(d, s).empty());
 
-      // Below kWmmaPartialTileM no row takes an unaligned M.
+      // Below WmmaRow::min_partial_m no row takes an unaligned M.
       WmmaShape unaligned = s;
-      unaligned.M = 120;
+      unaligned.M = 19;
       WmmaShape gemv = s;
       gemv.M = 1;
       gemv.gemv = true;
@@ -517,6 +612,43 @@ TEST(CoopmatFamilyTest, PartialMTile) {
       {nvidia_key(),
        WmmaOp::kQ4gsw,
        127,
+       2048,
+       2048,
+       WmmaStorage::kTexture3D,
+       ""},
+      // The AMD rows lower the limit to 20 rows.
+      {radv_key(),
+       WmmaOp::kQ4gsw,
+       127,
+       2048,
+       2048,
+       WmmaStorage::kTexture3D,
+       kQ + "t128x128k32g24s32btf32c"},
+      {radv_key(),
+       WmmaOp::kQ4gsw,
+       20,
+       2048,
+       2048,
+       WmmaStorage::kTexture3D,
+       kQ + "t128x128k32g24s32btf32c"},
+      {radv_key(), WmmaOp::kQ4gsw, 19, 2048, 2048, WmmaStorage::kTexture3D, ""},
+      {radv_key(),
+       WmmaOp::kQ4gsw,
+       20,
+       14336,
+       4096,
+       WmmaStorage::kTexture3D,
+       kQ + "t128x256k32g42s32btf32c"},
+      {radv_key(),
+       WmmaOp::kQ4gsw,
+       20,
+       3072,
+       384,
+       WmmaStorage::kTexture3D,
+       kQ + "t128x128k32g24s32btf32c"},
+      {radv_key(),
+       WmmaOp::kDq8caQ4gsw,
+       120,
        2048,
        2048,
        WmmaStorage::kTexture3D,
@@ -649,7 +781,10 @@ TEST(CoopmatFamilyTest, SharedMemoryLimit) {
 }
 
 TEST(CoopmatFamilyTest, TileForKernel) {
-  for (const CoopmatFamily f : {CoopmatFamily::kXe2, CoopmatFamily::kNvidia}) {
+  for (const CoopmatFamily f :
+       {CoopmatFamily::kXe2,
+        CoopmatFamily::kNvidia,
+        CoopmatFamily::kRadvIntegrated}) {
     for (const WmmaRow& row : coopmat_family_rows(f)) {
       const std::optional<WmmaTile> tile = wmma_tile_for_kernel(
           std::string(row.kernel_base) + "_texture3d_texture2d_half");
@@ -768,6 +903,7 @@ std::map<std::string, std::map<std::string, std::string>> family_variants() {
   std::map<std::string, std::map<std::string, std::string>> all;
   for (const char* yaml :
        {"q4gsw/wmma/linear_q4gsw_wmma.yaml",
+        "q4gsw/wmma/linear_q4gsw_wmma_unrolled.yaml",
         "dq8ca_q4gsw/wmma/linear_dq8ca_q4gsw_wmma.yaml"}) {
     const std::string contents = read_file(dir + yaml);
     EXPECT_FALSE(contents.empty()) << "cannot read " << dir << yaml;
@@ -805,7 +941,10 @@ std::vector<std::pair<std::string, const char*>> row_kernel_names(
 TEST(CoopmatFamilyTest, EveryRowHasShaderVariants) {
   const auto variants = family_variants();
   ASSERT_FALSE(variants.empty());
-  for (const CoopmatFamily f : {CoopmatFamily::kXe2, CoopmatFamily::kNvidia}) {
+  for (const CoopmatFamily f :
+       {CoopmatFamily::kXe2,
+        CoopmatFamily::kNvidia,
+        CoopmatFamily::kRadvIntegrated}) {
     for (const WmmaRow& row : coopmat_family_rows(f)) {
       for (const auto& [name, io] : row_kernel_names(row)) {
         EXPECT_EQ(variants.count(name), 1u) << "no shader variant " << name;
@@ -833,7 +972,10 @@ TEST(CoopmatFamilyTest, RowTilesMatchShaderVariants) {
     return it != p.end() && it->second == "true";
   };
   size_t checked = 0;
-  for (const CoopmatFamily f : {CoopmatFamily::kXe2, CoopmatFamily::kNvidia}) {
+  for (const CoopmatFamily f :
+       {CoopmatFamily::kXe2,
+        CoopmatFamily::kNvidia,
+        CoopmatFamily::kRadvIntegrated}) {
     for (const WmmaRow& row : coopmat_family_rows(f)) {
       for (const auto& [name, io] : row_kernel_names(row)) {
         const auto it = variants.find(name);
@@ -865,9 +1007,9 @@ TEST(CoopmatFamilyTest, RowTilesMatchShaderVariants) {
       }
     }
   }
-  // 4 Xe2 rows (2 q4gsw, 2 dq8ca on both IO storages) and 4 NVIDIA rows, the
-  // dq8ca ones in two zero-point dtypes.
-  EXPECT_EQ(checked, 2u + 2u * 2u * 2u + 3u + 2u);
+  // 4 Xe2 rows (2 q4gsw, 2 dq8ca on both IO storages), 4 NVIDIA rows and 6
+  // integrated RADV rows (q4gsw), the dq8ca ones in two zero-point dtypes.
+  EXPECT_EQ(checked, 2u + 2u * 2u * 2u + 3u + 2u + 6u);
 }
 #endif // COOPMAT_FAMILY_TEST_GLSL_DIR
 

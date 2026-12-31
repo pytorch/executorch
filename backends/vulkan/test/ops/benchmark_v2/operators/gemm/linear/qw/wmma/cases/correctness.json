@@ -47,7 +47,11 @@
       {
         "tensor_sizes": {"input": [256, 256]},
         "expected_output_sizes": [256, 384],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -107,7 +111,11 @@
       {
         "tensor_sizes": {"input": [2048, 2048]},
         "expected_output_sizes": [2048, 512],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -167,7 +175,48 @@
       {
         "tensor_sizes": {"input": [256, 3072]},
         "expected_output_sizes": [256, 1024],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32_texture3d_texture2d_half"
+        }
+      }
+    ]
+  },
+  {
+    "name": "wmma q4gsw M256 K3072 N3072 g128 texture3d",
+    "check": "wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "wmma q4gsw M256 K3072 N3072 g128 texture3d operator",
+        "operator": "et_vk.linear_q4gsw.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 3,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.25, "rtol": 0.02},
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [256, 3072], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [3072, 1536], "dtype": "uint8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [0, 255]}}},
+            {"tensor": {"name": "scales", "sizes": [24, 3072], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+            {"int": 128},
+            null,
+            {"tensor": {"name": "output", "sizes": [256, 3072], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {
+        "tensor_sizes": {"input": [256, 3072]},
+        "expected_output_sizes": [256, 3072],
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -227,7 +276,11 @@
       {
         "tensor_sizes": {"input": [256, 2048]},
         "expected_output_sizes": [256, 8192],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -287,7 +340,11 @@
       {
         "tensor_sizes": {"input": [256, 4096]},
         "expected_output_sizes": [256, 8192],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -347,7 +404,11 @@
       {
         "tensor_sizes": {"input": [256, 14336]},
         "expected_output_sizes": [256, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       }
     ]
@@ -415,7 +476,11 @@
       {
         "tensor_sizes": {"input": [256, 896]},
         "expected_output_sizes": [256, 4864],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -475,7 +540,11 @@
       {
         "tensor_sizes": {"input": [256, 9216]},
         "expected_output_sizes": [256, 2304],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       }
     ]
@@ -543,7 +612,11 @@
       {
         "tensor_sizes": {"input": [256, 2048]},
         "expected_output_sizes": [256, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -1197,7 +1270,11 @@
       {
         "tensor_sizes": {"input": [511, 2048]},
         "expected_output_sizes": [511, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -1257,7 +1334,11 @@
       {
         "tensor_sizes": {"input": [300, 3072]},
         "expected_output_sizes": [300, 1024],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_t128x256k32g42s32btf32c_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -1317,7 +1398,11 @@
       {
         "tensor_sizes": {"input": [129, 14336]},
         "expected_output_sizes": [129, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       }
     ]
@@ -1374,7 +1459,7 @@
       },
       "output_name": "output"
     },
-    "validation_steps": [{"tensor_sizes": {"input": [127, 2048]}, "expected_output_sizes": [127, 512]}]
+    "validation_steps": [{"tensor_sizes": {"input": [127, 2048]}, "expected_output_sizes": [127, 512], "expected_kernels": {"radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"}}]
   },
   {
     "name": "wmma q4gsw M127 K2048 N512 g128 buffer",
@@ -1432,37 +1517,67 @@
       {
         "tensor_sizes": {"input": [512, 2048]},
         "expected_output_sizes": [512, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [256, 2048]},
         "expected_output_sizes": [256, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [300, 2048]},
         "expected_output_sizes": [300, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [100, 2048]},
         "expected_output_sizes": [100, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half"}
+        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"}
+      },
+      {
+        "tensor_sizes": {"input": [20, 2048]},
+        "expected_output_sizes": [20, 2048],
+        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"}
+      },
+      {
+        "tensor_sizes": {"input": [19, 2048]},
+        "expected_output_sizes": [19, 2048],
+        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_tiled_texture3d_texture2d_half"}
       },
       {
         "tensor_sizes": {"input": [1, 2048]},
         "expected_output_sizes": [1, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half"}
+        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_coop_texture3d_texture2d_half"}
       },
       {
         "tensor_sizes": {"input": [129, 2048]},
         "expected_output_sizes": [129, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [512, 2048]},
         "expected_output_sizes": [512, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -1662,24 +1777,46 @@
       {
         "tensor_sizes": {"input": [256, 14336]},
         "expected_output_sizes": [256, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       },
       {
         "tensor_sizes": {"input": [129, 14336]},
         "expected_output_sizes": [129, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
+      },
+      {
+        "tensor_sizes": {"input": [100, 14336]},
+        "expected_output_sizes": [100, 4096],
+        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_wmma_t128x256k32g42s32btf32c_texture3d_texture2d_half"}
+      },
+      {
+        "tensor_sizes": {"input": [21, 14336]},
+        "expected_output_sizes": [21, 4096],
+        "expected_kernels": {"xe2": "linear_q4gsw_tiled_texture3d_texture2d_half", "nvidia": "linear_q4gsw_tiled_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_wmma_t128x256k32g42s32btf32c_texture3d_texture2d_half"}
       },
       {
         "tensor_sizes": {"input": [1, 14336]},
         "expected_output_sizes": [1, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half"}
+        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_coop_texture3d_texture2d_half"}
       },
       {
         "tensor_sizes": {"input": [256, 14336]},
         "expected_output_sizes": [256, 4096],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32sl_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       }
     ]
@@ -2055,22 +2192,34 @@
       {
         "tensor_sizes": {"input": [512, 2048]},
         "expected_output_sizes": [512, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [300, 2048]},
         "expected_output_sizes": [300, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t128x128k16g22s32_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_t128x128k32g24s32btf32c_texture3d_texture2d_half"
+        }
       },
       {
         "tensor_sizes": {"input": [1, 2048]},
         "expected_output_sizes": [1, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half"}
+        "expected_kernels": {"xe2": "linear_q4gsw_coop_texture3d_texture2d_half", "nvidia": "linear_q4gsw_coop_texture3d_texture2d_half", "radv_integrated": "linear_q4gsw_coop_texture3d_texture2d_half"}
       },
       {
         "tensor_sizes": {"input": [512, 2048]},
         "expected_output_sizes": [512, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -2537,7 +2686,11 @@
       {
         "tensor_sizes": {"input": [256, 2048]},
         "expected_output_sizes": [256, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -2597,7 +2750,11 @@
       {
         "tensor_sizes": {"input": [256, 9216]},
         "expected_output_sizes": [256, 2304],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half"},
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_bx_t128x128k32g42s32f32c_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        },
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}, "nvidia": {"function": "is_close", "atol": 0.03, "rtol": 0.0}}
       }
     ]
@@ -2633,6 +2790,43 @@
         "expected_output_sizes": [256, 2304],
         "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g44s16m8fl_buffer_texture2d_half"},
         "family_validation_method": {"xe2": {"function": "is_close", "atol": 0.3, "rtol": 0.0}}
+      }
+    ]
+  },
+  {
+    "name": "wmma q4gsw M500 K352 N1024 g32 texture3d",
+    "check": "wmma_family_route",
+    "parameters": {
+      "operator_case": {
+        "name": "wmma q4gsw M500 K352 N1024 g32 texture3d operator",
+        "operator": "et_vk.linear_q4gsw.default",
+        "target_ms": 100,
+        "warmup_runs": 1,
+        "benchmark_runs": 3,
+        "max_dispatches": 200,
+        "validation_method": {"function": "is_close", "atol": 0.25, "rtol": 0.02},
+        "args_sweep": [
+          [
+            {"tensor": {"name": "input", "sizes": [500, 352], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"rand_uniform_float": [-1, 1]}}},
+            {"tensor": {"name": "weight", "sizes": [1024, 176], "dtype": "uint8", "storage": "constant", "layout": "width", "data": {"rand_uniform_int": [0, 255]}}},
+            {"tensor": {"name": "scales", "sizes": [11, 1024], "dtype": "float16", "storage": "constant", "layout": "width", "data": {"rand_uniform_float": [0.005, 0.015]}}},
+            {"int": 32},
+            null,
+            {"tensor": {"name": "output", "sizes": [500, 1024], "dtype": "float16", "storage": "texture3d", "layout": "width", "data": {"fill": 0}}}
+          ]
+        ]
+      },
+      "output_name": "output"
+    },
+    "validation_steps": [
+      {
+        "tensor_sizes": {"input": [500, 352]},
+        "expected_output_sizes": [500, 1024],
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -2695,7 +2889,11 @@
       {
         "tensor_sizes": {"input": [256, 2048]},
         "expected_output_sizes": [256, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
@@ -2821,7 +3019,11 @@
       {
         "tensor_sizes": {"input": [1, 256, 2048]},
         "expected_output_sizes": [1, 256, 2048],
-        "expected_kernels": {"xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half", "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half"}
+        "expected_kernels": {
+          "xe2": "linear_q4gsw_wmma_t128x128k16g82s16m8flib_texture3d_texture2d_half",
+          "nvidia": "linear_q4gsw_wmma_t256x128k16g42s32bt_texture3d_texture2d_half",
+          "radv_integrated": "linear_q4gsw_wmma_unrolled_t256x128k32g24s32s_texture3d_texture2d_half"
+        }
       }
     ]
   },
