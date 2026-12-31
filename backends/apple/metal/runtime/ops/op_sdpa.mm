@@ -46,6 +46,7 @@ template <typename T, int D, int V = D>
     constant uint3& qkv_batch_strides [[buffer(12)]],  // NEW: batch strides for Q, K, V
     constant uint& num_q_heads [[buffer(13)]],          // NEW: number of query heads
     constant bool& is_causal [[buffer(14)]],            // NEW: causal masking flag
+    constant uint& mask_batch_stride [[buffer(15)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 tpg [[threadgroups_per_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -100,8 +101,8 @@ template <typename T, int D, int V = D>
   values += batch_idx * v_batch_stride + kv_head_idx * v_head_stride + simd_gid * v_seq_stride +
       simd_lid * v_per_thread;
   if (has_mask) {
-    mask += head_idx * mask_head_stride + simd_gid * mask_kv_seq_stride +
-        q_seq_idx * mask_q_seq_stride;
+    mask += batch_idx * mask_batch_stride + head_in_batch * mask_head_stride +
+        simd_gid * mask_kv_seq_stride + q_seq_idx * mask_q_seq_stride;
   }
 
   out += o_offset * V + simd_gid * v_per_thread;
@@ -218,6 +219,7 @@ template <typename T, int D, int V = D>
       constant uint3& qkv_batch_strides [[buffer(12)]], \
       constant uint& num_q_heads [[buffer(13)]],       \
       constant bool& is_causal [[buffer(14)]],         \
+      constant uint& mask_batch_stride [[buffer(15)]], \
       uint3 tid [[threadgroup_position_in_grid]],           \
       uint3 tpg [[threadgroups_per_grid]],                  \
       uint simd_gid [[simdgroup_index_in_threadgroup]],     \
@@ -583,6 +585,7 @@ static AOTITorchError sdpa_mps_impl(
       bool has_mask_val = (attn_mask && *attn_mask);
 
       // Calculate mask strides if mask is present
+      uint mask_batch_stride = 0;
       uint mask_head_stride = 0;
       uint mask_kv_seq_stride = 0;
       uint mask_q_seq_stride = 0;
@@ -592,6 +595,7 @@ static AOTITorchError sdpa_mps_impl(
         mask_kv_seq_stride = (nd >= 1 && mask_tensor->sizes()[nd - 1] > 1) ? static_cast<uint>(mask_tensor->strides()[nd - 1]) : 0;
         mask_q_seq_stride = (nd >= 2 && mask_tensor->sizes()[nd - 2] > 1) ? static_cast<uint>(mask_tensor->strides()[nd - 2]) : 0;
         mask_head_stride = (nd >= 3 && mask_tensor->sizes()[nd - 3] > 1) ? static_cast<uint>(mask_tensor->strides()[nd - 3]) : 0;
+        mask_batch_stride = (nd >= 4 && mask_tensor->sizes()[nd - 4] > 1) ? static_cast<uint>(mask_tensor->strides()[nd - 4]) : 0;
       }
 
       // Execute kernel
@@ -645,6 +649,7 @@ static AOTITorchError sdpa_mps_impl(
 
         // Set is_causal (buffer 14) - NEW
         kernel_func->setArg(14, static_cast<bool>(is_causal));
+        kernel_func->setArg(15, mask_batch_stride);
 
         ET_LOG(Debug, "aoti_torch_mps__scaled_dot_product_attention_math_for_mps: All arguments set, dispatching");
 
