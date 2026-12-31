@@ -12,7 +12,7 @@ import unittest
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from executorch.exir._serialize._cord import Cord, FileBackedData
 
@@ -81,7 +81,8 @@ class TestCord(unittest.TestCase):
                 cord = Cord(b"Prefix")
                 cord.append(data)
                 outfile = io.BytesIO()
-                cord.write_to_file(outfile)
+                with patch.object(FileBackedData, "_COPY_CHUNK_SIZE", 4):
+                    cord.write_to_file(outfile)
                 self.assertEqual(b"PrefixFileBacked", outfile.getvalue())
                 self.assertEqual(b"PrefixFileBacked", bytes(cord))
                 cord.append(data)
@@ -146,8 +147,6 @@ class TestCord(unittest.TestCase):
                     with self.subTest(size=size, read=name):
                         with read_with(fail), self.assertRaises(RuntimeError):
                             read()
-            # A file that changed before a read raises before anything is copied.
-            self.assertEqual(b"", out.getvalue())
 
             changes = {
                 "shrink": partial(os.truncate, path, 0),
@@ -161,6 +160,17 @@ class TestCord(unittest.TestCase):
                     with self.subTest(while_read=change_name, read=name):
                         with read_with(change), self.assertRaises(RuntimeError):
                             read()
+                write_unchanged()
+                outfile = Mock()
+                outfile.write.side_effect = lambda _, change=change: change()
+                with self.subTest(after_first_piece=change_name):
+                    # Unbuffered, so that the second read sees the change.
+                    with patch.object(FileBackedData, "_COPY_CHUNK_SIZE", 4):
+                        with read_with(lambda: None), self.assertRaises(RuntimeError):
+                            data.write_to_file(outfile)
+                    outfile.write.assert_called_once_with(b"File")
+            # Nothing is copied once the file has changed.
+            self.assertEqual(b"", out.getvalue())
 
             write_unchanged()
             rewrite()
