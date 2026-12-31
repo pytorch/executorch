@@ -23,6 +23,7 @@ from executorch.backends.mlx.llm.cache import (
 )
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
+    DFlashMLP,
     rotate_half,
 )
 from executorch.examples.models.muse_glimmer.model.model import (
@@ -463,6 +464,46 @@ def mlx_source_transformations_dflash_target(
 # DFlash: draft model MLX source transformations
 
 
+def _fuse_linear_pair(first: nn.Module, second: nn.Module) -> nn.Linear | None:
+    """Concatenate two biasless nn.Linear layers along output channels, or None."""
+    if (
+        not isinstance(first, nn.Linear)
+        or not isinstance(second, nn.Linear)
+        or first.bias is not None
+        or second.bias is not None
+        or first.in_features != second.in_features
+    ):
+        return None
+    from executorch.extension.llm.export.quant.convert import fuse_along_output
+
+    try:
+        fused_w = fuse_along_output([first.weight.detach(), second.weight.detach()])
+    except (TypeError, ValueError):
+        return None
+    fused = nn.Linear(
+        first.in_features,
+        first.out_features + second.out_features,
+        bias=False,
+        device="meta",
+    )
+    fused.weight = nn.Parameter(fused_w, requires_grad=False)
+    return fused
+
+
+class MLXDFlashMLP(nn.Module):
+    """Fused gate_up_proj replacement for DFlashMLP."""
+
+    def __init__(self, gate_up_proj: nn.Linear, down_proj: nn.Module, gate_dim: int):
+        super().__init__()
+        self.gate_up_proj = gate_up_proj
+        self.down_proj = down_proj
+        self.gate_dim = gate_dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.gate_up_proj(x)
+        return self.down_proj(F.silu(h[..., : self.gate_dim]) * h[..., self.gate_dim :])
+
+
 class MLXDFlashAttention(nn.Module):
     """MLX-optimized DFlash cross-attention with KV cache for context.
 
@@ -501,8 +542,19 @@ class MLXDFlashAttention(nn.Module):
         m.o_proj = attn.o_proj
         m.q_norm = attn.q_norm
         m.k_norm = attn.k_norm
+        m.kv_proj = None
+        m.kv_dim = (
+            attn.k_proj.out_features
+            if isinstance(attn.k_proj, nn.Linear)
+            else attn.n_kv_heads * attn.head_dim
+        )
 
         if use_offgraph_kv_cache:
+            kv_proj = _fuse_linear_pair(attn.k_proj, attn.v_proj)
+            if kv_proj is not None:
+                m.kv_proj = kv_proj
+                m.k_proj = None
+                m.v_proj = None
             m.register_buffer(
                 "inv_freq",
                 MuseGlimmerAttention._compute_inv_freq(m, device="cpu"),
@@ -544,9 +596,15 @@ class MLXDFlashAttention(nn.Module):
         batch, width, _ = x.shape
         context = target_hidden.shape[1]
         torch._check(kv_order.shape[0] == context + width)
-        # Raw rows and positions are [all context, all blocks], before gathering.
-        k = torch.cat([self.k_proj(target_hidden), self.k_proj(x)], dim=1)
-        v = torch.cat([self.v_proj(target_hidden), self.v_proj(x)], dim=1)
+        # Project [all context, all blocks] together so K/V weights are read once.
+        kv_in = torch.cat([target_hidden, x], dim=1)
+        if self.kv_proj is not None:
+            kv = self.kv_proj(kv_in)
+            k = kv[..., : self.kv_dim]
+            v = kv[..., self.kv_dim :]
+        else:
+            k = self.k_proj(kv_in)
+            v = self.v_proj(kv_in)
         k = self.k_norm(k.view(batch, context + width, self.n_kv_heads, self.head_dim))
         v = v.view(batch, context + width, self.n_kv_heads, self.head_dim)
         q = self.q_norm(self.q_proj(x).view(batch, width, self.n_heads, self.head_dim))
@@ -720,6 +778,14 @@ def dflash_mlx_source_transformations(
             max_write_len=max_write_len if is_sliding else None,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+        if type(layer.mlp) is DFlashMLP:
+            gate_up_proj = _fuse_linear_pair(layer.mlp.gate_proj, layer.mlp.up_proj)
+            if gate_up_proj is not None:
+                layer.mlp = MLXDFlashMLP(
+                    gate_up_proj,
+                    layer.mlp.down_proj,
+                    layer.mlp.gate_proj.out_features,
+                )
         _replace_dflash_layer_forward(layer)
 
     _replace_dflash_model_forward(model)
