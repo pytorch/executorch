@@ -38,6 +38,15 @@ def define_common_targets():
     if is_xplat():
         return
 
+    runtime.python_test(
+        name = "test_prepack_registry",
+        srcs = ["test_prepack_registry.py"],
+        env = {
+            "ETVK_INSERT_PREPACK_SOURCE": "$(location //executorch/backends/native/runtime/vulkan:insert_prepack_source)",
+        },
+        deps = ["//executorch/backends/vulkan:op_registry"],
+    )
+
     runtime.genrule(
         name = "vulkan_test_driver",
         out = "vulkan_test_driver",
