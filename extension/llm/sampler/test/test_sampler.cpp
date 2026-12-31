@@ -9,6 +9,7 @@
 // @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
 
 #include <executorch/extension/llm/sampler/sampler.h>
+#include <executorch/extension/llm/sampler/util.h>
 
 #include <set>
 #include <vector>
@@ -178,4 +179,40 @@ TEST(SamplerTest, TestTopKTakesPrecedenceOverTopP) {
     int32_t out = sampler.sample(logits.data_ptr<float>());
     EXPECT_TRUE(allowed.count(out)) << "trial " << trial << " got " << out;
   }
+}
+
+TEST(SamplerTest, TestLogitsToTokenRank2UsesLastRow) {
+  torch::Tensor logits = torch::zeros({2, 3}, at::kFloat);
+  logits[0][0] = 10.0f;
+  logits[1][2] = 10.0f;
+  EXPECT_EQ(::executorch::extension::llm::logits_to_token(logits, 0.0f), 2);
+}
+
+TEST(SamplerTest, TestLogitsToTokenRank3Batch1UsesLastRow) {
+  torch::Tensor logits = torch::zeros({1, 2, 3}, at::kFloat);
+  logits[0][0][0] = 10.0f;
+  logits[0][1][2] = 10.0f;
+  EXPECT_EQ(::executorch::extension::llm::logits_to_token(logits, 0.0f), 2);
+}
+
+TEST(SamplerTest, TestLogitsToTokenRank1) {
+  torch::Tensor logits = torch::zeros({3}, at::kFloat);
+  logits[2] = 10.0f;
+  EXPECT_EQ(::executorch::extension::llm::logits_to_token(logits, 0.0f), 2);
+}
+
+TEST(SamplerTest, TestLogitsToTokenRank2NonContiguousRows) {
+  torch::Tensor backing = torch::zeros({2, 4}, at::kFloat);
+  backing[0][0] = 10.0f;
+  backing[0][3] = 999.0f;
+  backing[1][2] = 10.0f;
+  backing[1][3] = 999.0f;
+  torch::Tensor logits = backing.slice(/*dim=*/1, /*start=*/0, /*end=*/3);
+  EXPECT_EQ(::executorch::extension::llm::logits_to_token(logits, 0.0f), 2);
+}
+
+TEST(SamplerTest, TestLogitsToTokenRank3BatchGreaterThanOneDies) {
+  torch::Tensor logits = torch::zeros({2, 2, 3}, at::kFloat);
+  EXPECT_DEATH(
+      ::executorch::extension::llm::logits_to_token(logits, 0.0f), ".*");
 }
