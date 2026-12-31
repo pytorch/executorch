@@ -107,11 +107,8 @@ Tensor& opt_div_out(
                 tensor->const_data_ptr<CTYPE>(),
                 out.numel());
           } else {
-            Vec inv_scalar_casted_vec(CTYPE(1) / scalar_casted);
             at::vec::map<CTYPE>(
-                [inv_scalar_casted_vec](Vec x) {
-                  return x * inv_scalar_casted_vec;
-                },
+                [scalar_casted](Vec x) { return x / Vec(scalar_casted); },
                 out.mutable_data_ptr<CTYPE>(),
                 tensor->const_data_ptr<CTYPE>(),
                 out.numel());
@@ -196,9 +193,8 @@ Tensor& opt_div_scalar_out(
         CTYPE b_casted = static_cast<CTYPE>(b_val);
 
         using Vec = at::vec::Vectorized<CTYPE>;
-        Vec inv_b_casted_vec(CTYPE(1) / b_casted);
         at::vec::map<CTYPE>(
-            [inv_b_casted_vec](Vec x) { return x * inv_b_casted_vec; },
+            [b_casted](Vec x) { return x / Vec(b_casted); },
             out.mutable_data_ptr<CTYPE>(),
             a.const_data_ptr<CTYPE>(),
             out.numel());
