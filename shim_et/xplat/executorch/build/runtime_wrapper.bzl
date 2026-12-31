@@ -484,6 +484,7 @@ runtime = struct(
     filegroup = _filegroup,
     genrule = _genrule,
     is_oss = env.is_oss,
+    lavapipe_test_env = env.lavapipe_test_env,
     python_binary = _python_binary,
     python_library = _python_library,
     python_test = _python_test,

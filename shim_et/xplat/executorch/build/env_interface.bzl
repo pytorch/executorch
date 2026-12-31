@@ -241,6 +241,8 @@ env = struct(
     is_oss = True,
     is_xplat = lambda: False,
     is_arvr_mode = lambda: False,
+    # Lavapipe is not packaged for open-source builds.
+    lavapipe_test_env = lambda extra_env = {}: {},
     patch_deps = _patch_deps,
     patch_cxx_compiler_flags = _patch_cxx_compiler_flags,
     patch_executorch_genrule_cmd = _patch_executorch_genrule_cmd,

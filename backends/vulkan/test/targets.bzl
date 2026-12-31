@@ -6,6 +6,12 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 def define_common_targets(is_fbcode = False):
     """Combined fbcode + xplat targets for backends/vulkan/test."""
     if is_fbcode:
+        runtime.export_file(
+            name = "swiftshader_lsan_suppressions",
+            src = "SwiftShaderLSANSuppressions.txt",
+            visibility = ["//executorch/backends/vulkan/..."],
+        )
+
         vulkan_lavapipe_test(
             name = "vulkan_fp16_staging_test",
             srcs = ["float_to_half_staging_test.cpp"],

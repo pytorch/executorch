@@ -19,6 +19,7 @@ def define_common_targets(is_fbcode = False):
     runtime.cxx_test(
         name = "profiling_api_test",
         srcs = ["profiling_api_test.cpp"],
+        env = runtime.lavapipe_test_env(),
         platforms = get_platforms(),
         deps = [
             ":test_utils",

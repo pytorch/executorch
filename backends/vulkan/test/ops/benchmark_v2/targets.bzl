@@ -220,6 +220,7 @@ def define_common_targets(is_fbcode = False):
     runtime.cxx_test(
         name = "operator_route_test",
         srcs = ["framework/test/operator_route_test.cpp"],
+        env = runtime.lavapipe_test_env(),
         platforms = get_platforms(),
         deps = [
             "//executorch/backends/vulkan/test/api_abstractions:test_utils",
@@ -298,6 +299,7 @@ def define_common_targets(is_fbcode = False):
     runtime.cxx_test(
         name = "validation_test",
         srcs = ["framework/test/validation_test.cpp"],
+        env = runtime.lavapipe_test_env(),
         platforms = get_platforms(),
         deps = [
             "//executorch/backends/vulkan/test/api_abstractions:test_utils",
@@ -323,6 +325,7 @@ def define_common_targets(is_fbcode = False):
     runtime.cxx_test(
         name = "case_check_registry_test",
         srcs = ["framework/test/case_check_registry_test.cpp"],
+        env = runtime.lavapipe_test_env(),
         platforms = get_platforms(),
         deps = [
             "//executorch/backends/vulkan/test/api_abstractions:test_utils",":framework", "//third-party/googletest:gtest_main"],
