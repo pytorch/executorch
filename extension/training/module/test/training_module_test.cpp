@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/training/module/training_module.h>
@@ -13,6 +14,7 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <gtest/gtest.h>
+#include <fstream>
 
 // @lint-ignore-every CLANGTIDY facebook-hte-CArray
 
@@ -23,6 +25,7 @@ using executorch::runtime::Error;
 using executorch::runtime::Result;
 using torch::executor::Error;
 using torch::executor::testing::TensorFactory;
+using torch::executor::util::BufferDataLoader;
 using torch::executor::util::FileDataLoader;
 
 class TrainingModuleTest : public ::testing::Test {
@@ -247,4 +250,37 @@ TEST_F(TrainingModuleTest, UnloadMethodTest) {
           ->second.const_data_ptr<float>()[0],
       0.1528,
       0.0001);
+}
+
+TEST_F(TrainingModuleTest, FailedLoadTest) {
+  // Without its data file, the program loads but forward does not.
+  const char* pte_path = std::getenv("ET_MODULE_TRAIN_PROGRAM_PATH");
+  Result<FileDataLoader> pte_loader_res = FileDataLoader::from(pte_path);
+  ASSERT_EQ(pte_loader_res.error(), Error::Ok);
+
+  auto mod = executorch::extension::training::TrainingModule(
+      std::make_unique<FileDataLoader>(std::move(pte_loader_res.get())));
+
+  for (int call = 0; call < 2; ++call) {
+    EXPECT_EQ(mod.named_parameters("forward").error(), Error::NotFound)
+        << "call " << call;
+    EXPECT_EQ(mod.named_attributes("forward").error(), Error::NotFound)
+        << "call " << call;
+  }
+}
+
+TEST_F(TrainingModuleTest, FailedGradientNamesTest) {
+  std::ifstream file(
+      std::getenv("ET_MODULE_SIMPLE_TRAIN_PATH"), std::ios::binary);
+  std::string program(std::istreambuf_iterator<char>(file), {});
+  // Rename the method that returns the names, so it is not found.
+  program.at(program.find("__et_training_fqn_forward")) = 'x';
+  auto mod = executorch::extension::training::TrainingModule(
+      std::make_unique<BufferDataLoader>(program.data(), program.size()));
+  TensorFactory<ScalarType::Float> tf;
+  for (int call = 0; call < 2; ++call) {
+    auto res =
+        mod.execute_forward_backward("forward", {tf.ones({3}), tf.ones({3})});
+    EXPECT_EQ(res.error(), Error::InvalidArgument) << "call " << call;
+  }
 }

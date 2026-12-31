@@ -159,6 +159,9 @@ That is the two input arrays added together. The long `python -c` part just prin
 CMake package, so CMake can find it. Run `./build/app` from the folder holding `model.pte`, because
 the path in `main.cpp` is relative.
 
+Build the program again after each upgrade of the `executorch` package, because a program that was
+built with another version can crash.
+
 On Windows, three things differ. Add the DLL copy step from [the Windows section](#on-windows) to
 `CMakeLists.txt`, since a Windows program finds the DLLs only next to itself. Build Release, because
 the DLLs use the release C++ library and a Debug build is refused at compile time. And with Visual

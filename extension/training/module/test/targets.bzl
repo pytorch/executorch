@@ -30,6 +30,7 @@ def define_common_targets(is_fbcode = False):
             ],
             deps = [
                 "//executorch/extension/training/module:training_module",
+                "//executorch/extension/data_loader:buffer_data_loader",
                 "//executorch/extension/data_loader:file_data_loader",
                 "//executorch/extension/flat_tensor:flat_tensor_data_map",
                 "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
