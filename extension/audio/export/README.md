@@ -87,8 +87,11 @@ that yields tuples of representative inputs.
 Set `with_test_vectors=True` in Python or pass `--with-test-vectors` on the CLI
 to record example inputs and expected outputs. Native embeds them in the
 `.ptn`. A PTE export writes a Bundled Program (`.bpte`) alongside the `.pte`.
-The JSON manifest records the call order for each sequence, including calls
-that reuse decoder state.
+The JSON manifest records the call order for each bundled sequence.
+
+Replay each sequence on one program instance. Include calls with no outputs
+because they can update buffers that later calls read. See the
+[Whisper replay test](test_export_audio.py).
 
 Use `overwrite=True` or `--overwrite` to replace changed assets in an existing
 export directory. Choose a new directory when the set of output files changes.

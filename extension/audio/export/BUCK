@@ -249,6 +249,8 @@ fbcode_target(
         ":export_transforms",
         ":supertonic",
         "//executorch/examples/models/supertonic:supertonic",
+        "//executorch/devtools/bundled_program/serialize:lib",
+        "//executorch/exir:tensor",
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/exir/native:native",
         "fbsource//third-party/pypi/huggingface-hub:huggingface-hub",

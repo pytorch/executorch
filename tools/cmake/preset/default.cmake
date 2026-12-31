@@ -206,14 +206,9 @@ cmake_dependent_option(
   OFF
 )
 cmake_dependent_option(
-  EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER
-  "Build the native GGML CPU Whisper speech recognition runner" OFF
-  "EXECUTORCH_BUILD_NATIVE_GGML" OFF
-)
-cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_TTS_RUNNER
-  "Build the native TTS runners for the enabled engines"
-  OFF "EXECUTORCH_BUILD_NATIVE_VULKAN OR EXECUTORCH_BUILD_NATIVE_GGML" OFF
+  "Build the native TTS runners for the enabled engines" OFF
+  "EXECUTORCH_BUILD_NATIVE_VULKAN OR EXECUTORCH_BUILD_NATIVE_GGML" OFF
 )
 cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_LLM_RUNNER "Build the native LLM runners" OFF
@@ -223,7 +218,6 @@ announce_configured_options(EXECUTORCH_BUILD_NATIVE_CPU)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_VULKAN)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_GGML)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER)
-announce_configured_options(EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
 define_overridable_option(

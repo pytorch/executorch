@@ -63,7 +63,7 @@ from torchao.quantization.granularity import (
     PerTensor,
     PerToken,
 )
-from transformers import WhisperConfig
+from transformers import GenerationConfig, WhisperConfig
 
 
 def _tiny_whisper_config() -> WhisperConfig:
@@ -826,9 +826,19 @@ class AudioExportTest(unittest.TestCase):
         self.assertTrue(all("embed" in key for key in quantized["decoder"]))
 
     def test_whisper_bundled_decoder_prefill_and_decode(self):
-        from executorch.extension.pybindings.portable_lib import (
-            _load_bundled_program_from_buffer,
+        from executorch.devtools.bundled_program.serialize import (
+            deserialize_from_flatbuffer_to_bundled_program,
         )
+        from executorch.exir.tensor import get_scalar_type
+        from executorch.extension.pybindings.portable_lib import (
+            _load_program_from_buffer,
+        )
+
+        def tensor(value):
+            spec = value.val
+            return torch.frombuffer(
+                bytearray(spec.data), dtype=get_scalar_type(spec.scalar_type)
+            ).reshape(spec.sizes)
 
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
@@ -849,21 +859,34 @@ class AudioExportTest(unittest.TestCase):
             )
             manifest = json.loads((dest / "whisper.json").read_text())
             data = (dest / manifest["files"]["test_vectors"]).read_bytes()
-            sequences = manifest["test_vectors"]["examples"]["sequences"]
-            decoder = next(s for s in sequences if s[0]["method"] == "decoder")
-            self.assertEqual([c["case"] for c in decoder], [0, 1])
-            for sequence in sequences:
-                runtime = _load_bundled_program_from_buffer(data)
-                for call in sequence:
-                    runtime.verify_result_with_bundled_expected_output(
-                        call["method"], call["case"], rtol=1e-4, atol=1e-5
-                    )
+            [sequence] = manifest["test_vectors"]["examples"]["sequences"]
+            self.assertEqual(
+                [c["method"] for c in sequence],
+                ["encoder", "cross_kv", "decoder", "decoder"],
+            )
+            self.assertEqual([c["case"] for c in sequence], [0, 0, 0, 1])
+            bundle = deserialize_from_flatbuffer_to_bundled_program(data)
+            program = _load_program_from_buffer(bundle.program)
+            cases = {s.method_name: s.test_cases for s in bundle.method_test_suites}
+            methods = {name: program.load_method(name) for name in cases}
+            for call in sequence:
+                name = call["method"]
+                case = cases[name][call["case"]]
+                actual = methods[name]([tensor(v) for v in case.inputs])
+                expected = [tensor(v) for v in case.expected_outputs]
+                torch.testing.assert_close(
+                    [torch.from_dlpack(t) for t in actual],
+                    expected,
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
 
     def test_whisper_directory_from_local_config(self):
         with tempfile.TemporaryDirectory() as temp:
             checkpoint = Path(temp)
             config = _tiny_whisper_config()
             config.save_pretrained(checkpoint)
+            GenerationConfig(forced_decoder_ids=[[1, 10]]).save_pretrained(checkpoint)
             (checkpoint / "tokenizer.json").write_text('{"added_tokens": []}')
             dest = checkpoint / "export"
             with self.assertRaisesRegex(ValueError, "--quantize"):
@@ -879,10 +902,14 @@ class AudioExportTest(unittest.TestCase):
                 ]
             )
             examples = read_samples(str(dest / "whisper.ptn"))["examples"]
-            cached = next(
-                s.calls for s in examples.samples if s.calls[0].method == "decoder"
+            [sequence] = examples.samples
+            self.assertEqual(
+                [call.method for call in sequence.calls],
+                ["encoder", "cross_kv", "decoder", "decoder"],
             )
-            self.assertEqual(len(cached), 2)
+            _, cross, *cached = sequence.calls
+            self.assertEqual(len(cross.outputs), 0)
+            self.assertEqual([len(c.inputs) for c in cached], [2, 2])
             self.assertEqual(cached[1].inputs[1].item(), cached[0].inputs[0].shape[1])
             current = checkpoint / "current"
             current.mkdir()
@@ -901,7 +928,9 @@ class AudioExportTest(unittest.TestCase):
                 (checkpoint / "tokenizer.json").read_bytes(),
             )
             generation = json.loads((dest / "generation_config.json").read_text())
-            self.assertEqual(generation["decoder_start_token_id"], 2)
+            self.assertEqual(generation["prefix"], [2, 10])
+            self.assertEqual(generation["languages"], {})
+            self.assertEqual(generation["eos_token_id"], config.eos_token_id)
 
 
 class PhononCheckpointTest(unittest.TestCase):
@@ -1250,6 +1279,26 @@ class WhisperOptionsTest(unittest.TestCase):
         for kwargs in ({"encoder_layers": -1}, {"decoder_layers": -1}):
             with self.assertRaisesRegex(ValueError, "nonnegative"):
                 WhisperOptions(**kwargs)
+
+    def test_rejects_layer_counts_above_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp)
+            _tiny_whisper_config().save_pretrained(checkpoint)
+            (checkpoint / "tokenizer.json").write_text("{}")
+            for kwargs, flag in (
+                ({"encoder_layers": 2}, "--encoder-layers"),
+                ({"decoder_layers": 2}, "--decoder-layers"),
+            ):
+                with (
+                    self.subTest(flag=flag),
+                    self.assertRaisesRegex(ValueError, f"{flag} \\(2\\) exceeds 1"),
+                ):
+                    export_audio(
+                        checkpoint,
+                        out_dir=checkpoint / "out",
+                        random_weights=True,
+                        **kwargs,
+                    )
 
 
 class QuantizationTest(unittest.TestCase):

@@ -17,9 +17,6 @@ add_subdirectory(runner_utils)
 if(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER)
   add_subdirectory(vision)
 endif()
-if(EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER)
-  add_subdirectory(audio)
-endif()
 if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
   add_subdirectory(
     ${EXECUTORCH_ROOT}/extension/audio/runtime

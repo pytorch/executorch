@@ -38,7 +38,6 @@ case "${component}" in
   ggml-cpu)
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_GGML=ON
-      -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
       -DEXECUTORCH_BUILD_NATIVE_TTS_RUNNER=ON
       -DEXECUTORCH_BUILD_XNNPACK=ON
       -DEXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON
@@ -55,7 +54,7 @@ case "${component}" in
     )
     targets+=(compare_ptn compare_pte)
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu et_audio audio_worker audio_server extension_audio_runtime_test test_audio_worker_loop test_audio_server_cpp native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
+    targets+=(run_hf_llm_ggml et_audio audio_worker audio_server extension_audio_runtime_test test_audio_worker_loop test_audio_server_cpp native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^extension_audio_runtime_test$|^test_audio_(worker_loop|server_cpp)$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-dl)
@@ -238,9 +237,7 @@ if [[ "${component}" == ggml* ]]; then
       echo "native_batching_test skipped a case" >&2
       exit 1
     fi
-    NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
-      python -m pytest \
-      backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
+    python -m pytest backends/native/test/test_hf_whisper.py
     # The image encoder tests skip without the Transformers Native pins, which
     # this job installs, a PTN runner or the exporter's command line, so fail if
     # any case skips.

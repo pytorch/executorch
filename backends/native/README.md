@@ -627,49 +627,6 @@ and prints the selected engine and device and the top-5 logits. When
 invalid arguments, 2 for a loading or execution error, and 3 for a reference
 mismatch.
 
-## Whisper speech recognition runner
-
-`EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON` builds `run_whisper_ggml_cpu` from
-`examples/audio` with Native GGML on CPU. It requires gflags. Initialize the
-GGML submodule as described above, then:
-
-```sh
-cmake -S . -B cmake-out -DCMAKE_BUILD_TYPE=Release \
-  -DEXECUTORCH_BUILD_NATIVE=ON -DEXECUTORCH_BUILD_NATIVE_GGML=ON \
-  -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
-cmake --build cmake-out --target run_whisper_ggml_cpu
-cmake --install cmake-out --prefix install
-install/bin/run_whisper_ggml_cpu --cpu_threads 4 \
-  --package whisper_native/whisper.ptn --input input_features.bin \
-  --prompt prompt_ids.txt --expected expected_ids.txt --eos_ids 50257
-```
-
-The audio CLI writes the Native program, tokenizer, and generation config
-to one directory. This command also embeds reference calls in the program.
-
-```sh
-python -m executorch.extension.audio.export \
-  --model openai/whisper-tiny --out-dir whisper_native --with-test-vectors
-```
-
-The runner above consumes raw log-mel features, prompt IDs and greedy
-reference IDs. Generate those files for the same checkpoint using the
-runner's eager reference helper.
-
-```sh
-python -m executorch.backends.native.examples.audio.whisper_runner_inputs \
-  --model openai/whisper-tiny --out-dir .
-```
-
-The runner projects cross-attention K/V once, then
-preserves those inputs and its self-attention cache across prefill and decode,
-including GGML graph rebuilds. It greedily decodes until EOS or
-`--max_new_tokens` (default 32, matching the reference helper), capped by the remaining
-decoder context. `--max_cached_graphs` defaults to 1; 0 rebuilds each call.
-When `--expected` is given, it exits nonzero if the generated ids differ from
-the reference. Set the same limit with `--max-new-tokens` on the reference
-helper and `--max_new_tokens` on the runner.
-
 ## Native LLM runner
 
 `EXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON` builds `run_hf_llm_vulkan` with Native

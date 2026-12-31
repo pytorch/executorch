@@ -4,31 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Whisper export contracts shared by the native runtime engines.
-
-A small random-weight model exercises native delegation, three-method
-packaging, cache initialization, and eager numerics through prefill and
-incremental decoding. Runtime operator support is covered by engine tests.
-"""
-
 from __future__ import annotations
 
+import json
 import operator
 import os
-import subprocess
 import tempfile
 import unittest
-from contextlib import nullcontext
-from copy import deepcopy
-from importlib.resources import as_file, files
 from pathlib import Path
 
 import torch
 from executorch.backends.native import get_default_compile_config
-from executorch.backends.native.examples.audio.whisper_runner_inputs import (
-    greedy_transcript,
-    write_runner_inputs,
-)
 from executorch.backends.native.partitioner import NativePartitioner
 from executorch.backends.native.passes import get_default_passes
 from executorch.exir import to_edge_transform_and_lower
@@ -57,8 +43,6 @@ class WhisperNativeExportTest(unittest.TestCase):
             encoder_layers=1,
             encoder_attention_heads=4,
             encoder_ffn_dim=128,
-            # Two layers also pins cross_kv's multi-output ordering
-            # (delegate outputs follow computation order).
             decoder_layers=2,
             decoder_attention_heads=4,
             decoder_ffn_dim=128,
@@ -73,8 +57,6 @@ class WhisperNativeExportTest(unittest.TestCase):
         self.model.generation_config.forced_decoder_ids = [(1, 10)]
         self.bundle = Adapter().prepare(self.model, TargetProfile.for_backend("native"))
         self.encoder = self.bundle.modules["encoder"]
-        self.cross_kv = self.bundle.modules["cross_kv"]
-        self.decoder = self.bundle.modules["decoder"]
         self.features = self.bundle.methods["encoder"].example_inputs[0]
         self.captured = capture(self.bundle)
         self.programs = self.captured.programs
@@ -103,20 +85,6 @@ class WhisperNativeExportTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 Adapter().load(Path(path), WhisperOptions(random_weights=True))
 
-    def test_dump_vectors_without_eos(self):
-        self.model.config.eos_token_id = None
-        with tempfile.TemporaryDirectory() as path:
-            write_runner_inputs(Path(path), self.model, self.features, 1)
-
-            with open(os.path.join(path, "expected_ids.txt")) as f:
-                ids = [int(line) for line in f]
-            with open(os.path.join(path, "input_features.bin"), "rb") as f:
-                features = f.read()
-
-        self.assertEqual(ids[:2], [2, 10])
-        self.assertEqual(len(ids), 3)
-        self.assertEqual(features, self.features.contiguous().numpy().tobytes())
-
     def test_prompt_ids_from_generation_config(self):
         self.assertEqual(prompt_ids(self.model), [2, 10])
 
@@ -126,6 +94,95 @@ class WhisperNativeExportTest(unittest.TestCase):
         language = int(self.model.detect_language(input_features=self.features).item())
 
         self.assertEqual(prompt_ids(self.model, self.features), [2, language, 10])
+
+    def test_prompt_ids_from_language_and_task(self):
+        config = self.model.generation_config
+        config.lang_to_id = {"<|en|>": 11, "<|fr|>": 12}
+        config.task_to_id = {"translate": 20, "transcribe": 21}
+        config.no_timestamps_token_id = 30
+        for start, forced, language, task in (
+            (3, [(1, 10)], None, None),
+            (2, [(1, 11), (2, 21), (3, 30)], None, None),
+            (2, [(1, None), (2, 21)], "<|fr|>", "translate"),
+            (2, [(1, 11), (2, 21)], "French", None),
+            (2, None, "fr", "transcribe"),
+            (2, None, None, "translate"),
+        ):
+            with self.subTest(forced=forced, language=language, task=task):
+                config.decoder_start_token_id = start
+                config.forced_decoder_ids = forced
+                config.language = language
+                config.task = task
+                prefix = prompt_ids(self.model, self.features)
+                self.assertEqual(30, prefix[-1])
+                generated = self.model.generate(
+                    self.features, max_new_tokens=1, force_unique_generate_call=True
+                )
+                self.assertEqual(generated[0, :-1].tolist(), prefix)
+
+    def test_prompt_ids_defaults_to_transcribing(self):
+        config = self.model.generation_config
+        config.lang_to_id = {"<|en|>": 11}
+        config.task_to_id = {"translate": 20, "transcribe": 21}
+        config.no_timestamps_token_id = 30
+        for forced in (None, [(1, None)], [(1, 11)], [(1, 11), (2, 30)]):
+            with self.subTest(forced=forced):
+                config.forced_decoder_ids = forced
+                prefix = prompt_ids(self.model, self.features)
+                self.assertEqual(prefix, [2, 11, 21, 30])
+
+    def test_prompt_ids_rejects_timestamps(self):
+        self.model.generation_config.return_timestamps = True
+        with self.assertRaisesRegex(ValueError, "return_timestamps"):
+            prompt_ids(self.model)
+
+    def test_prompt_ids_falls_back_to_the_model_config(self):
+        self.model.generation_config.forced_decoder_ids = None
+        self.model.config.forced_decoder_ids = [(1, 10)]
+        self.assertEqual(prompt_ids(self.model), [2, 10])
+
+    def test_prompt_ids_rejects_unknown_language_and_task(self):
+        config = self.model.generation_config
+        config.lang_to_id = {"<|en|>": 11}
+        for language, task, message in (
+            ("de", None, "no language 'de'"),
+            ("en", "summarize", "no task 'summarize'"),
+        ):
+            with self.subTest(language=language, task=task):
+                config.language = language
+                config.task = task
+                with self.assertRaisesRegex(ValueError, message):
+                    prompt_ids(self.model)
+
+    def exported_generation_config(self):
+        bundle = Adapter().prepare(self.model, TargetProfile.for_backend("native"))
+        [asset] = [a for a in bundle.assets if a.role == "generation_config"]
+        return json.loads(asset.content)
+
+    def test_export_keeps_checkpoint_end_tokens(self):
+        for configured, expected in (([5, 6], [5, 6]), (None, 2)):
+            with self.subTest(configured=configured):
+                self.model.generation_config.eos_token_id = configured
+                generation = self.exported_generation_config()
+                self.assertEqual(generation["eos_token_id"], expected)
+        self.model.generation_config.eos_token_id = None
+        self.model.config.eos_token_id = None
+        with self.assertRaisesRegex(ValueError, "requires eos_token_id"):
+            self.exported_generation_config()
+
+    def test_export_writes_resolved_prefix_and_languages(self):
+        self.model.generation_config.forced_decoder_ids = [(1, None), (2, 10)]
+        self.model.generation_config.lang_to_id = {"<|en|>": 11, "<|fr|>": 12}
+        generation = self.exported_generation_config()
+        self.assertEqual(generation["prefix"], [2, None, 10])
+        self.assertEqual(generation["languages"], {"en": 11, "fr": 12})
+
+    def test_export_drops_suppressed_tokens_outside_the_vocabulary(self):
+        self.model.generation_config.suppress_tokens = [7, 50258]
+        self.model.generation_config.begin_suppress_tokens = [220, 50256]
+        generation = self.exported_generation_config()
+        self.assertEqual(generation["suppress_tokens"], [7])
+        self.assertEqual(generation["begin_suppress_tokens"], [220])
 
     def test_prompt_ids_requires_features_for_language_detection(self):
         self.model.generation_config.forced_decoder_ids = [(1, None), (2, 10)]
@@ -138,33 +195,6 @@ class WhisperNativeExportTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "contiguous prefix"):
             prompt_ids(self.model, self.features)
-
-    def test_greedy_transcript_respects_token_and_context_limits(self):
-        prefix = prompt_ids(self.model)
-        capacity = self.model.config.max_target_positions
-        for budget in (0, 1, 32):
-            with self.subTest(max_new_tokens=budget):
-                decoder = deepcopy(self.decoder)
-                transcript = greedy_transcript(
-                    self.encoder,
-                    self.cross_kv,
-                    decoder,
-                    self.features,
-                    prefix,
-                    set(),
-                    budget,
-                )
-
-                self.assertEqual(transcript[: len(prefix)], prefix)
-                self.assertEqual(len(transcript), min(len(prefix) + budget, capacity))
-                unused_start = len(transcript) - 1 if budget else 0
-                for layer in decoder.self_cache.layers:
-                    self.assertEqual(
-                        torch.count_nonzero(layer.keys[:, :, unused_start:]).item(), 0
-                    )
-                    self.assertEqual(
-                        torch.count_nonzero(layer.values[:, :, unused_start:]).item(), 0
-                    )
 
     def test_all_methods_wholly_delegate(self):
         for name, ep in self.programs.items():
@@ -191,7 +221,7 @@ class WhisperNativeExportTest(unittest.TestCase):
 
     def test_exported_decoder_cache_is_zero_initialized(self):
         buffers = list(self.programs["decoder"].buffers())
-        self.assertEqual(len(buffers), 2 * self.model.config.decoder_layers)
+        self.assertEqual(len(buffers), 4 * self.model.config.decoder_layers)
         for buffer in buffers:
             self.assertEqual(torch.count_nonzero(buffer).item(), 0)
 
@@ -203,14 +233,8 @@ class WhisperNativeExportTest(unittest.TestCase):
                 actual_hidden = actual_hidden[0]
             torch.testing.assert_close(actual_hidden, expected_hidden)
 
-            expected_cross = self.cross_kv(expected_hidden)
-            actual_cross = self.programs["cross_kv"].module()(expected_hidden)
-            self.assertEqual(len(actual_cross), len(expected_cross))
-            for actual_t, expected_t in zip(actual_cross, expected_cross):
-                torch.testing.assert_close(actual_t, expected_t)
-
-            # Prefill two tokens, then decode single tokens against the
-            # live cache; eager and exported modules keep separate caches.
+            self.assertEqual(self.programs["cross_kv"].module()(actual_hidden), ())
+            prefix = []
             steps = [
                 (torch.tensor([[3, 4]]), torch.tensor([0, 1])),
                 (torch.tensor([[5]]), torch.tensor([2])),
@@ -218,68 +242,19 @@ class WhisperNativeExportTest(unittest.TestCase):
             ]
             exported_decoder = self.programs["decoder"].module()
             for ids, positions in steps:
-                expected = self.decoder(ids, positions, *expected_cross)
-                actual = exported_decoder(ids, positions, *actual_cross)
+                prefix.extend(ids[0].tolist())
+                expected = self.model(
+                    input_features=self.features,
+                    decoder_input_ids=torch.tensor([prefix]),
+                    use_cache=False,
+                ).logits[:, -ids.shape[1] :]
+                actual = exported_decoder(ids, positions)
                 if isinstance(actual, (tuple, list)):
                     actual = actual[0]
                 torch.testing.assert_close(actual, expected)
 
-    def test_ggml_runner_matches_eager(self):
-        runner_override = os.environ.get("NATIVE_WHISPER_RUNNER")
-        resource = files(__package__) / "run_whisper_ggml_cpu"
-        if runner_override is None and not resource.is_file():
-            self.skipTest("set NATIVE_WHISPER_RUNNER to a run_whisper_ggml_cpu build")
-        runner_context = (
-            nullcontext(Path(runner_override)) if runner_override else as_file(resource)
-        )
-        with runner_context as runner, tempfile.TemporaryDirectory() as tmp:
-            outdir = Path(tmp)
-            package = outdir / "whisper.ptn"
-            lower(self.captured).program.save(str(package))
-            features = outdir / "input.bin"
-            features.write_bytes(self.features.contiguous().numpy().tobytes())
-            prompt = outdir / "prompt.txt"
-            prefix = prompt_ids(self.model)
-            prompt.write_text("".join(f"{token}\n" for token in prefix))
-            expected_path = outdir / "expected.txt"
-            for budget, cached_graphs in ((1, 1), (32, 0), (32, 1), (32, 2)):
-                with self.subTest(budget=budget, cached_graphs=cached_graphs):
-                    expected = greedy_transcript(
-                        self.encoder,
-                        self.cross_kv,
-                        deepcopy(self.decoder),
-                        self.features,
-                        prefix,
-                        {2},
-                        budget,
-                    )
-                    expected_path.write_text(
-                        "".join(f"{token}\n" for token in expected)
-                    )
-                    result = subprocess.run(
-                        [
-                            str(runner),
-                            f"--package={package}",
-                            f"--input={features}",
-                            f"--prompt={prompt}",
-                            f"--expected={expected_path}",
-                            "--eos_ids=2",
-                            "--cpu_threads=2",
-                            f"--max_new_tokens={budget}",
-                            f"--max_cached_graphs={cached_graphs}",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
-                    )
-                    self.assertEqual(
-                        result.returncode, 0, result.stdout + result.stderr
-                    )
-                    self.assertIn("result:    PASS", result.stdout)
-
     def test_three_method_package_saves(self):
-        # Regression: each method lifts its own scalar constants under the
-        # same auto-generated names; the package must still save.
+        # Methods can lift different scalar constants under the same generated name.
         program = lower(self.captured).program
         self.assertEqual(program.methods, {"encoder", "cross_kv", "decoder"})
         with tempfile.TemporaryDirectory() as td:
