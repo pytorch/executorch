@@ -260,19 +260,20 @@ class XNNWeightsCache {
       heap_bytes_by_reason_{};
 
   static constexpr uint32_t kCacheMagic = 0x58505743; // "XPWC"
-  // Bump when the on-disk layout (footer or per-entry record) changes.
+  // Bump when the footer, the per-entry record or the name format changes.
   // v2: per-entry seed added — old v1 files don't carry seeds and would
   // load with seed=0, mismatching every fresh look_up with a non-zero
   // seed, causing a stampede of re-packs. Reject v1 outright.
   // v3: names of quantized kernels carry a qualifier (see
-  // quantizedKernelQualifier in XNNCompiler.cpp); v2 names would all miss.
-  static constexpr uint32_t kCacheVersion = 3;
+  // kernelQualifier in XNNCompiler.cpp); v2 names would all miss.
+  // v4: float kernels carry one too, and each name ends with a fingerprint.
+  static constexpr uint32_t kCacheVersion = 4;
   bool load_packed_cache();
   void reset_for_fresh_write();
   void release_entry(void* packed_data_ptr);
   void full_unload();
   size_t insert_unnamed(size_t offset, size_t size, uint32_t seed);
-  // Cache name for this kernel and bias; nullopt if either has no name.
+  // Names of kernel and bias, then the fingerprint; nullopt if one is missing.
   std::optional<std::string> packed_name(
       const xnn_weights_cache_look_up_key* cache_key) const;
   // Runtime Allocator used to reserve memory for packed weights
@@ -349,10 +350,10 @@ class XNNWeightsCache {
   // different runtime context) that doesn't need to persist.
   bool loaded_from_disk_{false};
 
-  // Set by look_up when a named entry is present but its cached seed does not
-  // match the current ukernel's seed (i.e. an XNNPACK upgrade invalidated the
-  // loaded packing). Unlike an incidental re-pack of an already-valid loaded
-  // cache, this stale entry MUST be re-packed to the file and persisted;
+  // Set by look_up when a named entry is present but its seed is stale (i.e. an
+  // XNNPACK upgrade), or when the file has that name with another fingerprint:
+  // a valid entry that stays. Unlike an incidental re-pack of an already-valid
+  // loaded cache, the new packing MUST be written to the file and persisted;
   // otherwise every launch re-packs it into heap (anonymous dirty memory that
   // can OOM/jetsam the app in the background) and the cache never converges.
   // Consumed (and cleared) by reserve_space so the file-backed path is taken

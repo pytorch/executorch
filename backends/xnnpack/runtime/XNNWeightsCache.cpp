@@ -534,15 +534,17 @@ std::optional<std::string> XNNWeightsCache::packed_name(
   if (kernel == unpacked_data_to_name_.end()) {
     return std::nullopt;
   }
+  const std::string fingerprint =
+      "|fid:" + std::to_string(cache_key->fingerprint_id);
   if (cache_key->bias == nullptr) {
-    return kernel->second;
+    return kernel->second + fingerprint;
   }
   // A bias without a name would leave the same key as no bias.
   auto bias = unpacked_data_to_name_.find(cache_key->bias);
   if (bias == unpacked_data_to_name_.end()) {
     return std::nullopt;
   }
-  return kernel->second + bias->second;
+  return kernel->second + bias->second + fingerprint;
 }
 
 size_t XNNWeightsCache::look_up(
@@ -560,6 +562,15 @@ size_t XNNWeightsCache::look_up(
   auto packed_weight_entry =
       context->name_to_packed_data_metadata_.find(weight_bias_name);
   if (packed_weight_entry == context->name_to_packed_data_metadata_.end()) {
+    // If the file has this name with another fingerprint (the end of a name),
+    // count that as a seed mismatch, so that the new packing is saved too.
+    if (context->loaded_from_disk_) {
+      const size_t end = weight_bias_name.rfind(':');
+      for (const auto& entry : context->name_to_packed_data_metadata_) {
+        context->last_lookup_seed_mismatch_ |= entry.second.from_load &&
+            entry.first.compare(0, end, weight_bias_name, 0, end) == 0;
+      }
+    }
     return SIZE_MAX;
   }
   if (packed_weight_entry->second.conflicted) {
@@ -600,9 +611,9 @@ void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
 
   // Unnamed constants never reload by name, and an incidental re-pack of an
   // already-valid loaded cache needn't persist — both go to heap. A
-  // seed-mismatch re-pack is different: the loaded entry is stale (XNNPACK
-  // upgrade), so it must take the file-backed path below, letting
-  // save_packed_index persist the refreshed seed so the next launch hits
+  // seed-mismatch re-pack is different: the file has another seed or
+  // fingerprint, so it must take the file-backed path below, letting
+  // save_packed_index persist the new packing so the next launch hits
   // instead of re-packing into heap (dirty memory) every time.
   if (unnamed || (context->loaded_from_disk_ && !seed_mismatch_repack)) {
     PackedCacheHeapReason reason = PackedCacheHeapReason::RepackAfterLoad;
@@ -713,11 +724,11 @@ size_t XNNWeightsCache::look_up_or_insert(
   if (name) {
     existing = context->name_to_packed_data_metadata_.find(*name);
   }
+  const bool found = existing != context->name_to_packed_data_metadata_.end();
   const bool held_by_current_runtime =
-      existing != context->name_to_packed_data_metadata_.end() &&
-      existing->second.in_current_runtime;
+      found && existing->second.in_current_runtime;
 
-  size_t offset = context->look_up(context, cache_key);
+  size_t offset = found ? context->look_up(context, cache_key) : SIZE_MAX;
   // This look_up belongs to a packing that already has its space.
   context->last_lookup_seed_mismatch_ = false;
   context->last_lookup_unnamed_ = false;
@@ -761,8 +772,7 @@ size_t XNNWeightsCache::look_up_or_insert(
     existing->second.in_current_runtime = held_by_current_runtime;
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
-  if (existing != context->name_to_packed_data_metadata_.end() &&
-      existing->second.conflicted) {
+  if (found && existing->second.conflicted) {
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
 
