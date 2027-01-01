@@ -170,25 +170,7 @@ class AsrModuleInstrumentationTest {
     val module = AsrModule(modelFile!!.absolutePath, tokenizerFile!!.absolutePath)
     val wav = File(getTestFilePath("/unusable-asr.wav"))
     try {
-      fun expectError(code: Int) {
-        try {
-          module.transcribe(wav.absolutePath)
-          fail("Expected WAV error $code")
-        } catch (e: ExecutorchRuntimeException) {
-          assertEquals(code, e.errorCode)
-        }
-      }
-
-      wav.writeBytes(byteArrayOf())
-      expectError(ExecutorchRuntimeException.ACCESS_FAILED)
-
-      val header = emptyWavHeader()
-      wav.writeBytes(header.array())
-      expectError(ExecutorchRuntimeException.NOT_SUPPORTED)
-
-      header.putShort(20, 1) // PCM with an empty data chunk
-      wav.writeBytes(header.array())
-      expectError(ExecutorchRuntimeException.INVALID_ARGUMENT)
+      assertUnusableWavs(module, wav)
     } finally {
       wav.delete()
       module.close()
@@ -211,19 +193,7 @@ class AsrModuleInstrumentationTest {
         )
     val wav = File(getTestFilePath("/unusable-asr-recovery.wav"))
     try {
-      for ((bytes, code) in
-          listOf(
-              byteArrayOf() to ExecutorchRuntimeException.ACCESS_FAILED,
-              emptyWavHeader().array() to ExecutorchRuntimeException.NOT_SUPPORTED,
-          )) {
-        wav.writeBytes(bytes)
-        try {
-          module.transcribe(wav.absolutePath)
-          fail("Expected WAV error $code")
-        } catch (e: ExecutorchRuntimeException) {
-          assertEquals(code, e.errorCode)
-        }
-      }
+      assertUnusableWavs(module, wav)
       assertTrue(
           "Expected a transcription after WAV errors", module.transcribe(wavPath!!).isNotEmpty())
     } finally {
@@ -297,6 +267,26 @@ class AsrModuleInstrumentationTest {
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────────────
+
+  private fun assertUnusableWavs(module: AsrModule, wav: File) {
+    val header = emptyWavHeader()
+    val unsupported = header.array().clone()
+    header.putShort(20, 1) // PCM with an empty data chunk
+    for ((bytes, code) in
+        listOf(
+            byteArrayOf() to ExecutorchRuntimeException.ACCESS_FAILED,
+            unsupported to ExecutorchRuntimeException.NOT_SUPPORTED,
+            header.array() to ExecutorchRuntimeException.INVALID_ARGUMENT,
+        )) {
+      wav.writeBytes(bytes)
+      try {
+        module.transcribe(wav.absolutePath)
+        fail("Expected WAV error $code")
+      } catch (e: ExecutorchRuntimeException) {
+        assertEquals(code, e.errorCode)
+      }
+    }
+  }
 
   private fun emptyWavHeader(): ByteBuffer =
       ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
