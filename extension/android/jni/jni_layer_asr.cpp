@@ -240,16 +240,15 @@ Java_org_pytorch_executorch_extension_asr_AsrModule_nativeTranscribe(
   std::string wavPathStr = jstringToString(env, wavPath);
 
   // Load audio data from WAV file
-  std::vector<float> audioData;
-  try {
-    audioData = ::executorch::extension::llm::load_wav_audio_data(wavPathStr);
-  } catch (const std::exception& e) {
+  auto audio = ::executorch::extension::llm::load_wav_audio(wavPathStr);
+  if (!audio.ok()) {
     executorch::jni_helper::setExecutorchPendingException(
         env,
-        static_cast<uint32_t>(Error::AccessFailed),
-        "Failed to load WAV file: " + std::string(e.what()));
+        static_cast<uint32_t>(audio.error()),
+        "Failed to load WAV file");
     return -1;
   }
+  std::vector<float> audioData = std::move(audio->samples);
 
   if (audioData.empty()) {
     executorch::jni_helper::setExecutorchPendingException(
