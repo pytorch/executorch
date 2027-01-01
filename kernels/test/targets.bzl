@@ -182,6 +182,7 @@ def define_common_targets():
     _common_op_test("op__clone_dim_order_test", ["aten", "portable"])
     _common_op_test("op__conj_physical_test", ["aten", "portable"])
     _common_op_test("op__adaptive_avg_pool2d_test", ["aten", "portable"])
+    _common_op_test("op__adaptive_avg_pool3d_test", ["aten", "portable"])
     _common_op_test(
         "op__device_copy_test",
         ["portable"],

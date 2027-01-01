@@ -22,6 +22,11 @@
     - arg_meta: null
       kernel_name: torch::executor::_adaptive_avg_pool2d_out
 
+- op: _adaptive_avg_pool3d.out
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::_adaptive_avg_pool3d_out
+
 - op: _cdist_forward.out
   kernels:
     - arg_meta: null
