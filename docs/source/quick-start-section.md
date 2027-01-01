@@ -63,6 +63,7 @@ After completing the quick start, explore:
 - **{doc}`edge-platforms-section`** — Deploy to specific platforms (Android, iOS, Desktop, Embedded)
 - **{doc}`backends-section`** — Choose the right acceleration backend for your hardware
 - **{doc}`pathway-advanced`** — Advanced topics: quantization, custom backends, LLM deployment
+- **{doc}`torchscript-migration`** — Replace a TorchScript file with a `.pte` file, and check that both give the same results
 
 ```{toctree}
 :hidden:
@@ -72,3 +73,4 @@ After completing the quick start, explore:
 getting-started
 using-executorch-export
 using-executorch-building-from-source
+torchscript-migration
