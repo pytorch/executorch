@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import operator
-from typing import Optional
+from typing import Optional, Set
 
 import executorch.backends.vulkan.utils as utils
 import torch
@@ -42,6 +42,13 @@ class QuantizedLinearMatch(PatternMatch):
         self.anchor_node = mm_node
         self.match_found = False
         self.all_nodes = [self.anchor_node]
+        self.weight_node = None
+        self.dequantize_weight_node = None
+        self.input_view_copy_node = None
+        self.quantize_input_node = None
+        self.dequantize_input_node = None
+        self.input_scales_node = None
+        self.input_zeros_node = None
 
         # addmm(bias, mat1, mat2) has a different arg layout than
         # mm(mat1, mat2) and linear(input, weight, bias?)
@@ -116,6 +123,7 @@ class QuantizedLinearMatch(PatternMatch):
         if utils.is_view_copy_node(anchor_primary_input_node) and _keeps_last_dim(
             anchor_primary_input_node
         ):
+            self.input_view_copy_node = anchor_primary_input_node
             self.all_nodes.append(anchor_primary_input_node)
             anchor_primary_input_node = anchor_primary_input_node.args[
                 0
@@ -123,12 +131,7 @@ class QuantizedLinearMatch(PatternMatch):
             assert isinstance(anchor_primary_input_node, torch.fx.Node)
 
         # By default, assume that the input tensor is not quantized in any way
-        self.quantize_input_node = None
-        self.dequantize_input_node = None
         self.pattern_input_node = anchor_primary_input_node
-
-        self.input_scales_node = None
-        self.input_zeros_node = None
 
         scales_arg_idx = 1
         zeros_arg_idx = 2
@@ -238,6 +241,19 @@ class QuantizedLinearMatch(PatternMatch):
         return len(expected) == len(actual) and all(
             str(a) == str(b) for a, b in zip(expected, actual)
         )
+
+    def restoring_view_node(self) -> Optional[torch.fx.Node]:
+        """The view that restores the leading dims after the linear of a
+        decomposed N-D linear, whether or not the match includes it."""
+        users = list(self.anchor_node.users)
+        if (
+            self.input_view_copy_node is not None
+            and len(users) == 1
+            and utils.is_view_copy_node(users[0])
+            and self._is_restoring_view(users[0])
+        ):
+            return users[0]
+        return None
 
     def is_weight_only_quantized(self) -> bool:
         return self.dequantize_input_node is None
@@ -397,6 +413,49 @@ def find_quantized_linear_patterns(
         return matched_pattern
 
     return None
+
+
+def find_quantized_linears_without_kernel(
+    graph_module: torch.fx.GraphModule,
+) -> Set[torch.fx.Node]:
+    """The nodes of every quantized linear that Vulkan cannot run: no fused op
+    covers it and its weight dequantize op has no Vulkan implementation.
+    Delegating any of them would split the linear, so that another backend
+    could no longer take it whole. Besides the nodes of the match, these
+    include the view that restores the leading dims of an N-D linear, and the
+    choose_qparams of a dynamically quantized input with its getitems when
+    only these linears consume them."""
+    # op_registry imports this module through custom_ops_lib.
+    from executorch.backends.vulkan.op_registry import has_impl
+
+    nodes: Set[torch.fx.Node] = set()
+    choose_qparams_nodes: Set[torch.fx.Node] = set()
+    for node in graph_module.graph.nodes:
+        if node.target not in linear_anchor_nodes:
+            continue
+        match = QuantizedLinearMatch(node)
+        if (
+            match.dequantize_weight_node is None
+            or has_impl(match.dequantize_weight_node.target)
+            or (match.match_found and match.has_fused_op())
+        ):
+            continue
+        nodes.update(n for n in match.all_nodes if isinstance(n, torch.fx.Node))
+        restoring_view = match.restoring_view_node()
+        if restoring_view is not None:
+            nodes.add(restoring_view)
+        for qparams in (match.input_scales_node, match.input_zeros_node):
+            if utils.is_dynamic_qscale(qparams):
+                choose_qparams_nodes.add(qparams.args[0])
+
+    for choose_qparams in choose_qparams_nodes:
+        getitems = list(choose_qparams.users)
+        if all(getitem.target == operator.getitem for getitem in getitems) and all(
+            consumer in nodes for getitem in getitems for consumer in getitem.users
+        ):
+            nodes.add(choose_qparams)
+            nodes.update(getitems)
+    return nodes
 
 
 ##
