@@ -57,7 +57,9 @@ class XNNPACKRecipeProvider(BackendRecipeProvider):
         self._validate_recipe_kwargs(recipe_type, **kwargs)
 
         if recipe_type == XNNPackRecipeType.FP32:
-            return self._build_fp32_recipe(recipe_type)
+            return self._build_fp32_recipe(
+                recipe_type, enable_bf16=kwargs.get("enable_bf16", False)
+            )
 
         elif recipe_type == XNNPackRecipeType.PT2E_INT8_DYNAMIC_PER_CHANNEL:
             return self._build_quantized_recipe(
@@ -98,17 +100,25 @@ class XNNPACKRecipeProvider(BackendRecipeProvider):
         return None
 
     def _get_xnnpack_lowering_recipe(
-        self, precision_type: Optional[ConfigPrecisionType] = None
+        self,
+        precision_type: Optional[ConfigPrecisionType] = None,
+        enable_bf16: bool = False,
     ) -> LoweringRecipe:
         return LoweringRecipe(
-            partitioners=[XnnpackPartitioner(precision_type=precision_type)],
+            partitioners=[
+                XnnpackPartitioner(
+                    precision_type=precision_type, enable_bf16=enable_bf16
+                )
+            ],
             edge_compile_config=get_xnnpack_edge_compile_config(),
         )
 
-    def _build_fp32_recipe(self, recipe_type: RecipeType) -> ExportRecipe:
+    def _build_fp32_recipe(
+        self, recipe_type: RecipeType, enable_bf16: bool = False
+    ) -> ExportRecipe:
         return ExportRecipe(
             name=recipe_type.value,
-            lowering_recipe=self._get_xnnpack_lowering_recipe(),
+            lowering_recipe=self._get_xnnpack_lowering_recipe(enable_bf16=enable_bf16),
             executorch_backend_config=get_xnnpack_executorch_backend_config(),
         )
 
@@ -193,6 +203,14 @@ class XNNPACKRecipeProvider(BackendRecipeProvider):
                     raise ValueError(
                         f"Parameter 'group_size' must be an integer, got {type(group_size).__name__}: {group_size}"
                     )
+        elif recipe_type == XNNPackRecipeType.FP32:
+            unexpected = set(kwargs) - {"enable_bf16"}
+            if unexpected:
+                logging.warning(
+                    f"XNNPACK recipe '{recipe_type.value}' ignoring unexpected parameters: {list(unexpected)}."
+                )
+            if "enable_bf16" in kwargs and not isinstance(kwargs["enable_bf16"], bool):
+                raise ValueError("Parameter 'enable_bf16' must be a boolean.")
         elif kwargs:
             # All other recipes don't expect any kwargs
             unexpected = list(kwargs.keys())
