@@ -119,22 +119,18 @@ void resize_linear_qcsnw_node(
     ComputeGraph* graph,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& extra_args) {
-  (void)extra_args;
-
   const ValueRef out = args.at(0).refs.at(0);
   const ValueRef mat1 = args.at(1).refs.at(0);
-  const ValueRef qmat2 = args.at(1).refs.at(1);
+  // The row count is derived from the unpacked weight tensor: the packed 4-bit
+  // weight's width is padded up to a whole number of texels, so its sizes
+  // overestimate the number of output rows.
+  const ValueRef qmat2_data = extra_args.at(0);
 
   const std::vector<int64_t> mat1_sizes = graph->sizes_of(mat1);
-  const std::vector<int64_t> qmat2_sizes = graph->sizes_of(qmat2);
+  const std::vector<int64_t> qmat2_sizes = graph->sizes_of(qmat2_data);
 
   const int out_cols = utils::val_at(-2, mat1_sizes);
-  int out_rows = utils::val_at(-1, qmat2_sizes);
-  // Byte dtype suggests 4-bit quantization in which case the weight tensor is
-  // packed with 2 values per byte.
-  if (graph->dtype_of(qmat2) == vkapi::kByte) {
-    out_rows *= 2;
-  }
+  const int out_rows = utils::val_at(-2, qmat2_sizes);
 
   std::vector<int64_t> new_out_sizes(3);
   if (mat1_sizes.size() == 2) {
@@ -230,7 +226,7 @@ void add_linear_qcsnw_tiled_node(
       // Specialization Constants
       {},
       // Resize Args
-      {},
+      {q_mat2_data},
       // Resizing Logic
       resize_linear_qcsnw_node));
 }

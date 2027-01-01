@@ -86,12 +86,14 @@ void main() {
   }
 
   VEC4_T scales[TILE_TXCOLS];
+  // The last x tile may reach past the last texel of t_scales.
+  const uint last_txcol = uint(divup4(out_sizes.x) - 1);
   $for c in range(TILE_TXCOLS):
     $if SCALES_STORAGE == "buffer":
-      scales[${c}] = VEC4_T(t_scales[out_txcol + ${c}]);
+      scales[${c}] = VEC4_T(t_scales[min(out_txcol + ${c}, last_txcol)]);
     $else:
       scales[${c}] = VEC4_T(
-        texelFetch(t_scales, ivec2(out_txcol + ${c}, 0), 0));
+        texelFetch(t_scales, ivec2(min(out_txcol + ${c}, last_txcol), 0), 0));
 
   for (int pos = (4 * wid), txpos = wid;
        pos < in_sizes.x;
@@ -181,14 +183,17 @@ void main() {
   [[unroll]] for (int r = 0; r < TILE_ROWS; ++r) {
     $for c in range(TILE_TXCOLS):
       $if OUT_STORAGE == "buffer":
-        if (out_row + r < out_sizes.y) {
+        if (out_row + r < out_sizes.y && out_txcol + ${c} < out_row_txstride) {
           out_bufi = (out_row + r) * out_row_txstride + out_txcol;
           t_out[out_bufi + ${c}] = sums[r][${c}] * scales[${c}];
         }
       $else:
-        imageStore(
-          t_out,
-          ivec3(out_txcol + ${c}, out_row + r, 0),
-          sums[r][${c}] * scales[${c}]);
+        if (out_row + r < out_sizes.y &&
+            out_txcol + ${c} < uint(divup4(out_sizes.x))) {
+          imageStore(
+            t_out,
+            ivec3(out_txcol + ${c}, out_row + r, 0),
+            sums[r][${c}] * scales[${c}]);
+        }
   }
 }
