@@ -24,6 +24,7 @@ from executorch.backends.cuda.tests.q4_zpf16_test_utils import (
     q4_zpf16_quantize,
     random_q4_zpf16_weight,
     shifted_activations,
+    SWEPT_GROUP_SIZES,
 )
 from executorch.backends.cuda.triton.kernels import q4_zpf16_a8_gemv as gemv
 from executorch.backends.cuda.triton.kernels.int8_act_quant import (
@@ -95,7 +96,7 @@ def test_linear_layout():
 @pytest.mark.parametrize(
     "m, group_size",
     [(1, 256), (2, 256), (3, 256), (4, 256), (6, 256)]
-    + [(m, gs) for gs in Q4_ZPF16_GROUP_SIZES[:-1] for m in (1, 3)],
+    + [(m, gs) for gs in SWEPT_GROUP_SIZES[:-1] for m in (1, 3)],
 )
 def test_every_split_matches_exact_reference(m, group_size):
     # 11 blocks of 256 along K and N = 300: every K-chunk width and row tile
@@ -146,7 +147,7 @@ def test_full_shape_is_closer_to_exact_than_fake_quant():
             assert error <= fake_error
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 @pytest.mark.parametrize("name", ["mean_1", "abs", "rms_norm"])
 def test_shifted_activations(name, group_size):
     """Each group's (dot + offset * asum) * scale is one FP32 FMA chain, so
@@ -200,7 +201,7 @@ def test_split_k_in_cuda_graph():
 @pytest.mark.parametrize(
     "split, rows, group_size",
     [(split, rows, 256) for split in (1, 4) for rows in (1, 2, 4)]
-    + [(split, 4, gs) for split in (1, 4) for gs in Q4_ZPF16_GROUP_SIZES[:-1]],
+    + [(split, 4, gs) for split in (1, 4) for gs in SWEPT_GROUP_SIZES[:-1]],
 )
 def test_every_config_matches_exact_reference(split, rows, group_size):
     # The autotuned launcher runs one config per key; pin each one here.
@@ -243,7 +244,7 @@ def test_every_config_matches_exact_reference(split, rows, group_size):
             )
 
 
-@pytest.mark.parametrize("group_size", Q4_ZPF16_GROUP_SIZES)
+@pytest.mark.parametrize("group_size", SWEPT_GROUP_SIZES)
 def test_edge_case_weights_and_activations(group_size):
     n, k = 64, 4096
     g = torch.Generator(device="cuda").manual_seed(5)

@@ -175,6 +175,7 @@ def fuse_into_linear_qcnw_node(
         orig_weight_tensor = get_param_tensor(program, orig_weight)
         assert isinstance(orig_weight_tensor, torch.Tensor)
         packed_weight_tensor = pack_4bit_weight_tensor(orig_weight_tensor)
+        orig_weight.meta["etvk_packed"] = True
         utils.update_program_state_dict(
             program,
             orig_weight.name,

@@ -12,6 +12,13 @@ from typing import Any
 import torch
 from executorch.backends.arm._passes.tosa_lowering_utils import rescale_parameters
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.transforms.canonicalize_view_copy_permute_pass import (
+    CanonicalizeViewCopyPermutePass,
+)
+from executorch.backends.transforms.fuse_duplicate_users_pass import (
+    build_node_signature,
+    DO_NOT_FUSE_DUPLICATE_META_KEY,
+)
 from executorch.backends.transforms.propagate_view_copy_permute_pass import (
     PropagateViewCopyPermuteDownPass as _DownPass,
     PropagateViewCopyPermutePass as _BasePass,
@@ -154,7 +161,98 @@ class TosaPropagationOverrides(_BasePass):
 
 
 class PropagateViewCopyPermuteUpPass(TosaPropagationOverrides, _UpPass, ArmPass):
-    pass
+    def blocks_moving(
+        self,
+        moving_node: torch.fx.Node,
+        frontier: torch.fx.Node,
+        next_nodes: Sequence[torch.fx.Node],
+    ) -> bool:
+        if super().blocks_moving(moving_node, frontier, next_nodes):
+            return True
+        if moving_node.target not in self._permute_targets:
+            return False
+
+        for node in next_nodes:
+            if node.target != exir_ops.edge.aten.slice_copy.Tensor:
+                continue
+            source = node.args[0]
+            if not isinstance(source, torch.fx.Node) or len(source.users) < 2:
+                continue
+            if self._keep_permute_local(source, node, moving_node):
+                return True
+        return False
+
+    @staticmethod
+    def _static_numel(node: torch.fx.Node) -> int | None:
+        value = node.meta.get("val")
+        if not isinstance(value, torch.Tensor) or not all(
+            isinstance(d, int) for d in value.shape
+        ):
+            return None
+        return value.numel()
+
+    def _keep_permute_local(
+        self, source: torch.fx.Node, part: torch.fx.Node, permute: torch.fx.Node
+    ) -> bool:
+        full = self._static_numel(source)
+        local = self._static_numel(part)
+        if full is None or local is None:
+            return False
+
+        # Match the same operator, dimensions and kwargs as duplicate-user
+        # fusion, ignoring the slice that supplies the input.
+        signature = build_node_signature(permute, positional_arg_start=1)
+        if signature is None or permute.meta.get(DO_NOT_FUSE_DUPLICATE_META_KEY):
+            return 2 * local <= full
+
+        # A permutation that only moves singleton axes is a reshape. Let
+        # the shared pass decide when to merge these across an output cat.
+        dims = self._dim_arg(permute.args[1])
+        is_reshape = CanonicalizeViewCopyPermutePass._is_singleton_permutation
+        if isinstance(dims, Sequence) and is_reshape(part.meta["val"].shape, dims):
+            return False
+
+        total = local
+        matched = False
+        shared_branches = int(len(permute.users) > 1)
+        for user in source.users:
+            if user is part:
+                continue
+            candidate = user
+            if user.target == exir_ops.edge.aten.slice_copy.Tensor:
+                if len(user.users) != 1:
+                    continue
+                candidate = next(iter(user.users))
+            if (
+                candidate.target != permute.target
+                or candidate.meta.get(DO_NOT_FUSE_DUPLICATE_META_KEY)
+                or build_node_signature(candidate, positional_arg_start=1) != signature
+            ):
+                continue
+            if candidate is user:
+                # Reusing an existing full transpose adds no transpose volume.
+                return False
+
+            size = self._static_numel(user)
+            if (
+                size is None
+                or len(user.all_input_nodes) != 1
+                or any(isinstance(arg, torch.SymInt) for arg in user.args[2:])
+                or not self._can_cross_next_nodes(candidate, [user])
+                or super().blocks_moving(candidate, candidate, [user])
+                or self._maybe_swap_permute_args(candidate, user) is None
+            ):
+                continue
+            matched = True
+            total += size
+            shared_branches += int(len(candidate.users) > 1)
+
+        if matched and shared_branches != len(source.users):
+            # On a tie, hoist to remove duplicate operators at no extra volume.
+            return total < full
+        # Apply the 50% threshold to a single permutation, or to the group
+        # when every slice feeds multiple consumers in the same layout.
+        return 2 * total <= full
 
 
 class PropagateViewCopyPermuteDownPass(TosaPropagationOverrides, _DownPass, ArmPass):

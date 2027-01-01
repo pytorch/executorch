@@ -25,6 +25,7 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
+    XNNPACKQuantizer,
 )
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
     QuantizationConfig,
@@ -36,9 +37,11 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_graphs,
     xnnpack_node_types,
 )
+from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.export.utils import is_fbcode
 from executorch.runtime import Runtime
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 
 
 class Conv2d(torch.nn.Module):
@@ -1360,6 +1363,35 @@ class TestConv2d(unittest.TestCase):
         )
         self._test_dq(model)
 
+    def test_dq_conv2d_2bit_weights_not_delegated(self) -> None:
+        model = Conv2d(
+            in_channels=3,
+            out_channels=10,
+            kernel_size=(3, 3),
+            stride=(1, 1),
+            padding=(0, 0),
+            batches=1,
+            width=8,
+            height=8,
+        )
+        quant_config = get_symmetric_quantization_config(
+            is_per_channel=True,
+            is_dynamic=True,
+            weight_qmin=-2,
+            weight_qmax=1,
+        )
+        partitioner = XnnpackPartitioner(
+            config_precisions=ConfigPrecisionType.DYNAMIC_QUANT, per_op_mode=True
+        )
+        (
+            Tester(model, model.get_inputs())
+            .quantize(Quantize(quantization_config=quant_config))
+            .export()
+            .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+            .check(["executorch_exir_dialects_edge__ops_aten_convolution_default"])
+        )
+
     def test_dq_conv2d_seq(self) -> None:
         model = Conv2dDQSeq()
         conv_count = sum(1 for m in model.modules() if type(m) is torch.nn.Conv2d)
@@ -1369,6 +1401,84 @@ class TestConv2d(unittest.TestCase):
         model = Conv2dDQParallel()
         conv_count = sum(1 for m in model.modules() if type(m) is torch.nn.Conv2d)
         self._test_dq(model, conv_count)
+
+    def test_dq_conv2d_shared_input(self) -> None:
+        class SharedInput(torch.nn.Module):
+            def __init__(self, spatial, stride, pointwise_first):
+                super().__init__()
+                layers = [
+                    spatial(8, 8, 3),
+                    torch.nn.Conv2d(8, 8, 1, stride=stride),
+                    torch.nn.Conv2d(8, 8, 1, stride=stride, dilation=2),
+                ]
+                self.layers = torch.nn.ModuleList(
+                    layers[::-1] if pointwise_first else layers
+                )
+
+            def forward(self, x):
+                return tuple(layer(x) for layer in self.layers)
+
+        config = get_symmetric_quantization_config(is_per_channel=True, is_dynamic=True)
+        # These pixel values are representable at both image and pixel granularity.
+        inputs = (
+            torch.arange(256, dtype=torch.float32).repeat(8, 1).reshape(1, 8, 16, 16),
+        )
+        for spatial, stride, pointwise_first in itertools.product(
+            (torch.nn.Conv2d, torch.nn.ConvTranspose2d), (1, 2), (False, True)
+        ):
+            with self.subTest(
+                spatial=spatial.__name__, stride=stride, pointwise_first=pointwise_first
+            ):
+                model = SharedInput(spatial, stride, pointwise_first).eval()
+                # Tester's Quantize runs DuplicateDynamicQuantChainPass, which
+                # would give each convolution its own input and mask the bug.
+                prepared = prepare_pt2e(
+                    torch.export.export(model, inputs).module(),
+                    XNNPACKQuantizer().set_global(config),
+                )
+                prepared(*inputs)
+                quantized = convert_pt2e(prepared)
+                program = to_edge_transform_and_lower(
+                    torch.export.export(quantized, inputs),
+                    partitioner=[XnnpackPartitioner()],
+                )
+                # All three convolutions must share one delegate.
+                (graph,) = xnnpack_graphs(program.exported_program().graph_module)
+                method = (
+                    Runtime.get()
+                    .load_program(program.to_executorch().buffer)
+                    .load_method("forward")
+                )
+                actual = method.execute(inputs)
+                expected = quantized(*inputs)
+                torch.testing.assert_close(
+                    tuple(actual), expected, atol=1e-3, rtol=1e-3
+                )
+                converts = [
+                    n["xnode_union"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] == "XNNConvert"
+                ]
+                self.assertEqual(len(converts), 2 if stride == 1 else 1)
+                self.assertEqual(len({n["input_id"] for n in converts}), 1)
+                self.assertEqual(len(graph["input_ids"]), 1)
+                for convert in converts:
+                    value = graph["xvalues"][convert["output_id"]]["xvalue_union"]
+                    self.assertEqual(value["quant_params"]["num_nonbatch_dims"], 3)
+
+                convs = [
+                    n["xnode_union"]
+                    for n in graph["xnodes"]
+                    if n["xnode_union_type"] in ("XNNConv2d", "XNNConvTranspose2d")
+                ]
+                self.assertEqual(len(convs), 3)
+                self.assertEqual(
+                    {c["input1_id"] for c in convs}, {n["output_id"] for n in converts}
+                )
+                first, second = [
+                    c["input1_id"] for c in convs if c["kernel_height"] == 1
+                ]
+                self.assertEqual(first, second)
 
     def test_dq_conv2d_transpose(self) -> None:
         model = Conv2d(

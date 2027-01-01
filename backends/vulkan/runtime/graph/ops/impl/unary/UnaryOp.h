@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace vkcompute {
 
@@ -37,6 +38,10 @@ enum class UnaryOpType : int32_t {
   kBitwiseNot = 19,
   kRelu = 20,
   kElu = 21,
+  kSilu = 22,
 };
+
+// Unary kernels read self in the output's storage and layout.
+bool uses_unary_kernel(std::string_view key);
 
 } // namespace vkcompute

@@ -160,10 +160,9 @@ idf.py -C "$IDF_PATH/examples/get-started/hello_world" -B cmake-out-esp-flags \
 
 ## Emulator Smoke Test
 
-[esp-emulator](https://github.com/espressif/esp-emulator) runs ESP32-S3,
-ESP32-P4 and ESP32-S31 firmware without a board; it does not support the
-original ESP32. The steps below use the ESP32-S3; for another chip, change
-`esp32s3` and see the RISC-V note in
+[esp-emulator](https://github.com/espressif/esp-emulator) runs ESP32, ESP32-S3,
+ESP32-P4 and ESP32-S31 firmware without a board. The steps below use the
+ESP32-S3. For another chip, change `esp32s3` and see the RISC-V note in
 [Cross-Compiling ExecuTorch](#cross-compiling-executorch). These steps
 export a model with two inputs and two outputs (`x + y` and `x * y`) and its
 PyTorch reference outputs, then run the runner with 8 MB of octal PSRAM. Run

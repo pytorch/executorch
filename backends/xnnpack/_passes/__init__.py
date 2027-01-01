@@ -19,9 +19,7 @@ from executorch.backends.xnnpack._passes.channels_last_tagged_reshape_pass impor
 from executorch.backends.xnnpack._passes.conv1d_unsqueeze_pass import (
     Conv1dUnsqueezePass,
 )
-from executorch.backends.xnnpack._passes.convert_conv3d_to_linear import (
-    ConvertConv3dToLinearPass,
-)
+from executorch.backends.xnnpack._passes.convert_conv3d import ConvertConv3dPass
 from executorch.backends.xnnpack._passes.convert_to_linear import ConvertToLinearPass
 from executorch.backends.xnnpack._passes.convert_to_sdpa import ConvertToSDPAPass
 from executorch.backends.xnnpack._passes.convert_to_upsample_bilinear2d import (
@@ -45,7 +43,9 @@ from executorch.backends.xnnpack._passes.fuse_pad_into_conv_pass import (
     FusePadIntoConvPass,
 )
 from executorch.backends.xnnpack._passes.insert_pad_qdq import InsertPadQDQPass
-from executorch.backends.xnnpack._passes.prelu_reshape_pass import PReLUReshapePass
+from executorch.backends.xnnpack._passes.pool2d_unsqueeze_pass import (
+    Pool2dUnsqueezePass,
+)
 from executorch.backends.xnnpack._passes.propagate_custom_meta_pass import (
     PropagateCustomMetaPass,
 )
@@ -95,7 +95,7 @@ class XNNPACKPassManager:
                 DimOrderOpsRevertPass,
                 ConvertToUpsampleBilinear2d,
                 ConvertToLinearPass,
-                ConvertConv3dToLinearPass,
+                ConvertConv3dPass,
                 PropagateCustomMetaPass,
                 ConvertToSDPAPass,
                 ConstPropPass,
@@ -108,7 +108,7 @@ class XNNPACKPassManager:
                 RemoveGetItemPass,
                 InsertPadQDQPass,
                 Conv1dUnsqueezePass,
-                PReLUReshapePass,
+                Pool2dUnsqueezePass,
                 ChannelsLastTaggedReshapePass,
                 RemoveRedundantCopyPass,
                 FusePadIntoConvPass,

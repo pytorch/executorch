@@ -2119,6 +2119,7 @@ def align_width_and_update_state_dict(
         aligned_tensor = cur_tensor
 
     if added_padding or force_update:
+        node.meta["etvk_packed"] = True
         update_program_state_dict(ep, node.name, aligned_tensor)
         # FakeTensor needs to match updated tensor
         fake_mode = get_fake_mode(node.meta["val"])

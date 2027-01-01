@@ -331,7 +331,11 @@ class EdgeOpOverload:
             return getattr(self._op, name)
 
     def __call__(self, *args, **kwargs):
-        return self._op(*args, **kwargs)
+        result = self._op(*args, **kwargs)
+        # Edge programs store nonzero row by row, ATen stores it column by column.
+        if self._op is torch.ops.aten.nonzero.default:
+            return result.clone(memory_format=torch.contiguous_format)
+        return result
 
     def __repr__(self):
         return "<EdgeOpOverload: {}>: schema = {}".format(

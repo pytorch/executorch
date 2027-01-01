@@ -127,6 +127,8 @@ def define_arm_tests():
         "misc/test_debug_hook.py",
         "misc/test_mxfp_conv2d_ao.py",
         "misc/test_mxfp_linear_ao.py",
+        "misc/test_mxfp_conversion.py",
+        "misc/test_mxfp_scaling.py",
         "misc/test_post_quant_device_switch.py",
         "misc/test_vgf_check_env.py",
         "misc/test_vulkan_validation_layer.py",
@@ -237,6 +239,8 @@ def define_arm_tests():
                 "fbsource//third-party/tosa_tools:serializer",
                 "fbsource//third-party/tosa_tools:tosa_reference_model",
             ] + ([
+                "fbsource//third-party/tosa_tools:tosa_reference_model_cli",
+            ] if not runtime.is_oss and test_file == "misc/test_mxfp_conversion.py" else []) + ([
                 # Needed only by the OSS-only public API manifest tests above.
                 # Depending on them everywhere drags the top-level package
                 # __init__ (and its torch import) into pytest collection.

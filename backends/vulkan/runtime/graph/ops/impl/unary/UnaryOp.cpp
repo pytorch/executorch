@@ -219,6 +219,7 @@ DEFINE_ACTIVATION_FN(cos, kCos);
 DEFINE_ACTIVATION_FN(exp, kExp);
 DEFINE_ACTIVATION_FN(neg, kNeg);
 DEFINE_ACTIVATION_FN(sigmoid, kSigmoid);
+DEFINE_ACTIVATION_FN(silu, kSilu);
 DEFINE_ACTIVATION_FN(sin, kSin);
 DEFINE_ACTIVATION_FN(sqrt, kSqrt);
 DEFINE_ACTIVATION_FN(rsqrt, kRsqrt);
@@ -236,31 +237,55 @@ DEFINE_ACTIVATION_FN(log10, kLog10);
 DEFINE_ACTIVATION_FN(round, kRound);
 DEFINE_ACTIVATION_FN(bitwise_not, kBitwiseNot);
 
+namespace {
+struct UnaryKernel {
+  const char* name;
+  void (*fn)(ComputeGraph&, const std::vector<ValueRef>&);
+};
+
+constexpr UnaryKernel kUnaryKernels[] = {
+    {"aten.abs.default", abs},
+    {"aten.clamp.default", clamp},
+    {"aten.cos.default", cos},
+    {"aten.elu.default", elu},
+    {"aten.exp.default", exp},
+    {"aten.gelu.default", gelu},
+    {"aten.hardtanh.default", hardtanh},
+    {"aten.neg.default", neg},
+    {"aten.relu.default", relu},
+    {"aten.relu6.default", relu6},
+    {"aten.sigmoid.default", sigmoid},
+    // Native calls SiLU directly. The delegate partitioner decomposes it.
+    {"aten.silu.default", silu},
+    {"aten.sin.default", sin},
+    {"aten.sqrt.default", sqrt},
+    {"aten.rsqrt.default", rsqrt},
+    {"aten.tanh.default", tanh},
+    {"aten.tan.default", tan},
+    {"aten.hardshrink.default", hardshrink},
+    {"aten.hardswish.default", hardswish},
+    {"aten.hardsigmoid.default", hardsigmoid},
+    {"aten.leaky_relu.default", leaky_relu},
+    {"aten.log10.default", log10},
+    {"aten.round.default", round},
+    {"aten.bitwise_not.default", bitwise_not},
+    {"aten.logical_not.default", bitwise_not},
+};
+} // namespace
+
+bool uses_unary_kernel(std::string_view key) {
+  for (const auto& kernel : kUnaryKernels) {
+    if (kernel.name == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
 REGISTER_OPERATORS {
-  VK_REGISTER_OP(aten.abs.default, abs);
-  VK_REGISTER_OP(aten.clamp.default, clamp);
-  VK_REGISTER_OP(aten.cos.default, cos);
-  VK_REGISTER_OP(aten.elu.default, elu);
-  VK_REGISTER_OP(aten.exp.default, exp);
-  VK_REGISTER_OP(aten.gelu.default, gelu);
-  VK_REGISTER_OP(aten.hardtanh.default, hardtanh);
-  VK_REGISTER_OP(aten.neg.default, neg);
-  VK_REGISTER_OP(aten.relu.default, relu);
-  VK_REGISTER_OP(aten.relu6.default, relu6);
-  VK_REGISTER_OP(aten.sigmoid.default, sigmoid);
-  VK_REGISTER_OP(aten.sin.default, sin);
-  VK_REGISTER_OP(aten.sqrt.default, sqrt);
-  VK_REGISTER_OP(aten.rsqrt.default, rsqrt);
-  VK_REGISTER_OP(aten.tanh.default, tanh);
-  VK_REGISTER_OP(aten.tan.default, tan);
-  VK_REGISTER_OP(aten.hardshrink.default, hardshrink);
-  VK_REGISTER_OP(aten.hardswish.default, hardswish);
-  VK_REGISTER_OP(aten.hardsigmoid.default, hardsigmoid);
-  VK_REGISTER_OP(aten.leaky_relu.default, leaky_relu);
-  VK_REGISTER_OP(aten.log10.default, log10);
-  VK_REGISTER_OP(aten.round.default, round);
-  VK_REGISTER_OP(aten.bitwise_not.default, bitwise_not);
-  VK_REGISTER_OP(aten.logical_not.default, bitwise_not);
+  for (const auto& kernel : kUnaryKernels) {
+    operator_registry().register_op(kernel.name, kernel.fn);
+  }
 }
 
 } // namespace vkcompute
