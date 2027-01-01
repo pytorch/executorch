@@ -372,6 +372,7 @@ if(EXECUTORCH_BUILD_KERNELS_OPTIMIZED)
       "op_mul_test.cpp"
       "op_native_layer_norm_test.cpp"
       "op_neg_test.cpp"
+      "op_softmax_test.cpp"
       "op_sort_test.cpp"
       "op_sub_test.cpp"
       "op_sum_test.cpp"

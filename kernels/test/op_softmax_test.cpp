@@ -16,6 +16,10 @@
 #include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 
 #include <gtest/gtest.h>
+#include <cmath>
+#include <limits>
+#include <type_traits>
+#include <vector>
 
 using namespace ::testing;
 using executorch::aten::ScalarType;
@@ -369,4 +373,142 @@ TEST_F(OpSoftmaxOutTest, DISABLED_DynamicShapeUnbound) {
       tf.zeros({1, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_UNBOUND);
   Tensor ret = op_softmax_out(x, 1, false, out);
   EXPECT_TENSOR_CLOSE(out, expected_result);
+}
+
+// Compares with a softmax computed in double, over every dim, on sizes that
+// cover whole vectors, partial vectors and more than one block of columns.
+TEST_F(OpSoftmaxOutTest, MatchesReferenceOnEveryDim) {
+  const auto run = [&](auto dtype, double spread, double rtol, double atol) {
+    constexpr ScalarType DTYPE = decltype(dtype)::value;
+    TensorFactory<DTYPE> tf;
+    using CTYPE = typename TensorFactory<DTYPE>::ctype;
+    for (const std::vector<int32_t>& sizes : std::vector<std::vector<int32_t>>{
+             {2, 5, 259}, {3, 21, 16}, {2, 300, 3}, {1, 7, 1}}) {
+      const int64_t numel = int64_t(sizes[0]) * sizes[1] * sizes[2];
+      std::vector<CTYPE> data;
+      for (int64_t i = 0; i < numel; ++i) {
+        data.push_back(static_cast<CTYPE>(
+            spread * (static_cast<double>((i * 7919) % 1009) / 1009 - 0.5)));
+      }
+      Tensor in = tf.make(sizes, data);
+      for (int64_t dim = 0; dim < 3; ++dim) {
+        int64_t stride = 1;
+        for (int64_t d = dim + 1; d < 3; ++d) {
+          stride *= sizes[d];
+        }
+        std::vector<CTYPE> expected(numel);
+        for (int64_t i = 0; i < numel; ++i) {
+          const int64_t first = i - (i / stride) % sizes[dim] * stride;
+          double sum = 0;
+          for (int64_t k = 0; k < sizes[dim]; ++k) {
+            sum += std::exp(
+                static_cast<double>(data[first + k * stride]) -
+                static_cast<double>(data[i]));
+          }
+          expected[i] = static_cast<CTYPE>(1 / sum);
+        }
+        Tensor out = tf.zeros(sizes);
+        op_softmax_out(in, dim, /*half_to_float=*/false, out);
+        EXPECT_TENSOR_CLOSE_WITH_TOL(out, tf.make(sizes, expected), rtol, atol);
+      }
+    }
+  };
+  using std::integral_constant;
+  // The second spread puts many values more than 87.3 below the maximum.
+  for (const double spread : {8.0, 400.0}) {
+    run(integral_constant<ScalarType, ScalarType::Float>(), spread, 1e-5, 1e-7);
+    run(integral_constant<ScalarType, ScalarType::Double>(),
+        spread,
+        1e-12,
+        1e-14);
+    run(integral_constant<ScalarType, ScalarType::Half>(), spread, 2e-3, 1e-6);
+    run(integral_constant<ScalarType, ScalarType::BFloat16>(),
+        spread,
+        1.6e-2,
+        1e-6);
+  }
+}
+
+TEST_F(OpSoftmaxOutTest, InfinityAndNaN) {
+  TensorFactory<ScalarType::Float> tf;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  // One case per column: -inf gets probability 0, and a slice with +inf, NaN
+  // or only -inf is all NaN.
+  Tensor columns = tf.make(
+      {3, 5},
+      {1,
+       1,
+       1,
+       nan,
+       -inf, //
+       1,
+       -inf,
+       inf,
+       1,
+       -inf, //
+       1,
+       1,
+       1,
+       1,
+       -inf});
+  Tensor expected_columns = tf.make(
+      {3, 5},
+      {1.0f / 3,
+       0.5,
+       nan,
+       nan,
+       nan, //
+       1.0f / 3,
+       0,
+       nan,
+       nan,
+       nan, //
+       1.0f / 3,
+       0.5,
+       nan,
+       nan,
+       nan});
+  Tensor out = tf.zeros({3, 5});
+  op_softmax_out(columns, /*dim=*/0, /*half_to_float=*/false, out);
+  EXPECT_TENSOR_CLOSE(out, expected_columns);
+  EXPECT_EQ(out.const_data_ptr<float>()[6], 0.0f);
+
+  // The same cases over the innermost dimension, at every position of a row
+  // longer than a vector.
+  constexpr int N = 19;
+  for (const float special : {-inf, inf, nan}) {
+    for (int position = 0; position < N; ++position) {
+      std::vector<float> row(N, 1.0f);
+      row[position] = special;
+      std::vector<float> expected(N, special == -inf ? 1.0f / (N - 1) : nan);
+      if (special == -inf) {
+        expected[position] = 0;
+      }
+      Tensor row_out = tf.zeros({1, N});
+      op_softmax_out(
+          tf.make({1, N}, row), /*dim=*/1, /*half_to_float=*/false, row_out);
+      EXPECT_TENSOR_CLOSE(row_out, tf.make({1, N}, expected));
+    }
+  }
+}
+
+TEST_F(OpSoftmaxOutTest, EmptyInput) {
+  TensorFactory<ScalarType::Float> tf;
+  for (const std::vector<int32_t>& sizes :
+       std::vector<std::vector<int32_t>>{{0, 3}, {3, 0}, {2, 0, 4}}) {
+    for (size_t dim = 0; dim < sizes.size(); ++dim) {
+      Tensor out = tf.zeros(sizes);
+      op_softmax_out(tf.zeros(sizes), dim, /*half_to_float=*/false, out);
+      EXPECT_EQ(out.numel(), 0);
+    }
+  }
+}
+
+TEST_F(OpSoftmaxOutTest, ZeroDimInput) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor out = tf.zeros({});
+  op_softmax_out(tf.make({}, {5}), /*dim=*/0, /*half_to_float=*/false, out);
+  EXPECT_TENSOR_CLOSE(out, tf.make({}, {1}));
 }
