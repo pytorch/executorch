@@ -20,7 +20,9 @@ def _compare(exact: bool, search_for: str | None, search_in: str) -> bool:
 
 
 class DontSupportBase(OperatorSupportBase):
-    _rejected_nodes: list[fx.Node] = []
+    def __init__(self) -> None:
+        super().__init__()
+        self._rejected_nodes: list[fx.Node] = []
 
     def reject_node(self, node: fx.Node):
         self._rejected_nodes.append(node)
@@ -44,6 +46,7 @@ class DontPartition(DontSupportBase):
     """
 
     def __init__(self, *targets, exact: bool = True):
+        super().__init__()
         self.targets = targets
         self.exact = exact
 
@@ -70,6 +73,7 @@ class DontPartitionName(DontSupportBase):
     """
 
     def __init__(self, *targets, exact: bool = True):
+        super().__init__()
         self.targets = targets
         self.exact = exact
 
@@ -104,6 +108,7 @@ class DontPartitionModule(DontSupportBase):
         instance_name: str | None = None,
         exact: bool = True,
     ):
+        super().__init__()
         self.module_name = module_name
         self.instance_name = instance_name
         self.exact = exact
