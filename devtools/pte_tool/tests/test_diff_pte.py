@@ -101,6 +101,66 @@ class DiffPteTest(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.plan_diffs, [])
 
+    def test_ordered_plan_indices(self) -> None:
+        weights = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+        for field in ("inputs", "outputs"):
+            for indices_a, indices_b in (
+                ([0, 1], [1, 0]),
+                ([0, 1], [0, 0]),
+                ([0, 1], [0, 1, 0]),
+                ([], [0]),
+                (None, [0]),
+            ):
+                with self.subTest(field=field, a=indices_a, b=indices_b):
+                    prog_a = _make_program_with_constant_tensor(weights, sizes=[2, 2])
+                    prog_b = _make_program_with_constant_tensor(weights, sizes=[2, 2])
+                    plan_a, plan_b = prog_a.execution_plan[0], prog_b.execution_plan[0]
+                    if field == "inputs":
+                        plan_a.inputs, plan_b.inputs = indices_a, indices_b
+                    else:
+                        plan_a.outputs, plan_b.outputs = indices_a, indices_b
+                    result = diff_pte(
+                        _serialize_program(prog_a), _serialize_program(prog_b)
+                    )
+                    self.assertFalse(result.bitwise_equal)
+                    self.assertIsNone(result.error)
+                    self.assertEqual(len(result.plan_diffs), 1)
+                    indices_a, indices_b = indices_a or [], indices_b or []
+                    plan_diff = result.plan_diffs[0]
+                    self.assertTrue(plan_diff.has_differences())
+                    if field == "inputs":
+                        actual_a, actual_b = plan_diff.inputs_a, plan_diff.inputs_b
+                        other_a = plan_diff.outputs_a
+                    else:
+                        actual_a, actual_b = plan_diff.outputs_a, plan_diff.outputs_b
+                        other_a = plan_diff.inputs_a
+                    self.assertEqual(actual_a, indices_a)
+                    self.assertEqual(actual_b, indices_b)
+                    self.assertIsNone(other_a)
+                    output = format_diff_result(result)
+                    self.assertIn("NOT bitwise equal", output)
+                    self.assertIn(
+                        f"{field[:-1].capitalize()} indices: {indices_a} vs {indices_b}",
+                        output,
+                    )
+                    other = "Output" if field == "inputs" else "Input"
+                    self.assertNotIn(f"{other} indices:", output)
+
+    def test_unchanged_plan_indices(self) -> None:
+        weights = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+        prog_a = _make_program_with_constant_tensor(weights, sizes=[2, 2])
+        prog_b = _make_program_with_constant_tensor(weights, sizes=[2, 2])
+        prog_a.execution_plan[0].inputs = prog_b.execution_plan[0].inputs = [0, 1]
+        prog_a.execution_plan[0].outputs = prog_b.execution_plan[0].outputs = [1, 0]
+        prog_b.version = 1
+        result = diff_pte(_serialize_program(prog_a), _serialize_program(prog_b))
+        self.assertFalse(result.bitwise_equal)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.plan_diffs, [])
+        output = format_diff_result(result)
+        self.assertNotIn("Input indices:", output)
+        self.assertNotIn("Output indices:", output)
+
     def test_different_weights(self) -> None:
         weights_a = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
         weights_b = struct.pack("<4f", 1.0, 2.5, 3.0, 4.5)

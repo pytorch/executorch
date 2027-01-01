@@ -6,7 +6,11 @@
 
 # pyre-unsafe
 
-"""Diff two ExecuTorch .pte files and report structural/data differences."""
+"""Diff two ExecuTorch .pte files and report structural/data differences.
+
+Execution plan input and output indices are compared in order. A changed index
+is reported as such and does not establish whether the values are equivalent.
+"""
 
 import argparse
 import struct
@@ -154,6 +158,10 @@ class ExecutionPlanDiff:
     delegates_only_in_b: List[str] = field(default_factory=list)
     non_const_buffer_sizes_a: Optional[List[int]] = None
     non_const_buffer_sizes_b: Optional[List[int]] = None
+    inputs_a: Optional[List[int]] = None
+    inputs_b: Optional[List[int]] = None
+    outputs_a: Optional[List[int]] = None
+    outputs_b: Optional[List[int]] = None
     value_count_a: Optional[int] = None
     value_count_b: Optional[int] = None
     instruction_count_a: Optional[int] = None
@@ -171,6 +179,8 @@ class ExecutionPlanDiff:
             or self.delegates_only_in_a
             or self.delegates_only_in_b
             or self.non_const_buffer_sizes_a is not None
+            or self.inputs_a is not None
+            or self.outputs_a is not None
             or self.value_count_a is not None
             or self.instruction_count_a is not None
             or self.tensor_diffs
@@ -640,6 +650,13 @@ def _diff_execution_plan(  # noqa: C901
         diff.non_const_buffer_sizes_a = plan_a.non_const_buffer_sizes
         diff.non_const_buffer_sizes_b = plan_b.non_const_buffer_sizes
 
+    inputs_a, inputs_b = plan_a.inputs or [], plan_b.inputs or []
+    outputs_a, outputs_b = plan_a.outputs or [], plan_b.outputs or []
+    if inputs_a != inputs_b:
+        diff.inputs_a, diff.inputs_b = inputs_a, inputs_b
+    if outputs_a != outputs_b:
+        diff.outputs_a, diff.outputs_b = outputs_a, outputs_b
+
     # Compare value count
     num_values_a = len(plan_a.values)
     num_values_b = len(plan_b.values)
@@ -757,6 +774,11 @@ def format_diff_result(  # noqa: C901
                 f"  non_const_buffer_sizes: {pd.non_const_buffer_sizes_a} "
                 f"vs {pd.non_const_buffer_sizes_b}"
             )
+
+        if pd.inputs_a is not None:
+            lines.append(f"  Input indices: {pd.inputs_a} vs {pd.inputs_b}")
+        if pd.outputs_a is not None:
+            lines.append(f"  Output indices: {pd.outputs_a} vs {pd.outputs_b}")
 
         if pd.value_count_a is not None:
             lines.append(f"  Value count: {pd.value_count_a} vs {pd.value_count_b}")
