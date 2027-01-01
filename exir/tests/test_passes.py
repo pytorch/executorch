@@ -713,26 +713,63 @@ class TestPasses(unittest.TestCase):
                     x / 2,
                     x / 300,
                     x // 300,
-                    x > 1.5,
+                    x + 1.0003,
+                    1.0003 - x,
                     x.reshape(1) + 1,
                 )
 
         for value, dtype in (
             (255, torch.uint8),
             (100, torch.int8),
+            (3, torch.int16),
             (3, torch.int32),
             (3, torch.int64),
             (3, torch.float16),
+            (2048, torch.float16),
+            (3, torch.bfloat16),
+            (256, torch.bfloat16),
             (0.1, torch.float32),
             (0.1, torch.float64),
         ):
-            with self.subTest(dtype=dtype):
+            with self.subTest(value=value, dtype=dtype):
                 x = torch.tensor(value, dtype=dtype)
                 et = to_edge(export(ScalarOps(), (x,), strict=True)).to_executorch()
                 actual = _load_for_executorch_from_buffer(et.buffer).forward((x,))
                 for a, e in zip(actual, ScalarOps()(x)):
                     self.assertEqual(a.dtype, e.dtype)
                     self.assertTrue(torch.equal(a, e))
+
+    def test_scalar_to_tensor_pass_zero_dim_casts(self) -> None:
+        aten = torch.ops.aten
+        edge = exir_ops.edge.aten
+        for op, scalar, dtype, num_casts in (
+            (aten.add.Tensor, 2, torch.uint8, 0),
+            (aten.add.Tensor, 0.1, torch.float16, 0),
+            (aten.sub.Tensor, 0.1, torch.bfloat16, 0),
+            (aten.mul.Tensor, 0.1, torch.float16, 1),
+            (aten.div.Tensor, 0.1, torch.bfloat16, 1),
+            # An ATen cast is not allowed in an Edge program.
+            (edge.mul.Tensor, 2, torch.uint8, 0),
+            (edge.mul.Tensor, 0.1, torch.float16, 0),
+            (edge.div.Tensor, 0.1, torch.bfloat16, 0),
+        ):
+            with self.subTest(op=str(op), dtype=dtype):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                node = graph.call_function(op, args=(x, scalar))
+                with FakeTensorMode() as fake_mode:
+                    x.meta["val"] = fake_mode.from_tensor(torch.tensor(3, dtype=dtype))
+                    node.meta["val"] = op(x.meta["val"], scalar)
+                graph.output(node)
+
+                gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                new_gm = ScalarToTensorPass()(gm).graph_module
+                nodes = [n for n in new_gm.graph.nodes if n.op == "call_function"]
+                self.assertEqual(
+                    [n.target for n in nodes],
+                    [op] + [aten._to_copy.default] * num_casts,
+                )
+                self.assertEqual(nodes[-1].meta["val"].dtype, dtype)
 
     def test_remove_mixed_types_symfloats(self) -> None:
         class Foo(torch.nn.Module):

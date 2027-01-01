@@ -7,9 +7,11 @@
 # pyre-strict
 
 import torch
+from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, map_args, PassResult, ProxyValue
 
-INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32)
+_INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32)
+_LOW_PRECISION_DTYPES = (torch.float16, torch.bfloat16)
 
 
 class ScalarToTensorPass(ExportPass):
@@ -34,6 +36,14 @@ class ScalarToTensorPass(ExportPass):
         if isinstance(val, torch.Tensor) and all(t.dim() == 0 for t in tensors):
             zero_dim_dtype = val.dtype
         coerced = False
+        is_edge_op = isinstance(op, EdgeOpOverload)
+        # Eager add and sub round the scalar to a low-precision dtype, mul and div do
+        # not. For Edge ops it is always rounded, which can change the last bit of mul
+        # and div, as an ATen cast of the result does not belong in an Edge program.
+        round_scalar = is_edge_op or op in (
+            torch.ops.aten.add.Tensor,
+            torch.ops.aten.sub.Tensor,
+        )
 
         # pyre-ignore
         def try_coerce(value, arg):
@@ -54,7 +64,13 @@ class ScalarToTensorPass(ExportPass):
                         else None
                     )
                     tensor = torch.tensor(value, dtype=dtype)
-                    if tensor.dtype == torch.int64 and zero_dim_dtype in INT_DTYPES:
+                    if (
+                        tensor.dtype == torch.int64 and zero_dim_dtype in _INT_DTYPES
+                    ) or (
+                        round_scalar
+                        and tensor.dtype == torch.float32
+                        and zero_dim_dtype in _LOW_PRECISION_DTYPES
+                    ):
                         tensor = tensor.to(zero_dim_dtype)
                     return tensor
 
@@ -62,8 +78,12 @@ class ScalarToTensorPass(ExportPass):
 
         args, kwargs = map_args(op, try_coerce, args, kwargs)
         result = super().call_operator(op, args, kwargs, meta)
-        if coerced and zero_dim_dtype and result.data.dtype != zero_dim_dtype:
-            # Cast the result and not the scalar, which would lose precision.
+        if (
+            coerced
+            and not is_edge_op
+            and zero_dim_dtype
+            and result.data.dtype != zero_dim_dtype
+        ):
             result = super().call_operator(
                 torch.ops.aten._to_copy.default,
                 (result,),
