@@ -23,9 +23,9 @@ class TestPow(unittest.TestCase):
             z = torch.pow(x, self.exp)
             return z
 
-    def _test_pow2(self, inputs):
+    def _test_pow2(self, inputs, exponent):
         (
-            Tester(self.Pow(2), inputs)
+            Tester(self.Pow(exponent), inputs)
             .export()
             .check_count({"torch.ops.aten.pow.Tensor_Scalar": 1})
             .to_edge_transform_and_lower()
@@ -38,11 +38,15 @@ class TestPow(unittest.TestCase):
 
     def test_fp16_pow2(self):
         inputs = (torch.randn(20).to(torch.float16),)
-        self._test_pow2(inputs)
+        for exponent in (2, 2.0):
+            with self.subTest(exponent=exponent):
+                self._test_pow2(inputs, exponent)
 
     def test_fp32_pow2(self):
         inputs = (torch.randn(20),)
-        self._test_pow2(inputs)
+        for exponent in (2, 2.0):
+            with self.subTest(exponent=exponent):
+                self._test_pow2(inputs, exponent)
 
     def test_fp32_pow_unsupported(self):
         """
@@ -53,10 +57,12 @@ class TestPow(unittest.TestCase):
         """
 
         inputs = (torch.randn(5),)
-        (
-            Tester(self.Pow(3), inputs)
-            .export()
-            .check_count({"torch.ops.aten.pow.Tensor_Scalar": 1})
-            .to_edge_transform_and_lower()
-            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
-        )
+        for exponent in (3, 2.5):
+            with self.subTest(exponent=exponent):
+                (
+                    Tester(self.Pow(exponent), inputs)
+                    .export()
+                    .check_count({"torch.ops.aten.pow.Tensor_Scalar": 1})
+                    .to_edge_transform_and_lower()
+                    .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+                )
