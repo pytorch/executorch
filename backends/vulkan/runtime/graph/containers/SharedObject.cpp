@@ -27,7 +27,14 @@ void SharedObject::add_user(ComputeGraph* const graph, const ValueRef idx) {
       std::max(mem_reqs.size, aggregate_memory_requirements.size);
   aggregate_memory_requirements.alignment =
       std::max(mem_reqs.alignment, aggregate_memory_requirements.alignment);
-  aggregate_memory_requirements.memoryTypeBits |= mem_reqs.memoryTypeBits;
+  // Every user is bound to the one allocation, so its memory type has to suit
+  // all of them: intersect, starting from the first user's types.
+  aggregate_memory_requirements.memoryTypeBits = users.empty()
+      ? mem_reqs.memoryTypeBits
+      : aggregate_memory_requirements.memoryTypeBits & mem_reqs.memoryTypeBits;
+  VK_CHECK_COND(
+      aggregate_memory_requirements.memoryTypeBits != 0,
+      "No memory type suits every tensor sharing this memory object");
 
   users.emplace_back(idx);
 }
