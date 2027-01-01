@@ -6,6 +6,7 @@
 
 import contextlib
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -225,6 +226,11 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
                 self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
             uname.return_value.machine = "aarch64"
             self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+
+    def test_slice_scatter_chunking_stays_off(self):
+        with torch._inductor.config.patch(disabled_passes="PASS1"):
+            options = CudaBackend.get_aoti_compile_options([])
+        self.assertEqual(options["disabled_passes"], "PASS1,slice_scatter_chunking")
 
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
@@ -708,6 +714,21 @@ class TestCudaExport(unittest.TestCase):
         edge_program_manager = self._export_to_cuda_with_lower(module, inputs)
         self.assertIsNotNone(edge_program_manager, "Simple add operation export failed")
 
+    def test_tensor_filled_in_slices_feeding_another(self):
+        """With Inductor's slice_scatter_chunking pass on, torch 2.16 fails to
+        compile it (https://github.com/pytorch/pytorch/pull/210173)."""
+
+        class FillInSlices(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for _ in range(2):
+                    filled = torch.empty(6, 6, device=x.device)
+                    filled[:, :3] = x @ x[:, :3]
+                    filled[:, 3:] = x @ x[:, 3:]
+                    x = filled
+                return x
+
+        self._export_to_cuda_with_lower(FillInSlices(), (torch.randn(6, 6),))
+
     def test_grouped_mm_export(self):
         """A grouped GEMM lowers below sm_90, where Inductor offers its
         Triton template only from sm_90 and this backend allows no ATen
@@ -985,6 +1006,21 @@ class TestCudaExport(unittest.TestCase):
         self.assertIn("(N % BLOCK_N == 0 and K > 1)", code)
         self.assertNotIn("(N >= BLOCK_N and K > 1)", code)
         self.assertIn(hint, compiled_code(4, 8))
+
+    def test_program_needs_no_executable_stack(self):
+        """glibc 2.41 and newer refuse to load a library that asks for one."""
+        edge_program_manager = self._export_to_cuda_with_lower(
+            torch.nn.Linear(128, 64), (torch.randn(8, 128),)
+        )
+        program = edge_program_manager.to_executorch().buffer
+        elf = program[program.index(b"\x7fELF") :]
+        (table,) = struct.unpack_from("<Q", elf, 32)
+        size, count = struct.unpack_from("<HH", elf, 54)
+        segments = dict(
+            struct.unpack_from("<II", elf, table + i * size) for i in range(count)
+        )
+        pt_gnu_stack, pf_x = 0x6474E551, 1
+        self.assertFalse(segments[pt_gnu_stack] & pf_x)
 
     def test_linear(self):
         """Test CUDA export for linear layer."""

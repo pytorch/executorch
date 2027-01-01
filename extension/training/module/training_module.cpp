@@ -71,9 +71,6 @@ TrainingModule::execute_forward_backward(
       method_named_gradients_.end()) {
     // Fully qualified names
     std::vector<runtime::EValue> fqn_list;
-    method_named_gradients_.insert({method_name, {}});
-
-    auto& gradients_map = method_named_gradients_.at(method_name);
 
     // Get names if we havent seen this method before.
     const std::string fqn_method_name = make_fqn_method_name(method_name);
@@ -86,12 +83,14 @@ TrainingModule::execute_forward_backward(
     // Only have to initialize the dict once because the tensors in the dict and
     // the tensors in the method alias the same TensorImpl, so updating one will
     // update the other.
+    std::map<std::string_view, executorch::aten::Tensor> gradients_map;
     size_t name_index = 0;
     for (size_t grad_index = grad_start; grad_index < param_start;
          ++grad_index, ++name_index) {
       std::string_view fqn = fqn_list.at(name_index).toString();
       gradients_map.insert({fqn, outputs.get().at(grad_index).toTensor()});
     }
+    method_named_gradients_.emplace(method_name, std::move(gradients_map));
   }
 
   return user_outputs;
@@ -105,8 +104,6 @@ TrainingModule::named_parameters(const std::string& method_name) {
     const std::string fqn_method_name = make_fqn_method_name(method_name);
     const std::string parameters_method_name =
         make_parameters_method_name(method_name);
-
-    method_named_parameters_.insert({method_name, {}});
 
     // get names.
     auto fqn_res = executorch::extension::Module::execute(fqn_method_name);
@@ -132,14 +129,16 @@ TrainingModule::named_parameters(const std::string& method_name) {
     auto& method = methods_.at(method_name).method;
 
     // populate dict
+    std::map<std::string_view, executorch::aten::Tensor> parameters_map;
     size_t name_index = 0;
     for (size_t param_index = param_start; param_index < method->outputs_size();
          ++param_index, ++name_index) {
       std::string_view fqn = fqn_list.at(name_index).toString();
       executorch::aten::Tensor param =
           method->get_output(param_index).toTensor();
-      method_named_parameters_.at(method_name).insert({fqn, param});
+      parameters_map.insert({fqn, param});
     }
+    method_named_parameters_.emplace(method_name, std::move(parameters_map));
   }
   return method_named_parameters_.at(method_name);
 }
@@ -159,8 +158,6 @@ TrainingModule::named_attributes(const std::string& method_name) {
   // If we haven't seen this method before, populate the dict.
   if (method_named_attributes_.find(method_name) ==
       method_named_attributes_.end()) {
-    method_named_attributes_.insert({method_name, {}});
-
     // get method metadata
     auto meta_res = method_meta(method_name);
     if (!meta_res.ok()) {
@@ -173,6 +170,7 @@ TrainingModule::named_attributes(const std::string& method_name) {
     }
     auto& method = methods_.at(method_name).method;
     // get tensor by name
+    std::map<std::string_view, executorch::aten::Tensor> attributes_map;
     for (int idx = 0; idx < meta_res->num_attributes(); idx++) {
       const auto tensor_res = meta_res->attribute_tensor_meta(idx);
       if (!tensor_res.ok()) {
@@ -183,9 +181,9 @@ TrainingModule::named_attributes(const std::string& method_name) {
       if (!attribute_res.ok()) {
         return attribute_res.error();
       }
-      method_named_attributes_.at(method_name)
-          .insert({tensorName, attribute_res.get()});
+      attributes_map.insert({tensorName, attribute_res.get()});
     }
+    method_named_attributes_.emplace(method_name, std::move(attributes_map));
   }
   return method_named_attributes_.at(method_name);
 }

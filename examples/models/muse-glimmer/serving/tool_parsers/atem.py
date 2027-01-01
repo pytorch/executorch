@@ -18,9 +18,18 @@ from typing import Optional
 from executorch.examples.llm_server.python.tool_parsers.types import (
     ParseResult,
     ToolCallItem,
+    ToolTurnCutoff,
 )
 
-from ..framing import _masked_text, FenceTracker, recipient_headers, wire_tool_name
+from ..framing import (
+    _masked_text,
+    EOM,
+    FenceTracker,
+    pending_recipient_header,
+    recipient_headers,
+    RESERVED_RECIPIENTS,
+    wire_tool_name,
+)
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
 
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
@@ -33,6 +42,16 @@ _PARAMETER_END_RE = re.compile(
     r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>|\Z)"
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
+_ORPHAN_BODY_RE = re.compile(
+    r"\s*(?:<atem:parameter(?=[\s>])|</atem:(?:parameter|invoke|function_calls)>"
+    r"|(?P<partial></atem:[a-z_]*|<atem:p[a-z_]*)\s*(?=\Z|<\|eo[mt]\|>))"
+)
+_ORPHAN_TAGS = (
+    "<atem:parameter",
+    "</atem:parameter>",
+    "</atem:invoke>",
+    "</atem:function_calls>",
+)
 
 
 @dataclass
@@ -119,16 +138,69 @@ class _Syntax:
                 )
             self._active = None
 
+    def mark_incomplete_tool_body(self):
+        text = self.text
+        # An EOF marker represents an empty body only if the framing scan
+        # confirms an adjacent recipient header outside quoted text.
+        if text.rstrip().endswith("<|message|>"):
+            self.markers.append(len(text))
+            return
+        start = text.rfind("<")
+        if start < 0:
+            return
+        width = len(text) - start
+        if any(
+            width < len(opener) and text.endswith(opener[:width])
+            for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
+        ):
+            self.markers.append(start)
+
     def block_end(self, start):
         if self.text.startswith(_INVOKE_OPEN, start):
             return self.invocations[start].end
         return self.wrapper_ends.get(start)
 
 
-def _tool_blocks(text, syntax=None):
+def _reject_orphan_at(text, pos):
+    match = _ORPHAN_BODY_RE.match(text, pos)
+    if match is not None:
+        partial = match.group("partial")
+        if partial is None or any(tag.startswith(partial) for tag in _ORPHAN_TAGS):
+            raise ToolOutputError("Missing ATEM invocation opener in tool message")
+
+
+def _tool_blocks(text, syntax=None, tools=()):
     syntax = syntax if syntax is not None else _Syntax(text)
     visible = _masked_text(text, syntax.parameters)
-    headers = iter(recipient_headers(visible))
+    headers = recipient_headers(visible)
+    if not tools:
+        yield from _eligible_blocks(text, syntax, visible, headers)
+        return
+
+    headers = list(headers)
+    declared = (
+        set(tools) | {wire_tool_name(name) for name in tools}
+    ) - RESERVED_RECIPIENTS
+    starts = []
+    for header in headers:
+        if header.group(1) in declared:
+            _reject_orphan_at(text, header.end())
+            starts.append(header.start())
+
+    # A raw tag pair is not a block if a new declared tool message intervenes.
+    boundaries = iter(starts)
+    boundary = next(boundaries, None)
+    for start, end, strip_from in _eligible_blocks(
+        text, syntax, visible, iter(headers)
+    ):
+        while boundary is not None and boundary <= start:
+            boundary = next(boundaries, None)
+        if boundary is not None and (end is None or boundary < end):
+            raise ToolOutputError("ATEM block crosses a tool-message boundary")
+        yield start, end, strip_from
+
+
+def _eligible_blocks(text, syntax, visible, headers):
     following = next(headers, None)
     header = None
     offset = scanned = 0
@@ -163,9 +235,7 @@ def _tool_blocks(text, syntax=None):
         adjacent = header is not None and not header_text
         if (
             fences.in_fence
-            or (
-                header is not None and header.group(1) in ("self", "user", "commentary")
-            )
+            or (header is not None and header.group(1) in RESERVED_RECIPIENTS)
             or (not adjacent and line_text)
         ):
             # An ineligible wrapper owns its children, including bare invokes,
@@ -176,6 +246,8 @@ def _tool_blocks(text, syntax=None):
                 if following is not None:
                     excluded_until = min(excluded_until, following.start())
             continue
+        if start == len(text) and not adjacent:
+            return
         end = syntax.block_end(start)
         yield start, end, header.start() if adjacent else start
         if end is None:
@@ -213,18 +285,49 @@ class AtemToolCallDetector:
         self._next_index = 0
         self.emitted_names: list[tuple[str, str]] = []
 
+    @staticmethod
+    def cutoff_boundary(text, syntax=None) -> ToolTurnCutoff:
+        syntax = syntax if syntax is not None else _Syntax(text)
+        pending = pending_recipient_header(text, syntax.parameters)
+        if pending is not None:
+            return pending
+        # EOM continues the turn. Before the next header has even started,
+        # withhold only if this EOM actually terminates an eligible call block.
+        eom = text.rfind(EOM)
+        if eom >= 0 and text[eom + len(EOM) :].lstrip() in ("", "t", "to"):
+            block_end = len(text[:eom].rstrip())
+            if any(end == block_end for _, end, _ in _tool_blocks(text, syntax)):
+                return ToolTurnCutoff(eom, True)
+        return ToolTurnCutoff()
+
     def detect_and_parse(
-        self, text: str, tools: dict, *, finish_reason=None, truncated=False
+        self,
+        text: str,
+        tools: dict,
+        *,
+        finish_reason=None,
+        truncated=False,
+        boundary=None,
     ) -> ParseResult:
+        cutoff = finish_reason == "length" or truncated
+        syntax = _Syntax(text)
+        if boundary is None:
+            boundary = (
+                self.cutoff_boundary(text, syntax) if cutoff else ToolTurnCutoff()
+            )
+        if cutoff and boundary.start is None:
+            syntax.mark_incomplete_tool_body()
+        return self._parse_blocks(text, tools, syntax, cutoff, boundary)
+
+    def _parse_blocks(self, text, tools, syntax, cutoff, boundary):
         normal, calls = [], []
         offset = 0
         incomplete = False
         budget = ToolOutputBudget()
-        syntax = _Syntax(text)
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
-            for start, end, header in _tool_blocks(text, syntax):
+            for start, end, header in _tool_blocks(text, syntax, tools):
                 normal.append(text[offset:header])
                 offset = end or len(text)
                 # Consume only framing belonging to this call block.
@@ -243,16 +346,21 @@ class AtemToolCallDetector:
                 calls.extend(
                     self._parse_calls(text, start, end, selected, tools, budget=budget)
                 )
+                _reject_orphan_at(text, end)
         except IncompleteToolOutputError:
-            if finish_reason != "length" and not truncated:
+            if not cutoff:
                 raise
             calls = []
             incomplete = True
         except (ValueError, RecursionError) as error:
             raise ToolOutputError("Malformed ATEM tool call") from error
-        normal.append(text[offset:])
+        if boundary.withhold_calls:
+            calls = []
+            incomplete = True
+        normal.append(text[offset : boundary.start])
+        normal_text = "".join(normal)
         return ParseResult(
-            normal_text="".join(normal).strip() if calls or incomplete else text,
+            normal_text=normal_text.strip() if calls or incomplete else normal_text,
             calls=calls,
             incomplete=incomplete,
         )

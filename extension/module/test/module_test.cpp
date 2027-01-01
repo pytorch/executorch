@@ -130,6 +130,7 @@ class ModuleTest : public ::testing::Test {
     linear_path_ = std::getenv("ET_MODULE_LINEAR_PROGRAM_PATH");
     linear_data_path_ = std::getenv("ET_MODULE_LINEAR_DATA_PATH");
     shared_state_path_ = std::getenv("ET_MODULE_SHARED_STATE");
+    add_with_device_path_ = std::getenv("ET_MODULE_ADD_WITH_DEVICE_PATH");
   }
 
   static inline std::string model_path_;
@@ -138,6 +139,7 @@ class ModuleTest : public ::testing::Test {
   static inline std::string linear_path_;
   static inline std::string linear_data_path_;
   static inline std::string shared_state_path_;
+  static inline std::string add_with_device_path_;
 };
 
 TEST_F(ModuleTest, TestLoad) {
@@ -1362,3 +1364,66 @@ TEST_F(ModuleTest, TestSharedMemoryBuffer) {
   EXPECT_TENSOR_CLOSE(
       forward3.get()[0].toTensor(), *make_tensor_ptr({1}, {3.f}).get());
 }
+
+#ifndef MODULE_TEST_SANITIZED // Sanitizers abort on an allocation this large.
+namespace {
+void copy_with_too_large_buffer(
+    const std::string& from,
+    const std::string& to,
+    size_t index) {
+  copy_file(from, to);
+  Module module(from);
+  const auto meta = module.method_meta("forward");
+  ASSERT_EQ(meta.error(), Error::Ok);
+  // The program stores the sizes as int64 values after a reserved 0.
+  std::vector<int64_t> sizes = {0};
+  for (size_t i = 0; i < meta->num_memory_planned_buffers(); ++i) {
+    sizes.push_back(meta->memory_planned_buffer_size(i).get());
+  }
+  const std::string_view size_bytes(
+      reinterpret_cast<const char*>(sizes.data()),
+      sizes.size() * sizeof(int64_t));
+  std::fstream program(to, std::ios::binary | std::ios::in | std::ios::out);
+  const std::string bytes(std::istreambuf_iterator<char>(program), {});
+  const size_t offset = bytes.find(size_bytes);
+  ASSERT_NE(offset, std::string::npos);
+  ASSERT_EQ(offset, bytes.rfind(size_bytes));
+  const int64_t too_large = std::numeric_limits<int64_t>::max();
+  program.seekp(offset + (index + 1) * sizeof(too_large));
+  program.write(reinterpret_cast<const char*>(&too_large), sizeof(too_large));
+  ASSERT_TRUE(program.flush());
+}
+} // namespace
+
+TEST_F(ModuleTest, TestTooLargePlannedBufferFails) {
+  const TempFile program("");
+  copy_with_too_large_buffer(model_path_, program.path(), 0);
+  Module module(program.path());
+
+  EXPECT_EQ(module.load_method("forward"), Error::MemoryAllocationFailed);
+}
+
+TEST_F(ModuleTest, TestTooLargeSharedArenaFails) {
+  const TempFile program("");
+  copy_with_too_large_buffer(shared_state_path_, program.path(), 1);
+  Module module(
+      program.path(),
+      Module::LoadMode::File,
+      /*event_tracer=*/nullptr,
+      /*memory_allocator=*/nullptr,
+      /*temp_allocator=*/nullptr,
+      /*share_memory_arenas=*/true);
+
+  EXPECT_EQ(module.load_method("get_state"), Error::MemoryAllocationFailed);
+  // get_state itself fits, so it would load if the first arena were kept.
+  EXPECT_EQ(module.load_method("get_state"), Error::MemoryAllocationFailed);
+}
+
+TEST_F(ModuleTest, TestTooLargeHostBufferOfDeviceProgramFails) {
+  const TempFile program("");
+  copy_with_too_large_buffer(add_with_device_path_, program.path(), 0);
+  Module module(program.path());
+
+  EXPECT_EQ(module.load_method("forward"), Error::MemoryAllocationFailed);
+}
+#endif

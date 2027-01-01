@@ -1491,12 +1491,34 @@ def register_expand_copy():
 # =============================================================================
 
 
+def _cat_inputs_supported(node: torch.fx.Node) -> bool:
+    out = node.meta["val"]
+    # BufferMetadata holds eight dimensions. The resize kernel expects every
+    # input to have the output rank, including empty inputs.
+    if not 0 < out.dim() <= 8:
+        return False
+    for tensor in node.args[0]:
+        val = tensor.meta["val"]
+        if val.dim() != out.dim() or val.dtype != out.dtype:
+            return False
+
+    # Untagged tensors get a common representation from OpRepSets.
+    storage_types = {
+        utils.get_node_repr(t).storage_type
+        for t in [node, *node.args[0]]
+        if utils.has_node_repr(t)
+    }
+    return len(storage_types) <= 1
+
+
 @update_features(exir_ops.edge.aten.cat.default)
 def register_cat():
     return OpFeatures(
         inputs_storage=utils.ANY_STORAGE,
         inputs_dtypes=utils.FP_INT_T,
         supports_resize=True,
+        supports_highdim=True,
+        are_node_inputs_supported_fn=_cat_inputs_supported,
     )
 
 
@@ -2080,14 +2102,15 @@ def register_embedding_q4gsw():
 # =============================================================================
 
 
-def _check_batch_norm_is_4d(node: torch.fx.Node) -> bool:
-    """Only support batch norm on a 4d input.
+def _check_norm_is_4d(node: torch.fx.Node) -> bool:
+    """Only support batch norm and group norm on a 4d input.
 
     add_native_batch_norm_node() asserts
     VK_CHECK_COND(in_sizes.size() == 4, "BatchNorm only support 4d tensor") on
     both the input and the output, so partitioning a batch norm whose input is
     not 4d yields a .pte that lowers cleanly and then aborts at execute time.
     Any conv1d model reaches here with rank-3 activations.
+    The runtime does not check the dims of a group norm, and gives wrong values.
     """
     input_node = node.args[0]
     if not isinstance(input_node, torch.fx.Node):
@@ -2103,7 +2126,7 @@ def register_native_batch_norm_legit_no_training():
         inputs_dtypes=utils.FP_T,
         supports_prepacking=True,
         supports_resize=True,
-        are_node_inputs_supported_fn=_check_batch_norm_is_4d,
+        are_node_inputs_supported_fn=_check_norm_is_4d,
     )
 
 
@@ -2215,6 +2238,7 @@ def register_native_group_norm():
             utils.CONTIGUOUS_BUFFER,
         ],
         supports_prepacking=True,
+        are_node_inputs_supported_fn=_check_norm_is_4d,
     )
 
 

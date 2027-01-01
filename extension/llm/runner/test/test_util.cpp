@@ -27,6 +27,7 @@ using ::executorch::extension::llm::stop_safe_prefix_len;
 using ::executorch::extension::llm::utf8_complete_prefix_len;
 
 TEST(TokenRangeTest, AppliesBothModelAndStorageLimits) {
+  executorch::runtime::runtime_init();
   for (auto model : {ScalarType::Int, ScalarType::Long}) {
     for (auto storage : {ScalarType::Int, ScalarType::Long}) {
       auto limit = max_token_value(storage, model);

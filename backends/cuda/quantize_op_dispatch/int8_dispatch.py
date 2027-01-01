@@ -18,7 +18,7 @@ At .pte runtime, the captured graph is executed by the AOTI-generated .so:
     dequant + matmul kernels.
 
 Only weight-only INT8 (``target_dtype`` int8, no activation quantization) takes
-this path; anything else uses the tensor's own dequantize + F.linear. Within it
+this path; other configurations keep TorchAO's linear semantics. Within it
 (``_gemm_family_dispatch.quantized_linear``): when a Triton kernel can run, the
 smallest bucket of ``INT8_QUANTIZED_GEMM`` that supports the inputs (static
 M <= 4 takes its own bucket; a dynamic M provably within [1, 4] takes the
@@ -79,6 +79,10 @@ def _unit_dq_mm_int8(x, qdata, scale, zero, group_size):
 aten = torch.ops.aten
 _implements_i8 = IntxUnpackedToInt8Tensor.implements
 _implements_torch_function_i8 = IntxUnpackedToInt8Tensor.implements_torch_function
+# Registration replaces TorchAO's handler process-wide, including for CPU export.
+_torchao_linear = IntxUnpackedToInt8Tensor._TORCH_FN_TABLE[IntxUnpackedToInt8Tensor][
+    F.linear
+]
 
 
 @_implements_i8([aten.linear.default])
@@ -92,7 +96,7 @@ def _(func, types, args, kwargs):
         weight.target_dtype is not torch.int8
         or weight.activation_quantization is not None
     ):
-        return F.linear(input_tensor, weight.dequantize(), bias)
+        return _torchao_linear(func, types, (input_tensor, weight, bias), {})
 
     from executorch.backends.cuda.triton.kernels.int8_quantized_gemm import (
         INT8_QUANTIZED_GEMM,

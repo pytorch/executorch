@@ -315,6 +315,7 @@ if(EXECUTORCH_BUILD_VGF)
   # Add backend delegate for VGF
   set(_vgf_backend_sources
       backends/arm/runtime/VGFBackend.cpp
+      backends/arm/runtime/VGFExternalIO.cpp
       backends/arm/runtime/VGFSetup.cpp
       backends/arm/runtime/VGFSharedDevice.cpp
       backends/arm/runtime/VGFZeroCopy.cpp

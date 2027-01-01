@@ -71,8 +71,12 @@ def test_generic_server_does_not_reference_muse_glimmer():
 def test_control_plane_runs_no_model_code():
     serve_src = (_HERE / "serve.py").read_text()
     assert "MuseGlimmerEngine" not in serve_src
+    # The worker source is in the checkout, not in the installed Python wheel.
     worker_src = (
-        _HERE.parent / "runtime" / "runners" / "muse_glimmer_worker.cpp"
+        pathlib.Path(__file__).resolve().parents[1]
+        / "runtime"
+        / "runners"
+        / "muse_glimmer_worker.cpp"
     ).read_text()
     assert "MuseGlimmerEngine" in worker_src
 

@@ -195,19 +195,19 @@ def test_same_precision_tuning_is_kept():
     # one activation dtype against another is gone.
     assert kernels.SPLIT_K_CANDIDATES == (1, 2, 4, 8, 16, 32)
     gemv = kernels._gemv.configs
-    assert len(gemv) == 60
-    assert {(16, 1024, 8), (32, 256, 4)} <= {
+    assert len(gemv) == 66
+    assert {(16, 1024, 8), (32, 256, 4), (8, 2048, 4)} <= {
         (c.kwargs["BN"], c.kwargs["BK"], c.num_warps) for c in gemv
     }
     assert {c.kwargs["HALF2"] for c in gemv} == {False, True}
     assert len(kernels._w4a16.configs) == 36
-    assert len(kernels._w4a4.configs) == 54
+    assert len(kernels._w4a4.configs) == 60
     assert nvfp4_output.NVFP4_DECODE_MAX_ROWS == 4
     small_m = nvfp4_small_m_gemm
     assert small_m.SMALL_M_BUCKETS == (2, 4, 8, 16, 32, 64)
     assert small_m.SMALL_M_SPLITS == (1, 2, 4, 8, 16)
     assert len(small_m._CANDIDATES) == 2 * len(small_m.SMALL_M_SPLITS)
-    assert len(small_m._w4a16_permute.configs) == 36
+    assert len(small_m._w4a16_permute.configs) == 39
     assert len(small_m._gemv_rows.configs) == 12
-    assert len(small_m._W4A4_SMALL.configs) == 23
+    assert len(small_m._W4A4_SMALL.configs) == 27
     assert nvfp4_dispatch._NATIVE_SMALL_M_MAX_ROWS == 16

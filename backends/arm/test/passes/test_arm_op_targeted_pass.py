@@ -9,9 +9,13 @@ from typing import cast, Set, Type
 import torch
 from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
+from executorch.backends.arm._passes.promote_bool_operands_pass import (
+    PromoteBoolOperandsPass,
+)
 from executorch.backends.arm.constants import DISALLOW_TFA_META_KEY
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.specification import TosaSpecification
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
 from torch.fx import Graph, GraphModule
 from torch.fx.passes.infra.pass_base import PassResult
@@ -148,3 +152,34 @@ def test_runs_when_target_is_present_in_nested_submodule() -> None:
     assert result is not None
     assert result.modified
     assert targeted_pass.call_operator_count > 0
+
+
+def test_later_target_can_require_transformation() -> None:
+    """Run for a later boolean operand or missing metadata."""
+    graph = Graph()
+    lhs = graph.placeholder("lhs")
+    rhs = graph.placeholder("rhs")
+    lhs.meta["val"] = torch.ones(2)
+    rhs.meta["val"] = torch.ones(2)
+    mul = exir_ops.edge.aten.mul.Tensor
+    first = graph.call_function(mul, (lhs, lhs))
+    first.meta["val"] = torch.ones(2)
+    graph.output(graph.call_function(mul, (first, rhs)))
+    module = GraphModule(torch.nn.Module(), graph)
+    promote = PromoteBoolOperandsPass()
+
+    assert not promote.should_run_pass(module)
+    rhs.meta["val"] = torch.ones(2, dtype=torch.bool)
+    assert promote.should_run_pass(module)
+    del rhs.meta["val"]
+    assert promote.should_run_pass(module)
+
+
+def test_nested_target_may_have_stale_metadata() -> None:
+    child = create_graph_module(exir_ops.edge.aten.mul.Tensor)
+    parent = create_graph_module()
+    parent.add_module("branch", child)
+    promote = PromoteBoolOperandsPass()
+
+    assert not promote.should_run_pass(child)
+    assert promote.should_run_pass(parent)

@@ -329,6 +329,14 @@ class DecomposePermuteForU55Pass(ArmOpTargetedPass):
 
         return recurse(input_node, 0)
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        value = self._tensor_value(node.args[0])
+        return (
+            value is None
+            or any(type(d) is not int for d in value.shape)
+            or self._violates_u55_worst_case_constraint(value.shape)
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)
