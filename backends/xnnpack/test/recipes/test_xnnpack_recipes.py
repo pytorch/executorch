@@ -91,6 +91,36 @@ class TestXnnpackRecipes(unittest.TestCase):
         self.check_fully_delegated(session.get_executorch_program())
         self._compare_eager_unquantized_model_outputs(session, m_eager, example_inputs)
 
+    def test_fp32_recipe_enable_bf16(self) -> None:
+        example_inputs = [(torch.linspace(-4, 4, 257, dtype=torch.bfloat16),)]
+        for kwargs, expected in (
+            ({}, False),
+            ({"enable_bf16": False}, False),
+            ({"enable_bf16": True}, True),
+        ):
+            with self.subTest(kwargs=kwargs):
+                session = export(
+                    model=nn.GELU().eval(),
+                    example_inputs=example_inputs,
+                    export_recipe=ExportRecipe.get_recipe(
+                        XNNPackRecipeType.FP32, **kwargs
+                    ),
+                )
+                edge_program_manager = session.get_stage_artifacts()[
+                    StageType.TO_EDGE_TRANSFORM_AND_LOWER
+                ].data
+                graph = edge_program_manager.exported_program().graph_module.graph
+                delegate_calls = [
+                    node
+                    for node in graph.nodes
+                    if node.target == torch.ops.higher_order.executorch_call_delegate
+                ]
+                self.assertEqual(len(delegate_calls), int(expected))
+
+    def test_validate_recipe_kwargs_fp32_invalid_enable_bf16(self) -> None:
+        with self.assertRaisesRegex(ValueError, "enable_bf16"):
+            ExportRecipe.get_recipe(XNNPackRecipeType.FP32, enable_bf16="true")
+
     def test_int8_dynamic_quant_recipe(self) -> None:
         test_cases = [
             ExportRecipe.get_recipe(XNNPackRecipeType.PT2E_INT8_DYNAMIC_PER_CHANNEL),
