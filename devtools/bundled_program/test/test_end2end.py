@@ -19,7 +19,8 @@ from executorch.devtools.bundled_program.util.test_util import (
     get_common_executorch_program,
     SampleModel,
 )
-from executorch.exir import to_edge
+from executorch.exir import ExecutorchBackendConfig, to_edge
+from executorch.exir.passes import MemoryPlanningPass
 
 kernel_mode = None  # either aten mode or lean mode
 try:
@@ -83,3 +84,29 @@ class BundledProgramE2ETest(unittest.TestCase):
                 method_name,
                 0,
             )
+
+    def test_relu_output_buffer(self):
+        """Check that bundled execution reports a missing ReLU output buffer."""
+        model = torch.nn.ReLU()
+        x = torch.tensor([-2.0, 0.0, 1.0, 3.0])
+        case = MethodTestCase((x,), (model(x),))
+
+        def load_bundle(*, alloc_graph_output: bool):
+            exported = torch.export.export(model, (x,), strict=True)
+            planner = MemoryPlanningPass(alloc_graph_output=alloc_graph_output)
+            program = to_edge(exported).to_executorch(
+                ExecutorchBackendConfig(memory_planning_pass=planner)
+            )
+            bundle = BundledProgram(program, [MethodTestSuite("forward", [case])])
+            return _load_bundled_program_from_buffer(
+                serialize_from_bundled_program_to_flatbuffer(bundle)
+            )
+
+        planned = load_bundle(alloc_graph_output=True)
+        planned.verify_result_with_bundled_expected_output("forward", 0)
+
+        unplanned = load_bundle(alloc_graph_output=False)
+        with self.assertRaisesRegex(
+            RuntimeError, r"Method execution failed with status 0x12\b"
+        ):
+            unplanned.verify_result_with_bundled_expected_output("forward", 0)
