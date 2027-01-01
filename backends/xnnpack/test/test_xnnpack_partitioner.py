@@ -35,8 +35,8 @@ def _saved_cache_entry_names(path):
     index_start, count, magic, version = struct.unpack_from(
         "<QIII", data, len(data) - 20
     )
-    if (magic, version) != (0x58505743, 3):
-        raise ValueError(f"Not a version 3 cache file: {magic:#x}, {version}")
+    if (magic, version) != (0x58505743, 4):
+        raise ValueError(f"Not a version 4 cache file: {magic:#x}, {version}")
     names, cursor = [], index_start
     for _ in range(count):
         (length,) = struct.unpack_from("<I", data, cursor)
@@ -467,3 +467,88 @@ class TestXnnpackPartitioner(unittest.TestCase):
             names = _saved_cache_entry_names(path)
         # A weight packed with its bias is saved under both names joined.
         self.assertTrue(any(".fp32" in name for name in names), names)
+
+    @unittest.skipIf(
+        sys.platform == "win32",
+        "The packed weights cache file is not supported on Windows",
+    )
+    def test_weights_cache_keeps_equal_float_filters_apart(self):
+        """
+        With the XNNPACK weights cache on, float filters with the same data
+        match eager when XNNPACK packs them in different ways. For a program
+        from a file, the next start finds each packing in the cache file.
+        """
+
+        def upsampled_conv2d(x, weight, **kwargs):
+            x = F.interpolate(x, scale_factor=2, mode="bilinear")
+            return F.conv2d(x, weight, **kwargs)
+
+        a, b = torch.randn(4, 8), torch.randn(8, 2, 3, 3)
+        c, d = torch.randn(8, 1, 3, 3).half(), torch.randn(8, 4, 3, 3)
+        image, bias = (1, 8, 5, 5), torch.ones(8)
+        # From a file, each clone has its own pointer, so it can have its own name.
+        # Fp16 data is stored in fp32, so the 3 uses with a bias have equal data.
+        uses = [
+            (F.linear, (2, 8), a, {}),
+            (F.linear, (2, 4), a.view(8, 4), {}),
+            (F.conv2d, (1, 2, 5, 5), b, {}),
+            (F.conv2d, (1, 16, 5, 5), b.clone(), {"groups": 8}),
+            (F.conv2d, image, c, {"groups": 8, "bias": bias.half()}),
+            (F.conv2d, image, c.float(), {"groups": 8, "bias": bias}),
+            # XNNPACK runs this one in fp16 or in fp32, like one of the 2 above.
+            (upsampled_conv2d, image, c.clone(), {"groups": 8, "bias": bias.half()}),
+            (F.conv_transpose2d, image, d, {"stride": 2}),
+            (F.conv_transpose2d, image, d.clone(), {"stride": (1, 2)}),
+            (F.conv_transpose2d, image, d.clone(), {"stride": (2, 1)}),
+        ]
+
+        class EqualFilters(torch.nn.Module):
+            def forward(self, *inputs):
+                return [
+                    op(x, weight, **kwargs)
+                    for x, (op, _, weight, kwargs) in zip(inputs, uses)
+                ]
+
+        module = EqualFilters()
+        inputs = tuple(torch.randn(shape, dtype=w.dtype) for _, shape, w, _ in uses)
+        program = to_edge_transform_and_lower(
+            export(module, inputs), partitioner=[XnnpackPartitioner()]
+        )
+        self.assertEqual(
+            set(_ops_outside_delegates(program)),
+            {"executorch_call_delegate", "getitem"},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "program.pte")
+            cache_path = os.path.join(directory, "weights.bin")
+            executorch_program = program.to_executorch()
+            executorch_program.save(path)
+            options = {
+                "XnnpackBackend": {
+                    "weight_cache_enabled": True,
+                    "packed_cache_path": cache_path,
+                }
+            }
+
+            def load(source):
+                return (
+                    Runtime.get()
+                    .load_program(source, backend_options=options)
+                    .load_method("forward")
+                )
+
+            methods = []
+            for source in (executorch_program.buffer, path):
+                methods.append(load(source))
+                torch.testing.assert_close(
+                    methods[-1].execute(inputs), module(*inputs), atol=1e-2, rtol=1e-2
+                )
+            # Without a loaded method the cache is gone, so the next load reads the file.
+            methods.clear()
+            # With zeros as packings, an output is zero unless its filter is packed again.
+            with open(cache_path, "r+b") as cache:
+                (index_start,) = struct.unpack("<Q", cache.read()[-20:-12])
+                cache.seek(0)
+                cache.write(bytes(index_start))
+            for output in load(path).execute(inputs):
+                self.assertFalse(output.any())

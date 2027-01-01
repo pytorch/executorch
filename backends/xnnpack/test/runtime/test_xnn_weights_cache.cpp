@@ -218,7 +218,7 @@ class XNNWeightsCacheTest : public ::testing::Test {
         weight_cache.finalize_for_runtime();
     ASSERT_TRUE(packed_weights_added.ok());
     ASSERT_EQ(packed_weights_added.get().size(), 1);
-    ASSERT_EQ(packed_weights_added.get()[0], "weightbias");
+    ASSERT_EQ(packed_weights_added.get()[0].rfind("weightbias|fid:", 0), 0);
 
     auto runtime = std::unique_ptr<xnn_runtime, decltype(&xnn_delete_runtime)>(
         runtime_ptr, xnn_delete_runtime);
@@ -766,14 +766,14 @@ TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
   pack_weight(1);
   Result<std::vector<std::string>> holder = cache.finalize_for_runtime();
   ASSERT_TRUE(holder.ok());
-  ASSERT_EQ(holder.get(), std::vector<std::string>{"weight"});
+  ASSERT_EQ(holder.get(), std::vector<std::string>{"weight|fid:0"});
 
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
   pack_weight(2);
   Result<std::vector<std::string>> finder = cache.finalize_for_runtime();
   ASSERT_TRUE(finder.ok());
   ASSERT_EQ(finder.get().size(), 1u);
-  ASSERT_NE(finder.get()[0], "weight");
+  ASSERT_NE(finder.get()[0], "weight|fid:0");
 
   ASSERT_EQ(cache.delete_packed_data(holder.get()), Error::Ok);
   ASSERT_EQ(cache.get_packed_data_names(), finder.get());
@@ -786,7 +786,7 @@ TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
   ASSERT_TRUE(both.ok());
   ASSERT_EQ(both.get().size(), 2u);
   ASSERT_NE(
-      std::find(both.get().begin(), both.get().end(), "weight"),
+      std::find(both.get().begin(), both.get().end(), "weight|fid:0"),
       both.get().end());
 }
 
@@ -906,7 +906,7 @@ TEST_F(XNNWeightsCacheTest, ConvertedCopyIsPackedUnderItsOwnName) {
       SIZE_MAX);
   Result<std::vector<std::string>> names = weight_cache.finalize_for_runtime();
   ASSERT_EQ(names.error(), Error::Ok);
-  EXPECT_EQ(names.get(), std::vector<std::string>{"weight.fp32"});
+  EXPECT_EQ(names.get(), std::vector<std::string>{"weight.fp32|fid:0"});
 }
 
 TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
@@ -1052,7 +1052,7 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
     cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
     std::vector<std::string> loaded = cache.get_packed_data_names();
     ASSERT_EQ(loaded.size(), 1u);
-    ASSERT_EQ(loaded[0], "bias");
+    ASSERT_EQ(loaded[0], "bias|fid:0");
     xnn_weights_cache_provider* provider = cache.get();
     Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
     ASSERT_TRUE(bias.ok());
@@ -1107,7 +1107,8 @@ TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
     XNNWeightsCache cache;
     cache.set_packed_cache_path(cache_path);
     cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
-    ASSERT_EQ(cache.get_packed_data_names(), std::vector<std::string>{"bias"});
+    ASSERT_EQ(
+        cache.get_packed_data_names(), std::vector<std::string>{"bias|fid:0"});
     xnn_weights_cache_provider* provider = cache.get();
     Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
     ASSERT_TRUE(kernel.ok());
@@ -1730,7 +1731,7 @@ TEST_F(XNNWeightsCacheTest, SavePackedIndex_EntryFormatIncludesSeed) {
   uint32_t magic = read_le_u32(footer + 12);
   uint32_t version = read_le_u32(footer + 16);
   EXPECT_EQ(magic, 0x58505743u);
-  EXPECT_EQ(version, 3u);
+  EXPECT_EQ(version, 4u);
 
   // Walk first entry:
   // [name_len:u32][name][file_offset:u64][data_size:u64][seed:u32]
@@ -1897,6 +1898,57 @@ TEST_F(XNNWeightsCacheTest, SeedMismatch_CacheConvergesAfterOneRebuild) {
     EXPECT_EQ(read_first_entry_seed(cache_path), real_seed);
     EXPECT_EQ(output, baseline);
   }
+
+  ::unlink(cache_path.c_str());
+}
+
+// A kernel has an entry for each fingerprint. An XNNPACK upgrade can change
+// the fingerprint too: one launch packs the kernel again and saves it. A kernel
+// with a new bias is not added to a loaded file.
+TEST_F(XNNWeightsCacheTest, ChangedFingerprint_RepackIsPersistedToFile) {
+  const std::string cache_path =
+      std::string("/tmp/xnn_weights_cache_fingerprint_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  // Looks the kernel up under each fingerprint and packs it after a miss.
+  // Returns the number of hits.
+  auto launch = [&](bool with_bias, const std::vector<uint8_t>& fingerprints) {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    xnn_weights_cache_provider* provider = cache.get();
+    xnn_weights_cache_look_up_key key =
+        keyFor(cache.load_unpacked_data("weight").get());
+    if (with_bias) {
+      key.bias = cache.load_unpacked_data("bias").get();
+    }
+    int hits = 0;
+    for (uint8_t fingerprint : fingerprints) {
+      key.fingerprint_id = fingerprint;
+      size_t offset = provider->look_up(provider->context, &key);
+      if (offset != SIZE_MAX) {
+        hits++;
+      } else {
+        void* space = provider->reserve_space(provider->context, 64);
+        memset(space, fingerprint, 64);
+        offset =
+            provider->look_up_or_insert(provider->context, &key, space, 64);
+      }
+      EXPECT_EQ(
+          *static_cast<uint8_t*>(
+              provider->offset_to_addr(provider->context, offset)),
+          fingerprint);
+    }
+    EXPECT_TRUE(cache.finalize_for_runtime().ok());
+    return hits;
+  };
+
+  EXPECT_EQ(launch(false, {1, 2}), 0);
+  EXPECT_EQ(launch(false, {1, 2, 3}), 2);
+  EXPECT_EQ(launch(false, {1, 2, 3}), 3);
+  EXPECT_EQ(launch(true, {1, 2}), 0);
+  EXPECT_EQ(launch(true, {1, 2}), 0);
 
   ::unlink(cache_path.c_str());
 }

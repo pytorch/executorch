@@ -212,10 +212,10 @@ std::string scaleIdentity(
 
 /*
 Weights-cache qualifier from the kernel itself: datatype, shape and
-quantization. Qualifiers are part of the entry names in the cache file, so a
+any quantization. Qualifiers are part of the entry names in the cache file, so a
 format change needs a kCacheVersion bump in XNNWeightsCache.h.
 */
-std::string quantizedKernelQualifier(
+std::string kernelQualifier(
     const char* kind,
     const fb_xnnpack::XNNTensorValue* tensor_value,
     const std::vector<size_t>& dims,
@@ -275,10 +275,7 @@ void qualifyPackedKernel(
     uint32_t output_id,
     const std::string& geometry) {
   auto data = ctx.value_data.find(filter_id);
-  auto filter = ctx.values.find(filter_id);
-  if (data == ctx.value_data.end() || filter == ctx.values.end() ||
-      filter->second->xvalue_union_type() !=
-          fb_xnnpack::XValueUnion::XNNQuantizedTensorValue) {
+  if (data == ctx.value_data.end()) {
     return;
   }
   auto in = ctx.values.find(input_id);
@@ -299,7 +296,7 @@ struct PackingNodeIds {
 };
 
 // Packing also depends on the grouping and, for a transposed convolution, on
-// the strides; XNNPACK's cache seed does not tell these apart.
+// the strides; XNNPACK's seed and fingerprint do not tell these apart.
 template <typename ConvNode>
 std::string packingGeometry(const ConvNode* n, bool with_strides) {
   std::string geometry = "|g:" + std::to_string(n->groups()) + ":" +
@@ -351,7 +348,6 @@ std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
   return std::nullopt;
 }
 
-// Qualifies the cache name of the quantized kernel the node packs.
 void qualifyPackedNodeKernel(const CacheNamingContext& ctx, NodePtr node) {
   if (!ctx.use_weight_cache || ctx.weights_cache == nullptr) {
     return;
@@ -608,6 +604,10 @@ Error defineTensor(
           /*external_id=*/tensor_value->external_id(),
           /*flags=*/tensor_value->flags(),
           /*id_out=*/&id);
+      if (use_weight_cache) {
+        kernel_qualifier =
+            kernelQualifier("f", tensor_value, dims_data, "", "");
+      }
     } else if (dq_datatype != xnn_datatype::xnn_datatype_invalid) {
       ET_CHECK_OR_RETURN_ERROR(
           isQuantizedDataType(dq_datatype),
@@ -700,7 +700,7 @@ Error defineTensor(
             /*id_out=*/&id);
         if (use_weight_cache) {
           const float scale_value = qparams->scale();
-          kernel_qualifier = quantizedKernelQualifier(
+          kernel_qualifier = kernelQualifier(
               "pt",
               tensor_value,
               dims_data,
@@ -771,7 +771,7 @@ Error defineTensor(
             /*flags=*/tensor_value->flags(),
             /*id_out=*/&id);
         if (use_weight_cache) {
-          kernel_qualifier = quantizedKernelQualifier(
+          kernel_qualifier = kernelQualifier(
               "pc",
               tensor_value,
               dims_data,
@@ -864,7 +864,7 @@ Error defineTensor(
             /*flags=*/tensor_value->flags(),
             /*id_out=*/&id);
         if (use_weight_cache) {
-          kernel_qualifier = quantizedKernelQualifier(
+          kernel_qualifier = kernelQualifier(
               "pcg",
               tensor_value,
               dims_data,
