@@ -7,6 +7,7 @@
  */
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -24,6 +25,7 @@
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/core/evalue.h>
 #include <executorch/runtime/platform/log.h>
+#include <executorch/runtime/platform/runtime.h>
 
 DEFINE_string(model_path, "model.pte", "Path to Whisper model (.pte).");
 DEFINE_string(data_path, "", "Optional path to Whisper weights (.ptd).");
@@ -38,7 +40,7 @@ DEFINE_string(
 DEFINE_string(
     audio_path,
     "",
-    "Path to input audio file. Accepts .wav or raw float .bin.");
+    "Path to input WAV file (16 kHz, mono). PCM or 32-bit float.");
 DEFINE_double(
     temperature,
     0.0,
@@ -49,29 +51,52 @@ using ::executorch::extension::from_blob;
 using ::executorch::extension::Module;
 
 int main(int argc, char** argv) {
+  ::executorch::runtime::runtime_init();
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   ::executorch::extension::TensorPtr features;
-  std::vector<float> audio_data;
   std::unique_ptr<Module> processor;
 
   if (FLAGS_audio_path.empty()) {
-    ET_LOG(Error, "audio_path flag must be provided.");
+    std::fprintf(stderr, "audio_path flag must be provided.\n");
     return 1;
   }
 
-  audio_data =
-      executorch::extension::llm::load_wav_audio_data(FLAGS_audio_path);
-  ET_LOG(
-      Info,
-      "First 2 values of audio data: %f, %f",
-      audio_data[0],
-      audio_data[1]);
+  auto audio = executorch::extension::llm::load_wav_audio(FLAGS_audio_path);
+  if (!audio.ok()) {
+    std::fprintf(
+        stderr,
+        "Failed to load WAV file: %s. Use a WAV with 8, 16, 24, or 32-bit PCM or 32-bit float audio.\n",
+        FLAGS_audio_path.c_str());
+    return 1;
+  }
+  if (audio->sample_rate != 16000) {
+    std::fprintf(
+        stderr,
+        "Expected 16 kHz audio; got %u Hz. Resample the WAV to 16 kHz.\n",
+        audio->sample_rate);
+    return 1;
+  }
+  if (audio->num_channels != 1) {
+    std::fprintf(
+        stderr,
+        "Expected mono audio; got %u channels. Convert the WAV to mono.\n",
+        static_cast<unsigned int>(audio->num_channels));
+    return 1;
+  }
+  if (audio->samples.empty()) {
+    std::fprintf(
+        stderr,
+        "WAV file contains no audio samples: %s\n",
+        FLAGS_audio_path.c_str());
+    return 1;
+  }
+  auto audio_data = std::move(audio->samples);
 
   processor =
       std::make_unique<Module>(FLAGS_processor_path, Module::LoadMode::Mmap);
   auto load_error = processor->load();
   if (load_error != ::executorch::runtime::Error::Ok) {
-    ET_LOG(Error, "Failed to load preprocessor module.");
+    std::fprintf(stderr, "Failed to load preprocessor module.\n");
     return 1;
   }
 
