@@ -82,6 +82,7 @@ ET_NODISCARD ErrorStats compute_method_output_error_stats(
 /**
  * Compare the Method's output with testset_idx-th bundled expected
  * output in method_idx-th Method test.
+ * NaNs match NaNs, and infinities match only equal infinities.
  *
  * @param[in] method The Method to extract outputs from.
  * @param[in] bundled_program_ptr The bundled program contains expected output.

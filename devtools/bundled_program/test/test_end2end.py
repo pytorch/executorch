@@ -47,6 +47,62 @@ assert kernel_mode is not None
 
 
 class BundledProgramE2ETest(unittest.TestCase):
+    def test_nonfinite_output_verification(self):
+        class Identity(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        nan, inf = float("nan"), float("inf")
+        cases = [
+            (nan, -inf, 0.0, 0.0, False),
+            (-inf, nan, 0.0, 0.0, False),
+            (nan, inf, 1.0, 1.0, False),
+            (inf, nan, 1.0, 1.0, False),
+            (nan, 0.0, 1.0, 1.0, False),
+            (0.0, nan, 1.0, 1.0, False),
+            (inf, -inf, 1.0, 1.0, False),
+            (-inf, inf, 1.0, 1.0, False),
+            (inf, 1.0, 1.0, 1.0, False),
+            (1.0, inf, 1.0, 1.0, False),
+            (nan, nan, 0.0, 0.0, True),
+            (inf, inf, 0.0, 0.0, True),
+            (-inf, -inf, 0.0, 0.0, True),
+            (1.0, 1.0, 0.0, 0.0, True),
+            (1.0, 1.125, 0.0, 0.0, False),
+            (1.0, 1.125, 0.0, 0.125, True),
+            (1.0, 1.125, 0.12, 0.0, True),
+            (1.125, 1.0, 0.12, 0.0, False),
+        ]
+        for dtype in (torch.float32, torch.float16, torch.float64):
+            example = torch.zeros(1, dtype=dtype)
+            program = to_edge(
+                torch.export.export(Identity(), (example,))
+            ).to_executorch()
+            test_cases = [
+                MethodTestCase(
+                    (torch.tensor([actual], dtype=dtype),),
+                    (torch.tensor([expected], dtype=dtype),),
+                )
+                for expected, actual, _, _, _ in cases
+            ]
+            bundle = BundledProgram(program, [MethodTestSuite("forward", test_cases)])
+            runtime = _load_bundled_program_from_buffer(
+                serialize_from_bundled_program_to_flatbuffer(bundle)
+            )
+            for index, (expected, actual, rtol, atol, matches) in enumerate(cases):
+                with self.subTest(dtype=dtype, expected=expected, actual=actual):
+                    if matches:
+                        runtime.verify_result_with_bundled_expected_output(
+                            "forward", index, rtol, atol
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "Result verification failed"
+                        ):
+                            runtime.verify_result_with_bundled_expected_output(
+                                "forward", index, rtol, atol
+                            )
+
     def test_none_input_e2e(self):
         class OptionalInput(torch.nn.Module):
             def forward(self, x, optional, y):

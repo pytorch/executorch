@@ -185,13 +185,10 @@ template <
     typename T,
     typename = std::enable_if_t<std::is_floating_point<T>::value>>
 bool elem_is_close(const T& ai, const T& bi, double rtol, double atol) {
-  if (std::isnan(ai) && std::isnan(bi)) {
-    // NaN == NaN
-  } else if (
-      !std::isfinite(ai) && !std::isfinite(bi) && ((ai > 0) == (bi > 0))) {
-    // -Inf == -Inf
-    // +Inf == +Inf
-  } else if (rtol == 0 && atol == 0) {
+  if (!std::isfinite(ai) || !std::isfinite(bi)) {
+    return (std::isnan(ai) && std::isnan(bi)) || ai == bi;
+  }
+  if (rtol == 0 && atol == 0) {
     // Exact comparison; avoid unnecessary math.
     if (ai != bi) {
       return false;
