@@ -993,7 +993,7 @@ std::shared_ptr<RowsBuffer> GgmlEngineHost::create_rows_buffer(
     int64_t rows,
     int64_t row_elements) {
   ggml_backend_dev_t device = impl_->options.device == GgmlDevice::Gpu
-      ? select_ggml_gpu_device(impl_->options)
+      ? select_ggml_compute_device(impl_->options)
       : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
   return make_ggml_rows_buffer(impl_.get(), device, dtype, rows, row_elements);
 }

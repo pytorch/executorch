@@ -37,6 +37,10 @@ bool is_ggml_gpu_device(ggml_backend_dev_t device);
 // Throws if ggml's backends register no such device.
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options);
 
+// The compute device: a ggml meta device over ET_NATIVE_META_GPUS when set
+// (tensor-parallel spike), else select_ggml_gpu_device.
+ggml_backend_dev_t select_ggml_compute_device(const GgmlEngineOptions& options);
+
 // `text` with ASCII letters lowercased, as device ids spell backend names.
 std::string ascii_lowercase(std::string_view text);
 

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -99,6 +100,17 @@ using namespace ggml_detail;
 namespace cache = executorch::extension::llm::cache;
 using executorch::extension::llm::cache::Run;
 using executorch::extension::llm::cache::SeqStepPlan;
+
+// EXPERIMENT: tensor-parallel spike. When set to a comma-separated list of GPU
+// indices (e.g. "0,1"), the GPU host wraps those CUDA devices in ggml's meta
+// device and shards Muse Glimmer's linears across them. Unset keeps the stock
+// single-GPU path.
+constexpr char kMetaGpusEnv[] = "ET_NATIVE_META_GPUS";
+
+bool meta_tp_requested() {
+  const char* value = std::getenv(kMetaGpusEnv);
+  return value != nullptr && *value != '\0';
+}
 
 // Multiplies each slice of the leading dimension by its scale.
 // data is a byte buffer holding count floats, as ggml tensor data is.
@@ -871,10 +883,24 @@ class GgmlExecutable final : public EngineExecutable,
   // The context's executables share its backends, created by the first.
   void initialize_backends() {
     const bool gpu = options_.device == GgmlDevice::Gpu;
-    ggml_backend_dev_t device =
-        gpu ? select_ggml_gpu_device(options_) : nullptr;
-    const std::string_view registry =
-        gpu ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)) : "";
+    const bool meta = gpu && meta_tp_requested();
+    ggml_backend_dev_t device = gpu
+        ? (meta ? select_ggml_compute_device(options_)
+                : select_ggml_gpu_device(options_))
+        : nullptr;
+    std::string registry_storage;
+    if (gpu) {
+      if (meta) {
+        const std::vector<GgmlGpuNumber> gpus = ggml_gpu_numbers();
+        if (!gpus.empty()) {
+          registry_storage = gpus.front().backend;
+        }
+      } else {
+        registry_storage =
+            ggml_backend_reg_name(ggml_backend_dev_backend_reg(device));
+      }
+    }
+    const std::string_view registry = registry_storage;
     f32_accumulation_ =
         options_.cuda_f32_accumulation_for_testing && registry == "CUDA";
     f16_kv_caches_ = !options_.f32_gpu_kv_cache_for_testing &&
@@ -3961,6 +3987,146 @@ std::string gpu_devices_by_backend(const std::vector<GgmlGpuNumber>& gpus) {
 }
 
 } // namespace
+
+namespace {
+
+struct MetaSplitContext {
+  int n_devices = 2;
+};
+
+MetaSplitContext& meta_split_context() {
+  static MetaSplitContext context;
+  return context;
+}
+
+std::vector<int> meta_gpu_indices() {
+  const char* value = std::getenv(kMetaGpusEnv);
+  if (value == nullptr || *value == '\0') {
+    return {};
+  }
+  std::vector<int> indices;
+  const char* cursor = value;
+  while (*cursor != '\0') {
+    while (*cursor == ',' || *cursor == ' ') {
+      ++cursor;
+    }
+    if (*cursor == '\0') {
+      break;
+    }
+    char* end = nullptr;
+    const long index = std::strtol(cursor, &end, 10);
+    if (end == cursor || index < 0) {
+      throw std::invalid_argument(
+          std::string("ggml: bad GPU list in ") + kMetaGpusEnv + ": " + value);
+    }
+    indices.push_back(static_cast<int>(index));
+    cursor = end;
+    if (*cursor != '\0' && *cursor != ',' && *cursor != ' ') {
+      throw std::invalid_argument(
+          std::string("ggml: bad GPU list in ") + kMetaGpusEnv + ": " + value);
+    }
+  }
+  return indices;
+}
+
+ggml_backend_meta_split_state mirrored_split_state() {
+  ggml_backend_meta_split_state state{};
+  state.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+  state.n_segments = 1;
+  state.nr[0] = 1;
+  return state;
+}
+
+ggml_backend_meta_split_state axis_split_state(
+    const ggml_tensor* tensor,
+    int axis,
+    int n_devices) {
+  ggml_backend_meta_split_state state{};
+  state.axis = static_cast<ggml_backend_meta_split_axis>(axis);
+  state.n_segments = 1;
+  state.nr[0] = 1;
+  const int64_t total = tensor->ne[axis];
+  if (total <= 0 || total % n_devices != 0) {
+    throw std::runtime_error(
+        std::string("ggml meta: tensor '") + tensor->name + "' axis " +
+        std::to_string(axis) + " (" + std::to_string(total) +
+        ") does not split evenly across " + std::to_string(n_devices) +
+        " devices");
+  }
+  for (int j = 0; j < n_devices; ++j) {
+    state.ne[j] = total / n_devices;
+  }
+  return state;
+}
+
+// Split states for Muse Glimmer's native .ptn tensors (HF-style names):
+// column-parallel q/k/v/o-gate and MLP gate/up, row-parallel o_proj/down_proj,
+// head-split KV caches; everything else (embeddings, lm_head, norms, lifted
+// constants) is mirrored.
+ggml_backend_meta_split_state muse_glimmer_split_state(
+    const ggml_tensor* tensor,
+    void* userdata) {
+  const int n_devices = userdata == nullptr
+      ? 2
+      : static_cast<MetaSplitContext*>(userdata)->n_devices;
+  const std::string_view name(tensor->name);
+  const auto has = [&name](std::string_view part) {
+    return name.find(part) != std::string_view::npos;
+  };
+  if (name.starts_with("kv_cache.k.") || name.starts_with("kv_cache.v.")) {
+    // [head_dim, rows, n_kv_heads]: heads 2 -> 1 per device.
+    return axis_split_state(tensor, 2, n_devices);
+  }
+  // ggml truncates tensor names to 63 characters. The forward/ names keep
+  // "...q_proj.", but the text_decoder/ alias prefix is longer and cuts
+  // o_proj to "o_p" and self_attn.gate_proj to "gate". Match short prefixes on
+  // the projection names that stay distinct after truncation.
+  if (has(".self_attn.q_") || has(".self_attn.k_") ||
+      has(".self_attn.v_") || has(".self_attn.gat")) {
+    return axis_split_state(tensor, 1, n_devices);
+  }
+  if (has(".self_attn.o_")) {
+    return axis_split_state(tensor, 0, n_devices);
+  }
+  if (has(".mlp.gate_pro") || has(".mlp.up_")) {
+    return axis_split_state(tensor, 1, n_devices);
+  }
+  if (has(".mlp.down_")) {
+    return axis_split_state(tensor, 0, n_devices);
+  }
+  return mirrored_split_state();
+}
+
+} // namespace
+
+ggml_backend_dev_t select_ggml_compute_device(
+    const GgmlEngineOptions& options) {
+  if (options.device != GgmlDevice::Gpu || !meta_tp_requested()) {
+    return select_ggml_gpu_device(options);
+  }
+  const std::vector<int> indices = meta_gpu_indices();
+  if (indices.size() < 2) {
+    throw std::runtime_error(
+        std::string("ggml: ") + kMetaGpusEnv +
+        " needs at least two GPU indices");
+  }
+  const std::vector<GgmlGpuNumber> gpus = ggml_gpu_numbers();
+  std::vector<ggml_backend_dev_t> devices;
+  for (const int index : indices) {
+    const std::optional<GgmlGpuNumber> gpu = find_ggml_gpu(gpus, "", index);
+    if (!gpu) {
+      throw std::runtime_error(
+          "ggml: meta GPU device " + std::to_string(index) + " is unavailable");
+    }
+    devices.push_back(ggml_backend_dev_get(gpu->registry_index));
+  }
+  meta_split_context().n_devices = static_cast<int>(devices.size());
+  return ggml_backend_meta_device(
+      devices.data(),
+      devices.size(),
+      muse_glimmer_split_state,
+      &meta_split_context());
+}
 
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
   const std::vector<GgmlGpuNumber> gpus = ggml_gpu_numbers();

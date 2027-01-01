@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -205,8 +206,14 @@ bool GgmlKvPool::stores_f32() const {
 namespace {
 
 bool has_batched_device_copy(ggml_backend_t backend) {
-  const auto reg =
-      ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+  ggml_backend_dev_t device = ggml_backend_get_device(backend);
+  if (device == nullptr ||
+      ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META) {
+    // Meta device: growth copies go through tensor get/set on each simple
+    // backend; the batched copy_n path does not exist on the meta buffer.
+    return false;
+  }
+  const auto reg = ggml_backend_dev_backend_reg(device);
   if (reg == nullptr) {
     return false;
   }
@@ -274,10 +281,12 @@ void copy_device_rows(
 
 void copy_host_rows(
     const GgmlKvPool::Storage& from_storage,
-    const GgmlKvPool::Storage& to_storage) {
+    const GgmlKvPool::Storage& to_storage,
+    bool assembled_staging) {
   // Each head's rows are contiguous, but a flat layer's head stride grows with
   // its rows. A ring layer keeps its size, so its rows land where they were.
   std::vector<uint8_t> staging;
+  std::vector<uint8_t> target;
   for (size_t i = 0; i < from_storage.layers.size(); ++i) {
     const auto& old = from_storage.layers[i];
     // reserve() checks the identical layer count before dispatch.
@@ -288,9 +297,23 @@ void copy_host_rows(
       staging.resize(ggml_nbytes(from));
       ggml_backend_tensor_get(from, staging.data(), 0, staging.size());
       const size_t head_bytes = static_cast<size_t>(from->ne[1]) * from->nb[1];
-      for (int64_t h = 0; h < from->ne[2]; ++h) {
-        ggml_backend_tensor_set(
-            to, staging.data() + h * from->nb[2], h * to->nb[2], head_bytes);
+      if (assembled_staging) {
+        // The meta backend's set_tensor asserts offset == 0 and takes a whole
+        // contiguous tensor, distributing each axis-2 (head) slice to its
+        // device. Rebuild the full tensor in the new head stride and set once.
+        target.assign(ggml_nbytes(to), 0);
+        for (int64_t h = 0; h < to->ne[2]; ++h) {
+          std::memcpy(
+              target.data() + h * to->nb[2],
+              staging.data() + h * from->nb[2],
+              head_bytes);
+        }
+        ggml_backend_tensor_set(to, target.data(), 0, target.size());
+      } else {
+        for (int64_t h = 0; h < from->ne[2]; ++h) {
+          ggml_backend_tensor_set(
+              to, staging.data() + h * from->nb[2], h * to->nb[2], head_bytes);
+        }
       }
     }
   }
@@ -498,7 +521,10 @@ void GgmlKvPool::reserve(
     if (has_batched_device_copy(backend)) {
       copy_device_rows(*storage_, *next);
     } else {
-      copy_host_rows(*storage_, *next);
+      const ggml_backend_dev_t device = ggml_backend_get_device(backend);
+      const bool meta = device != nullptr &&
+          ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META;
+      copy_host_rows(*storage_, *next, meta);
     }
     for (Binding* binding : bindings_) {
       binding->invalidate_kv_storage();
