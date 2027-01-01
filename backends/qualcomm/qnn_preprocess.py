@@ -6,7 +6,7 @@
 
 import logging
 from collections import defaultdict
-from typing import Dict, final, List
+from typing import Dict, final, List, Set
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 import torch  # noqa: F401
@@ -17,6 +17,7 @@ from executorch.backends.qualcomm.builders.node_visitor_manager import get_node_
 from executorch.backends.qualcomm.builders.qnn_constants import OpContextLoader
 from executorch.backends.qualcomm.partition.utils import generate_qnn_executorch_option
 from executorch.backends.qualcomm.serialization.qc_schema import (
+    QcomChipset,
     QnnExecuTorchBackendType,
     QnnExecuTorchOpPackageInfo,
 )
@@ -26,6 +27,7 @@ from executorch.backends.qualcomm.serialization.qc_schema_serialize import (
 from executorch.backends.qualcomm.utils.constants import QCOM_TENSOR_NAME
 from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import (
     get_current_qnn_manager,
+    get_open_soc_models,
 )
 from executorch.exir.backend.backend_details import (
     BackendDetails,
@@ -96,11 +98,14 @@ class QnnBackend(BackendDetails):
         op_package_infos: List[QnnExecuTorchOpPackageInfo],
         use_mha2sha: bool,
         backend_type: QnnExecuTorchBackendType,
+        soc_models: Set[QcomChipset],
     ):
         # QNN Delegate Specific Passes
         edge_program = get_qnn_pass_manager_cls(
             backend_type
-        )().transform_for_preprocess_pipeline(edge_program, use_mha2sha=use_mha2sha)
+        )().transform_for_preprocess_pipeline(
+            edge_program, use_mha2sha=use_mha2sha, soc_models=soc_models
+        )
         graph_module = edge_program.graph_module
         assert graph_module is not None
 
@@ -178,6 +183,7 @@ class QnnBackend(BackendDetails):
                 obj_options.op_package_options.op_package_infos,
                 obj_options.use_mha2sha,
                 obj_options.backend_options.backend_type,
+                get_open_soc_models(compile_specs),
             )
 
             qnn_context_binary = qnn_manager.Compile(
@@ -287,6 +293,7 @@ class QnnBackend(BackendDetails):
         graph_names = list(edge_programs.keys())
         compile_spec = list(compile_specs.values())[0][0]
         option = flatbuffer_to_option(compile_spec[0].value)
+        soc_models = get_open_soc_models(compile_spec)
 
         debug_handle_builder = DelegateMappingBuilder(generated_identifiers=False)
 
@@ -321,6 +328,7 @@ class QnnBackend(BackendDetails):
                     option.op_package_options.op_package_infos,
                     option.use_mha2sha,
                     option.backend_options.backend_type,
+                    soc_models,
                 )
                 for key, programs in edge_programs.items()
             }

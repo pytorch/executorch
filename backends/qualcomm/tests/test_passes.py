@@ -389,10 +389,10 @@ def stubbed_recipe_setup():
         yield
 
 
-def stubbed_compiler_specs(backend_options):
+def stubbed_compiler_specs(backend_options, soc_model=QcomChipset.SM8650):
     with patch("executorch.backends.qualcomm.utils.utils.setup_qnn_sdk"):
         return generate_qnn_executorch_compiler_spec(
-            soc_model=QcomChipset.SM8650, backend_options=backend_options
+            soc_model=soc_model, backend_options=backend_options
         )
 
 
@@ -713,6 +713,7 @@ class TestPasses(unittest.TestCase):
             op_package_infos=[],
             use_mha2sha=False,
             backend_type=QnnExecuTorchBackendType.kHtpBackend,
+            soc_models=set(),
         )
         self.assertEqual(ctx_bin, result)
 
@@ -783,7 +784,7 @@ class TestPasses(unittest.TestCase):
                     patch(
                         "executorch.backends.qualcomm.builders.op_rms_norm."
                         "get_parameter",
-                        return_value=torch.arange(1, 17, dtype=torch.float32),
+                        return_value=torch.ones(1, 1, 16),
                     ) as get_parameter,
                     patch(
                         "executorch.backends.qualcomm.builders.op_rms_norm."
@@ -793,12 +794,46 @@ class TestPasses(unittest.TestCase):
                     visitor.define_node(node, {})
 
                 get_parameter.assert_called_once_with(weight_node, edge_program)
+                # Another op can read the weight as (1, 1, 16).
+                weight_call = visitor.define_tensor.call_args_list[1]
+                self.assertEqual((16,), weight_call.args[2].shape)
+                self.assertNotEqual(0, weight_call.kwargs["wrapper_idx"])
                 epsilon_call = next(
                     call
                     for call in op_wrapper.return_value.AddScalarParam.call_args_list
                     if call.args[0] == OpRmsNorm.param_epsilon
                 )
                 self.assertEqual(expected_eps, epsilon_call.args[2][QCOM_DATA])
+
+    def test_rms_norm_builder_reshapes_a_batch(self):
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        uint16 = {QCOM_QUANT_MIN: 0, QCOM_QUANT_MAX: 65535}
+        for name, shape, backend_type, quant_attrs, num_ops in (
+            ("batch", (2, 4, 16), htp, None, 3),
+            ("one matrix", (1, 4, 16), htp, None, 1),
+            ("vector", (16,), htp, None, 1),
+            ("uint16 batch", (2, 4, 16), htp, uint16, 1),
+            ("GPU batch", (2, 4, 16), gpu, None, 1),
+        ):
+            with self.subTest(name), patch(
+                "executorch.backends.qualcomm.builders.op_rms_norm.PyQnnManager."
+                "PyQnnOpWrapper"
+            ):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                node = graph.call_function(
+                    exir_ops.edge.aten.rms_norm.default, (x, [16])
+                )
+                x.meta["val"] = node.meta["val"] = torch.empty(shape)
+                if quant_attrs is not None:
+                    node.meta[QCOM_QUANT_ATTRS] = quant_attrs
+                visitor = get_node_visitors(MagicMock(), backend_type=backend_type)[
+                    "aten.rms_norm.default"
+                ]
+                visitor.define_tensor = MagicMock()
+                visitor.define_custom_tensor_wrapper = MagicMock()
+                self.assertEqual(len(visitor.define_node(node, {})), num_ops)
 
     def test_rms_norm_recomposition_rejects_scaled_eps(self):
         from executorch.backends.qualcomm._passes.recompose_rms_norm import (
@@ -1717,6 +1752,7 @@ class TestPasses(unittest.TestCase):
         for skip, model, x, skip_ids, skip_ops, kept_weights in (
             ("none", weighted, x32, None, None, [True]),
             ("none", scaled, x32, None, None, [False]),
+            ("none", Norm(torch.randn(1, 32)), x32, None, None, [False]),
             ("none", upcast, x16, None, None, [True]),
             ("rms_norm op", weighted, x32, None, rms_norm_op, []),
             ("rms_norm op", scaled, x32, None, rms_norm_op, []),
@@ -1958,6 +1994,27 @@ class TestPasses(unittest.TestCase):
             [node.target for node in graph_module.graph.nodes],
         )
 
+    def test_a_norm_next_to_a_check_lowers_for_sm8350(self):
+        # HTP cannot build a float32 RmsNorm for SM8350. In a call for 2 SoCs, QNN
+        # builds every graph for the last one.
+        fp16 = generate_htp_compiler_spec(use_fp16=True)
+        socs = [QcomChipset.SM8650, QcomChipset.SM8350]
+        one_method = stubbed_compiler_specs([fp16, fp16], socs)
+        specs = {soc.name: stubbed_compiler_specs(fp16, soc) for soc in socs}
+        model, x = ScaledRmsNorm(check=True), (torch.randn(4, 32),)
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                dict.fromkeys(specs, model), dict.fromkeys(specs, x), specs
+            )
+            delegates = get_lowered_backend_modules(
+                edge.exported_program("SM8350").graph_module
+            )
+            for spec in (specs["SM8350"], one_method):
+                QnnBackend.preprocess(delegates[0].original_module, spec)
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+
     def test_recompose_rms_norm_takes_no_runtime_weight(self):
         class InputScaledNorm(torch.nn.Module):
             def forward(self, x, scale):
@@ -1989,6 +2046,53 @@ class TestPasses(unittest.TestCase):
                 )
                 module = graph_module if capture else ep.module()
                 torch.testing.assert_close(module(*inputs), InputScaledNorm()(*inputs))
+
+    def test_recompose_rms_norm_in_the_delegate(self):
+        class QuantizedInput(ScaledRmsNorm):
+            def forward(self, x):
+                quantize = torch.ops.quantized_decomposed.quantize_per_tensor
+                x = quantize(x, 1.0, 0, -128, 127, torch.int8)
+                return super().forward(x.float())
+
+        class WrittenWeight(ScaledRmsNorm):
+            def forward(self, x):
+                norm = super().forward(x)
+                self.scale.mul_(2.0)
+                return norm
+
+        class TwoReaders(ScaledRmsNorm):
+            def forward(self, x):
+                torch._check(x.nonzero().shape[0] > 0)
+                norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+                return norm * self.scale + norm
+
+        # HTP cannot always build an RmsNorm with a quantized input or with a last
+        # dimension above 2**17.
+        for name, model, scale, kept_weights in (
+            ("weight and another reader", TwoReaders, torch.ones(32), [False, True]),
+            ("weight for each row", ScaledRmsNorm, torch.ones(4, 32), [False]),
+            ("written weight", WrittenWeight, torch.ones(32), [False]),
+            ("quantized input", QuantizedInput, torch.ones(32), []),
+            ("largest last dimension", ScaledRmsNorm, torch.ones(2**17), [True]),
+            ("too large last dimension", ScaledRmsNorm, torch.ones(2**17 + 1), []),
+        ):
+            with self.subTest(name), stubbed_qnn_backend():
+                module = model(check=True)
+                module.scale = scale
+                edge = to_edge_transform_and_lower_to_qnn(
+                    module,
+                    (torch.randn(1, 4, scale.shape[-1]),),
+                    self._htp_compiler_specs(True),
+                )
+                delegates = get_lowered_backend_modules(
+                    edge.exported_program().graph_module
+                )
+                ep = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
+                    delegates[0].original_module
+                )
+                self.assertEqual(
+                    self._rms_norm_kept_weights(ep.graph_module), kept_weights
+                )
 
     def test_recompose_rms_norm_needs_the_norm_of_one_tensor(self):
         class AlmostNorm(torch.nn.Module):

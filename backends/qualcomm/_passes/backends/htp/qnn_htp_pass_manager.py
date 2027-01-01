@@ -7,6 +7,7 @@
 from executorch.backends.qualcomm._passes import (
     DecomposeReciprocal,
     RecomposeHadamard,
+    RecomposeRmsNormInDelegate,
     RemoveRedundancy,
     TagPositionalSinCos,
 )
@@ -82,3 +83,7 @@ class QnnHtpPassManager(QnnPassManager):
         passes = [DecomposeReciprocal]
         passes.extend(super().get_export_passes())
         return passes
+
+    @classmethod
+    def get_preprocess_passes(cls, use_mha2sha: bool = False):
+        return [RecomposeRmsNormInDelegate, *super().get_preprocess_passes(use_mha2sha)]

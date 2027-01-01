@@ -2640,11 +2640,14 @@ class UpcastRmsNorm(torch.nn.Module):
 
 
 class ScaledRmsNorm(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, check=False):
         super().__init__()
         self.register_buffer("scale", torch.tensor(2.0))
+        self.check = check
 
     def forward(self, x):
+        if self.check:
+            torch._check(x.nonzero().shape[0] > 0)
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * self.scale
 
 

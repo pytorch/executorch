@@ -2530,6 +2530,10 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_rms_norm_batch(self):
+        sample_input = (torch.randn(2, 16, 32),)
+        self.lower_module_and_test_output(torch.nn.RMSNorm(32), sample_input)
+
     def test_qnn_backend_fp32_rms_norm(self):
         if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
             self.skipTest("validates HTP FP32 RMSNorm accumulation")
@@ -2557,6 +2561,8 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = ScaledRmsNorm()  # noqa: F405
         sample_input = (torch.linspace(-1000, 1000, 128).reshape(4, 32),)
         self.lower_module_and_test_output(module, sample_input)
+        checked = ScaledRmsNorm(check=True)  # noqa: F405
+        self.lower_module_and_test_output(checked, sample_input)
 
     def test_qnn_backend_roll(self):
         modules = [
@@ -6360,6 +6366,13 @@ class TestQNNQuantizedOperator(TestQNN):
                     module, sample_input, quant_dtype=QuantDtype.use_16a4w
                 )
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_rms_norm_batch(self):
+        # The default rtol of 1 would pass a norm output of zeros.
+        self.rtol = 1e-1
+        sample_input = (torch.randn(2, 16, 32),)
+        module = self.get_qdq_module(torch.nn.RMSNorm(32), sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_rms_norm_upcast(self):
         # Quantization capture rebuilds a float32 norm with a bfloat16 weight.
