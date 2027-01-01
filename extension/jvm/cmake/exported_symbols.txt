@@ -1,0 +1,2 @@
+_JNI_OnLoad
+_Java_*

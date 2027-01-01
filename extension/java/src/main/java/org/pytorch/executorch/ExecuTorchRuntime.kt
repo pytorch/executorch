@@ -9,21 +9,16 @@
 package org.pytorch.executorch
 
 import com.facebook.jni.annotations.DoNotStrip
-import com.facebook.soloader.nativeloader.NativeLoader
-import com.facebook.soloader.nativeloader.SystemDelegate
 import java.io.File
 
+// The desktop variant lives in extension/jvm/executorch_jvm/src/main/kotlin.
+// Keep shared validation changes in sync with that file.
 /** Class for entire ExecuTorch Runtime related functions. */
 class ExecuTorchRuntime private constructor() {
 
   companion object {
     init {
-      if (!NativeLoader.isInitialized()) {
-        NativeLoader.init(SystemDelegate())
-      }
-      // Loads the ExecuTorch native library through the configured
-      // NativeLoader delegate (see extension/java/README.md, rule 3).
-      NativeLoader.loadLibrary("executorch")
+      NativeLoaderFacade.loadExecuTorch()
     }
 
     private val sInstance = ExecuTorchRuntime()

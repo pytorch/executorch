@@ -42,3 +42,18 @@
 
 # Keep AsrCallback interface methods (invoked from native code).
 -keep interface org.pytorch.executorch.extension.asr.AsrCallback { *; }
+
+# fbjni 0.7.0 ships no consumer rules. Keep only its annotated JNI entry
+# points and native methods instead of disabling shrinking for all of fbjni.
+-keep @com.facebook.jni.annotations.DoNotStrip class com.facebook.jni.** { *; }
+-keepclassmembers class com.facebook.jni.** {
+    @com.facebook.jni.annotations.DoNotStrip *;
+    native <methods>;
+}
+-keepclassmembers class com.facebook.jni.HybridData$Destructor {
+    long mNativePointer;
+}
+
+# fbjni references this optional annotation, which Android consumers may not
+# include in their compile classpath.
+-dontwarn javax.annotation.Nullable
