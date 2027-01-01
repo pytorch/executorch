@@ -90,8 +90,12 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.backends.transforms.decompose_sdpa import (
     DecomposeScaledDotProductAttention,
 )
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.backends.transforms.utils import reserve_node_names
 from executorch.exir import EdgeCompileConfig, ExportedProgram
+from executorch.exir.pass_base import ExportedProgramPassBase
 from executorch.exir.pass_manager import ExportedProgramPassManager
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 from torch.fx import GraphModule
@@ -418,6 +422,12 @@ class QnnPassManager(ExportedProgramPassManager):
         skip_node_op_set: set = None,
         convert_linear_to_conv2d: bool = False,
     ):
+        """Return the edge-program passes in the order they run.
+
+        A pass that has an ``exported_program`` is inside an
+        :class:`ExportedProgramGraphPassAdapter`, so ``isinstance`` does not find it
+        in the list. To turn a pass off, use *passes_job*.
+        """
         self._reset()
         passes_job = (
             passes_job if passes_job is not None else self.get_capture_program_passes()
@@ -454,7 +464,13 @@ class QnnPassManager(ExportedProgramPassManager):
                 kwargs["skip_node_id_set"] = skip_node_id_set
             if "skip_node_op_set" in kwargs:
                 kwargs["skip_node_op_set"] = skip_node_op_set
-            self.add_pass(p(**kwargs))
+            new_pass = p(**kwargs)
+            # The adapter sets exported_program to the current program.
+            if hasattr(new_pass, "exported_program") and not isinstance(
+                new_pass, ExportedProgramPassBase
+            ):
+                new_pass = ExportedProgramGraphPassAdapter(new_pass)
+            self.add_pass(new_pass)
         return self.passes
 
     def _invalid_passes_job(self, problem: str) -> ValueError:

@@ -58,6 +58,8 @@ class I64toI32(ExportPass):
         skip_node: FrozenSet[str] = frozenset(),
     ):
         super(I64toI32, self).__init__()
+        # Stays the given program, on purpose. The current one knows the int64 scalars
+        # that to_edge has renamed, and they would become float.
         self.edge_program = edge_program
         self.skip_node = skip_node
 

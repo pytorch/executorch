@@ -7,7 +7,11 @@ import logging
 from typing import Any
 
 import torch
-from executorch.backends.qualcomm._passes.utils import copy_meta
+from executorch.backends.qualcomm._passes.utils import (
+    copy_meta,
+    get_new_constants,
+    get_targets,
+)
 from executorch.backends.qualcomm.builders.utils import (
     get_parameter,
     is_mutable_buffer_input,
@@ -48,7 +52,10 @@ class ConstantFolding(ExportPass):
     def __init__(self, edge_program: torch.export.ExportedProgram):
         super().__init__()
         # Run decomposition is required so graph_signature stores information about mutable buffer.
-        self.decomposed_aten_program = edge_program.run_decompositions({})
+        self.exported_program = edge_program.run_decompositions({})
+        # HTP gets (x + c) * 2 wrong when the 2, which to_edge adds, is folded
+        # (https://github.com/pytorch/executorch/issues/27247).
+        self.old_targets = get_targets(self.exported_program)
 
     def _get_const_placeholders(
         self, graph_module: torch.fx.GraphModule
@@ -58,16 +65,17 @@ class ConstantFolding(ExportPass):
         The tensor in dict has actual tensor with values, not fake tensor.
         """
 
+        new_constants = get_new_constants(self.exported_program, self.old_targets)
         node_to_tensor = {}
         for node in graph_module.graph.nodes:
-            if node.op != "placeholder":
+            if node.op != "placeholder" or node.name in new_constants:
                 continue
             # Don't fold mutable buffer
-            if is_mutable_buffer_input(node, self.decomposed_aten_program):
+            if is_mutable_buffer_input(node, self.exported_program):
                 continue
-            if not is_parameter(node, self.decomposed_aten_program):
+            if not is_parameter(node, self.exported_program):
                 continue
-            node_to_tensor[node] = get_parameter(node, self.decomposed_aten_program)
+            node_to_tensor[node] = get_parameter(node, self.exported_program)
         return node_to_tensor
 
     def _propagate(  # noqa: C901

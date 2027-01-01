@@ -77,7 +77,7 @@ class LpaiPartitionFallbackSupport(ExportPass):
         skip_node_op_set: Optional[set] = None,
     ):
         super().__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
         self.compiler_specs = compiler_specs
         self.skip_node_id_set = (
             skip_node_id_set if skip_node_id_set is not None else set()
@@ -103,7 +103,7 @@ class LpaiPartitionFallbackSupport(ExportPass):
         """
         for n in list(graph_module.graph.nodes):
             if (
-                is_graph_input(n, self.edge_program)
+                is_graph_input(n, self.exported_program)
                 and n.meta.get(QCOM_QUANT_ATTRS)
                 and QCOM_QUANTIZED_IO not in n.meta
             ):
@@ -155,14 +155,11 @@ class LpaiPartitionFallbackSupport(ExportPass):
             QnnOperatorSupport,
         )
 
-        # TODO: Using self.edge_program is actually a little dangerous.
-        # The io node might be differ. Check node_visitor_manager.py generate_node_to_external_map.
         op_validator = QnnOperatorSupport(
-            edge_program=self.edge_program,
+            edge_program=self.exported_program,
             compiler_specs=self.compiler_specs,
             skip_node_id_set=self.skip_node_id_set,
             skip_node_op_set=self.skip_node_op_set,
-            is_qnn_partitioner=False,
             phase="LpaiPartitionFallbackSupport",
         )
 
@@ -308,7 +305,7 @@ class LpaiPartitionFallbackSupport(ExportPass):
                             and prev_node.args[0].meta.get(QCOM_FALLBACK_NODE)
                         )
                         or prev_node.meta.get(QCOM_FALLBACK_NODE)
-                        or is_graph_input(prev_node, self.edge_program)
+                        or is_graph_input(prev_node, self.exported_program)
                     ):
                         node.replace_input_with(dq_node, prev_node)
 

@@ -53,7 +53,6 @@ def get_node_visitors(
     edge_program: torch.export.ExportedProgram,
     enable_tensor_dump=False,
     op_package_infos: List[QnnExecuTorchOpPackageInfo] = None,
-    is_qnn_partitioner=True,
     backend_type=None,
 ) -> Dict[str, NodeVisitor]:
     """Create a new class instance at runtime, and put them in a dict"""
@@ -67,7 +66,6 @@ def get_node_visitors(
             node_to_external_map,
             edge_program,
             enable_tensor_dump,
-            is_qnn_partitioner,
             backend_type,
         )
     if op_package_infos:
@@ -79,7 +77,6 @@ def get_node_visitors(
                     node_to_external_map,
                     edge_program,
                     enable_tensor_dump,
-                    is_qnn_partitioner,
                     backend_type,
                 )
                 node_visitors[op_package_info.custom_op_name] = custom_op_builder

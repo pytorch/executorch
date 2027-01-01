@@ -1298,6 +1298,24 @@ class TestQNNFloatingPointOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_fp16a8w_renamed_constants(self):
+        nn, blocks = torch.nn, []
+        sample_input = (torch.randn(1, 8, 16),)
+        ops = (nn.Conv1d(8, 8, 1), nn.Conv1d(8, 8, 1), nn.Linear(16, 16))
+        for op, scale in zip(ops, (1, 3, 8)):
+            for param in op.parameters():
+                param.data.mul_(scale)
+            block = self.get_qdq_module(
+                nn.Sequential(op),
+                sample_input,
+                is_conv_per_channel=True,
+                is_linear_per_channel=True,
+                quant_dtype=QuantDtype.use_fp16a8w,
+            )
+            blocks.append(block)
+        module = BlocksWithEqualNames(*blocks)  # noqa: F405
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_fp16a8w_simple_model(self):
         module = SimpleModel(kernel_size=1)  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
@@ -1529,6 +1547,12 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_group_norm_batch(self):
+        module, x = torch.nn.GroupNorm(2, 8), torch.arange(32.0).view(8, 4)
+        module.weight.data, module.bias.data = torch.rand(2, 8)
+        sample_input = (torch.stack((x, x.flip(0))),)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_hardsigmoid(self):
         module = HardSigmoid()  # noqa: F405
@@ -3993,12 +4017,54 @@ class TestQNNQuantizedOperator(TestQNN):
                     self.lower_module_and_test_output(module, sample_inputs[j])
 
     def test_qnn_backend_batch_norm(self):
-        modules = [BatchNorm(32), BatchNorm(32, False)]  # noqa: F405
+        # The default rtol of 1 would pass a norm output of zeros.
+        self.atol, self.rtol = 2e-1, 1e-1
+        test_comb = [
+            (BatchNorm(32), QuantDtype.use_8a8w),  # noqa: F405
+            (BatchNorm(32), QuantDtype.use_16a8w),  # noqa: F405
+            (BatchNorm(32, False), QuantDtype.use_8a8w),  # noqa: F405
+            (torch.nn.BatchNorm2d(32).eval(), QuantDtype.use_8a8w),
+        ]
         sample_input = (torch.randn([4, 32, 16, 16]),)
-        for i, module in enumerate(modules):
+        for i, (module, qdtype) in enumerate(test_comb):
             with self.subTest(i=i):
-                module = self.get_qdq_module(module, sample_input)
+                module = self.get_qdq_module(module, sample_input, quant_dtype=qdtype)
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_batch_norm_with_large_mean(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("LPAI can get a BatchNorm in 16a8w wrong")
+        option = flatbuffer_to_option(self.compiler_specs[0].value)
+        self.atol, self.rtol = 2e-1, 1e-1
+        sample_input = (100 + torch.randn([1, 8, 8, 8]),)
+        for affine, quant_dtype in (
+            (True, QuantDtype.use_16a8w),
+            (False, QuantDtype.use_16a8w),
+            (True, QuantDtype.use_16a16w),
+        ):
+            with self.subTest(affine=affine, quant_dtype=quant_dtype):
+                has_8_bit_weight = affine and quant_dtype == QuantDtype.use_16a8w
+                if (
+                    not has_8_bit_weight
+                    and option.soc_info.htp_info.htp_arch < HtpArch.V73
+                ):
+                    self.skipTest("a 16-bit weight requires HTP V73 or later")
+                module = BatchNorm(8, affine)  # noqa: F405
+                module.native_batchnorm.running_mean.fill_(100)
+                module = self.get_qdq_module(
+                    module, sample_input, quant_dtype=quant_dtype
+                )
+                self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_batch_norm_with_shared_weight(self):
+        self.atol, self.rtol = 2e-1, 1e-1
+        module = torch.nn.Sequential(BatchNorm(32), BatchNorm(32))  # noqa: F405
+        first, second = (m.native_batchnorm for m in module)
+        second.weight, second.bias = first.weight, first.bias
+        first.running_var.fill_(0.1)
+        sample_input = (torch.randn([1, 32, 8, 8]),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_bmm(self):
         module = Bmm()  # noqa: F405
@@ -4957,6 +5023,15 @@ class TestQNNQuantizedOperator(TestQNN):
             with self.subTest(i=i):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_group_norm_batch(self):
+        # The default rtol of 1 would pass a norm output of zeros.
+        self.rtol = 1e-1
+        module, x = torch.nn.GroupNorm(2, 8), torch.arange(8.0)
+        module.weight.data, module.bias.data = torch.rand(2, 8)
+        sample_input = (torch.stack((x, x.flip(0))),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     @unittest.skipIf(
         is_qnn_sdk_version_less_than("2.47"),

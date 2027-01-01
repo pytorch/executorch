@@ -20,6 +20,7 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_PASS_ACTIVATE_KEY,
     QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY,
 )
+from executorch.backends.transforms.exported_program_graph_pass import graph_pass_name
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
@@ -58,6 +59,6 @@ class PassManager:
 
         # HTP ends with ResolveDebugHandle; LPAI runs it immediately before
         # LpaiPartitionFallbackSupport, which must remain the final pass.
-        assert (
-            tuple(type(p) for p in passes[-len(terminal_passes) :]) == terminal_passes
-        )
+        assert [graph_pass_name(p) for p in passes[-len(terminal_passes) :]] == [
+            p.__name__ for p in terminal_passes
+        ]

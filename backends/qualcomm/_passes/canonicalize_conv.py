@@ -48,7 +48,7 @@ class CanonicalizeConv(ExportPass):
 
     def __init__(self, edge_program: torch.export.ExportedProgram):
         super(CanonicalizeConv, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _dilate(self, tensor, dilation):
         # e.g.
@@ -153,7 +153,7 @@ class CanonicalizeConv(ExportPass):
                     else filter_node.args[0]
                 )
                 filter_tensor = (
-                    get_parameter(filter_placeholder_node, self.edge_program)
+                    get_parameter(filter_placeholder_node, self.exported_program)
                     .contiguous()
                     .detach()
                 )

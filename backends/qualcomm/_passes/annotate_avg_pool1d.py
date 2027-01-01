@@ -32,7 +32,7 @@ class AnnotateAvgPool1D(ExportPass):
 
     def __init__(self, edge_program: torch.export.ExportedProgram):
         super(AnnotateAvgPool1D, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _annotate(self, graph_module: torch.fx.GraphModule):
         partitions = get_source_partitions(
@@ -43,7 +43,7 @@ class AnnotateAvgPool1D(ExportPass):
             for src_partition in src_partitions:
                 input_node = src_partition.input_nodes[0]
                 if input_node.target in dq_ops:
-                    quant_attrs = get_quant_attrs(self.edge_program, input_node)
+                    quant_attrs = get_quant_attrs(self.exported_program, input_node)
                     for n in src_partition.nodes:
                         if n.target == exir_ops.edge.aten.unsqueeze_copy.default:
                             n.meta[QCOM_QUANT_ATTRS] = quant_attrs.copy()
@@ -51,7 +51,7 @@ class AnnotateAvgPool1D(ExportPass):
                 output = src_partition.output_nodes[0]
                 if (list(output.users)[0].target) in q_ops:
                     quant_attrs = get_quant_attrs(
-                        self.edge_program, list(output.users)[0]
+                        self.exported_program, list(output.users)[0]
                     )
                     for n in src_partition.nodes:
                         # For avg_pool2d/adaptive_avg_pool2d and squeeze

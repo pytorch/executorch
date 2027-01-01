@@ -57,16 +57,16 @@ class InsertCastForFpActQuantizedWeight(ExportPass):
 
     def __init__(self, edge_program: torch.export.ExportedProgram):
         super().__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _get_weight_param_node(self, weight: torch.fx.Node):
         """Return the underlying parameter node for a weight, unwrapping a DQ op if present."""
-        if is_parameter(weight, self.edge_program):
+        if is_parameter(weight, self.exported_program):
             return weight
         if weight.target in dq_ops:
             param_node = weight.args[0]
             if isinstance(param_node, torch.fx.Node) and is_parameter(
-                param_node, self.edge_program
+                param_node, self.exported_program
             ):
                 return param_node
         return None
@@ -86,7 +86,9 @@ class InsertCastForFpActQuantizedWeight(ExportPass):
         node: torch.fx.Node,
         bias_node: torch.fx.Node,
     ):
-        bias = get_parameter(bias_node, self.edge_program).detach().to(torch.float16)
+        bias = (
+            get_parameter(bias_node, self.exported_program).detach().to(torch.float16)
+        )
         buffer_name = get_new_attr_name_with_prefix(f"{bias_node.name}_fp16")(
             graph_module
         )
@@ -122,7 +124,7 @@ class InsertCastForFpActQuantizedWeight(ExportPass):
             bias_node = node.args[2]
             if isinstance(bias_node, torch.fx.Node) and "val" in bias_node.meta:
                 if bias_node.meta["val"].dtype == torch.float32:
-                    if is_parameter(bias_node, self.edge_program):
+                    if is_parameter(bias_node, self.exported_program):
                         self._replace_bias_with_fp16_copy(graph_module, node, bias_node)
                     else:
                         bias_node.meta["val"] = bias_node.meta["val"].to(torch.float16)

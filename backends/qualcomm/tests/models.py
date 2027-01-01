@@ -370,10 +370,24 @@ class BatchNorm(torch.nn.Module):
     def __init__(self, n_features, affine=True):
         super().__init__()
         self.native_batchnorm = torch.nn.BatchNorm2d(n_features, affine=affine)
+        self.native_batchnorm.running_mean.uniform_(-2, -1)
+        self.native_batchnorm.running_var = torch.linspace(0.25, 1, n_features)
+        if affine:
+            # Divided by the deviation, the negative values need more steps than before.
+            self.native_batchnorm.weight.data = torch.linspace(-0.5, 1, n_features)
         self.eval()
 
     def forward(self, x):
         return self.native_batchnorm(x)
+
+
+class BlocksWithEqualNames(torch.nn.Sequential):
+    # torch.export gives the 3 blocks the same names, with a number at the end. to_edge
+    # gives the second one the old names of the third one, and gives that one new names.
+    def __init__(self, a, b, c):
+        super().__init__(torch.nn.Sequential(torch.nn.Sequential(a)))
+        self[0].add_module("0_0", b)
+        self.add_module("0_0_0", c)
 
 
 class Bmm(torch.nn.Module):

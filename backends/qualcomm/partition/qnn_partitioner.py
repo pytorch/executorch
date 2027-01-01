@@ -91,7 +91,6 @@ class QnnOperatorSupport(OperatorSupportBase):
         compiler_specs,
         skip_node_id_set: set = None,
         skip_node_op_set: set = None,
-        is_qnn_partitioner=True,
         phase="QnnPartitioner",
     ):
         option = generate_qnn_executorch_option(compiler_specs)
@@ -100,13 +99,11 @@ class QnnOperatorSupport(OperatorSupportBase):
         self.node_visitors = node_visitor_manager.get_node_visitors(
             edge_program,
             op_package_infos=python_options.op_package_options.op_package_infos,
-            is_qnn_partitioner=is_qnn_partitioner,
             backend_type=python_options.backend_options.backend_type,
         )
 
         self.skip_node_op_set = skip_node_op_set
         self.skip_node_id_set = skip_node_id_set
-        self.is_qnn_partitioner = is_qnn_partitioner
         # Label prefixed to op-support log lines so callers that reuse this
         # checker (e.g. the LPAI fallback pass) are distinguishable in the logs.
         self.phase = phase
@@ -457,6 +454,7 @@ class QnnPartitioner(Partitioner):
         consumed_constants = (
             *edge_program.graph_signature.inputs_to_buffers,
             *edge_program.graph_signature.inputs_to_parameters,
+            *edge_program.graph_signature.inputs_to_lifted_tensor_constants,
         )
         for node in edge_program.graph_module.graph.nodes:
             # find placeholders as lifted_constants

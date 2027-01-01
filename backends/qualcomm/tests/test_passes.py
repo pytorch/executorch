@@ -3,10 +3,12 @@ import functools
 import logging
 import operator
 import os
+import tempfile
 import unittest
 from collections import defaultdict
 from unittest.mock import MagicMock, patch, PropertyMock
 
+import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 import torch
 from executorch.backends.qualcomm._passes import (
     AnnotateQuantAttrs,
@@ -69,9 +71,11 @@ from executorch.backends.qualcomm.recipes.qnn_recipe_types import QNNRecipeType
 from executorch.backends.qualcomm.serialization.qc_schema import (
     QcomChipset,
     QnnExecuTorchBackendType,
+    QnnExecuTorchLpaiTargetEnv,
     QnnExecuTorchOpPackageInfo,
 )
 from executorch.backends.qualcomm.tests.models import (
+    BlocksWithEqualNames,
     BroadcastAndMutate,
     CastToFloat,
     ConvBackward,
@@ -104,16 +108,22 @@ from executorch.backends.qualcomm.utils.qnn_manager_lifecycle import QnnManagerR
 from executorch.backends.qualcomm.utils.utils import (
     generate_gpu_compiler_spec,
     generate_htp_compiler_spec,
+    generate_lpai_compiler_spec,
     generate_qnn_executorch_compiler_spec,
     qnn_edge_config,
     skip_annotation,
     to_edge_transform_and_lower_to_qnn,
+)
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+    graph_pass_name,
 )
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.lowered_backend_module import get_lowered_backend_modules
+from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from executorch.exir.program._program import _replace_aten_ops_with_transformed_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export.exported_program import OutputKind
@@ -389,10 +399,10 @@ def stubbed_recipe_setup():
         yield
 
 
-def stubbed_compiler_specs(backend_options):
+def stubbed_compiler_specs(backend_options, soc_model=QcomChipset.SM8650):
     with patch("executorch.backends.qualcomm.utils.utils.setup_qnn_sdk"):
         return generate_qnn_executorch_compiler_spec(
-            soc_model=QcomChipset.SM8650, backend_options=backend_options
+            soc_model=soc_model, backend_options=backend_options
         )
 
 
@@ -1003,9 +1013,9 @@ class TestPasses(unittest.TestCase):
         ):
             visitor.define_node(node, {})
         filter_tensor = bn.weight.detach() / torch.sqrt(bn.running_var + bn.eps)
-        torch.testing.assert_close(tensors[node.args[1].name], filter_tensor)
+        torch.testing.assert_close(tensors[f"{node.name}_filter"], filter_tensor)
         torch.testing.assert_close(
-            tensors[node.args[2].name],
+            tensors[f"{node.name}_bias"],
             bn.bias.detach() - filter_tensor * bn.running_mean,
         )
 
@@ -1641,9 +1651,7 @@ class TestPasses(unittest.TestCase):
                 ep = torch.export.export(ScaledRmsNorm(), (x,), strict=True)
                 ep = to_edge(ep).exported_program()
                 passes = get_passes(ep)
-                next(p for p in passes if isinstance(p, RecomposeRmsNorm))(
-                    ep.graph_module
-                )
+                next(p for p in passes if graph_pass_name(p) == "RecomposeRmsNorm")(ep)
                 self.assertEqual(
                     self._rms_norm_kept_weights(ep.graph_module), kept_weights
                 )
@@ -1740,9 +1748,7 @@ class TestPasses(unittest.TestCase):
                     skip_node_op_set=skip_ops,
                 )
                 passes = recipe.edge_transform_passes[0](None, ep)
-                next(p for p in passes if isinstance(p, RecomposeRmsNorm))(
-                    ep.graph_module
-                )
+                next(p for p in passes if graph_pass_name(p) == "RecomposeRmsNorm")(ep)
                 self.assertEqual(
                     self._rms_norm_kept_weights(ep.graph_module), kept_weights
                 )
@@ -2128,6 +2134,38 @@ class TestPasses(unittest.TestCase):
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
                 )
 
+    def test_group_norm_batch(self):
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        for shape, backend_type, dims in (
+            ((2, 8), htp, [2, 1, 1, 8]),
+            ((2, 8, 3), htp, [2, 1, 3, 8]),
+            ((1, 8, 3), htp, [1, 3, 8]),
+            ((2, 8, 3, 3), htp, [2, 3, 3, 8]),
+            ((2, 8), gpu, [2, 8]),
+        ):
+            with self.subTest(shape=shape, backend=backend_type):
+                m, x = torch.nn.GroupNorm(2, 8), (torch.randn(shape),)
+                ep = to_edge(torch.export.export(m, x, strict=True)).exported_program()
+                ep = LayoutTransform(insert_permute=True)(ep).exported_program
+                node = next(n for n in ep.graph.nodes if "group_norm" in n.name)
+                visitors = get_node_visitors(ep, backend_type=backend_type)
+                visitor = visitors[node.target.__name__]
+                ops = visitor.define_node(node, defaultdict(dict))
+                ops = [op.GetOpWrapper() for op in ops]
+                norm = next(op for op in ops if op.GetOpType() == "GroupNorm")
+                for tensors in (norm.GetInputTensors(), norm.GetOutputTensors()):
+                    wrapper = PyQnnManager.PyQnnTensorWrapper(tensors[0])
+                    self.assertEqual(dims, wrapper.GetDims().tolist())
+
+    def test_lpai_builder_skips_batch_norm_without_bias(self):
+        m, x = torch.nn.BatchNorm1d(4, affine=False).eval(), (torch.randn(2, 4),)
+        ep = to_edge(torch.export.export(m, x, strict=True)).exported_program()
+        node = next(n for n in ep.graph.nodes if "batch_norm" in n.name)
+        lpai = QnnExecuTorchBackendType.kLpaiBackend
+        visitor = get_node_visitors(ep, backend_type=lpai)[node.target.__name__]
+        self.assertIsNone(visitor.define_node(node, defaultdict(dict)))
+
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
         # A new full would not be in the skip sets, so the partitioner could
         # delegate it.
@@ -2249,6 +2287,198 @@ class TestPasses(unittest.TestCase):
         self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
         self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
         self.assertEqual(torch.uint16, dq_node.args[-1])
+
+    def test_edge_passes_use_the_current_program(self):
+        ep = torch.export.export(torch.nn.ReLU(), (torch.randn(4),), strict=True)
+        old = {"FuseBatchNormWithConv", "I64toI32", "RecomposeRmsNorm"}
+        for backend, expected in (
+            (QnnExecuTorchBackendType.kHtpBackend, old | {"TagPositionalSinCos"}),
+            (QnnExecuTorchBackendType.kLpaiBackend, old),
+        ):
+            passes = get_qnn_pass_manager_cls(backend)().get_to_edge_transform_passes(
+                ep, convert_linear_to_conv2d=True
+            )
+            with_old_program = set()
+            for p in passes:
+                attributes = vars(p)
+                if isinstance(p, ExportedProgramGraphPassAdapter):
+                    # The adapter replaces exported_program with the current one.
+                    attributes = {**vars(p.graph_pass), "exported_program": None}
+                if any(
+                    isinstance(v, torch.export.ExportedProgram)
+                    for v in attributes.values()
+                ):
+                    with_old_program.add(graph_pass_name(p))
+            self.assertEqual(expected, with_old_program)
+
+    def test_constant_folding_leaves_a_written_buffer(self):
+        class Counter(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("count", torch.zeros(4))
+                self.register_buffer("step", torch.ones(4), persistent=False)
+
+            def forward(self, x):
+                self.count.add_(self.step.neg())
+                return x + self.count.neg()
+
+        ep = torch.export.export(Counter(), (torch.randn(4),), strict=True)
+        for by_hand in (False, True):
+            with self.subTest(by_hand=by_hand):
+                edge = to_edge(ep).exported_program()
+                folding = ConstantFolding(ep)
+                if by_hand:
+                    folding(edge.graph_module)
+                else:
+                    ExportedProgramGraphPassAdapter(folding)(edge)
+                # The neg of step is folded, the one of count is not.
+                self.assertEqual(1, sum("neg" in n.name for n in edge.graph.nodes))
+
+    def test_constant_folding_leaves_a_scalar_that_to_edge_adds(self):
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        ep = torch.export.export(Double(), (torch.randn(4),), strict=True)
+        edge = to_edge(ep).exported_program()
+        targets = [n.target for n in edge.graph.nodes]
+        result = ExportedProgramGraphPassAdapter(ConstantFolding(ep))(edge)
+        graph = result.exported_program.graph
+        self.assertEqual(targets, [n.target for n in graph.nodes])
+
+    def test_annotate_quant_attrs_leaves_a_torchao_weight(self):
+        m = torch.nn.Embedding(8, 4).eval()
+        config = IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerAxis(0))
+        quantize_(m, config, lambda *_: True)
+        ep = torch.export.export(m, (torch.tensor([1, 2]),), strict=True)
+        edge = to_edge(ep).exported_program()
+        result = ExportedProgramGraphPassAdapter(AnnotateQuantAttrs(ep))(edge)
+        for node in result.exported_program.graph.nodes:
+            self.assertNotIn(QCOM_QUANT_ATTRS, node.meta)
+
+    def test_program_pass_can_return_nothing(self):
+        # The pass manager allows it for a graph pass, so the adapter must too.
+        ep = torch.export.export(torch.nn.ReLU(), (torch.randn(4),), strict=True)
+        result = ExportedProgramGraphPassAdapter(lambda graph_module: None)(ep)
+        self.assertTrue(result.modified)
+
+    def test_rms_norm_uses_the_current_program(self):
+        class Norm(torch.nn.Module):
+            def __init__(self, eps, eps_is_buffer):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.randn(8))
+                if eps_is_buffer:
+                    self.register_buffer("eps", torch.tensor(eps))
+                else:
+                    self.eps = torch.tensor(eps)
+
+            def forward(self, x):
+                rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+                return x * rms * self.weight
+
+        x = torch.randn(1, 4, 8)
+        for eps_is_buffer in (False, True):
+            with self.subTest(eps_is_buffer=eps_is_buffer):
+                m = BlocksWithEqualNames(
+                    *(Norm(eps, eps_is_buffer) for eps in (0.01, 1.0, 100.0))
+                )
+                ep = torch.export.export(m, (x,), strict=True)
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+                program = edge.exported_program()
+                self.assertEqual([True] * 3, self._rms_norm_kept_weights(program))
+                torch.testing.assert_close(program.module()(x), m(x))
+
+    def test_rms_norm_next_to_a_check_stays_in_parts(self):
+        class Norm(torch.nn.Module):
+            def forward(self, x):
+                torch._check(x.nonzero().shape[0] > 0)
+                return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+        # HTP of SM8350 takes no float32 norm, and the norm has no CPU kernel.
+        specs = stubbed_compiler_specs(
+            generate_htp_compiler_spec(use_fp16=True), QcomChipset.SM8350
+        )
+        ep = torch.export.export(Norm(), (torch.randn(4, 32),), strict=True)
+        passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(
+            ep, compiler_specs=specs
+        )
+        edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+        self.assertEqual([], self._rms_norm_kept_weights(edge.exported_program()))
+
+    def test_conv_with_renamed_weights(self):
+        nn = torch.nn
+        for dims, conv, transposed, norm in (
+            (1, nn.Conv1d, nn.ConvTranspose1d, nn.BatchNorm1d),
+            (2, nn.Conv2d, nn.ConvTranspose2d, nn.BatchNorm2d),
+        ):
+            with self.subTest(dims=dims):
+                # CanonicalizeConv dilates the weight of the last one.
+                ops = (conv, conv, functools.partial(transposed, dilation=2))
+                m = BlocksWithEqualNames(
+                    *(nn.Sequential(o(8, 8, 3), norm(8), o(8, 8, 3)) for o in ops)
+                )
+                x = torch.randn(1, 8, *[16] * dims)
+                m(x)  # Gives each BatchNorm its own statistics.
+                ep = torch.export.export(m.eval(), (x,), strict=True)
+                passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+                edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+                transformed = edge.exported_program().module()
+                torch.testing.assert_close(transformed(x), m(x))
+
+    def test_fuse_batch_norm_that_writes_its_statistics(self):
+        class ClampedVariance(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(4, 4, 1)
+                self.norm = torch.nn.BatchNorm1d(4)
+
+            def forward(self, x):
+                y = self.norm(self.conv(x))
+                self.norm.running_var.clamp_(min=0.1)
+                return y
+
+        m, x = ClampedVariance(), (torch.randn(1, 4, 8),)
+        m(*x)  # Gives the BatchNorm its own statistics.
+        ep = torch.export.export(m.eval(), x, strict=True)
+        passes = get_qnn_pass_manager_cls()().get_to_edge_transform_passes(ep)
+        edge = to_edge(ep, compile_config=qnn_edge_config()).transform(passes)
+        targets = [str(node.target) for node in edge.exported_program().graph.nodes]
+        self.assertFalse(any("batch_norm" in target for target in targets))
+        torch.testing.assert_close(edge.exported_program().module()(*x), m(*x))
+
+    def test_lpai_with_renamed_weights(self):
+        # The LPAI compiler writes a file into the current folder.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+        lpai, x = QnnExecuTorchBackendType.kLpaiBackend, (torch.randn(1, 8, 16),)
+        blocks = []
+        for _ in range(3):
+            conv = torch.nn.Sequential(torch.nn.Conv1d(8, 8, 1))
+            prepared = prepare_pt2e(
+                torch.export.export(conv, x, strict=True).module(),
+                QnnQuantizer(backend=lpai, soc_model=QcomChipset.SM8850),
+            )
+            prepared(*x)
+            blocks.append(convert_pt2e(prepared))
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                BlocksWithEqualNames(*blocks),
+                x,
+                generate_qnn_executorch_compiler_spec(
+                    soc_model=QcomChipset.SM8850,
+                    backend_options=generate_lpai_compiler_spec(
+                        target_env=QnnExecuTorchLpaiTargetEnv.kX86
+                    ),
+                ),
+            )
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        conv = exir_ops.edge.aten.convolution.default
+        self.assertEqual(3, delegated_ops(edge).count(conv))
 
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
@@ -2957,6 +3187,21 @@ class TestPasses(unittest.TestCase):
         reads = input_spec_reads(2)
         self.assertGreater(reads, 0)
         self.assertEqual(reads, input_spec_reads(4))
+
+    def test_partitioner_drops_unused_constants(self):
+        weight_norm = torch.nn.utils.parametrizations.weight_norm
+        m, x = weight_norm(torch.nn.Conv1d(4, 8, 3)), (torch.randn(1, 4, 8),)
+        ep = constant_prop_pass(torch.export.export(m, x, strict=True))
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                ep, None, self._htp_compiler_specs(True)
+            )
+        except RuntimeError as e:
+            skip_if_qnn_sdk_is_missing(self, e)
+            raise
+        # The passes replace the folded weight, so the .pte does not need it.
+        signature = edge.exported_program().graph_signature
+        self.assertFalse(signature.lifted_tensor_constants)
 
     def test_partitioner_keeps_integer_mutable_buffers_on_cpu(self):
         class Counter(torch.nn.Module):
@@ -3716,12 +3961,12 @@ class TestPasses(unittest.TestCase):
         reduced = {p: passes_job[p] for p in (RemoveRedundancy, ResolveDebugHandle)}
         self.assertEqual(
             [
-                type(p)
+                graph_pass_name(p)
                 for p in pass_manager.get_to_edge_transform_passes(
                     program, passes_job=reduced
                 )
             ],
-            [RemoveRedundancy, ResolveDebugHandle],
+            ["RemoveRedundancy", "ResolveDebugHandle"],
         )
         # A key may be a functools.partial of a pass class, also for the passes
         # the manager moves to the end, and dep_table still orders it.
@@ -3733,17 +3978,22 @@ class TestPasses(unittest.TestCase):
         }
         self.assertEqual(
             [
-                type(p)
+                graph_pass_name(p)
                 for p in pass_manager.get_to_edge_transform_passes(
                     program, passes_job=with_partial
                 )
             ],
-            [RemoveRedundancy, I64toI32, TagPositionalSinCos, ResolveDebugHandle],
+            [
+                "RemoveRedundancy",
+                "I64toI32",
+                "TagPositionalSinCos",
+                "ResolveDebugHandle",
+            ],
         )
         # dep_table may name a functools.partial too.
         self.assertEqual(
             [
-                type(p)
+                graph_pass_name(p)
                 for p in pass_manager.get_to_edge_transform_passes(
                     program,
                     passes_job=with_partial,
@@ -3754,7 +4004,12 @@ class TestPasses(unittest.TestCase):
                     },
                 )
             ],
-            [RemoveRedundancy, I64toI32, TagPositionalSinCos, ResolveDebugHandle],
+            [
+                "RemoveRedundancy",
+                "I64toI32",
+                "TagPositionalSinCos",
+                "ResolveDebugHandle",
+            ],
         )
         # LPAI also needs LpaiPartitionFallbackSupport after ResolveDebugHandle.
         lpai = get_qnn_pass_manager_cls(QnnExecuTorchBackendType.kLpaiBackend)()
@@ -3787,8 +4042,8 @@ class TestPasses(unittest.TestCase):
                     program, dep_table=dep_table
                 )
                 self.assertEqual(
-                    [type(p) for p in passes[-2:]],
-                    [TagPositionalSinCos, ResolveDebugHandle],
+                    [graph_pass_name(p) for p in passes[-2:]],
+                    ["TagPositionalSinCos", "ResolveDebugHandle"],
                 )
         # One that orders a pass after it cannot hold, unless passes_job turns
         # it off.
@@ -3806,7 +4061,7 @@ class TestPasses(unittest.TestCase):
             passes_job=passes_job,
             dep_table={RemoveRedundancy: [TagPositionalSinCos]},
         )
-        self.assertNotIn(TagPositionalSinCos, map(type, passes))
+        self.assertNotIn("TagPositionalSinCos", map(graph_pass_name, passes))
 
     @stubbed_recipe_setup()
     def test_qnn_recipe_can_turn_off_tag_positional_sin_cos(self):
@@ -3821,8 +4076,8 @@ class TestPasses(unittest.TestCase):
                 QNNRecipeType.FP16, soc_model=QcomChipset.SM8650, passes_job=job
             )
             edge_passes = recipe.lowering_recipe.edge_transform_passes[0](None, program)
-            passes[job is None] = {type(p) for p in edge_passes}
-        self.assertEqual(passes[True] - passes[False], {TagPositionalSinCos})
+            passes[job is None] = {graph_pass_name(p) for p in edge_passes}
+        self.assertEqual(passes[True] - passes[False], {"TagPositionalSinCos"})
         self.assertEqual(passes[False] - passes[True], set())
         with self.assertRaisesRegex(ValueError, "must be a dict or None"):
             QNNRecipeProvider().create_recipe(

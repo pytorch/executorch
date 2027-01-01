@@ -22,7 +22,7 @@ class AnnotateStack(ExportPass):
 
     def __init__(self, edge_program: torch.export.ExportedProgram):
         super(AnnotateStack, self).__init__()
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _annotate_stack(self, graph_module: torch.fx.GraphModule):
         partitions = get_source_partitions(graph_module.graph, self._SOURCE_OPS)
@@ -31,7 +31,7 @@ class AnnotateStack(ExportPass):
                 output = src_partition.output_nodes[0]
                 if (list(output.users)[0].target) in q_ops:
                     quant_attrs = get_quant_attrs(
-                        self.edge_program, list(output.users)[0]
+                        self.exported_program, list(output.users)[0]
                     )
                     for n in src_partition.nodes:
                         n.meta[QCOM_QUANT_ATTRS] = quant_attrs.copy()

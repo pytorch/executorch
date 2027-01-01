@@ -35,7 +35,7 @@ class AnnotateGetAttr(ExportPass):
     """
 
     def __init__(self, edge_program: torch.export.ExportedProgram):
-        self.edge_program = edge_program
+        self.exported_program = edge_program
 
     def _annotate_get_attr(
         self, graph_module: torch.fx.GraphModule
@@ -44,7 +44,7 @@ class AnnotateGetAttr(ExportPass):
             if node.op == "get_attr":
                 for op in list(node.users):
                     if op.target in dq_ops:
-                        quant_attrs = get_quant_attrs(self.edge_program, op)
+                        quant_attrs = get_quant_attrs(self.exported_program, op)
                         node.meta[QCOM_QUANT_ATTRS] = quant_attrs
                         break
 
