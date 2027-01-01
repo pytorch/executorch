@@ -160,6 +160,10 @@ et_cxx_test(
 )
 add_dependencies(method_test generated_pte_files)
 set_property(TEST method_test PROPERTY ENVIRONMENT ${test_env})
+target_include_directories(
+  method_test PRIVATE "${CMAKE_INSTALL_PREFIX}/schema/include"
+                      "${EXECUTORCH_ROOT}/third-party/flatbuffers/include"
+)
 
 et_cxx_test(
   method_input_layout_test
