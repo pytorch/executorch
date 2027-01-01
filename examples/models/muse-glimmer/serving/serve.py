@@ -396,8 +396,15 @@ class MuseGlimmerServingChat(ServingChat):
         except ValueError as exc:
             raise _invalid_image(str(exc)) from exc
 
-    def _parse_tools(
-        self, req, text, finish_reason, raw_text, context, request_stopped
+    def _tool_cutoff_boundary(self, text: str):
+        if self._tool_detector_cls is not None and issubclass(
+            self._tool_detector_cls, AtemToolCallDetector
+        ):
+            return self._tool_detector_cls.cutoff_boundary(text)
+        return super()._tool_cutoff_boundary(text)
+
+    def _parse_tool_turn(
+        self, req, finish_reason, raw_text, context, request_stopped, boundary
     ):
         if self._tool_detector_cls is not None and issubclass(
             self._tool_detector_cls, AtemToolCallDetector
@@ -408,16 +415,18 @@ class MuseGlimmerServingChat(ServingChat):
                 context.schemas,
                 finish_reason=finish_reason,
                 truncated=request_stopped,
+                boundary=boundary,
             )
-            if any(
+            if boundary.start is not None or any(
                 emitted != self._format_tool_name(resolved)
                 for emitted, resolved in getattr(detector, "emitted_names", ())
             ):
                 context.skip_replay = True
+            reasoning, _ = self._split_reasoning(raw_text[: boundary.start])
             parsed.normal_text = self._split_reasoning(parsed.normal_text)[1]
-            return parsed
-        return super()._parse_tools(
-            req, text, finish_reason, raw_text, context, request_stopped
+            return reasoning, parsed
+        return super()._parse_tool_turn(
+            req, finish_reason, raw_text, context, request_stopped, boundary
         )
 
     @staticmethod

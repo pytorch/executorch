@@ -7,23 +7,47 @@
 
 import re
 from bisect import bisect_left
+from itertools import chain
+
+import regex
+from executorch.examples.llm_server.python.tool_parsers.types import ToolTurnCutoff
 
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
 IDENT = r"[a-zA-Z0-9_-]+"
-RECIPIENT = rf"{IDENT}(?:\.{IDENT})*"
 # Match str.isspace() in both re and the incremental regex matcher. The
 # Unicode White_Space property omits Python's four ASCII information separators.
 WHITESPACE = r"[\s\x1c-\x1f]"
-HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({RECIPIENT})"
-    rf"(?: constrain={IDENT})?<\|message\|>"
+
+
+def _recipient_pattern(*, possessive=False):
+    suffix = "+" if possessive else ""
+    segment = IDENT + suffix
+    return rf"{segment}(?:\.{segment})*{suffix}"
+
+
+def _header_pattern(recipient):
+    return (
+        rf"(?<![A-Za-z0-9_])(?:<\|start\|>assistant)?{WHITESPACE}?to=({recipient})"
+        rf"(?: constrain={IDENT})?<\|message\|>"
+    )
+
+
+RECIPIENT = _recipient_pattern()
+HEADER_RE = re.compile(_header_pattern(RECIPIENT))
+# Neither '.' nor an identifier character can begin the header suffix. The
+# partial matcher can commit to each segment and never reconsider earlier ones.
+_HEADER_PREFIX_RE = regex.compile(_header_pattern(_recipient_pattern(possessive=True)))
+MESSAGE_CONTROL = "<|message|>"
+START_CONTROL = "<|start|>"
+ASSISTANT_HEADER = START_CONTROL + "assistant"
+EOM, EOT = "<|eom|>", "<|eot|>"
+TERMINATORS = (EOM, EOT)
+CONTROLS = (
+    START_CONTROL,
+    MESSAGE_CONTROL,
+    *(f"<|{name}|>" for name in ("channel", "constrain", "end")),
+    *TERMINATORS,
 )
-ASSISTANT_HEADER = "<|start|>assistant"
-CONTROLS = tuple(
-    f"<|{name}|>"
-    for name in ("start", "message", "channel", "constrain", "end", "eom", "eot")
-)
-TERMINATORS = CONTROLS[-2:]
 CONTROL_RE = re.compile("|".join(map(re.escape, CONTROLS)))
 END_RE = re.compile(r"<\|eo[mt]\|>\s*$")
 _LINE_END = re.compile(r"\n|<\|eo[mt]\|>")
@@ -151,12 +175,42 @@ def clean_body(text):
     return "".join(text[start:end] for start, end in body_spans(text))
 
 
-def recipient_headers(text, protected_spans=()):
+def pending_recipient_header(text, protected_spans) -> ToolTurnCutoff | None:
+    """Check for an unfinished START_CONTROL or `to=` header after the last terminator."""
+    if protected_spans and protected_spans[-1][1] == len(text):
+        return None
+    start = 0
+    for terminator in TERMINATORS:
+        offset = text.rfind(terminator)
+        if offset >= 0:
+            start = max(start, offset + len(terminator))
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if not text.startswith((START_CONTROL, "to="), start):
+        return None  # A bare terminator, "t", or "to" is not a pending header.
+    match = _HEADER_PREFIX_RE.fullmatch(text, start, partial=True)
+    if match is None or not match.partial:
+        return None
+
+    # The name is undelimited until group(1) closes. In either wire form
+    # `user` can still grow into `user_lookup`; only a delimited reserved
+    # name rules out another tool call.
+    withhold_calls = match.group(1) not in RESERVED_RECIPIENTS
+    for header in recipient_headers(text, protected_spans, trailing=match):
+        if header is match:
+            return ToolTurnCutoff(start, withhold_calls)
+    return None
+
+
+def recipient_headers(text, protected_spans=(), *, trailing=None):
     visible = _masked_text(text, protected_spans)
     previous = None
     scanned = 0
     fences = FenceTracker()
-    for header in HEADER_RE.finditer(visible):
+    headers = HEADER_RE.finditer(visible)
+    if trailing is not None:
+        headers = chain(headers, (trailing,))
+    for header in headers:
         fences.scan(visible, scanned, header.start())
         scanned = header.end()
         if fences.in_fence:

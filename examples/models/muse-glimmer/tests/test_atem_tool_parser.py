@@ -669,6 +669,196 @@ def test_value_with_angle_brackets_kept_as_string():
     assert json.loads(r.calls[0].arguments) == {"expr": "a < b && c > d"}
 
 
+@pytest.mark.parametrize(
+    "opener", ["<atem:function_calls>", '<atem:invoke name="add">']
+)
+@pytest.mark.parametrize("recipient", ["add", "add.add"])
+def test_length_cut_in_any_opening_tag_prefix(opener, recipient):
+    header = f" to={recipient} constrain=json{_MESSAGE}\n  "
+    for end in range(1, len(opener) + 1):
+        parsed = _parse(header + opener[:end], finish_reason="length")
+        assert parsed.incomplete, opener[:end]
+        assert parsed.normal_text == "" and not parsed.calls
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f" to=user{_MESSAGE}<atem:funct",
+        f" to=self{_MESSAGE}<atem:funct",
+        f" to=commentary{_MESSAGE}<atem:funct",
+        f" to=add{_MESSAGE}Example: <atem:funct",
+        f" to=add{_MESSAGE}<atem:functionality",
+        f" to=user{_MESSAGE} ",
+        f" to=self{_MESSAGE}",
+        f"Answer mentioning {_MESSAGE}",
+        f"Answer mentioning {_MESSAGE}\n",
+        f" to=add{_MESSAGE}Still normal text",
+        f" to=user{_MESSAGE}For example: {_START}assistant to=edit.edit",
+        "Plain text ending in to=",
+        "Plain text ending in <",
+        f"```xml\n{_START}assistant to=add{_MESSAGE}<atem:funct",
+        f" to=user{_MESSAGE}Literal: {_START}assistant to=add{_MESSAGE}<atem:funct",
+    ],
+)
+def test_length_cut_leaves_non_tool_prefixes_literal(text):
+    parsed = _parse(text, finish_reason="length")
+    assert not parsed.incomplete and not parsed.calls
+    assert parsed.normal_text == text
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "",
+        "Calling now.\n",
+        f" to=other{_MESSAGE}",
+        _atem("add", [("a", "1")]) + "\n",
+        f" to=add{_MESSAGE}" + _atem("add", [("a", "1")]) + "\n",
+    ],
+)
+def test_cutoff_prefix_uses_the_same_placement_rules_as_a_full_opener(layout, cutoff):
+    for opener in ("<atem:function_calls>", "<atem:invoke"):
+        expected = _parse(layout + opener, **cutoff)
+        assert expected.incomplete and not expected.calls
+        for end in range(1, len(opener)):
+            result = _parse(layout + opener[:end], **cutoff)
+            assert result.incomplete and not result.calls
+            assert result.normal_text == expected.normal_text
+
+
+@pytest.mark.parametrize("cutoff", [{"finish_reason": "length"}, {"truncated": True}])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        f"{_EOM}{_START}assistant to=user{_MESSAGE}",
+        "\n```xml\n",
+        f"{_EOM}{_START}assistant to=add{_MESSAGE}For example: ",
+    ],
+)
+def test_cutoff_keeps_earlier_call_when_next_opener_is_literal(cutoff, tail):
+    prefix = _atem("add", [("a", "1")]) + tail
+    for opener in ("<atem:function_calls>", "<atem:invoke"):
+        full = _parse(prefix + opener, **cutoff)
+        assert not full.incomplete and [c.name for c in full.calls] == ["add"]
+        for end in range(1, len(opener)):
+            partial = _parse(prefix + opener[:end], **cutoff)
+            assert not partial.incomplete and partial.calls == full.calls
+            assert partial.normal_text.endswith(opener[:end])
+
+
+@pytest.mark.parametrize("tail", ["", "\n  "])
+def test_cutoff_after_tool_header_does_not_commit_earlier_call(tail):
+    header = f"{_START}assistant to=add{_MESSAGE}"
+    raw = header + _atem("add", [("a", "1")]) + _EOM + header + tail
+    result = _parse(raw, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        _START,
+        f"{_START}assistant",
+        " to=edit.edit",
+        f"{_START}assistant to=edit.edit constrain=json",
+    ],
+)
+def test_cutoff_in_unfinished_next_header_withholds_the_set(suffix):
+    raw = _atem("add", []) + _EOM + suffix
+    result = _parse(raw, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
+
+
+@pytest.mark.parametrize(
+    "name", ["user_lookup", "self_service", "comment", "commentary_tool"]
+)
+@pytest.mark.parametrize("prefix", [_START + "assistant", ""], ids=["started", "bare"])
+def test_tool_header_withholds_calls_at_every_cut(name, prefix):
+    first = _atem("add", [("a", "1")]) + _EOM
+    wire_name = f"{name}.{name}"
+    header = f"{prefix} to={wire_name} constrain=json{_MESSAGE}"
+    tools = {**_TOOLS, name: {}}
+    first_cut = len(_START) if prefix else len(" to=")
+    for end in range(first_cut, len(header) + 1):
+        tail = header[:end]
+        result = _parse(first + tail, tools, finish_reason="length")
+        assert result.incomplete and not result.calls and not result.normal_text, tail
+
+    resolved = _parse(
+        first + header + _atem(wire_name, []), tools, finish_reason="length"
+    )
+    assert not resolved.incomplete and not resolved.normal_text
+    assert [
+        (c.tool_index, c.name, json.loads(c.arguments)) for c in resolved.calls
+    ] == [
+        (0, "add", {"a": 1}),
+        (1, name, {}),
+    ]
+
+
+@pytest.mark.parametrize("name", ["user", "self", "commentary"])
+@pytest.mark.parametrize("separator", [" constrain=json", _MESSAGE[:4]])
+@pytest.mark.parametrize("prefix", [_START + "assistant", ""], ids=["started", "bare"])
+def test_delimited_reserved_recipient_does_not_start_a_tool(name, separator, prefix):
+    raw = _atem("add", []) + f"{_EOM}{prefix} to={name}{separator}"
+    result = _parse(raw, finish_reason="length")
+    assert not result.incomplete and not result.normal_text
+    assert [c.name for c in result.calls] == ["add"]
+
+
+@pytest.mark.parametrize("tail", ["", " \n", " t", " to"])
+def test_length_cut_after_call_eom_withholds_until_next_message(tail):
+    call = _atem("add", [])
+    result = _parse(call + _EOM + tail, finish_reason="length")
+    assert result.incomplete and not result.calls and not result.normal_text
+    ended = _parse(call + _EOT + tail, finish_reason="length")
+    assert not ended.incomplete and [c.name for c in ended.calls] == ["add"]
+    assert ended.normal_text == tail.strip()
+
+
+@pytest.mark.parametrize("tail", ["", " t", " to"])
+def test_eom_only_implies_a_continuation_after_an_actual_call(tail):
+    call = _atem("add", [])
+    for literal in (f"to=user{_MESSAGE}{call}", f"```xml\n{call}", "Plain text"):
+        text = literal + _EOM + tail
+        result = _parse(text, finish_reason="length")
+        assert not result.incomplete and not result.calls and result.normal_text == text
+    text = call + _EOM + f"to=user{_MESSAGE}Done." + _EOM + tail
+    result = _parse(text, finish_reason="length")
+    assert not result.incomplete and [c.name for c in result.calls] == ["add"]
+    assert result.normal_text.endswith("Done." + _EOM + tail.rstrip())
+
+
+@pytest.mark.parametrize("tail", [" to=edit!", "Use to=u", " to "])
+def test_cutoff_without_a_viable_header_keeps_earlier_call(tail):
+    result = _parse(_atem("add", []) + _EOM + tail, finish_reason="length")
+    assert not result.incomplete and [call.name for call in result.calls] == ["add"]
+    assert result.normal_text == tail.strip()
+
+
+def test_cutoff_inside_tool_header_with_no_schemas_is_still_incomplete():
+    result = _parse(" to=edit", {}, finish_reason="length")
+    assert result.incomplete and not result.normal_text and not result.calls
+
+
+@pytest.mark.parametrize("tail", ["", _MESSAGE + "<atem:func"])
+def test_length_cut_does_not_hide_an_earlier_invalid_call(tail):
+    text = _atem("undefined", []) + f"{_EOM}{_START}assistant to=add" + tail
+    with pytest.raises(ToolOutputError, match="undefined tool"):
+        _parse(text, finish_reason="length")
+
+
+def test_partial_opener_without_length_cut_does_not_cancel_an_earlier_call():
+    raw = (
+        _atem("add", [("a", "1")])
+        + f"{_EOM}{_START}assistant to=add{_MESSAGE}<atem:inv"
+    )
+    parsed = _parse(raw, finish_reason="stop")
+    assert not parsed.incomplete and [call.name for call in parsed.calls] == ["add"]
+
+
 def test_per_request_index_is_isolated():
     # A fresh detector per request restarts tool_index at 0.
     text = f" to=add{_MESSAGE}" + _atem("add", [("a", "1"), ("b", "2")])

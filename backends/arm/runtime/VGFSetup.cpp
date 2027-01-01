@@ -12,6 +12,7 @@
 
 #include <executorch/backends/arm/runtime/VGFCommandStream.h>
 #include <executorch/backends/arm/runtime/VGFExecutionStats.h>
+#include <executorch/backends/arm/runtime/VGFExternalIO.h>
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
@@ -41,6 +42,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 using namespace mlsdk;
 
@@ -1299,13 +1301,14 @@ VkResult bind_tensor_memory_and_create_view(
     VkFormat format,
     VkTensorARM tensor,
     VkDeviceMemory memory,
-    VkTensorViewARM* tensor_view) {
+    VkTensorViewARM* tensor_view,
+    VkDeviceSize offset = 0) {
   const VkBindTensorMemoryInfoARM bind_info = {
       .sType = VK_STRUCTURE_TYPE_BIND_TENSOR_MEMORY_INFO_ARM,
       .pNext = nullptr,
       .tensor = tensor,
       .memory = memory,
-      .memoryOffset = 0,
+      .memoryOffset = offset,
   };
   VkResult result = vkBindTensorMemoryARM(device, 1, &bind_info);
   if (result != VK_SUCCESS) {
@@ -1902,9 +1905,14 @@ runtime::Error VgfRepr::query_external_io(VgfExternalIoPlan& plan) {
           "VGF external_io: tensor query failed at argument %zu (%d)",
           i,
           status);
+      if (application) {
+        application->fail(
+            i, "tensor creation failed", runtime::Error::Internal);
+      }
       return runtime::Error::Internal;
     }
     extra_allocs.push_back(allocation);
+    plan.descriptions[i] = description;
     plan.requirements[i] = info.memoryRequirements;
     plan.dedicated[i] = requirement.requiresDedicatedAllocation == VK_TRUE;
   }
@@ -2198,6 +2206,7 @@ bool VgfRepr::process_vgf(
     }
   }
 
+  std::array<gpu_io::BoundSlot, 3> bound{};
   if (external_plan) {
     if (input_mrt_indices.size() != 1 || !input_mrt_indices[0] ||
         output_mrt_indices.size() != 2 || !mutable_buffer_pairs.empty()) {
@@ -2209,11 +2218,20 @@ bool VgfRepr::process_vgf(
     // Output slots follow serialized position, not descriptor binding ID.
     external_plan->resources = {
         *input_mrt_indices[0], *output_mrt_indices[0], *output_mrt_indices[1]};
-    return describe_external_io(
-        *sequence_decoder,
-        resource_decoder,
-        external_plan->resources,
-        external_plan->metadata);
+    if (!describe_external_io(
+            *sequence_decoder,
+            resource_decoder,
+            external_plan->resources,
+            external_plan->metadata)) {
+      return false;
+    }
+    // A caller without a load hook requests metadata inspection only.
+    if (!external_plan->prepare) {
+      return application == nullptr;
+    }
+    if (!external_plan->prepare()) {
+      return false;
+    }
   }
 
   vector<uint32_t> alias_parents(IO_count);
@@ -2646,6 +2664,17 @@ bool VgfRepr::process_vgf(
           bool is_in = resource_decoder->getCategory(i) ==
               vgflib::ResourceCategory::INPUT;
 
+          size_t argument = 0;
+          if (external_plan) {
+            const auto& indices = external_plan->resources;
+            auto found = std::find(indices.begin(), indices.end(), i);
+            if (found == indices.end() || !application || uses_alias_group ||
+                image_aliasing ||
+                resource_type != VK_DESCRIPTOR_TYPE_TENSOR_ARM) {
+              return false;
+            }
+            argument = static_cast<size_t>(found - indices.begin());
+          }
           if (resource_type == VK_DESCRIPTOR_TYPE_TENSOR_ARM) {
             VkTensorARM tensor = VK_NULL_HANDLE;
             VkTensorViewARM tensor_view = VK_NULL_HANDLE;
@@ -2654,17 +2683,48 @@ bool VgfRepr::process_vgf(
                 .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
                 .pNext = nullptr,
             };
-            result = create_tensor_unbound(
-                vk_device,
-                resource_format,
-                shape_size == 0 ? 1 : static_cast<uint32_t>(shape_size),
-                shape_size == 0 ? &kScalarSentinelDimension : shape.begin(),
-                static_cast<uint32_t>(stride.size()),
-                stride.begin(),
-                image_aliasing,
-                &tensor_description,
-                &tensor,
-                &tensor_memory_requirements);
+            if (external_plan) {
+              // The first three extra allocations hold the queried, unbound
+              // tensors until transferred to IOs. Check the real buffer
+              // requirements as well as the application-supplied metadata.
+              const auto& alloc = application->allocation(argument);
+              VkMemoryDedicatedRequirements dedicated{
+                  VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+              VkMemoryRequirements2 buffer{
+                  VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+              VkBufferMemoryRequirementsInfo2 query{
+                  VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+                  nullptr,
+                  alloc.buffer};
+              vkGetBufferMemoryRequirements2(vk_device, &query, &buffer);
+              const auto& req = buffer.memoryRequirements;
+              if (dedicated.requiresDedicatedAllocation || !req.size ||
+                  !req.alignment || alloc.offset % req.alignment ||
+                  !(req.memoryTypeBits & (1u << alloc.memory_type_index)) ||
+                  req.size > alloc.capacity - alloc.offset) {
+                application->fail(
+                    argument, "buffer memory requirements mismatch");
+                return false;
+              }
+              tensor_description = external_plan->descriptions[argument];
+              tensor_memory_requirements.memoryRequirements =
+                  external_plan->requirements[argument];
+              tensor =
+                  std::exchange(extra_allocs[argument].tensor, VK_NULL_HANDLE);
+              result = VK_SUCCESS;
+            } else {
+              result = create_tensor_unbound(
+                  vk_device,
+                  resource_format,
+                  shape_size == 0 ? 1 : static_cast<uint32_t>(shape_size),
+                  shape_size == 0 ? &kScalarSentinelDimension : shape.begin(),
+                  static_cast<uint32_t>(stride.size()),
+                  stride.begin(),
+                  image_aliasing,
+                  &tensor_description,
+                  &tensor,
+                  &tensor_memory_requirements);
+            }
             if (result != VK_SUCCESS) {
               ET_LOG(Error, "Failed to allocate tensor for VGF resource %d", i);
               return false;
@@ -2677,7 +2737,15 @@ bool VgfRepr::process_vgf(
             VkDeviceSize tensor_memory_allocation_size =
                 tensor_memory_requirements.memoryRequirements.size;
             auto* alias_backing = get_alias_backing();
-            if (alias_backing != nullptr) {
+            VkDeviceSize offset = 0;
+            if (external_plan) {
+              const auto& alloc = application->allocation(argument);
+              tensor_memory = alloc.memory;
+              owns_memory = false;
+              tensor_memory_type_index = alloc.memory_type_index;
+              tensor_memory_allocation_size = alloc.capacity;
+              offset = alloc.offset;
+            } else if (alias_backing != nullptr) {
               if (!prepare_alias_memory(
                       tensor_memory_requirements,
                       "tensor",
@@ -2752,12 +2820,17 @@ bool VgfRepr::process_vgf(
                 resource_format,
                 tensor,
                 tensor_memory,
-                &tensor_view);
+                &tensor_view,
+                offset);
             if (result != VK_SUCCESS) {
+              destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
               if (owns_memory) {
                 vkFreeMemory(vk_device, tensor_memory, nullptr);
               }
-              destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
+              if (external_plan) {
+                application->fail(
+                    argument, "tensor bind or view creation failed");
+              }
               ET_LOG(Error, "Failed to bind tensor for VGF resource %d", i);
               return false;
             }
@@ -2782,9 +2855,26 @@ bool VgfRepr::process_vgf(
                    true,
                    is_in});
 
-            // Only isolated tensor allocations are exposed for direct
-            // Method-boundary binding. Alias/image-backed resources keep
-            // the existing import/copy behavior.
+            if (external_plan) {
+              bound[argument] = {tensor_memory, tensor, tensor_view};
+              if (is_in) {
+                application_input_bytes += logical_byte_size;
+              } else {
+                application_output_bytes += logical_byte_size;
+              }
+              ET_LOG(
+                  Info,
+                  "VGF external_io arg=%zu resource=%d logical=%zu required=%llu capacity=%llu offset=%llu",
+                  argument,
+                  i,
+                  logical_byte_size,
+                  static_cast<unsigned long long>(
+                      tensor_memory_requirements.memoryRequirements.size),
+                  static_cast<unsigned long long>(
+                      tensor_memory_allocation_size),
+                  static_cast<unsigned long long>(offset));
+            }
+            // Only isolated, owned allocations may be mapped for host I/O.
             IO& boundary_io = IOs.back();
             boundary_io.memory_allocation_size = tensor_memory_allocation_size;
             boundary_io.memory_type_index = tensor_memory_type_index;
@@ -3578,6 +3668,16 @@ bool VgfRepr::process_vgf(
           ET_LOG(Info, "Unsupported resource category UNKNOWN");
           return false;
       }
+    }
+  }
+
+  if (external_plan) {
+    if (IOs.size() != bound.size() ||
+        gpu_io::check_storage(
+            gpu_io::Storage::ApplicationMemory, {bound.data(), bound.size()})
+                .error != runtime::Error::Ok) {
+      ET_LOG(Error, "VGF external_io did not bind three independent tensors");
+      return false;
     }
   }
 
@@ -4750,7 +4850,9 @@ bool VgfRepr::process_vgf(
   {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_MAP_IO_MEMORY");
 
-    if (!map_persistent_io_memory()) {
+    // External memory may be unmappable or already mapped by its owner.
+    // This path has no CPU copies or mutable state alias groups.
+    if (!external_plan && !map_persistent_io_memory()) {
       ET_LOG(Error, "Failed to persistently map VGF IO memory");
       return false;
     }

@@ -1491,12 +1491,34 @@ def register_expand_copy():
 # =============================================================================
 
 
+def _cat_inputs_supported(node: torch.fx.Node) -> bool:
+    out = node.meta["val"]
+    # BufferMetadata holds eight dimensions. The resize kernel expects every
+    # input to have the output rank, including empty inputs.
+    if not 0 < out.dim() <= 8:
+        return False
+    for tensor in node.args[0]:
+        val = tensor.meta["val"]
+        if val.dim() != out.dim() or val.dtype != out.dtype:
+            return False
+
+    # Untagged tensors get a common representation from OpRepSets.
+    storage_types = {
+        utils.get_node_repr(t).storage_type
+        for t in [node, *node.args[0]]
+        if utils.has_node_repr(t)
+    }
+    return len(storage_types) <= 1
+
+
 @update_features(exir_ops.edge.aten.cat.default)
 def register_cat():
     return OpFeatures(
         inputs_storage=utils.ANY_STORAGE,
         inputs_dtypes=utils.FP_INT_T,
         supports_resize=True,
+        supports_highdim=True,
+        are_node_inputs_supported_fn=_cat_inputs_supported,
     )
 
 

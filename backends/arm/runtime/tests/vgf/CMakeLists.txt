@@ -14,7 +14,7 @@ add_executable(
 )
 target_include_directories(
   vgf_gpu_io_contract_test PRIVATE ${_common_include_directories}
-                                   ${VULKAN_HEADERS_PATH} ${VOLK_HEADERS_PATH}
+                                   ${VULKAN_HEADERS_PATH}
 )
 target_compile_features(vgf_gpu_io_contract_test PRIVATE cxx_std_17)
 target_compile_definitions(

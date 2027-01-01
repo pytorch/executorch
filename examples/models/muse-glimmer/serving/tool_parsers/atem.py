@@ -18,11 +18,14 @@ from typing import Optional
 from executorch.examples.llm_server.python.tool_parsers.types import (
     ParseResult,
     ToolCallItem,
+    ToolTurnCutoff,
 )
 
 from ..framing import (
     _masked_text,
+    EOM,
     FenceTracker,
+    pending_recipient_header,
     recipient_headers,
     RESERVED_RECIPIENTS,
     wire_tool_name,
@@ -135,6 +138,23 @@ class _Syntax:
                 )
             self._active = None
 
+    def mark_incomplete_tool_body(self):
+        text = self.text
+        # An EOF marker represents an empty body only if the framing scan
+        # confirms an adjacent recipient header outside quoted text.
+        if text.rstrip().endswith("<|message|>"):
+            self.markers.append(len(text))
+            return
+        start = text.rfind("<")
+        if start < 0:
+            return
+        width = len(text) - start
+        if any(
+            width < len(opener) and text.endswith(opener[:width])
+            for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
+        ):
+            self.markers.append(start)
+
     def block_end(self, start):
         if self.text.startswith(_INVOKE_OPEN, start):
             return self.invocations[start].end
@@ -226,6 +246,8 @@ def _eligible_blocks(text, syntax, visible, headers):
                 if following is not None:
                     excluded_until = min(excluded_until, following.start())
             continue
+        if start == len(text) and not adjacent:
+            return
         end = syntax.block_end(start)
         yield start, end, header.start() if adjacent else start
         if end is None:
@@ -263,14 +285,45 @@ class AtemToolCallDetector:
         self._next_index = 0
         self.emitted_names: list[tuple[str, str]] = []
 
+    @staticmethod
+    def cutoff_boundary(text, syntax=None) -> ToolTurnCutoff:
+        syntax = syntax if syntax is not None else _Syntax(text)
+        pending = pending_recipient_header(text, syntax.parameters)
+        if pending is not None:
+            return pending
+        # EOM continues the turn. Before the next header has even started,
+        # withhold only if this EOM actually terminates an eligible call block.
+        eom = text.rfind(EOM)
+        if eom >= 0 and text[eom + len(EOM) :].lstrip() in ("", "t", "to"):
+            block_end = len(text[:eom].rstrip())
+            if any(end == block_end for _, end, _ in _tool_blocks(text, syntax)):
+                return ToolTurnCutoff(eom, True)
+        return ToolTurnCutoff()
+
     def detect_and_parse(
-        self, text: str, tools: dict, *, finish_reason=None, truncated=False
+        self,
+        text: str,
+        tools: dict,
+        *,
+        finish_reason=None,
+        truncated=False,
+        boundary=None,
     ) -> ParseResult:
+        cutoff = finish_reason == "length" or truncated
+        syntax = _Syntax(text)
+        if boundary is None:
+            boundary = (
+                self.cutoff_boundary(text, syntax) if cutoff else ToolTurnCutoff()
+            )
+        if cutoff and boundary.start is None:
+            syntax.mark_incomplete_tool_body()
+        return self._parse_blocks(text, tools, syntax, cutoff, boundary)
+
+    def _parse_blocks(self, text, tools, syntax, cutoff, boundary):
         normal, calls = [], []
         offset = 0
         incomplete = False
         budget = ToolOutputBudget()
-        syntax = _Syntax(text)
         invocations = iter(syntax.invocations.values())
         invocation = next(invocations, None)
         try:
@@ -295,15 +348,19 @@ class AtemToolCallDetector:
                 )
                 _reject_orphan_at(text, end)
         except IncompleteToolOutputError:
-            if finish_reason != "length" and not truncated:
+            if not cutoff:
                 raise
             calls = []
             incomplete = True
         except (ValueError, RecursionError) as error:
             raise ToolOutputError("Malformed ATEM tool call") from error
-        normal.append(text[offset:])
+        if boundary.withhold_calls:
+            calls = []
+            incomplete = True
+        normal.append(text[offset : boundary.start])
+        normal_text = "".join(normal)
         return ParseResult(
-            normal_text="".join(normal).strip() if calls or incomplete else text,
+            normal_text=normal_text.strip() if calls or incomplete else normal_text,
             calls=calls,
             incomplete=incomplete,
         )
