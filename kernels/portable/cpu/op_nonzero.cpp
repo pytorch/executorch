@@ -40,7 +40,11 @@ void increment_index(size_t* index, const ArrayRef<SizesType> sizes) {
  * out to the appropriate size, and then loop again and properly write into out
  */
 template <typename CTYPE>
-void nonzero(KernelRuntimeContext& ctx, const Tensor& input, Tensor& output) {
+void nonzero(
+    KernelRuntimeContext& ctx,
+    const Tensor& input,
+    bool in_memory_order,
+    Tensor& output) {
   const CTYPE* in_data = input.const_data_ptr<CTYPE>();
   size_t lim = input.numel();
   int32_t num_nonzero = 0;
@@ -70,7 +74,15 @@ void nonzero(KernelRuntimeContext& ctx, const Tensor& input, Tensor& output) {
 
   // Loop again and this time write the proper indices into out
   for (const auto i : c10::irange(lim)) {
-    if (in_data[i] != 0) {
+    size_t offset = i;
+    if (!in_memory_order) {
+      // Not from the strides, because their 32 bits can overflow.
+      offset = 0;
+      for (const auto d : input.dim_order()) {
+        offset = offset * input.size(d) + index[d];
+      }
+    }
+    if (in_data[offset] != 0) {
       for (const auto j : c10::irange(input.dim())) {
         out_data[out_idx++] = index[j];
       }
@@ -90,8 +102,14 @@ Tensor& nonzero_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
 
   ET_KERNEL_CHECK(ctx, check_nonzero_args(in, out), InvalidArgument, out);
 
+  // Programs exported before this change declare out in columns, but it holds
+  // rows. Their input can be such a result too, so read that in memory order.
+  const bool in_memory_order =
+      is_contiguous_dim_order(in.dim_order().data(), in.dim_order().size()) ||
+      !is_contiguous_dim_order(out.dim_order().data(), out.dim_order().size());
+
   ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, "nonzero.out", CTYPE, [&] {
-    nonzero<CTYPE>(ctx, in, out);
+    nonzero<CTYPE>(ctx, in, in_memory_order, out);
   });
 
   return out;

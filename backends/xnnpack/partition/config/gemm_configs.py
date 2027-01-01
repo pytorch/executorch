@@ -28,9 +28,10 @@ from executorch.backends.xnnpack.utils.quant_utils import (
 )
 from executorch.backends.xnnpack.utils.utils import (
     COMPUTED_PARAM_TAG,
-    conv3d_to_linear_rejection_reason,
+    conv3d_rejection_reason,
     get_input_node,
     is_depthwise_conv,
+    is_full_volume_conv3d,
     is_getitem,
     is_node,
     is_param_node,
@@ -41,6 +42,7 @@ from executorch.exir.backend.canonical_partitioners.config_partitioner import (
 from executorch.exir.backend.utils import WhyNoPartition
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
+from torch._prims_common import suggest_memory_format
 from torch.export import ExportedProgram
 from torch.fx.experimental.symbolic_shapes import free_symbols, statically_known_true
 from torch.fx.passes.utils.fuser_utils import validate_partition
@@ -404,10 +406,12 @@ class GEMMConfig(XNNPartitionerConfig):
                 n_output = node_users[0]
                 # After a decomposed linear, the activation can have more dims than
                 # XNNPACK allows even when the 2-D matmul does not. Leave it out then.
+                # Also leave out a hardtanh whose bounds the graph computes.
                 if (
                     n_output.op == "call_function"
                     and format_target_name(n_output.target.__name__) in self.fused_acts
                     and self._check_tensor_ranks(n_output)
+                    and len(n_output.all_input_nodes) == 1
                 ):
                     gemm_deps.append(n_output)
 
@@ -548,7 +552,7 @@ class ConvolutionConfig(GEMMConfig):
         # broadcasts over every spatial dim.
         conv_dim = len(kernel_shape) - 2
         if conv_dim > 3:
-            why(node, "Only 1D, 2D and full-volume 3D convolutions are supported")
+            why(node, "Only 1D, 2D and 3D convolutions are supported")
             return None
 
         # Conv1d lowering inserts reshapes with at most one inferred dimension.
@@ -577,6 +581,10 @@ class ConvolutionConfig(GEMMConfig):
                     "The partitioner does not delegate quantized convolution with bf16 dequantization",
                 )
                 return None
+
+        if weight_quant_params is not None and weight_quant_params.is_qc2w:
+            why(node, "XNNPACK only supports 2-bit weights in fully connected layers")
+            return None
 
         # XNNPACK does not support dynamic quantization convs that are not 2D or are depthwise
         if precision == ConfigPrecisionType.DYNAMIC_QUANT and (
@@ -612,9 +620,25 @@ class ConvolutionConfig(GEMMConfig):
         if ConfigPrecisionType.FP32 not in self.enabled_precision_types:
             why(node, "Conv3d requires the unquantized partition precision")
             return False, []
-        reason = conv3d_to_linear_rejection_reason(node, ep)
+        reason = conv3d_rejection_reason(node, ep)
         if reason is not None:
             why(node, reason)
+            return False, []
+        # torch.export traces with oneDNN and NNPACK off, the passes after it with
+        # both on. Either one can limit the dynamic batch of a delegate to 15. oneDNN
+        # also passes a channels-last layout on from Conv3d to Conv3d. A delegate built
+        # for contiguous tensors then fails at run time, for example Conv3d(4, 6, 3) with
+        # a channels-last input. Full-volume projections can fail in both ways too, but
+        # most of them work.
+        if not is_full_volume_conv3d(node) and (
+            not isinstance(get_input_node(node, 0).meta["val"].shape[0], int)
+            or any(
+                isinstance(val := n.meta.get("val"), torch.Tensor)
+                and suggest_memory_format(val) == torch.channels_last_3d
+                for n in ep.graph.nodes
+            )
+        ):
+            why(node, "Dynamic batch or channels-last 5-D tensors in the program")
             return False, []
         _, deps = self._get_output_deps(node, ep, ConfigPrecisionType.FP32)
         for param in (weight, bias):

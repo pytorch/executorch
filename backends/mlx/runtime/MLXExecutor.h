@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <variant>
@@ -712,7 +713,7 @@ inline ::mlx::core::Dtype resolve_dtype(int8_t d) {
 // Maximum allocation size for any single tensor created from untrusted data.
 // This bounds GPU memory allocation from malformed payloads.
 constexpr size_t kMaxAllocationBytes =
-    static_cast<size_t>(4) * 1024 * 1024 * 1024; // 4 GB
+    static_cast<size_t>(4) * 1024 * 1024 * 1024; // 4 GiB
 
 /// Validate that a tensor with the given shape and dtype does not exceed
 /// kMaxAllocationBytes. Throws std::runtime_error on invalid dimensions
@@ -732,8 +733,11 @@ inline void check_allocation_bounded(
   }
   size_t total_bytes = safe_mul(numel, elem_size, context);
   if (total_bytes > kMaxAllocationBytes) {
-    throw std::runtime_error(
-        std::string(context) + ": allocation exceeds 4GB limit");
+    std::ostringstream msg;
+    msg << context << ": checked " << dtype << " shape=" << shape << ": "
+        << total_bytes << " bytes > per-tensor limit " << kMaxAllocationBytes
+        << " bytes";
+    throw std::runtime_error(msg.str());
   }
 }
 

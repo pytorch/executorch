@@ -9,6 +9,7 @@
 #include <executorch/extension/module/module.h>
 
 #include <functional>
+#include <new>
 
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/data_loader/mmap_data_loader.h>
@@ -431,38 +432,31 @@ runtime::Result<std::unordered_set<std::string>> Module::method_names() {
   return result;
 }
 
-std::unique_ptr<Module::PlannedMemory> Module::make_planned_memory(
-    const std::vector<size_t>& buffer_sizes) {
-  auto planned = std::make_unique<PlannedMemory>();
-  planned->planned_buffers.reserve(buffer_sizes.size());
-  planned->planned_spans.reserve(buffer_sizes.size());
-  for (size_t size : buffer_sizes) {
-    planned->planned_buffers.emplace_back(size);
-    planned->planned_spans.emplace_back(
-        planned->planned_buffers.back().data(), size);
-  }
-  planned->planned_memory =
-      std::make_unique<runtime::HierarchicalAllocator>(runtime::Span(
-          planned->planned_spans.data(), planned->planned_spans.size()));
-  return planned;
+runtime::Error Module::PlannedMemory::add_host_buffer(size_t size) {
+  std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[size]());
+  ET_CHECK_OR_RETURN_ERROR(
+      data != nullptr,
+      MemoryAllocationFailed,
+      "Failed to allocate %zu bytes for planned buffer %zu",
+      size,
+      planned_spans.size());
+  planned_spans.emplace_back(data.get(), size);
+  planned_buffers.push_back(std::move(data));
+  return runtime::Error::Ok;
 }
 
-std::unique_ptr<Module::PlannedMemory>
-Module::make_planned_memory_with_shared_arenas(
+runtime::Result<std::unique_ptr<Module::PlannedMemory>>
+Module::make_planned_memory(
     const std::vector<size_t>& buffer_sizes,
-    std::vector<std::vector<uint8_t>>& shared_arenas) {
+    const std::vector<runtime::Span<uint8_t>>& shared_arenas) {
   auto planned = std::make_unique<PlannedMemory>();
   planned->planned_buffers.reserve(buffer_sizes.size());
   planned->planned_spans.reserve(buffer_sizes.size());
   for (size_t i = 0; i < buffer_sizes.size(); i++) {
     if (i < shared_arenas.size()) {
-      planned->planned_buffers.emplace_back();
-      planned->planned_spans.emplace_back(
-          shared_arenas[i].data(), shared_arenas[i].size());
+      planned->planned_spans.push_back(shared_arenas[i]);
     } else {
-      planned->planned_buffers.emplace_back(buffer_sizes[i]);
-      planned->planned_spans.emplace_back(
-          planned->planned_buffers.back().data(), buffer_sizes[i]);
+      ET_CHECK_OK_OR_RETURN_ERROR(planned->add_host_buffer(buffer_sizes[i]));
     }
   }
   planned->planned_memory =
@@ -491,12 +485,9 @@ Module::make_planned_memory_with_devices(
     planned->planned_devices.push_back(device.get());
 
     if (device->is_cpu()) {
-      planned->planned_buffers.emplace_back(size.get());
-      planned->planned_spans.emplace_back(
-          planned->planned_buffers.back().data(), size.get());
+      ET_CHECK_OK_OR_RETURN_ERROR(planned->add_host_buffer(size.get()));
     } else {
       // Allocate device memory via DeviceAllocator and store the RAII buffer.
-      planned->planned_buffers.emplace_back(); // empty CPU placeholder
       // Whether a device allocator exists, and whether the device has room,
       // are properties of the machine rather than of the program, so report
       // them to the caller instead of aborting the process.
@@ -628,24 +619,29 @@ runtime::Error Module::load_method(
       } else if (!share_memory_arenas_) {
         auto sizes_res = get_mem_planned_buffer_sizes(method_name);
         ET_CHECK_OK_OR_RETURN_ERROR(sizes_res.error());
-        method_holder.planned_memory = make_planned_memory(sizes_res.get());
+        auto planned_res = make_planned_memory(sizes_res.get());
+        ET_CHECK_OK_OR_RETURN_ERROR(planned_res.error());
+        method_holder.planned_memory = std::move(planned_res.get());
         planned_memory = method_holder.planned_memory->planned_memory.get();
       } else {
         auto sizes_res = get_mem_planned_buffer_sizes(method_name);
         ET_CHECK_OK_OR_RETURN_ERROR(sizes_res.error());
         auto& sizes = sizes_res.get();
-        if (shared_arenas_.empty()) {
+        if (!shared_arenas_) {
           auto max_res = get_max_mem_planned_buffer_sizes();
           ET_CHECK_OK_OR_RETURN_ERROR(max_res.error());
           auto& max_sizes = max_res.get();
           // Only share for mem_id=1,2.
-          size_t shared = (max_sizes.size() > 2) ? 2 : max_sizes.size();
-          for (size_t i = 0; i < shared; i++) {
-            shared_arenas_.emplace_back(max_sizes[i]);
-          }
+          max_sizes.resize((max_sizes.size() > 2) ? 2 : max_sizes.size());
+          auto arenas_res = make_planned_memory(max_sizes);
+          ET_CHECK_OK_OR_RETURN_ERROR(
+              arenas_res.error(), "Failed to allocate the shared arenas");
+          shared_arenas_ = std::move(arenas_res.get());
         }
-        method_holder.planned_memory =
-            make_planned_memory_with_shared_arenas(sizes, shared_arenas_);
+        auto planned_res =
+            make_planned_memory(sizes, shared_arenas_->planned_spans);
+        ET_CHECK_OK_OR_RETURN_ERROR(planned_res.error());
+        method_holder.planned_memory = std::move(planned_res.get());
         planned_memory = method_holder.planned_memory->planned_memory.get();
       }
     }
