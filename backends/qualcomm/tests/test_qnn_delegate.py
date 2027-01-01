@@ -1548,6 +1548,12 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_group_norm_batch(self):
+        module, x = torch.nn.GroupNorm(2, 8), torch.arange(32.0).view(8, 4)
+        module.weight.data, module.bias.data = torch.rand(2, 8)
+        sample_input = (torch.stack((x, x.flip(0))),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_hardsigmoid(self):
         module = HardSigmoid()  # noqa: F405
         sample_input = (torch.randn(2, 5, 1, 3),)
@@ -5017,6 +5023,15 @@ class TestQNNQuantizedOperator(TestQNN):
             with self.subTest(i=i):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_group_norm_batch(self):
+        # The default rtol of 1 would pass a norm output of zeros.
+        self.rtol = 1e-1
+        module, x = torch.nn.GroupNorm(2, 8), torch.arange(8.0)
+        module.weight.data, module.bias.data = torch.rand(2, 8)
+        sample_input = (torch.stack((x, x.flip(0))),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
 
     @unittest.skipIf(
         is_qnn_sdk_version_less_than("2.47"),

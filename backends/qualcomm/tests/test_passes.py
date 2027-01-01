@@ -8,6 +8,7 @@ import unittest
 from collections import defaultdict
 from unittest.mock import MagicMock, patch, PropertyMock
 
+import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 import torch
 from executorch.backends.qualcomm._passes import (
     AnnotateQuantAttrs,
@@ -2132,6 +2133,30 @@ class TestPasses(unittest.TestCase):
                 self.assertEqual(
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
                 )
+
+    def test_group_norm_batch(self):
+        htp = QnnExecuTorchBackendType.kHtpBackend
+        gpu = QnnExecuTorchBackendType.kGpuBackend
+        for shape, backend_type, dims in (
+            ((2, 8), htp, [2, 1, 1, 8]),
+            ((2, 8, 3), htp, [2, 1, 3, 8]),
+            ((1, 8, 3), htp, [1, 3, 8]),
+            ((2, 8, 3, 3), htp, [2, 3, 3, 8]),
+            ((2, 8), gpu, [2, 8]),
+        ):
+            with self.subTest(shape=shape, backend=backend_type):
+                m, x = torch.nn.GroupNorm(2, 8), (torch.randn(shape),)
+                ep = to_edge(torch.export.export(m, x, strict=True)).exported_program()
+                ep = LayoutTransform(insert_permute=True)(ep).exported_program
+                node = next(n for n in ep.graph.nodes if "group_norm" in n.name)
+                visitors = get_node_visitors(ep, backend_type=backend_type)
+                visitor = visitors[node.target.__name__]
+                ops = visitor.define_node(node, defaultdict(dict))
+                ops = [op.GetOpWrapper() for op in ops]
+                norm = next(op for op in ops if op.GetOpType() == "GroupNorm")
+                for tensors in (norm.GetInputTensors(), norm.GetOutputTensors()):
+                    wrapper = PyQnnManager.PyQnnTensorWrapper(tensors[0])
+                    self.assertEqual(dims, wrapper.GetDims().tolist())
 
     def test_lpai_builder_skips_batch_norm_without_bias(self):
         m, x = torch.nn.BatchNorm1d(4, affine=False).eval(), (torch.randn(2, 4),)
