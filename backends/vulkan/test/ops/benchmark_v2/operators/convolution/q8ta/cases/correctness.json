@@ -2276,6 +2276,68 @@
     ]
   },
   {
+    "name": "q8ta/conv2d/pw_correctness distinct width lanes",
+    "operator": "et_vk.q8ta_conv2d_pw.default",
+    "target_ms": 100,
+    "benchmark_runs": 1,
+    "warmup_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0, "rtol": 0},
+    "route": "v_ROUTE",
+    "sweep_variables": {"v_ROUTE": ["auto", "pw_signed", "pw_unsigned"], "v_OUTPUT_LAYOUT": ["4c1w", "4w4c", "4c"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 8, 4, 78], "dtype": "int8x4", "storage": "buffer", "layout": "4w4c", "data": {"repeat": [1, 2, 3, 4, -1, -2, -3, -4]}}},
+        {"float": 1.0},
+        {"int": 0},
+        {"tensor": {"name": "weight", "sizes": [8, 8], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"repeat": [1, 2, 3]}}},
+        {"tensor": {"name": "weight_sums", "sizes": [8], "dtype": "int32", "storage": "constant", "layout": "width", "data": {"row_sum": "weight"}}},
+        {"tensor": {"name": "weight_scales", "sizes": [8], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"repeat": [1]}}},
+        {"float": 1.0},
+        {"int": 0},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [1, 1]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"int": 1},
+        {"string": "none"},
+        {"tensor": {"name": "output", "sizes": [1, 8, 4, 78], "dtype": "int8x4", "storage": "buffer", "layout": "v_OUTPUT_LAYOUT", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
+    "name": "q8ta/conv2d/pw_correctness distinct width lanes im2col stride 2",
+    "operator": "et_vk.q8ta_conv2d.default",
+    "target_ms": 100,
+    "benchmark_runs": 1,
+    "warmup_runs": 1,
+    "max_dispatches": 200,
+    "validation_method": {"function": "is_close", "atol": 0, "rtol": 0},
+    "route": "v_ROUTE",
+    "sweep_variables": {"v_ROUTE": ["im2col", "im2col_unsigned", "im2col_fallback"], "v_OUTPUT_LAYOUT": ["4c1w", "4w4c", "4c"]},
+    "args_sweep": [
+      [
+        {"tensor": {"name": "input", "sizes": [1, 8, 4, 30], "dtype": "int8x4", "storage": "buffer", "layout": "4w4c", "data": {"repeat": [1, 2, 3, 4, -1, -2, -3, -4]}}},
+        {"float": 1.0},
+        {"int": 0},
+        {"tensor": {"name": "weight", "sizes": [8, 8], "dtype": "int8", "storage": "constant", "layout": "width", "data": {"repeat": [1, 2, 3]}}},
+        {"tensor": {"name": "weight_sums", "sizes": [8], "dtype": "int32", "storage": "constant", "layout": "width", "data": {"row_sum": "weight"}}},
+        {"tensor": {"name": "weight_scales", "sizes": [8], "dtype": "float32", "storage": "constant", "layout": "width", "data": {"repeat": [1]}}},
+        {"float": 1.0},
+        {"int": 0},
+        null,
+        {"int_list": [1, 1]},
+        {"int_list": [2, 2]},
+        {"int_list": [0, 0]},
+        {"int_list": [1, 1]},
+        {"int": 1},
+        {"string": "none"},
+        {"tensor": {"name": "output", "sizes": [1, 8, 2, 15], "dtype": "int8x4", "storage": "buffer", "layout": "v_OUTPUT_LAYOUT", "data": {"fill": 0}}}
+      ]
+    ]
+  },
+  {
     "name": "q8ta/conv2d/dw_correctness",
     "operator": "et_vk.q8ta_conv2d_dw.default",
     "target_ms": 100,
