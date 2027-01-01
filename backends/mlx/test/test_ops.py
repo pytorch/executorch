@@ -5847,6 +5847,52 @@ for _entry in _BINARY_OP_TESTS:
     globals()[_cls.__name__] = _cls
 
 
+class FloorDivideChainModel(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        q = a // b
+        return q, q * 2, q * b
+
+
+@register_test
+class FloorDivideChainTest(OpTestCase):
+    """Later ops read the floored quotient, also for an int divided by a float."""
+
+    name = "floor_divide_chain"
+    rtol = 0
+    atol = 0
+
+    def __init__(self, a_dtype: torch.dtype, b_dtype: torch.dtype):
+        self.a_dtype = a_dtype
+        self.b_dtype = b_dtype
+        names = [str(d).replace("torch.", "") for d in (a_dtype, b_dtype)]
+        self.name = "_".join(["floor_divide_chain", *names])
+
+    @classmethod
+    def get_test_configs(cls) -> List["FloorDivideChainTest"]:
+        return [
+            cls(torch.uint8, torch.uint8),
+            cls(torch.int32, torch.int32),
+            cls(torch.int64, torch.int64),
+            cls(torch.int32, torch.int64),
+            cls(torch.int32, torch.float32),
+            cls(torch.int64, torch.float32),
+            cls(torch.bool, torch.float32),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return FloorDivideChainModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        signed = self.a_dtype not in (torch.uint8, torch.bool)
+        a = torch.tensor([7, -7, 7, -7, 6, 0] if signed else [7, 6, 5, 3, 1, 0])
+        b = torch.tensor([2, 2, -2, -2, 3, 5] if signed else [2, 3, 4, 5, 2, 7])
+        if self.a_dtype == torch.int64 and self.b_dtype == torch.int64:
+            # float32 cannot hold these.
+            a = torch.cat([a, torch.tensor([2**24 + 1, 1767225599999])])
+            b = torch.cat([b, torch.tensor([1, 1000])])
+        return (a.to(self.a_dtype), b.to(self.b_dtype))
+
+
 class BitwiseAndScalarModel(nn.Module):
     def __init__(self, scalar):
         super().__init__()
