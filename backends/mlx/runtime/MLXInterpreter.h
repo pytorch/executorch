@@ -2054,26 +2054,9 @@ inline void exec_floor_divide(
     const FloorDivideNode& n,
     ExecutionState& st,
     StreamOrDevice s) {
-  const array& a = st.const_tensor_ref(n.a);
-  const array& b = st.const_tensor_ref(n.b);
-
-  if (!issubdtype(a.dtype(), inexact)) {
-    // mlx::floor_divide for integer types uses C++ truncation toward zero,
-    // but PyTorch floor_divide floors toward negative infinity.
-    // Adjust: floor_div(a, b) = trunc_div(a, b) - ((a % b != 0) & (sign(a) !=
-    // sign(b)))
-    auto quot = divide(a, b, s);
-    auto rem = remainder(a, b, s);
-    auto zero = array(0, a.dtype());
-    auto has_rem = not_equal(rem, zero, s);
-    auto a_neg = less(a, zero, s);
-    auto b_neg = less(b, zero, s);
-    auto signs_differ = not_equal(a_neg, b_neg, s);
-    auto adjust = logical_and(has_rem, signs_differ, s);
-    st.set_tensor(n.out, subtract(quot, astype(adjust, a.dtype(), s), s));
-  } else {
-    st.set_tensor(n.out, floor_divide(a, b, s));
-  }
+  st.set_tensor(
+      n.out,
+      floor_divide(st.const_tensor_ref(n.a), st.const_tensor_ref(n.b), s));
 }
 
 inline void

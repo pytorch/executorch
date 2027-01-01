@@ -257,6 +257,32 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertGreater(delegates, 0)
                 self.assertEqual(err, 0)
 
+    def test_int_matmul_stays_off_the_delegate(self):
+        class FloorDivide(nn.Module):
+            def __init__(self, op):
+                super().__init__()
+                self.op = op
+
+            def forward(self, x, w):
+                return self.op(x // 2, w)
+
+        ops = {
+            "matmul": torch.matmul,
+            "linear": lambda x, w: torch.nn.functional.linear(x, w.mT),
+            "addmm": lambda x, w: torch.addmm(w[:2], x, w),
+        }
+        x = torch.arange(-6, 0).reshape(2, 3)
+        w = torch.arange(6).reshape(3, 2)
+        for name, op in ops.items():
+            for dtype, matmuls in ((torch.float32, 1), (torch.int64, 0)):
+                with self.subTest(op=name, dtype=dtype):
+                    counts, delegates, err = _run(
+                        FloorDivide(op), (x.to(dtype), w.to(dtype))
+                    )
+                    self.assertEqual(counts.get("AddmmNode", 0), matmuls)
+                    self.assertGreater(delegates, 0)
+                    self.assertEqual(err, 0)
+
     def test_float64_elu_stays_functional_on_the_cpu(self):
         # The MLX delegate has no float64, and the CPU has no in-place elu, so
         # elu must not be reinplaced. The passes and config match the MLX

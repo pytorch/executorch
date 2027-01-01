@@ -1122,6 +1122,8 @@ def _linear_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     args = P.args(n)
     require_args(args, 2, 3, "aten.linear")
     require_kwargs(P.kwargs(n), set(), "aten.linear")
+    if not n.meta["val"].is_floating_point():
+        raise NotImplementedError("aten.linear: MLX has no integer matmul")
     x, w = args[0], args[1]
     b = args[2] if len(args) > 2 else None
     out = P.make_or_get_slot(n)
@@ -1166,6 +1168,8 @@ def _addmm_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     kwargs = P.kwargs(n)
     require_args(args, 3, 3, "aten.addmm")
     require_kwargs(kwargs, {"beta", "alpha"}, "aten.addmm")
+    if not n.meta["val"].is_floating_point():
+        raise NotImplementedError("aten.addmm: MLX has no integer matmul")
     bias, mat1, mat2 = args[0], args[1], args[2]
 
     beta = kwargs.get("beta", 1)
@@ -1207,6 +1211,8 @@ def _mm_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     args = P.args(n)
     require_args(args, 2, 2, "aten.mm/bmm/matmul")
     require_kwargs(P.kwargs(n), set(), "aten.mm/bmm/matmul")
+    if not n.meta["val"].is_floating_point():
+        raise NotImplementedError("aten.mm/bmm/matmul: MLX has no integer matmul")
     mat1, mat2 = args[0], args[1]
 
     out = P.make_or_get_slot(n)
@@ -2140,9 +2146,7 @@ def _moe_gather_inputs_handler(P: MLXProgramBuilder, n: Node):
         )
 
         top_k_const = emit_lifted_constant(P, top_k, torch.int32)
-        # FloorDivideNode routes integer tensors through mlx::divide, which
-        # promotes to float (at_least_float). Cast back before Take — otherwise
-        # gather rejects the indices ("must be integral").
+        # Older runtimes return a float quotient, which Take rejects as an index.
         _, row_idx_f_slot = P.make_tmp_slot()
         P.emit(
             FloorDivideNode(
