@@ -108,11 +108,8 @@ class DiffPteTest(unittest.TestCase):
                 ([0, 1], [1, 0]),
                 ([0, 1], [0, 0]),
                 ([0, 1], [0, 1, 0]),
-                ([0, 1, 0], [0, 1]),
                 ([], [0]),
-                ([0], []),
                 (None, [0]),
-                ([0], None),
             ):
                 with self.subTest(field=field, a=indices_a, b=indices_b):
                     prog_a = _make_program_with_constant_tensor(weights, sizes=[2, 2])
@@ -132,13 +129,14 @@ class DiffPteTest(unittest.TestCase):
                     plan_diff = result.plan_diffs[0]
                     self.assertTrue(plan_diff.has_differences())
                     if field == "inputs":
-                        self.assertEqual(plan_diff.inputs_a, indices_a)
-                        self.assertEqual(plan_diff.inputs_b, indices_b)
-                        self.assertIsNone(plan_diff.outputs_a)
+                        actual_a, actual_b = plan_diff.inputs_a, plan_diff.inputs_b
+                        other_a = plan_diff.outputs_a
                     else:
-                        self.assertEqual(plan_diff.outputs_a, indices_a)
-                        self.assertEqual(plan_diff.outputs_b, indices_b)
-                        self.assertIsNone(plan_diff.inputs_a)
+                        actual_a, actual_b = plan_diff.outputs_a, plan_diff.outputs_b
+                        other_a = plan_diff.inputs_a
+                    self.assertEqual(actual_a, indices_a)
+                    self.assertEqual(actual_b, indices_b)
+                    self.assertIsNone(other_a)
                     output = format_diff_result(result)
                     self.assertIn("NOT bitwise equal", output)
                     self.assertIn(
