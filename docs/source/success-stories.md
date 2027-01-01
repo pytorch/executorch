@@ -324,7 +324,7 @@ the runtimes available in its Apple-platform AI app.
 
 ---
 
-Want your project considered for this page? [Submit a success story](https://github.com/pytorch/executorch/issues/new?title=%5BSuccess%20story%5D%20)
+Want your project considered for this page? [Submit a success story](https://github.com/pytorch/executorch/issues/new?template=success-story.yml)
 with its deployment status, model, device and backend, reproducible measurements
 and baseline, a public primary source, and permission to use any supplied logo or
 image.

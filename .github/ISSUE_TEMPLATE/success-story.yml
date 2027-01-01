@@ -1,0 +1,67 @@
+name: Deployment story
+description: Share a project that uses ExecuTorch for the Success Stories page.
+title: "[Success story] "
+labels: ["module: doc"]
+body:
+  - type: input
+    id: project
+    attributes:
+      label: Project or product
+      description: Include the organization or team name, if applicable.
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Deployment status
+      options:
+        - Production deployment
+        - Pilot or limited rollout
+        - Ecosystem integration
+        - Prototype or demo
+        - Other (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload
+      description: What does the project do, and where does ExecuTorch run inference?
+    validations:
+      required: true
+  - type: textarea
+    id: target
+    attributes:
+      label: Model and deployment target
+      description: Include the model, device or chip, operating system, and ExecuTorch backend.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: Report what you measured. Include units, test conditions, and the baseline for comparisons. If measurements are unavailable, describe the observed outcome.
+    validations:
+      required: true
+  - type: textarea
+    id: sources
+    attributes:
+      label: Public sources
+      description: Link to a primary source such as a release, project repository, product page, benchmark, or technical write-up.
+    validations:
+      required: true
+  - type: dropdown
+    id: publication
+    attributes:
+      label: May the ExecuTorch documentation feature this story?
+      options:
+        - "Yes, the documentation may summarize this submission and link to the sources."
+        - "Please ask me in this issue before featuring the story."
+        - "No, I am sharing this for community discussion only."
+    validations:
+      required: true
+  - type: textarea
+    id: media
+    attributes:
+      label: Permission for logos or images
+      description: If you authorize use of specific media, link each asset and provide its attribution and usage terms.
