@@ -620,12 +620,15 @@ def make_linear_q8ta_q8csw_custom_op(
             data=sum_per_output_channel,
         )
 
+    # The op quantizes a float input itself, so pass the dequantized input
+    # rather than the int8 tensor. FoldQDQPass later folds a q -> dq pair here
+    # into the original float input.
     with graph_module.graph.inserting_before(match.output_node):
         qlinear_node = graph_module.graph.create_node(
             "call_function",
             exir_ops.edge.et_vk.linear_q8ta_q8csw.default,
             args=(
-                match.pattern_input_node,
+                match.dequantize_input_node,
                 match.input_scales_node,
                 match.input_zeros_node,
                 match.weight_node,
