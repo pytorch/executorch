@@ -547,12 +547,14 @@ class QnnPassManager(ExportedProgramPassManager):
         self,
         exported_program: ExportedProgram,
         use_mha2sha=False,
+        soc_models=(),
     ) -> ExportedProgram:
         self._instantiate_passes(
             self.get_preprocess_passes(use_mha2sha),
             edge_program=exported_program,
             force_fold=True,
             insert_permute=True,
+            soc_models=soc_models,
         )
         reserve_node_names(exported_program.graph_module)
         # LayoutTransform leaves NHWC tensors feeding NCHW-semantic aten ops,

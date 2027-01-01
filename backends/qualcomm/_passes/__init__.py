@@ -75,7 +75,7 @@ from .lpai_partition_fallback_support import LpaiPartitionFallbackSupport
 from .recompose_hadamard import RecomposeHadamard
 from .recompose_pad_maxpool2d import RecomposePadMaxPool2d
 from .recompose_pixel_unshuffle import RecomposePixelUnshuffle
-from .recompose_rms_norm import RecomposeRmsNorm
+from .recompose_rms_norm import RecomposeRmsNorm, RecomposeRmsNormInDelegate
 from .remove_0d_tensor import Remove0DTensor
 from .remove_redundancy import RemoveRedundancy
 from .replace_arange_args import ReplaceArangeArgs
@@ -154,6 +154,7 @@ __all__ = [
     RecomposePadMaxPool2d,
     RecomposePixelUnshuffle,
     RecomposeRmsNorm,
+    RecomposeRmsNormInDelegate,
     Remove0DTensor,
     RemoveRedundancy,
     ReplaceArangeArgs,

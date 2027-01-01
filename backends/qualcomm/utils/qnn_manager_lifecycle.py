@@ -2,7 +2,7 @@ import contextlib
 import copy
 import logging
 import threading
-from typing import Dict, List
+from typing import Dict, List, Set
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
 from executorch.backends.qualcomm.partition.utils import generate_qnn_executorch_option
@@ -123,6 +123,21 @@ def QnnManagerContext(compile_specs: Dict[str, List[CompileSpec]]):
             current_context_registry.destroy_all()
         finally:
             _current_qnn_managers.active_registry = previous_registry
+
+
+def get_open_soc_models(compile_specs: List[CompileSpec]) -> Set[QcomChipset]:
+    """
+    The SoCs of `compile_specs` and of all managers in the current
+    QnnManagerContext. On the host, QNN builds for the SoC whose device was
+    created last, whichever manager builds.
+    """
+    option = flatbuffer_to_option(generate_qnn_executorch_option(compile_specs))
+    targets = option.target_options.targets if option.target_options else [option]
+    soc_models = {target.soc_info.soc_model for target in targets}
+    registry = getattr(_current_qnn_managers, "active_registry", None)
+    if registry is not None:
+        soc_models.update(soc_model for _, soc_model in registry._registry)
+    return soc_models
 
 
 def get_current_qnn_manager(

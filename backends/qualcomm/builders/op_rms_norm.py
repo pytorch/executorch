@@ -111,13 +111,15 @@ class RmsNormVisitor(NodeVisitor):
         weight_tensor_wrapper = self.define_tensor(
             weight_node,
             node,
-            weight_tensor,
+            weight_tensor.flatten(),
             PyQnnManager.Qnn_TensorType_t.QNN_TENSOR_TYPE_STATIC,
             nodes_to_wrappers,
+            # Another op can read a weight (1, ..., 1, N) in that shape.
+            wrapper_idx=weight_tensor.dim() - 1,
         )
 
         # Fake node, nn module seems to be inconsistent with document
-        bias_tensor = torch.zeros(weight_tensor.shape, dtype=weight_tensor.dtype)
+        bias_tensor = torch.zeros(normalized_shapes, dtype=weight_tensor.dtype)
         bias_node = torch.fx.Node(
             node.graph,
             node.name + "_runtime_bias",

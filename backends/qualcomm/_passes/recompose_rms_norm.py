@@ -20,6 +20,8 @@ from executorch.backends.qualcomm.builders.node_visitor import (
 )
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.partition.utils import get_backend_info
+from executorch.backends.qualcomm.serialization.qc_schema import QcomChipset
+from executorch.backends.qualcomm.utils.constants import QCOM_QUANT_ATTRS
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -197,6 +199,7 @@ class RecomposeRmsNorm(ExportPass):
         self.lifted_tensor_constants = {}
         self.allow_literal_scalars = False
         self.allow_buffer_scalars = False
+        self.rebuild_shared_norms = False
         self.written_values = set()
         self.written_buffer_targets = set()
         if edge_program is not None:
@@ -426,11 +429,13 @@ class RecomposeRmsNorm(ExportPass):
             if (
                 arg_val is not None
                 and input_val is not None
-                and len(arg_val.shape) == 1
-                and list(arg_val.shape) == [input_val.shape[-1]]
+                and self._is_weight(weight, input_val.shape[-1:])
             ):
                 return weight
         return None
+
+    def _is_weight(self, node, normalized_shape):
+        return node.meta["val"].shape == normalized_shape
 
     def _is_skipped(self, input_node, output_node, gamma_node):
         """
@@ -633,7 +638,10 @@ class RecomposeRmsNorm(ExportPass):
                 input_node is None
                 and self.htp_fp16
                 and dtype == torch.float32
-                and not rms_norm_pattern[2].meta.get("qnn_recomposed_rms_norm")
+                and (
+                    self.rebuild_shared_norms
+                    or not rms_norm_pattern[2].meta.get("qnn_recomposed_rms_norm")
+                )
             ):
                 # Preserve float32 accumulation when the weight or output cast
                 # prevents rebuilding the entire norm for HTP float16.
@@ -661,7 +669,50 @@ class RecomposeRmsNorm(ExportPass):
                 )
             output_node.replace_all_uses_with(rms_node)
             rms_node.meta = copy_meta(output_node.meta)
-            graph.eliminate_dead_code()
+            # eliminate_dead_code would walk the whole graph for each norm.
+            unused = [output_node]
+            while unused:
+                old_node = unused.pop()
+                inputs = old_node.all_input_nodes
+                graph.erase_node(old_node)
+                unused += [arg for arg in inputs if not (arg.users or arg.is_impure())]
 
         dead_code_elimination_pass(graph_module)
         return PassResult(graph_module, True)
+
+
+class RecomposeRmsNormInDelegate(RecomposeRmsNorm):
+    """
+    Rebuild the norms of an HTP delegate that RecomposeRmsNorm left decomposed,
+    for example because of a check elsewhere in the method. A norm that HTP
+    cannot always build (QNN SDK 2.51) stays decomposed: on SM8350, with a
+    quantized input, or with more than 2**17 values in its last dimension.
+    """
+
+    def __init__(self, edge_program, soc_models=()):
+        super().__init__(edge_program=edge_program)
+        # HTP runs the float ops of a delegate in float16, also without use_fp16.
+        self.htp_fp16 = True
+        self.rebuild_shared_norms = True
+        self.soc_models = soc_models
+
+    def _is_weight(self, node, normalized_shape):
+        # ExpandBroadcastTensorShape gave the weight the rank of the input, with a
+        # view_copy that ConstantFolding folds, unless forward writes the weight.
+        shape = node.meta["val"].shape
+        return (
+            not _is_call(node)
+            and shape[-1:] == normalized_shape
+            and shape.numel() == shape[-1]
+        )
+
+    def _get_input(self, pattern, dtype, output_node, gamma_node=None):
+        input_node = super()._get_input(pattern, dtype, output_node, gamma_node)
+        if (
+            input_node is None
+            or QcomChipset.SM8350 in self.soc_models
+            or QCOM_QUANT_ATTRS in input_node.meta
+            or input_node.meta["val"].shape[-1] > 2**17
+        ):
+            return None
+        return input_node
