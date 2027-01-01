@@ -36,6 +36,48 @@ examples/arm/run.sh --model_name=<model> --target=cortex-m55+int8 --bundleio
 ```
 This drives `aot_arm_compiler --bundleio`, invokes `build_test_runner.sh`, and launches the Corstone-300 FVP via `backends/arm/scripts/run_fvp.sh`.
 
+## Packed W4A8 linear
+
+Per-tensor linear weights with symmetric signed-int4 quantization (`[-8, 7]`,
+zero point 0) are packed during AOT lowering and dispatched to CMSIS-NN
+`arm_fully_connected_s4`. Input and output activations are int8; optional bias
+is int32. The packed matrix is the flattened logical `[out_features,
+in_features]` sequence, with the even element in the low nibble and signed
+two's-complement nibble values. Odd total element counts use a zero high-nibble
+pad. Logical dimensions are carried separately from the packed byte tensor.
+
+The pinned v8.1.0 kernel has MVE, DSP, and scalar implementations, accepts odd
+accumulation depths, reads bias directly, ignores `filter_offset`, and requires
+no scratch buffer. Lowering only selects it for per-tensor int8-activation
+configurations with zero weight zero point and an int4 weight range. Other
+weight ranges keep the existing int8 path; per-channel weights keep the
+existing per-channel int8 path.
+
+Select the W4A8 preset for linear nodes during quantization.
+
+```python
+import torch
+from executorch.backends.cortex_m.quantizer import INT4_PER_TENSOR_CONFIG
+from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
+
+quantizer = CortexMQuantizer().set_node_target(
+    torch.ops.aten.linear.default, INT4_PER_TENSOR_CONFIG
+)
+```
+
+Use this preset for linear only. Convolutions have no packed int4 path yet, so
+targeting one limits its weights to the 4-bit range but still stores them as
+int8, losing precision without saving space.
+
+Run the packing, lowering, and reference tests from the repository root.
+
+```sh
+python -m pytest backends/cortex_m/test/ops/test_linear.py -k 'int4 or s4 or dialect_linear_a8w4'
+```
+
+The `cortex_m_kernel_tests` target also checks packed s4 output against an
+integer reference and rejects malformed buffers.
+
 ## Supported operators
 Refer to `backends/cortex_m/test/ops` for currently supported accelerated ops/dtypes. Additionally, the quantizer targets pure "data-movement ops" such as data copies, slicing and concatenations to use quantized dtypes using the portable-kernels operator library.
 In general however, operators not supported by Cortex-M are kept in `fp32` using non-accelerated portable-kernels. It is recommended to analyze the graph after lowering to understand how much of the graph has been accelerated.

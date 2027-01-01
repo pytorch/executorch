@@ -25,6 +25,14 @@ from torchao.quantization.pt2e.quantizer import (
 )
 
 # ----------------- QUANTIZATION SPEC PRESETS -----------------
+INT4_WEIGHT_PER_TENSOR_QSPEC = QuantizationSpec(
+    quant_min=-8,
+    quant_max=7,
+    dtype=torch.int8,
+    observer_or_fake_quant_ctr=MinMaxObserver,
+    qscheme=torch.per_tensor_symmetric,
+)
+
 INT8_WEIGHT_PER_TENSOR_QSPEC = QuantizationSpec(
     dtype=torch.int8,
     observer_or_fake_quant_ctr=MinMaxObserver,
@@ -197,6 +205,15 @@ class CortexMQuantizationConfig(QuantizationConfig):
 
 
 # ----------------- QUANTIZATION CONFIG PRESETS -----------------
+INT4_PER_TENSOR_CONFIG = CortexMQuantizationConfig(
+    INT8_ACTIVATION_PER_TENSOR_QSPEC,
+    INT8_ACTIVATION_PER_TENSOR_QSPEC,
+    INT4_WEIGHT_PER_TENSOR_QSPEC,
+    _get_int32_bias_qspec,
+    f"{__name__}.INT4_PER_TENSOR_CONFIG",
+)
+
+
 INT8_PER_TENSOR_CONFIG = CortexMQuantizationConfig(
     INT8_ACTIVATION_PER_TENSOR_QSPEC,
     INT8_ACTIVATION_PER_TENSOR_QSPEC,

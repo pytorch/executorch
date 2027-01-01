@@ -23,6 +23,7 @@ from executorch.backends.cortex_m.utils import (
     quantize_per_tensor_cmsis,
     requantize_cmsis,
     SHIFT_INT8,
+    unpack_int4,
 )
 from executorch.exir._warnings import experimental
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -532,8 +533,8 @@ def quantized_linear_impl(
     input_offset: int,
     filter_offset: int,
     output_offset: int,
-    requantize_multipliers: torch.Tensor,
-    requantize_shifts: torch.Tensor,
+    requantize_multipliers: int | torch.Tensor,
+    requantize_shifts: int | torch.Tensor,
     activation_max: int,
     activation_min: int,
 ) -> torch.Tensor:
@@ -594,6 +595,101 @@ register_fake("cortex_m::quantized_linear_per_channel")(quantized_linear_meta)
 impl(lib, "quantized_linear_per_channel", "CompositeExplicitAutograd")(
     quantized_linear_impl
 )
+
+
+_LINEAR_S4_ARGS = (
+    "Tensor input, Tensor weights, Tensor? bias, int[] weight_shape, "
+    "int input_offset, int output_offset, int requantize_multiplier, "
+    "int requantize_shift, int activation_max, int activation_min"
+)
+lib.define(f"quantized_linear_s4({_LINEAR_S4_ARGS}) -> Tensor")
+lib.define(
+    f"quantized_linear_s4.out({_LINEAR_S4_ARGS}, *, Tensor(a!) out) -> Tensor(a!)"
+)
+
+
+def _check_quantized_linear_s4_args(
+    input: torch.Tensor,
+    weights: torch.Tensor,
+    bias: torch.Tensor | None,
+    weight_shape: Sequence[int],
+) -> tuple[int, int]:
+    if input.dim() < 1 or len(weight_shape) != 2:
+        raise ValueError(
+            "quantized_linear_s4: expected input rank >= 1 and 2-D weight shape"
+        )
+    out_features, in_features = map(int, weight_shape)
+    if (
+        in_features <= 0
+        or out_features <= 0
+        or input.dtype != torch.int8
+        or input.shape[-1] != in_features
+        or weights.dim() != 1
+        or weights.dtype not in (torch.int8, torch.uint8)
+        or weights.numel() != (in_features * out_features + 1) // 2
+        or (
+            bias is not None
+            and (
+                bias.dtype != torch.int32
+                or bias.dim() != 1
+                or bias.numel() != out_features
+            )
+        )
+    ):
+        raise ValueError(
+            "quantized_linear_s4: packed weights must contain exactly two "
+            "signed int4 values per byte for the logical weight shape, with "
+            "matching int8 input and optional int32 bias"
+        )
+    return out_features, in_features
+
+
+@register_fake("cortex_m::quantized_linear_s4")  # type: ignore[misc]
+def quantized_linear_s4_meta(
+    input: torch.Tensor,
+    weights: torch.Tensor,
+    bias: torch.Tensor | None,
+    weight_shape: Sequence[int],
+    input_offset: int,
+    output_offset: int,
+    requantize_multiplier: int,
+    requantize_shift: int,
+    activation_max: int,
+    activation_min: int,
+) -> torch.Tensor:
+    out_features, _ = _check_quantized_linear_s4_args(
+        input, weights, bias, weight_shape
+    )
+    return input.new_empty((*input.shape[:-1], out_features))
+
+
+@impl(lib, "quantized_linear_s4", "CompositeExplicitAutograd")  # type: ignore[misc]
+def quantized_linear_s4_impl(
+    input: torch.Tensor,
+    weights: torch.Tensor,
+    bias: torch.Tensor | None,
+    weight_shape: Sequence[int],
+    input_offset: int,
+    output_offset: int,
+    requantize_multiplier: int,
+    requantize_shift: int,
+    activation_max: int,
+    activation_min: int,
+) -> torch.Tensor:
+    _check_quantized_linear_s4_args(input, weights, bias, weight_shape)
+    return quantized_linear_impl(
+        input,
+        unpack_int4(weights, weight_shape),
+        bias,
+        None,
+        input_offset,
+        0,
+        output_offset,
+        requantize_multiplier,
+        requantize_shift,
+        activation_max,
+        activation_min,
+    )
 
 
 # ===================================================================
