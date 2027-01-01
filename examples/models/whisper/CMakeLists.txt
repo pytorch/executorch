@@ -109,15 +109,16 @@ target_include_directories(whisper_runner PUBLIC ${_common_include_directories})
 target_link_libraries(whisper_runner PUBLIC ${_link_libraries})
 target_compile_options(whisper_runner PUBLIC ${_common_compile_options})
 
-option(WHISPER_BUILD_TESTS "Build Whisper runner tests" OFF)
-if(WHISPER_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_test(
-    NAME whisper_wav_input
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_wav_input.py
-            $<TARGET_FILE:whisper_runner>
-  )
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME whisper_wav_input
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_wav_input.py
+              $<TARGET_FILE:whisper_runner>
+    )
+  endif()
 endif()
 
 # On Windows, copy required DLLs to the executable directory

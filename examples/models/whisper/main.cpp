@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<Module> processor;
 
   if (FLAGS_audio_path.empty()) {
-    std::fprintf(stderr, "audio_path flag must be provided.\n");
+    ET_LOG(Error, "audio_path flag must be provided.");
     return 1;
   }
 
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
   if (!audio.ok()) {
     std::fprintf(
         stderr,
-        "Failed to load WAV file: %s. Use a WAV with 8, 16, 24, or 32-bit PCM or 32-bit float audio.\n",
+        "Failed to load WAV file: %s. Check that it is a supported WAV file.\n",
         FLAGS_audio_path.c_str());
     return 1;
   }
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
       std::make_unique<Module>(FLAGS_processor_path, Module::LoadMode::Mmap);
   auto load_error = processor->load();
   if (load_error != ::executorch::runtime::Error::Ok) {
-    std::fprintf(stderr, "Failed to load preprocessor module.\n");
+    ET_LOG(Error, "Failed to load preprocessor module.");
     return 1;
   }
 
