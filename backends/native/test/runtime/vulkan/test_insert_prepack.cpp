@@ -6,6 +6,8 @@
 
 #include <executorch/backends/native/runtime/vulkan/passes/InsertPrepack.h>
 
+#include <utility>
+
 #include <gtest/gtest.h>
 
 namespace ptn::vulkan {
@@ -206,6 +208,31 @@ TEST(InsertPrepackTest, SharesStoredRopeFrequencies) {
   for (NodeId id : {2, 3}) {
     EXPECT_EQ(method.graph.node(id).inputs.back().arg.as_tensor().id, 4);
   }
+}
+
+TEST(InsertPrepackTest, PrepacksByDefaultAndDoesNotRepackPrepackNodes) {
+  Method method = make_method();
+  method.graph.node(2).target = "torch.ops.aten.sub.Tensor";
+  method.graph.node(3).target = "torch.ops.aten.linear.default";
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(
+      method.graph.node(2).input_value_ids(), (std::vector<ValueId>{0, 4}));
+  EXPECT_EQ(insert_prepack_nodes(method), 0);
+}
+
+TEST(InsertPrepackTest, PrepacksStoredActivationsAndEmbeddingIndices) {
+  Method method = make_method();
+  auto& linear = method.graph.node(2);
+  linear.target = "torch.ops.aten.linear.default";
+  std::swap(linear.inputs[0], linear.inputs[1]);
+  method.graph.node(3).target = "torch.ops.aten.embedding.default";
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(
+      method.graph.node(2).input_value_ids(), (std::vector<ValueId>{4, 0}));
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 4}));
 }
 
 TEST(InsertPrepackTest, LeavesSelfPrepackingOpUntouched) {
