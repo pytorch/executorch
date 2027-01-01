@@ -891,8 +891,8 @@ class PowConfig(GenericNodePartitionerConfig):
 
         power = node.args[1]
 
-        if not isinstance(power, int):
-            why(node, reason=f"only support int powers, got {power}")
+        if not isinstance(power, (int, float)):
+            why(node, reason=f"only support numeric powers, got {power}")
             return False
 
         if power != 2:
