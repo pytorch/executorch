@@ -182,6 +182,8 @@ existing export recipe, or working with a custom architecture.
   - Use the [experimental Transformers exporter](https://huggingface.co/docs/transformers/en/exporters) for broad programmatic XNNPACK or CUDA export, or {doc}`llm/export-llm-optimum` for tested task-level recipes and higher-level APIs.
 * - Using a custom PyTorch model
   - Follow {doc}`getting-started` for the standard export flow, then consult {doc}`using-executorch-export` for advanced lowering options.
+* - Using a TorchScript model
+  - Follow {doc}`torchscript-migration` to save its weights and some results, export the model and check it.
 * - Model requires dynamic shapes
   - See the dynamic shapes section in {doc}`using-executorch-export` and the {doc}`export-overview` for constraints.
 * - Model uses unsupported operators

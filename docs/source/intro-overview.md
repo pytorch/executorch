@@ -34,7 +34,9 @@ allow PyTorch models to run on devices with limited resources. ExecuTorch has a
 significantly smaller memory size and a dynamic memory footprint resulting in
 superior performance and portability compared to PyTorch Mobile. Also, ExecuTorch
 does not rely on TorchScript, and instead leverages PyTorch 2 compiler and export
-functionality for on-device execution of PyTorch models.
+functionality for on-device execution of PyTorch models. To move an
+existing TorchScript model, see
+[Moving from TorchScript to ExecuTorch](torchscript-migration.md).
 
 Read more in-depth technical overview topics about ExecuTorch:
 
