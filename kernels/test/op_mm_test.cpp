@@ -110,6 +110,13 @@ TEST_F(OpMmOutTest, EmptyInputWithEmptyOutTensorPasses) {
   EXPECT_TENSOR_EQ(op_mm_out(x, y, out), expected);
 }
 
+TEST_F(OpMmOutTest, EmptyInnerDimFillsZeros) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor out = tf.ones({2, 3});
+  op_mm_out(tf.make({2, 0}, {}), tf.make({0, 3}, {}), out);
+  EXPECT_TENSOR_EQ(out, tf.zeros({2, 3}));
+}
+
 TEST_F(OpMmOutTest, InfinityTensorPasses) {
   TensorFactory<ScalarType::Float> tff;
 

@@ -10,6 +10,7 @@ import ctypes
 import functools
 import operator
 import unittest
+from contextlib import nullcontext
 from typing import Tuple
 
 import executorch.backends.vulkan.test.utils as test_utils
@@ -1862,6 +1863,32 @@ class TestVulkanBackend(unittest.TestCase):
             sample_inputs,
         )
 
+    def test_vulkan_backend_cat_promoted_inputs(self):
+        class Cat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y])
+
+        self.lower_module_and_test_output(
+            Cat(), (torch.randn(2), torch.tensor([1, -2], dtype=torch.int32))
+        )
+
+    def test_vulkan_backend_cat_highdim(self):
+        class OuterCat(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.cat([x, y, x, y], dim=0)
+
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.randn(2, 3, 4, 2, 5), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(), (torch.empty(0), torch.randn(1, 3, 4, 2, 5))
+        )
+        self.lower_module_and_test_output(
+            OuterCat(),
+            (torch.randn((2,) * 9), torch.randn((2,) * 9)),
+            expect_no_delegates=True,
+        )
+
     def test_vulkan_backend_cat_with_zero_size(self):
         class TestModule(torch.nn.Module):
             def __init__(self):
@@ -3702,6 +3729,23 @@ class TestVulkanBackend(unittest.TestCase):
             atol=1e-2,
             rtol=1e-1,
         )
+
+    def test_vulkan_backend_xnnpack_pt2e_quantized_conv_with_valid_padding(self):
+        torch.manual_seed(0)
+        sample_inputs = (torch.randn(1, 8, 9, 9),)
+        quantizer = XNNPACKQuantizer()
+        quantizer.set_global(get_symmetric_quantization_config(is_per_channel=True))
+        # The op for 1x1 convolutions ignores groups, so the second one must not load
+        for groups, check in ((1, nullcontext()), (2, self.assertRaises(RuntimeError))):
+            with self.subTest(groups=groups):
+                module = torch.nn.Conv2d(8, 8, 1, padding="valid", groups=groups)
+                edge = quantize_and_lower_module(module, sample_inputs, quantizer)
+                program = edge.to_executorch()
+                self.check_vk_delegation(program)
+                with check:
+                    self.run_delegated_model_and_check_output(
+                        program, module, sample_inputs, atol=5e-2
+                    )
 
     @disable_test("Cannot run on swiftshader due to no integer dot product support")
     def test_vulkan_backend_xnnpack_pt2e_quantized_conv_sequence_all_reduced(self):

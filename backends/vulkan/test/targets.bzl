@@ -1,11 +1,27 @@
 load("@fbsource//tools/build_defs:fb_native_wrapper.bzl", "fb_native")
-load(":compute_api_tests.bzl", "define_compute_api_test_targets")
+load(":compute_api_tests.bzl", "define_compute_api_test_targets", "vulkan_lavapipe_test")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets(is_fbcode = False):
     """Combined fbcode + xplat targets for backends/vulkan/test."""
     if is_fbcode:
+        vulkan_lavapipe_test(
+            name = "vulkan_fp16_staging_test",
+            srcs = ["float_to_half_staging_test.cpp"],
+            env = {"ETVK_REQUIRE_FP16_BUFFERS": "1"},
+        )
+
+        python_unittest(
+            name = "test_vulkan_shader_names",
+            srcs = ["test_vulkan_shader_names.py"],
+            env = {
+                "ETVK_SHADER_TEST_ROOT": "$(location //executorch/backends/vulkan:shader_name_test_sources)",
+                "ETVK_NATIVE_SHADER_ROOT": "$(location //executorch/backends/native/runtime/vulkan:vulkan_shaders)",
+            },
+            deps = ["//executorch/backends/vulkan:gen_vulkan_spv_lib"],
+        )
+
         python_unittest(
             name = "test_vulkan_delegate",
             srcs = [
@@ -54,6 +70,7 @@ def define_common_targets(is_fbcode = False):
             name = "test_vulkan_graph_builder",
             srcs = ["test_vulkan_graph_builder.py"],
             deps = [
+                "//executorch/backends/vulkan/_passes:vulkan_passes",
                 "//caffe2:torch",
                 "//executorch/backends/vulkan/serialization:lib",
                 "//executorch/backends/vulkan:vulkan_preprocess",

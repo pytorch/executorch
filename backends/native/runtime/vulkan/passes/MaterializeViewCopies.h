@@ -6,17 +6,14 @@
 
 #pragma once
 
-#include <cstddef>
 #include <vector>
 
 #include <executorch/backends/native/runtime/graph/Graph.h>
 
 namespace ptn::vulkan {
 
-// Rewrites selected metadata views as copies, retaining mutated alias groups.
-size_t materialize_view_copies(
-    Graph& graph,
-    const std::vector<ValueId>& value_ids);
+// Rewrites a metadata view as a copy if its alias group permits it.
+bool materialize_view_copy(Graph& graph, Node& node);
 
 // ET-VK views keep the sizes they were built with, and only aten.view gets a
 // resize hook, so permute, transpose, select, squeeze, unsqueeze and alias of a

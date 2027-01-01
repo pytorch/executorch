@@ -137,6 +137,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     FuseConsecutiveRescalesPass,
     FuseConsecutiveSlicesPass,
     FuseConstantArgsPass,
+    FuseConvPaddingPass,
     FuseDuplicateUsersPass,
     FuseEqualPlaceholdersPass,
     FuseIdenticalInputTransformsPass,
@@ -873,6 +874,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 # Run after decompositions and rescale fusion so newly introduced
                 # INT32 elementwise operations receive the same legalization.
                 *narrow_elementwise_passes,
+                FuseConvPaddingPass(),
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
                 PropagateMXFPCastsPass(),
