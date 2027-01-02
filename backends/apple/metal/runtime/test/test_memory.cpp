@@ -412,6 +412,23 @@ TEST_F(MetalMemoryTest, FailedInitLeavesNothingBehind) {
     }
   }
   EXPECT_TRUE(metal_release_delegate(&other));
+  ASSERT_TRUE(tensors.empty());
+
+  // With no other delegate loaded, everything is reset.
+  ModelData data(library);
+  executorch::runtime::BackendInitContext context(
+      /*runtime_allocator=*/nullptr,
+      /*event_tracer=*/nullptr,
+      /*method_name=*/nullptr,
+      &data);
+  const std::string keys = "init_test_so\ninit_test_weights";
+  FreeableBuffer processed(keys.data(), keys.size(), /*free_fn=*/nullptr);
+  AOTITensorHandle stray = nullptr;
+  std::vector<float> memory(4, 0.0f);
+  ASSERT_EQ(createFromBlob(memory.data(), &stray), Error::Ok);
+  EXPECT_FALSE(backend->init(context, &processed, {}).ok());
+  EXPECT_TRUE(tensors.empty());
+  EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 class MetalGraphViewTest : public MetalMemoryTest {
