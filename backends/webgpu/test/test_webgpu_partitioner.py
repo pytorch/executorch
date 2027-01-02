@@ -421,6 +421,105 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 ]
                 self.assertNotIn("aten.hardsigmoid.default", ops)
 
+    def test_preserved_op_on_constant_data_is_decomposed(self) -> None:
+        # partition() drops a partition that reads only scalar constants, so a
+        # preserved op whose input is computed from them must decompose, or the
+        # export fails on it. fmod runs on the CPU, so nothing else gives the
+        # partition an input. upsample_nearest2d has no decomposition: it stays,
+        # undelegated.
+        ops = {
+            "hardsigmoid": torch.nn.functional.hardsigmoid,
+            "hardswish": torch.nn.functional.hardswish,
+            "silu": torch.nn.functional.silu,
+            "pixel_shuffle": lambda x: torch.nn.functional.pixel_shuffle(x, 2),
+            "upsample_nearest2d": lambda x: torch.nn.functional.interpolate(
+                x, scale_factor=2.0, mode="nearest"
+            ),
+        }
+        for name, op in ops.items():
+            exported_program = torch.export.export(
+                ElementwiseModule(
+                    lambda x, op=op: (op(torch.full((1, 4, 2, 2), 0.5) / 3), x.fmod(x))
+                ),
+                (torch.randn(4),),
+            )
+            partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+            for partitioner in partitioners:
+                with self.subTest(op=name, partitioner=type(partitioner).__name__):
+                    edge = to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    targets = [
+                        getattr(node.target, "__name__", str(node.target))
+                        for module in edge.exported_program().graph_module.modules()
+                        if isinstance(module, torch.fx.GraphModule)
+                        for node in module.graph.nodes
+                    ]
+                    self.assertEqual(
+                        any(name in target for target in targets),
+                        name == "upsample_nearest2d",
+                    )
+
+    def test_preserved_op_on_a_dynamic_size_is_decomposed(self) -> None:
+        # Here the input's size reaches the op but its data does not. The CPU
+        # also needs the size (for randn), so the partition reads a symbolic int
+        # and scalar constants, and is dropped like one that reads only those.
+        exported_program = torch.export.export(
+            ElementwiseModule(
+                lambda x: (
+                    torch.nn.functional.hardsigmoid(
+                        torch.full((x.shape[0], 4), 0.5) / 3
+                    ),
+                    torch.randn((x.shape[0], 4)),
+                )
+            ),
+            (torch.randn(3, 4),),
+            dynamic_shapes=({0: torch.export.Dim("batch", min=2, max=8)},),
+        )
+        partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+        for partitioner in partitioners:
+            with self.subTest(partitioner=type(partitioner).__name__):
+                edge = to_edge_transform_and_lower(
+                    exported_program, partitioner=[partitioner]
+                )
+                targets = [node.target for node in edge.exported_program().graph.nodes]
+                self.assertNotIn(exir_ops.edge.aten.hardsigmoid.default, targets)
+
+    def test_preserved_op_on_tensor_data_stays_whole(self) -> None:
+        # The other direction of the test above: a buffer, or an input that
+        # arrives through an op with several outputs, is not a scalar constant.
+        class BufferModule(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("table", torch.randn(4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.fmod(x, torch.nn.functional.hardsigmoid(self.table / 3))
+
+        modules = {
+            "buffer": BufferModule(),
+            "split": ElementwiseModule(
+                lambda x: torch.nn.functional.hardsigmoid(x.split(2, 1)[0])
+            ),
+        }
+        for name, module in modules.items():
+            exported_program = torch.export.export(module, (torch.randn(3, 4),))
+            partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+            for partitioner in partitioners:
+                with self.subTest(input=name, partitioner=type(partitioner).__name__):
+                    edge = to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    delegated_ops = [
+                        getattr(node.target, "__name__", str(node.target))
+                        for _, lowered in (
+                            edge.exported_program().graph_module.named_children()
+                        )
+                        if hasattr(lowered, "original_module")
+                        for node in lowered.original_module.graph.nodes
+                    ]
+                    self.assertIn("aten.hardsigmoid.default", delegated_ops)
+
     def test_declined_op_without_decomposition_stays_on_cpu(self) -> None:
         # upsample_nearest2d stays whole whatever the partitioner answers, so a
         # declined one must not fail the check for leftover preserved ops.

@@ -76,6 +76,26 @@ logger: logging.Logger = logging.getLogger("")
 logger.setLevel(logging.INFO)
 
 
+def reads_tensor_data(node: torch.fx.Node) -> bool:
+    """Whether `node` is computed from a tensor other than a scalar constant.
+
+    partition() drops a partition whose tensor inputs are all scalar constants.
+    The walk follows tensor values only, because a partition can also start at a
+    symbolic int, which does not count as a tensor input.
+    """
+    stack, seen = [node], {node}
+    while stack:
+        for arg in stack.pop().all_input_nodes:
+            if arg in seen or not utils.is_tensor_node(arg):
+                continue
+            seen.add(arg)
+            if arg.op == "call_function":
+                stack.append(arg)
+            elif maybe_get_fake_constant(arg.meta["val"]) is None:
+                return True
+    return False
+
+
 class VulkanSupportedOperators(OperatorSupportBase):
     def __init__(
         self,
@@ -597,9 +617,10 @@ class VulkanPartitioner(Partitioner):
         # Keep an op whole only where this partitioner will take it. A node it
         # declines (operator or module filters, limits, dtypes) is decomposed
         # instead, so its pieces can run elsewhere; kept whole, it would reach
-        # no backend and fail the export. The same goes for control-flow
-        # submodules, e.g. a torch.cond branch: only the top-level graph is
-        # partitioned.
+        # no backend and fail the export. The same goes for an op computed from
+        # scalar constants only, whose partition may be dropped, and for
+        # control-flow submodules, e.g. a torch.cond branch: only the top-level
+        # graph is partitioned.
         preserved = {op: aten_to_edge(op) for op in ops_not_to_decompose}
         edge_ops = set(preserved.values())
         supported = self.make_supported_operators(
@@ -614,7 +635,7 @@ class VulkanPartitioner(Partitioner):
             edge_op = target if target in edge_ops else preserved.get(target)
             if node.op != "call_function" or edge_op is None:
                 return True
-            if node.graph is not ep.graph_module.graph:
+            if node.graph is not ep.graph_module.graph or not reads_tensor_data(node):
                 return False
             node.target = edge_op
             try:
