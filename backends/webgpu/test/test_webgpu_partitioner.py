@@ -421,11 +421,12 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 ]
                 self.assertNotIn("aten.hardsigmoid.default", ops)
 
-    def test_preserved_op_on_generated_data_is_delegated(self) -> None:
+    def test_preserved_op_in_dropped_partition_is_delegated(self) -> None:
         # partition() drops a partition whose tensor inputs are all scalar
-        # constants, here the 3 of a division. A preserved op in it still has to
-        # be delegated whole, or the export fails. fmod and cumsum run on the CPU,
-        # so nothing else gives the partition an input.
+        # constants, here the 3 of a division, or that has no outputs, here one
+        # that ends in a check. A preserved op in it still has to be delegated
+        # whole, or the export fails. fmod and cumsum run on the CPU, so nothing
+        # else gives the partition an input.
         functional = torch.nn.functional
 
         def grid() -> torch.Tensor:
@@ -441,6 +442,11 @@ class TestWebGPUPartitioner(unittest.TestCase):
             steps = torch.div(torch.arange(4).float(), 2, rounding_mode="floor")
             return x.fmod((y / 20.0 ** (2 * steps / 4)).sin())
 
+        def only_checked(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            value = functional.hardsigmoid(y).to(torch.int32).view(-1)[0].item()
+            torch._check(value >= 0)
+            return x.fmod(x)
+
         cases = [
             ("hardsigmoid", lambda x: (functional.hardsigmoid(grid() / 3), x.fmod(x))),
             ("hardswish", lambda x: (functional.hardswish(grid() / 3), x.fmod(x))),
@@ -455,6 +461,8 @@ class TestWebGPUPartitioner(unittest.TestCase):
             ),
             ("hardswish", divided_next_to_it),
             ("upsample_nearest2d", detr_mask_encoding),
+            ("hardsigmoid", lambda x: only_checked(x, x)),
+            ("hardsigmoid", lambda x: only_checked(x, grid() / 3)),
         ]
         for i, (name, function) in enumerate(cases):
             partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]

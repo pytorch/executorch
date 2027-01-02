@@ -724,10 +724,10 @@ class VulkanPartitioner(Partitioner):
             # The export stops if one returns nothing or reads only scalars (see #22310)
             if not outputs or (is_scalar and all(is_scalar)):
                 for node in partition.nodes:
-                    # An op kept whole must still be delegated, or the export
-                    # fails. In a partition of its own it does not read the
-                    # scalars, which are operands of the ops around it.
-                    if outputs and node.target in self.preserved_ops:
+                    # If ops_to_not_decompose kept the op whole, the export fails
+                    # unless it is delegated. A partition of its own has an output
+                    # and does not read the scalars: the ops around it do.
+                    if node.target in self.preserved_ops:
                         tag = f"tag{partition.id}_{node.name}"
                         node.meta["delegation_tag"] = tag
                         partition_tags[tag] = self.delegation_spec
