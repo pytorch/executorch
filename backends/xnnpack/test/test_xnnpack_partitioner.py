@@ -173,7 +173,7 @@ class TestXnnpackPartitioner(unittest.TestCase):
 
         # Convert to edge and lower to executorch
         edge = to_edge({"forward": ep_fwd, "forward_2": ep_fwd_2})
-        lowered = edge.to_backend(XnnpackPartitioner(force_fp32_dynamic_linear=True))
+        lowered = edge.to_backend(XnnpackPartitioner())
         executorch = lowered.to_executorch()
 
         # Check that graph is fully delegated.

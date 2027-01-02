@@ -190,7 +190,7 @@ fbcode_target(_kind = runtime.python_test,
 
 fbcode_target(_kind = runtime.python_test,
     name = "test_xnnpack_partitioner",
-    srcs = ["test_xnnpack_partitioner.py"],
+    srcs = ["test_xnnpack_partitioner.py", "test_xnnpack_partition_options.py"],
     deps = [
         "//caffe2:torch",
         "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
