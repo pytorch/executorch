@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <new>
+#include <numeric>
 #include <vector>
 
 #include <executorch/backends/apple/metal/runtime/shims/et_metal.h>
@@ -832,6 +833,111 @@ TEST_F(MetalGraphViewTest, RegionOverAnotherTensorIsRefused) {
           outer, 2, kMatrixSizes, kMatrixStrides, /*storage_offset=*/4, &view),
       Error::Ok);
   EXPECT_EQ(view, nullptr);
+}
+
+// CPU memory the runtime did not allocate has no known end, so a handle at the
+// address of another one can reach further. The region there then covers it
+// too, or kernels would read past the end of the region's buffer.
+TEST_F(MetalGraphViewTest, CpuRegionCoversLongerHandlesAtItsViews) {
+  const int64_t two = 2;
+  const int64_t four = 4;
+  const int64_t eight = 8;
+  auto region_covers = [](void* start, size_t count) {
+    void* base = nullptr;
+    bool cpu = false;
+    size_t nbytes = 0;
+    return metal_find_memory(start, &base, &cpu, &nbytes) && cpu &&
+        base == start && nbytes >= count * sizeof(float);
+  };
+  for (const bool at_start : {true, false}) {
+    SCOPED_TRACE(at_start ? "at the region's start" : "at a view inside it");
+    std::vector<float> memory(12);
+    std::iota(memory.begin(), memory.end(), 1.0f);
+    AOTITensorHandle blob = nullptr;
+    ASSERT_EQ(createFromBlob(memory.data(), &blob), Error::Ok);
+    AOTITensorHandle view = nullptr;
+    ASSERT_EQ(
+        aoti_torch__reinterpret_tensor(
+            blob, 1, &two, &kStride, /*storage_offset=*/2, &view),
+        Error::Ok);
+    ASSERT_TRUE(region_covers(memory.data(), 4));
+    AOTITensorHandle longer = nullptr;
+    ASSERT_EQ(
+        aoti_torch__reinterpret_tensor(
+            at_start ? blob : view,
+            1,
+            &eight,
+            &kStride,
+            /*storage_offset=*/0,
+            &longer),
+        Error::Ok);
+    EXPECT_TRUE(region_covers(memory.data(), at_start ? 8 : 10));
+    AOTITensorHandle out = nullptr;
+    ASSERT_EQ(
+        aoti_torch_empty_strided(
+            1, &eight, &kStride, kFloat32, kDeviceMps, 0, &out),
+        Error::Ok);
+    queueCopy(*longer, *out, 8);
+    getCurrentMetalStream()->synchronize(SyncType::COMMIT_AND_WAIT);
+    const auto* got = static_cast<const float*>(out->const_data_ptr());
+    const auto begin = memory.begin() + (at_start ? 0 : 2);
+    EXPECT_EQ(
+        std::vector<float>(got, got + 8), std::vector<float>(begin, begin + 8));
+    for (AOTITensorHandle handle : {view, longer, blob}) {
+      EXPECT_EQ(aoti_torch_delete_tensor_object(handle), Error::Ok);
+    }
+    EXPECT_FALSE(metal_is_device_pointer(memory.data()));
+  }
+
+  // The longer handle can also be there first, and the region come from a
+  // view of a shorter one.
+  std::vector<float> memory(8, 1.0f);
+  AOTITensorHandle blob = nullptr;
+  ASSERT_EQ(
+      createStridedBlob(memory.data(), {eight}, {kStride}, &blob), Error::Ok);
+  AOTITensorHandle shorter = nullptr;
+  ASSERT_EQ(
+      aoti_torch__reinterpret_tensor(
+          blob, 1, &four, &kStride, /*storage_offset=*/0, &shorter),
+      Error::Ok);
+  AOTITensorHandle view = nullptr;
+  ASSERT_EQ(
+      aoti_torch__reinterpret_tensor(
+          shorter, 1, &two, &kStride, /*storage_offset=*/2, &view),
+      Error::Ok);
+  EXPECT_TRUE(region_covers(memory.data(), 8));
+}
+
+// Such a longer handle must not reach into memory it is not ordered with, as
+// a blob of that size must not.
+TEST_F(MetalGraphViewTest, LongerHandleOverOtherMemoryIsRefused) {
+  const int64_t two = 2;
+  const int64_t eight = 8;
+  std::vector<float> memory(12, 0.0f);
+  auto longer_than = [&](AOTITensorHandle handle) {
+    AOTITensorHandle longer = nullptr;
+    return aoti_torch__reinterpret_tensor(
+        handle, 1, &eight, &kStride, /*storage_offset=*/0, &longer);
+  };
+  AOTITensorHandle blob = nullptr;
+  ASSERT_EQ(createFromBlob(memory.data(), &blob), Error::Ok);
+  AOTITensorHandle other = nullptr;
+  ASSERT_EQ(createFromBlob(memory.data() + 6, &other), Error::Ok);
+  AOTITensorHandle other_view = nullptr;
+  ASSERT_EQ(
+      aoti_torch__reinterpret_tensor(
+          other, 1, &two, &kStride, /*storage_offset=*/2, &other_view),
+      Error::Ok);
+  // No region at `blob`, but one within reach.
+  EXPECT_NE(longer_than(blob), Error::Ok);
+  // A region at `blob`, which would have to grow into the other one.
+  AOTITensorHandle view = nullptr;
+  ASSERT_EQ(
+      aoti_torch__reinterpret_tensor(
+          blob, 1, &two, &kStride, /*storage_offset=*/2, &view),
+      Error::Ok);
+  EXPECT_NE(longer_than(blob), Error::Ok);
+  EXPECT_NE(longer_than(view), Error::Ok);
 }
 
 // A tensor made from a blob at an offset into a Metal buffer is bound into
@@ -2000,6 +2106,29 @@ TEST_F(MetalGraphViewTest, FreeingAConstantsOwnBufferIsRefused) {
   EXPECT_EQ(aoti_torch_mps_free(constants), Error::Ok);
 }
 
+// A constant's own buffer is not a constants buffer: a constant copied into it
+// would get a second buffer over the same bytes, and freeing the real constants
+// buffer would leave its record behind, limiting a later buffer there.
+TEST_F(MetalGraphViewTest, ConstantsAreNotCopiedIntoAConstant) {
+  void* constants = nullptr;
+  ASSERT_EQ(aoti_torch_mps_malloc(&constants, 12 * sizeof(float)), Error::Ok);
+  std::vector<float> data(8, 1.0f);
+  auto copy = [&](void* buffer, size_t offset, size_t count) {
+    return aoti_torch_mps_memcpy(
+        buffer,
+        offset * sizeof(float),
+        0,
+        count * sizeof(float),
+        reinterpret_cast<uint8_t*>(data.data()));
+  };
+  ASSERT_EQ(copy(constants, 4, 8), Error::Ok);
+  auto* constant = static_cast<float*>(constants) + 4;
+  EXPECT_NE(copy(constant, 4, 4), Error::Ok);
+  EXPECT_NE(copy(constant, 0, 4), Error::Ok);
+  EXPECT_EQ(copy(constants, 4, 8), Error::Ok);
+  EXPECT_EQ(aoti_torch_mps_free(constants), Error::Ok);
+}
+
 // An empty view is bound at its parent's start but stands for its own offset:
 // views of it are offset from there, so one past the end of the allocation is
 // refused, and one inside it lands where it belongs, also through a copy.
@@ -2447,6 +2576,35 @@ TEST_F(MetalGraphViewTest, EmptyBlobDoesNotHoldItsAddress) {
       Error::Ok);
   EXPECT_EQ(aoti_torch_delete_tensor_object(view), Error::Ok);
   EXPECT_EQ(aoti_torch_delete_tensor_object(blob), Error::Ok);
+}
+
+// A range that wraps around the address space is refused, rather than checked
+// against the memory at the address it wraps to.
+TEST_F(MetalGraphViewTest, RangesThatWrapAreRefused) {
+  // A blob of 8 floats in the last 16 bytes of the address space.
+  AOTITensorHandle blob = nullptr;
+  EXPECT_NE(
+      createStridedBlob(
+          reinterpret_cast<void*>(UINTPTR_MAX - 15), {8}, {1}, &blob),
+      Error::Ok);
+  EXPECT_EQ(blob, nullptr);
+
+  // A view that starts 2^63 - 4 bytes past `base` and reaches 2^63 - 2^32 + 4
+  // bytes further: its end wraps to 2^32 bytes before `base`.
+  const int64_t base_size = 8;
+  AOTITensorHandle base = nullptr;
+  ASSERT_EQ(
+      aoti_torch_empty_strided(
+          1, &base_size, &kStride, kFloat32, kDeviceMps, 0, &base),
+      Error::Ok);
+  const int64_t offset = (int64_t{1} << 61) - 1;
+  const int64_t size = (int64_t{1} << 30) + 1;
+  const int64_t stride = INT32_MAX;
+  AOTITensorHandle view = nullptr;
+  EXPECT_NE(
+      aoti_torch__reinterpret_tensor(base, 1, &size, &stride, offset, &view),
+      Error::Ok);
+  EXPECT_EQ(view, nullptr);
 }
 
 // A tensor of 2^31 elements or more is fine as long as its strides fit, e.g.
