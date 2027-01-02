@@ -148,3 +148,75 @@ This indicates that no ETDump data was collected, and therefore nothing can be a
 ## Using an ETDump
 
 Pass this ETDump into the [Inspector API](model-inspector.rst) to access this data and do post-run analysis.
+
+### XNNPACK operator tensor shapes and dtypes
+
+`XnnpackBackend` automatically attaches runtime input/output tensor metadata to
+its operator timing events when event tracing is enabled:
+
+```bash
+cmake -S . -B cmake-out \
+  -DEXECUTORCH_BUILD_XNNPACK=ON \
+  -DEXECUTORCH_BUILD_DEVTOOLS=ON \
+  -DEXECUTORCH_ENABLE_EVENT_TRACER=ON \
+  -DEXECUTORCH_BUILD_EXTENSION_MODULE=ON \
+  -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON
+cmake --build cmake-out --parallel
+```
+
+Use the ETDump capture flow described above. Collection requires an active tracer
+with operator profiling enabled; no additional build or backend options are needed.
+It is independent of tensor-value dumping and needs no tensor data sink or debug
+buffer. Without an active tracer, or with method-only profiling, tensor traversal
+and serialization are skipped.
+The experimental `CpuBackend` and its separate shape-capture option are unchanged.
+
+Read the metadata with Inspector's delegate metadata parser:
+
+```python
+from executorch.devtools.inspector import (
+    Inspector,
+    parse_xnnpack_operator_delegate_metadata,
+)
+
+inspector = Inspector(
+    etdump_path="trace.etdump",
+    delegate_metadata_parser=parse_xnnpack_operator_delegate_metadata,
+)
+for block in inspector.event_blocks:
+    for event in block.events:
+        if not event.is_delegated_op:
+            continue
+        samples = event.delegate_debug_metadatas.get("xnnpack_operator_metadata", [])
+        for index, metadata in enumerate(samples):
+            if metadata is not None:
+                print(event.name, index, event.perf_data.raw[index])
+                print("inputs:", metadata["inputs"])
+                print("outputs:", metadata["outputs"])
+```
+
+Metadata uses JSON schema `executorch.xnnpack.operator`, version `1`. Each payload
+contains `operator_id`, `runtime_index`, and ordered `inputs`/`outputs`. Each tensor
+entry contains `value_id`, `shape`, numeric XNNPACK `datatype`, and
+`datatype_name`, for example `fp32`, `qdint8`, or `qcint8`. Invalid value IDs
+within the runtime operand list are `null`; trailing optional operands may be
+omitted, such as the bias of a bias-free fully connected operator. Scalar shapes
+are `[]`. IDs are local to the owning XNNPACK runtime. Weights and bias appear
+when retained as operator inputs.
+
+Shapes and dtypes describe the optimized XNNPACK runtime values, in XNNPACK's
+dimension order, after reshape and execution. They can differ from the exported
+PyTorch graph because of fusion, layout changes, conversion, and packing.
+They do not describe packed-weight buffer layouts or microkernel dimensions.
+Operators removed by optimization have no separate profiling entry.
+
+Inspector preserves sample positions, including missing metadata, so dynamic
+shapes remain associated with their own timing samples. Timing-only captures
+remain readable. Unrelated metadata is ignored; recognized payloads with invalid
+fields or unsupported schema versions raise `ValueError`.
+
+Capture reads private XNNPACK runtime structures in `XNNOperatorMetadata.cpp`.
+Its traversal must match `xnn_get_runtime_profiling_info` when updating the pinned
+XNNPACK revision. Operator tracing traverses and serializes metadata each
+invocation, increasing wall-clock latency, memory use, and dump size. Collection
+runs after invocation, outside XNNPACK's operator timers.

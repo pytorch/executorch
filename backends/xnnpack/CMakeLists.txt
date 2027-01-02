@@ -1,6 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# Copyright 2024-2025 Arm Limited and/or its affiliates.
 # All rights reserved.
+# Copyright 2024-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -150,6 +150,11 @@ else()
   target_link_libraries(xnnpack_profiler PUBLIC XNNPACK executorch_core)
 endif()
 target_compile_options(xnnpack_profiler PRIVATE ${_common_compile_options})
+if(EXECUTORCH_ENABLE_EVENT_TRACER)
+  target_include_directories(
+    xnnpack_profiler PRIVATE $<TARGET_PROPERTY:XNNPACK,SOURCE_DIR>
+  )
+endif()
 
 list(TRANSFORM _xnnpack_backend__srcs PREPEND "${EXECUTORCH_ROOT}/")
 # Build the delegate as a shared library for the wheel so a process has one copy

@@ -21,3 +21,13 @@ pytest -n auto --cov=./ --cov-report=xml
 # Run gtest
 LLVM_PROFDATA=llvm-profdata-12 LLVM_COV=llvm-cov-12 \
 test/run_oss_cpp_tests.sh
+
+cmake -S . -B cmake-out \
+  -DEXECUTORCH_BUILD_TESTS=ON \
+  -DEXECUTORCH_BUILD_XNNPACK=ON \
+  -DEXECUTORCH_BUILD_DEVTOOLS=ON \
+  -DEXECUTORCH_ENABLE_EVENT_TRACER=ON
+cmake --build cmake-out --target xnnpack_operator_metadata_test \
+  --parallel "$(nproc)"
+ctest --test-dir cmake-out -R '^xnnpack_operator_metadata_test$' \
+  --output-on-failure --no-tests=error --verbose

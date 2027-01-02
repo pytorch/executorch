@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -43,6 +44,9 @@ class XNNProfiler {
    */
   executorch::runtime::Error set_operator_metadata(
       std::vector<std::string>&& metadata);
+
+  /** Refresh runtime tensor metadata, or clear it when capture is disabled. */
+  executorch::runtime::Error refresh_operator_metadata(bool enabled);
 
   /**
    * Start a new profiling session. This is typically invoked

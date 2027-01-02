@@ -18,6 +18,10 @@ from executorch.devtools.inspector.vgf_neural_statistics import (
     parse_vgf_neural_statistics_delegate_metadata,
     parse_vgf_neural_statistics_metadata,
 )
+from executorch.devtools.inspector.xnnpack_operator_metadata import (
+    parse_xnnpack_operator_delegate_metadata,
+    parse_xnnpack_operator_metadata,
+)
 
 __all__ = [
     "Event",
@@ -28,4 +32,6 @@ __all__ = [
     "TimeScale",
     "parse_vgf_neural_statistics_delegate_metadata",
     "parse_vgf_neural_statistics_metadata",
+    "parse_xnnpack_operator_delegate_metadata",
+    "parse_xnnpack_operator_metadata",
 ]

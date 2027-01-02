@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 # WARNING: the contents of this file must BOTH be valid Starlark (for Buck) as well as
 # valid Python (for our cmake build). This means that load() directives are not allowed
 # (as they are not recognized by Python). If you want to fix this, figure out how run
@@ -435,6 +440,7 @@ XNNPACK_BACKEND_BUCK_SRCS = [
 ]
 
 XNNPACK_PROFILER_BUCK_SRCS = [
+    "runtime/profiling/XNNOperatorMetadata.cpp",
     "runtime/profiling/XNNProfiler.cpp",
 ]
 

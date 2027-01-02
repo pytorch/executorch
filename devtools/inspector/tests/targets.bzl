@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
@@ -94,6 +99,17 @@ def define_common_targets(is_fbcode = False):
             "//executorch/devtools/inspector:inspector",
             "//executorch/devtools/inspector:lib",
             "//executorch/devtools/inspector:vgf_neural_statistics",
+        ],
+    )
+
+    python_unittest(
+        name = "xnnpack_operator_metadata_test",
+        srcs = ["xnnpack_operator_metadata_test.py"],
+        deps = [
+            "//executorch/devtools/etdump:schema_flatcc",
+            "//executorch/devtools/inspector:inspector",
+            "//executorch/devtools/inspector:lib",
+            "//executorch/devtools/inspector:xnnpack_operator_metadata",
         ],
     )
 
