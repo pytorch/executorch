@@ -534,3 +534,79 @@ def test_literal_parameter_close_stays_data_at_every_split():
     raw = " to=edit.edit<|message|>" + example
     assert _extract_muse_glimmer_reasoning(raw) == (None, example)
     _check_chunks(raw, ("", example))
+
+
+_OPEN_FENCE = "Draft notes:\n```text\nOutline."
+_NEXT_USER = "<|eom|><|start|>assistant to=user<|message|>"
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "<|eot|>"])
+@pytest.mark.parametrize("recipient", ["user", "commentary"])
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_reply_after_an_open_reasoning_fence_at_every_split(fence, recipient, ending):
+    # Whether the answer's own code block closes the open one must not matter.
+    answer = f"Try this:\n{fence}python\nprint('hello')\n{fence}"
+    trace = (
+        " to=commentary<|message|>Preparing."
+        + _NEXT_USER.replace("user", "self")
+        + _OPEN_FENCE
+        + _NEXT_USER.replace("user", recipient)
+        + answer
+        + ending
+    )
+    expected = (_OPEN_FENCE, "Preparing.\n\n" + answer)
+    assert _extract_muse_glimmer_reasoning(trace) == expected
+    _check_chunks(trace, expected)
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        _NEXT_USER + "An example.<|eom|>",  # EOM promises another message.
+        _NEXT_USER + "An example.<|eot|>\nMore notes.",
+        _NEXT_USER + "One.<|eom|><|start|>assistant to=commentary<|message|>Two.",
+        "<|eom|> to=user<|message|>An example.",
+        "\n<|start|>assistant to=user<|message|>An example.",
+        _NEXT_USER.replace("user", "self") + "An example.",
+        _NEXT_USER.replace("user", "edit.edit") + "An example.",
+    ],
+    ids=[
+        "ends_in_eom",
+        "text_after_eot",
+        "two_messages",
+        "bare_header",
+        "no_terminator",
+        "self",
+        "tool",
+    ],
+)
+def test_quotation_in_an_open_reasoning_fence_stays_private_at_every_split(quoted):
+    trace = " to=self<|message|>" + _OPEN_FENCE + quoted
+    expected = (_OPEN_FENCE + quoted.removesuffix("<|eom|>"), "")
+    reasoning, content = _extract_muse_glimmer_reasoning(trace)
+    assert (reasoning, content) == expected
+    _check_chunks(trace, expected)
+
+    closed = quoted + "\n```\n"
+    trace = " to=self<|message|>" + _OPEN_FENCE + closed + _NEXT_USER + "Done."
+    expected = (_OPEN_FENCE + closed, "Done.")
+    assert _extract_muse_glimmer_reasoning(trace) == expected
+    _check_chunks(trace, expected)
+
+
+def test_undecided_fenced_reply_is_held_until_the_next_message():
+    parser = MuseGlimmerStreamParser()
+    ranges = MuseGlimmerStreamParser.visible_ranges("")
+    text = " to=self<|message|>" + _OPEN_FENCE + _NEXT_USER + "An example."
+    assert "".join(d.reasoning_content for d in parser.feed(text)) == _OPEN_FENCE
+    assert ranges(text) == ([], text.index("<|eom|>"))
+
+    later = "\n```\n" + _NEXT_USER + "Done."
+    deltas = list(parser.feed(later)) + list(parser.finish())
+    assert "".join(d.reasoning_content or "" for d in deltas) == (
+        _NEXT_USER + "An example.\n```\n"
+    )
+    assert "".join(d.content or "" for d in deltas) == "Done."
+    spans, frontier = ranges(text + later)
+    assert [(text + later)[a:b] for a, b in spans] == ["Done."]
+    assert frontier == len(text + later)

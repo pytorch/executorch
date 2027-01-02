@@ -177,7 +177,8 @@ def _reject_orphan_at(text, pos):
 def _tool_blocks(text, syntax=None, tools=()):
     syntax = syntax if syntax is not None else _Syntax(text)
     visible = _masked_text(text, syntax.parameters)
-    headers = recipient_headers(visible)
+    fenced = []
+    headers = recipient_headers(visible, fenced=fenced)
     if not tools:
         yield from _eligible_blocks(text, syntax, visible, headers)
         return
@@ -203,6 +204,10 @@ def _tool_blocks(text, syntax=None, tools=()):
         if boundary is not None and (end is None or boundary < end):
             raise ToolOutputError("ATEM block crosses a tool-message boundary")
         yield start, end, strip_from
+
+    if any(header.group(1) in declared for header in fenced):
+        # Real or quoted? Neither drop the call nor run what may be an example.
+        raise IncompleteToolOutputError("Tool message inside an open code fence")
 
 
 def _eligible_blocks(text, syntax, visible, headers):
