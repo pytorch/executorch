@@ -596,15 +596,16 @@ def test_native_launcher_ignores_emulated_without_quantized_kv(arguments):
         assert flags["--kv_quant_impl"] == "emulated"
 
 
-def test_native_worker_takes_its_engine_options(arguments):
+@pytest.mark.parametrize("device", ["gpu", "rocm:0", "gpu:1"])
+def test_native_worker_takes_its_engine_options(arguments, device):
     args = serve_batching._parse_args(
         arguments
         + ["--backend", "native", "--prefix-cache-entries", "2"]
-        + ["--native-device", "gpu"]
+        + ["--native-device", device]
     )
     flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
     assert (flags["--backend"], flags["--prefix_cache_entries"]) == ("native", "2")
-    assert flags["--native_device"] == "gpu"
+    assert flags["--native_device"] == device
     assert "--native_kv_dtype" not in flags
 
 

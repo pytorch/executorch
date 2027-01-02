@@ -838,13 +838,14 @@ class SpeculativeExecutor final : public Executor {
             // already accepted it (or opened a fresh generation cursor).
             const auto& constraint = session.sampling.constraint;
             auto cursor = constraint ? constraint->fork() : nullptr;
-            if (constraint && !cursor) {
+            if (constraint && (!cursor || cursor->terminated())) {
               constraint_failed = true;
               return false;
             }
             for (;; ++k) {
               float* logits = result.logits.data() + (first + k) * vocab_;
-              if (cursor) {
+              const bool restricted = cursor && !cursor->unrestricted_next();
+              if (restricted) {
                 if (!mask_.fill(*cursor, vocab_)) {
                   constraint_failed = true;
                   return false;
@@ -864,7 +865,7 @@ class SpeculativeExecutor final : public Executor {
                         logits,
                         frontiers[j] + 1 + static_cast<Position>(k));
               if (!drawn || *drawn >= vocab_ ||
-                  (cursor && !mask_.allows(*drawn))) {
+                  (restricted && !mask_.allows(*drawn))) {
                 return false; // The sampler did not return a valid target draw.
               }
               if (cursor && !cursor->accept(*drawn)) {

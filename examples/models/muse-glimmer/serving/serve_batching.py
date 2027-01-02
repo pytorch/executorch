@@ -102,9 +102,9 @@ def _parse_args(argv=None):
     parser.add_argument("--backend", choices=("mlx", "cuda", "native"), default="mlx")
     parser.add_argument(
         "--native-device",
-        choices=("cpu", "gpu"),
-        help="--backend native: the ggml device, cpu by default; gpu needs a "
-        "ggml GPU backend (Metal on Apple, or one enabled in the build).",
+        metavar="DEVICE",
+        help="--backend native: cpu (default), gpu, or a selector from the worker's "
+        "--native_list_devices output, such as rocm:0.",
     )
     parser.add_argument(
         "--kv-storage",

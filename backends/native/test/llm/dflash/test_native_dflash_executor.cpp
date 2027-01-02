@@ -616,6 +616,7 @@ TEST_F(
   // then force a correction (45) and end on a draft hit (46).
   auto cursor = std::make_shared<batching::testing::ScriptConstraint>(
       std::vector<Token>{31, 32, 45, 46});
+  cursor->free_positions = {1, 3}; // Both draft hits use the ordinary draw.
   spec->set_sampling(
       session, {.temperature = 1.f, .top_k = 1, .constraint = cursor}, 31);
   batching::BatchOutput out;
