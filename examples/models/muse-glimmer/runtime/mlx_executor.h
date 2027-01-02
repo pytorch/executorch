@@ -8,11 +8,12 @@
 #pragma once
 
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
-#include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
+#include <executorch/examples/models/muse-glimmer/runtime/mlx_sampling.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/module/module.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,9 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   ~MuseGlimmerMLXExecutor() override;
 
   bool initialize() override;
+  bool supports_token_constraints() const override {
+    return true;
+  }
   size_t preferred_batch_tokens() const override;
   std::optional<batching::SessionId> open_session() override;
   void close_session(batching::SessionId session) override;
@@ -46,6 +50,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       override;
 
  private:
+  friend struct MLXExecutorTestPeer;
   struct DFlash;
   struct SessionState {
     int32_t seq_id;
@@ -53,6 +58,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
     uint64_t seed = 0;
     int32_t draft_id = -1;
     std::vector<uint8_t> hidden;
+    bool poisoned = false;
   };
   using Rewinds = std::vector<std::pair<batching::SessionId, int>>;
 
@@ -79,16 +85,14 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
       bool input_anchors = false);
-  bool execute_impl(
+  // The callback consumes a selected host row before the next forward can
+  // reuse the module arena. A dummy prefill selector has no callback.
+  using ConsumeRow = std::function<bool(size_t, const float*)>;
+  bool run_target(
       const batching::BatchInput& batch,
-      batching::BatchOutput& out,
-      bool verification);
-  std::optional<batching::Token> sample_row(
-      aten::Tensor& logits,
-      int row,
-      batching::SessionId session,
-      batching::Position prediction_position,
-      bool draft = false);
+      bool verification,
+      const ConsumeRow& consume);
+  batching::Output reject_constraint(batching::SessionId owner);
 
   // Reverse destruction: vision before its module/mutex, then the module before
   // the registry entry whose cache its delegate resolved.
@@ -104,7 +108,7 @@ class MuseGlimmerMLXExecutor final : public batching::Executor {
   bool target_taps_ = false;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, SessionState> sessions_;
-  muse_glimmer::SamplingWorkspace sampling_workspace_;
+  MLXRowSampler sampler_;
 };
 
 } // namespace executorch::extension::llm

@@ -39,14 +39,6 @@ Error check_mlx_backends(const runtime::MethodMeta& meta) {
 }
 
 using row_sampling::draw_rng;
-
-// A sampled policy without top-k or top-p. Its target draws use Gumbel noise,
-// and so do its DFlash2 proposals.
-bool uses_gumbel(const batching::SamplingParams& params, int64_t vocab_size) {
-  return std::isfinite(params.temperature) && params.temperature > 0 &&
-      !muse_glimmer::uses_top_k(params.top_k, vocab_size) &&
-      !muse_glimmer::uses_top_p(params.top_p);
-}
 } // namespace
 
 struct MuseGlimmerMLXExecutor::DFlash {
@@ -73,9 +65,10 @@ MuseGlimmerMLXExecutor::MuseGlimmerMLXExecutor(
       module_(std::move(module)),
       ctl_(cache->as<cache::BatchControl>()),
       spec_(std::move(spec)),
-      embeddings_(std::make_unique<MuseGlimmerModelEmbeddings>(
-          spec_,
-          std::move(pos_embed_path))),
+      embeddings_(
+          std::make_unique<MuseGlimmerModelEmbeddings>(
+              spec_,
+              std::move(pos_embed_path))),
       max_sessions_(max_sessions) {}
 
 MuseGlimmerMLXExecutor::~MuseGlimmerMLXExecutor() = default;
@@ -549,8 +542,8 @@ std::optional<batching::SessionId> MuseGlimmerMLXExecutor::clone(
     batching::SessionId source,
     batching::Position upto) {
   const auto it = sessions_.find(source);
-  if (!initialized_ || it == sessions_.end() || upto < 0 ||
-      upto > spec_->max_context_length || next_session_ == 0 ||
+  if (!initialized_ || it == sessions_.end() || it->second.poisoned ||
+      upto < 0 || upto > spec_->max_context_length || next_session_ == 0 ||
       sessions_.size() >= static_cast<size_t>(max_sessions_)) {
     return std::nullopt;
   }
@@ -613,7 +606,7 @@ MuseGlimmerMLXExecutor::validate_batch(
   std::unordered_map<int32_t, int> cursors;
   for (const auto& input : batch.inputs) {
     const auto session = sessions_.find(input.sid);
-    if (session == sessions_.end() ||
+    if (session == sessions_.end() || session->second.poisoned ||
         (input.produce_output && !session->second.sampling)) {
       return Error::InvalidArgument;
     }
@@ -666,41 +659,10 @@ MuseGlimmerMLXExecutor::validate_batch(
   return rewinds;
 }
 
-std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
-    aten::Tensor& logits,
-    int row,
-    batching::SessionId session,
-    batching::Position prediction_position,
-    bool draft) {
-  const auto it = sessions_.find(session);
-  if (it == sessions_.end() || !it->second.sampling || row < 0 ||
-      row >= logits.size(1)) {
-    return std::nullopt;
-  }
-  const auto& params = *it->second.sampling;
-  const auto* values = logits.const_data_ptr<float>() +
-      static_cast<size_t>(row) * spec_->vocab_size;
-  if (!draft && uses_gumbel(params, spec_->vocab_size)) {
-    if (!std::all_of(values, values + spec_->vocab_size, [](float v) {
-          return std::isfinite(v);
-        })) {
-      return std::nullopt;
-    }
-    return muse_glimmer::gumbel_argmax(
-        values,
-        spec_->vocab_size,
-        params.temperature,
-        it->second.seed,
-        prediction_position);
-  }
-  return row_sampling::sample_logits_row(
-      values,
-      spec_->vocab_size,
-      *it->second.sampling,
-      it->second.seed,
-      prediction_position,
-      draft,
-      sampling_workspace_);
+batching::Output MuseGlimmerMLXExecutor::reject_constraint(
+    batching::SessionId sid) {
+  sessions_.at(sid).poisoned = true;
+  return batching::Output::constraint_error(sid);
 }
 
 bool MuseGlimmerMLXExecutor::rewind(SessionState& state, int position) {
@@ -860,9 +822,9 @@ bool MuseGlimmerMLXExecutor::draft(
         return false;
       }
       const auto& params = *state.sampling;
-      if (k && uses_gumbel(params, spec_->vocab_size)) {
+      if (k && mlx_uses_gumbel(params, spec_->vocab_size)) {
         // Step n proposes the token at position ends[i] + 1 + n.
-        if (!muse_glimmer::sample_dflash2_gumbel_path(
+        if (!::muse_glimmer::sample_dflash2_gumbel_path(
                 candidate_ids + i * proposals * k,
                 candidate_scores + i * proposals * k * k,
                 v - 1,
@@ -876,11 +838,11 @@ bool MuseGlimmerMLXExecutor::draft(
         }
       } else if (k) {
         std::vector<std::vector<float>> probabilities;
-        muse_glimmer::SamplingWorkspace workspace;
+        ::muse_glimmer::SamplingWorkspace workspace;
         auto rng = draw_rng(state.seed, ends[i], 1);
         // Greedy proposals: verification below accepts against a point-mass
         // draft distribution.
-        if (!muse_glimmer::sample_dflash2_path(
+        if (!::muse_glimmer::sample_dflash2_path(
                 rng,
                 candidate_ids + i * proposals * k,
                 candidate_scores + i * proposals * k * k,
@@ -896,11 +858,19 @@ bool MuseGlimmerMLXExecutor::draft(
         }
       } else {
         for (int j = 1; j < v; ++j) {
-          auto token =
-              sample_row(logits, i * b + j, owners[i], ends[i] + j, true);
-          if (!token) {
+          const auto* row =
+              logits.const_data_ptr<float>() + (i * b + j) * spec_->vocab_size;
+          const auto result = sampler_.sample(
+              row,
+              spec_->vocab_size,
+              params,
+              state.seed,
+              ends[i] + j,
+              nullptr,
+              /*draft=*/true);
+          const auto* token = std::get_if<batching::Token>(&result);
+          if (!token)
             return false;
-          }
           (*block)[j] = *token;
         }
       }
@@ -922,38 +892,66 @@ bool MuseGlimmerMLXExecutor::speculate(
     const batching::BatchInput& batch,
     batching::BatchOutput& out,
     bool input_anchors) {
+  struct Branch {
+    size_t output_index;
+    std::unique_ptr<batching::TokenConstraint> cursor;
+    bool done = false;
+    bool failed = false;
+  };
+  std::unique_ptr<batching::TokenConstraint> deferred;
   const int b = dflash_->verify_block;
   size_t cursor = 0;
   while (cursor < batch.inputs.size()) {
     std::vector<batching::SessionId> owners;
     std::vector<batching::Token> anchors;
-    std::vector<size_t> indices;
+    std::vector<Branch> branches;
     size_t context = 0;
     while (cursor < batch.inputs.size()) {
       const auto& input = batch.inputs[cursor];
       auto& state = sessions_.at(input.sid);
       const int end = input.position + input.offset + input.size -
           static_cast<int>(input_anchors);
-      if (!out.outputs[cursor] || end != ctl_->pos(state.seq_id) ||
+      if (!out.outputs[cursor] || state.poisoned ||
+          end != ctl_->pos(state.seq_id) ||
           end > spec_->max_context_length - dflash_->block) {
         ++cursor;
         continue;
+      }
+      if (owners.size() == static_cast<size_t>(dflash_->max_owners)) {
+        break;
+      }
+      const auto anchor = input_anchors
+          ? (*std::get<batching::TokenInputPtr>(input.payload))[input.offset]
+          : out.outputs[cursor]->tokens.front();
+      auto fork = std::move(deferred);
+      if (const auto& constraint = state.sampling->constraint;
+          constraint && !fork) {
+        fork = constraint->fork();
+        // Input anchors are prompt or already retained feedback. Only a new
+        // target prediction advances this round's private cursor.
+        if (!fork || fork->terminated() ||
+            (!input_anchors && !fork->accept(anchor))) {
+          out.outputs[cursor++] = reject_constraint(input.sid);
+          continue;
+        }
+        if (fork->terminated()) {
+          ++cursor;
+          continue;
+        }
       }
       if (!drain(input.sid)) {
         return false;
       }
       const size_t count = state.hidden.size() / dflash_->row_bytes();
-      if (owners.size() == static_cast<size_t>(dflash_->max_owners) ||
-          context + count > static_cast<size_t>(dflash_->context)) {
+      if (context + count > static_cast<size_t>(dflash_->context)) {
+        // This owner starts the next packed round with its prepared fork.
+        deferred = std::move(fork);
         break;
       }
       context += count;
       owners.push_back(input.sid);
-      anchors.push_back(
-          input_anchors ? (*std::get<batching::TokenInputPtr>(
-                              input.payload))[input.offset]
-                        : out.outputs[cursor]->tokens.front());
-      indices.push_back(cursor++);
+      anchors.push_back(anchor);
+      branches.push_back({cursor++, std::move(fork)});
     }
     if (owners.empty()) {
       continue;
@@ -962,34 +960,55 @@ bool MuseGlimmerMLXExecutor::speculate(
     if (!draft(owners, anchors, dflash_->context, &verification)) {
       return false;
     }
-    batching::BatchOutput predictions;
-    if (!execute_impl(verification, predictions, true)) {
+    const auto checked = validate_batch(verification);
+    if (!checked.ok() || !checked->empty())
       return false;
-    }
-    for (size_t i = 0; i < owners.size(); ++i) {
-      auto& state = sessions_.at(owners[i]);
-      auto& output = out.outputs[indices[i]]->tokens;
-      const auto& input = verification.inputs[i * b];
+    auto verify = [&](size_t index, const float* values) {
+      auto& branch = branches[index / b];
+      if (branch.done)
+        return true;
+      const auto& input = verification.inputs[index];
+      const auto& state = sessions_.at(input.sid);
       const auto& block = *std::get<batching::TokenInputPtr>(input.payload);
-      for (int j = 0; j < b; ++j) {
-        const auto& prediction = predictions.outputs[i * b + j];
-        if (!prediction || prediction->tokens.size() != 1) {
-          return false;
-        }
-        const auto token = prediction->tokens.front();
-        const int position = input.position + j + 1;
-        // Target draws derive from (seed, position), so batching and chunking
-        // cannot change them; a proposal is accepted when it equals the draw.
-        output.push_back(token);
-        if (j + 1 < b && token == block[j + 1]) {
-          continue;
-        }
-        // Leave the returned correction/bonus uncommitted.
-        if (!rewind(state, position)) {
-          return false;
-        }
-        break;
+      const auto next = input.offset + 1;
+      const auto result = sampler_.sample(
+          values,
+          spec_->vocab_size,
+          *state.sampling,
+          state.seed,
+          input.position + next,
+          branch.cursor.get());
+      const auto* token = std::get_if<batching::Token>(&result);
+      if (!token &&
+          std::get<MLXSampleError>(result) != MLXSampleError::Constraint)
+        return false;
+      if (!token || (branch.cursor && !branch.cursor->accept(*token))) {
+        branch.failed = branch.done = true;
+        return true;
       }
+      out.outputs[branch.output_index]->tokens.push_back(*token);
+      branch.done = next == block.size() || *token != block[next] ||
+          (branch.cursor && branch.cursor->terminated());
+      return true;
+    };
+    if (!run_target(verification, true, verify))
+      return false;
+    for (size_t i = 0; i < branches.size(); ++i) {
+      auto& branch = branches[i];
+      auto& state = sessions_.at(owners[i]);
+      auto& output = out.outputs[branch.output_index];
+      // Keep the anchor and verified prefix, except the last prediction,
+      // which remains pending. A failed owner keeps no part of this window.
+      const auto& input = batch.inputs[branch.output_index];
+      const auto keep = branch.failed
+          ? verification.inputs[i * b].position
+          : static_cast<int>(
+                input.position + input.offset + input.size +
+                output->tokens.size() - 1);
+      if (!rewind(state, keep))
+        return false;
+      if (branch.failed)
+        output = reject_constraint(owners[i]);
     }
   }
   return true;
@@ -998,13 +1017,6 @@ bool MuseGlimmerMLXExecutor::speculate(
 bool MuseGlimmerMLXExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
-  return execute_impl(batch, out, false);
-}
-
-bool MuseGlimmerMLXExecutor::execute_impl(
-    const batching::BatchInput& batch,
-    batching::BatchOutput& out,
-    bool verification) {
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
@@ -1026,7 +1038,7 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     batching::BatchOutput pending;
     pending.outputs.resize(batch.inputs.size());
     // Verification can commit a single input token as the draft anchor.
-    if (dflash_ && !verification && !batch.inputs.empty()) {
+    if (dflash_ && !batch.inputs.empty()) {
       std::vector<batching::SessionId> owners;
       bool input_anchors = true;
       for (const auto& input : batch.inputs) {
@@ -1053,7 +1065,8 @@ bool MuseGlimmerMLXExecutor::execute_impl(
                 pending.outputs.begin(),
                 pending.outputs.end(),
                 [](const auto& output) {
-                  return !output || output->tokens.empty();
+                  return !output ||
+                      (!output->constraint_failed && output->tokens.empty());
                 })) {
           return false;
         }
@@ -1061,122 +1074,26 @@ bool MuseGlimmerMLXExecutor::execute_impl(
         return true;
       }
     }
-    size_t input_index = 0;
-    size_t consumed = 0;
-    while (input_index < batch.inputs.size()) {
-      std::vector<batching::Input> slices;
-      std::vector<int64_t> positions;
-      std::vector<int32_t> seq_ids;
-      std::vector<int64_t> selectors;
-      std::vector<size_t> selected_inputs;
-      const size_t width = preferred_batch_tokens();
-      while (input_index < batch.inputs.size() && positions.size() < width) {
-        const auto& input = batch.inputs[input_index];
-        const size_t count =
-            std::min(input.size - consumed, width - positions.size());
-        auto slice = input;
-        slice.offset += consumed;
-        slice.size = count;
-        slice.produce_output =
-            input.produce_output && consumed + count == input.size;
-        // position remains the backing's base, even on later physical slices.
-        const int64_t start = static_cast<int64_t>(slice.position) +
-            static_cast<int64_t>(slice.offset);
-        for (size_t i = 0; i < count; ++i) {
-          positions.push_back(start + static_cast<int64_t>(i));
-        }
-        seq_ids.insert(seq_ids.end(), count, sessions_.at(input.sid).seq_id);
-        if (slice.produce_output) {
-          selectors.push_back(static_cast<int64_t>(positions.size()) - 1);
-          selected_inputs.push_back(input_index);
-        }
-        slices.push_back(std::move(slice));
-        consumed += count;
-        if (consumed == input.size) {
-          ++input_index;
-          consumed = 0;
-        }
+    auto sample = [&](size_t index, const float* values) {
+      const auto& input = batch.inputs[index];
+      auto& state = sessions_.at(input.sid);
+      if (state.poisoned) {
+        pending.outputs[index] = batching::Output::constraint_error(input.sid);
+        return true;
       }
-      const auto n = static_cast<aten::SizesType>(positions.size());
-      if (selectors.empty()) {
-        selectors.push_back(n - 1);
+      const auto end = static_cast<batching::Position>(
+          static_cast<int64_t>(input.position) + input.offset + input.size);
+      const auto* cursor = state.sampling->constraint.get();
+      const auto result = sampler_.sample(
+          values, spec_->vocab_size, *state.sampling, state.seed, end, cursor);
+      pending.outputs[index] = mlx_target_output(input.sid, result);
+      if (pending.outputs[index] && pending.outputs[index]->constraint_failed) {
+        state.poisoned = true;
       }
-      const auto rows = static_cast<aten::SizesType>(selectors.size());
-      if (dflash_ && !verification) {
-        for (const auto& slice : slices) {
-          if (!drain(slice.sid)) {
-            return false;
-          }
-        }
-      }
-      auto embeddings = embeddings_->materialize(*module_, slices);
-      if (!embeddings.ok() || !*embeddings ||
-          (*embeddings)->scalar_type() != spec_->activation_dtype ||
-          (*embeddings)->dim() != 3 || (*embeddings)->size(0) != 1 ||
-          (*embeddings)->size(1) != n ||
-          (*embeddings)->size(2) != spec_->hidden_dim ||
-          !dense_tensor(**embeddings)) {
-        return false;
-      }
-      auto position_tensor = make_tensor_ptr({n}, std::move(positions));
-      auto selector_tensor = make_tensor_ptr({rows}, std::move(selectors));
-      if (!ctl_->declare_step(seq_ids)) {
-        return false;
-      }
-      auto result = module_->execute(
-          kDecoder, {*embeddings, position_tensor, selector_tensor});
-      if (!result.ok() || result->size() != (target_taps_ ? 2 : 1) ||
-          !result->at(0).isTensor()) {
-        return false;
-      }
-      auto logits = result->at(0).toTensor();
-      if (logits.scalar_type() != aten::ScalarType::Float ||
-          logits.dim() != 3 || logits.size(0) != 1 || logits.size(1) != rows ||
-          logits.size(2) != spec_->vocab_size || !dense_tensor(logits)) {
-        return false;
-      }
-      if (dflash_) {
-        if (!result->at(1).isTensor()) {
-          return false;
-        }
-        const auto& hidden = result->at(1).toTensor();
-        if (hidden.dim() != 3 || hidden.size(0) != 1 || hidden.size(1) != n ||
-            hidden.size(2) != dflash_->hidden ||
-            hidden.scalar_type() != spec_->activation_dtype ||
-            !dense_tensor(hidden)) {
-          return false;
-        }
-        const auto* data = static_cast<const uint8_t*>(hidden.const_data_ptr());
-        for (const auto& slice : slices) {
-          auto& state = sessions_.at(slice.sid);
-          if (dflash_->ctl->pos(state.draft_id) +
-                  state.hidden.size() / dflash_->row_bytes() !=
-              static_cast<size_t>(slice.position) + slice.offset) {
-            return false;
-          }
-          const auto bytes = slice.size * dflash_->row_bytes();
-          state.hidden.insert(state.hidden.end(), data, data + bytes);
-          data += bytes;
-        }
-      }
-      // Consume selected rows once, before the next materialization or forward
-      // reuses the module arena. Dummy prefill logits are discarded.
-      for (size_t row = 0; row < selected_inputs.size(); ++row) {
-        const size_t index = selected_inputs[row];
-        const auto& input = batch.inputs[index];
-        const auto end = static_cast<batching::Position>(
-            static_cast<int64_t>(input.position) + input.offset + input.size);
-        const auto token =
-            sample_row(logits, static_cast<int>(row), input.sid, end);
-        if (!token) {
-          // Only this session fails: the runner rejects its missing output.
-          continue;
-        }
-        // This singleton prediction remains uncommitted until runner feedback.
-        pending.outputs[index] = batching::Output{input.sid, {*token}};
-      }
-    }
-    if (dflash_ && !verification && !speculate(batch, pending)) {
+      return true;
+    };
+    if (!run_target(batch, false, sample) ||
+        (dflash_ && !speculate(batch, pending))) {
       return false;
     }
     out = std::move(pending);
@@ -1187,6 +1104,121 @@ bool MuseGlimmerMLXExecutor::execute_impl(
     return false;
   }
 #endif
+}
+
+bool MuseGlimmerMLXExecutor::run_target(
+    const batching::BatchInput& batch,
+    bool verification,
+    const ConsumeRow& consume) {
+  size_t input_index = 0;
+  size_t consumed = 0;
+  while (input_index < batch.inputs.size()) {
+    std::vector<batching::Input> slices;
+    std::vector<int64_t> positions;
+    std::vector<int32_t> seq_ids;
+    std::vector<int64_t> selectors;
+    std::vector<size_t> selected_inputs;
+    const size_t width = preferred_batch_tokens();
+    while (input_index < batch.inputs.size() && positions.size() < width) {
+      const auto& input = batch.inputs[input_index];
+      const size_t count =
+          std::min(input.size - consumed, width - positions.size());
+      auto slice = input;
+      slice.offset += consumed;
+      slice.size = count;
+      slice.produce_output =
+          input.produce_output && consumed + count == input.size;
+      // position remains the backing's base, even on later physical slices.
+      const int64_t start = static_cast<int64_t>(slice.position) +
+          static_cast<int64_t>(slice.offset);
+      for (size_t i = 0; i < count; ++i) {
+        positions.push_back(start + static_cast<int64_t>(i));
+      }
+      seq_ids.insert(seq_ids.end(), count, sessions_.at(input.sid).seq_id);
+      if (slice.produce_output) {
+        selectors.push_back(static_cast<int64_t>(positions.size()) - 1);
+        selected_inputs.push_back(input_index);
+      }
+      slices.push_back(std::move(slice));
+      consumed += count;
+      if (consumed == input.size) {
+        ++input_index;
+        consumed = 0;
+      }
+    }
+    const auto n = static_cast<aten::SizesType>(positions.size());
+    if (selectors.empty()) {
+      selectors.push_back(n - 1);
+    }
+    const auto rows = static_cast<aten::SizesType>(selectors.size());
+    if (dflash_ && !verification) {
+      for (const auto& slice : slices) {
+        if (!drain(slice.sid)) {
+          return false;
+        }
+      }
+    }
+    auto embeddings = embeddings_->materialize(*module_, slices);
+    if (!embeddings.ok() || !*embeddings ||
+        (*embeddings)->scalar_type() != spec_->activation_dtype ||
+        (*embeddings)->dim() != 3 || (*embeddings)->size(0) != 1 ||
+        (*embeddings)->size(1) != n ||
+        (*embeddings)->size(2) != spec_->hidden_dim ||
+        !dense_tensor(**embeddings)) {
+      return false;
+    }
+    auto position_tensor = make_tensor_ptr({n}, std::move(positions));
+    auto selector_tensor = make_tensor_ptr({rows}, std::move(selectors));
+    if (!ctl_->declare_step(seq_ids)) {
+      return false;
+    }
+    auto result = module_->execute(
+        kDecoder, {*embeddings, position_tensor, selector_tensor});
+    if (!result.ok() || result->size() != (target_taps_ ? 2 : 1) ||
+        !result->at(0).isTensor()) {
+      return false;
+    }
+    auto logits = result->at(0).toTensor();
+    if (logits.scalar_type() != aten::ScalarType::Float || logits.dim() != 3 ||
+        logits.size(0) != 1 || logits.size(1) != rows ||
+        logits.size(2) != spec_->vocab_size || !dense_tensor(logits)) {
+      return false;
+    }
+    if (dflash_) {
+      if (!result->at(1).isTensor()) {
+        return false;
+      }
+      const auto& hidden = result->at(1).toTensor();
+      if (hidden.dim() != 3 || hidden.size(0) != 1 || hidden.size(1) != n ||
+          hidden.size(2) != dflash_->hidden ||
+          hidden.scalar_type() != spec_->activation_dtype ||
+          !dense_tensor(hidden)) {
+        return false;
+      }
+      const auto* data = static_cast<const uint8_t*>(hidden.const_data_ptr());
+      for (const auto& slice : slices) {
+        auto& state = sessions_.at(slice.sid);
+        if (dflash_->ctl->pos(state.draft_id) +
+                state.hidden.size() / dflash_->row_bytes() !=
+            static_cast<size_t>(slice.position) + slice.offset) {
+          return false;
+        }
+        const auto bytes = slice.size * dflash_->row_bytes();
+        state.hidden.insert(state.hidden.end(), data, data + bytes);
+        data += bytes;
+      }
+    }
+    // Consume selected rows once, before the next materialization or forward
+    // reuses the module arena. Dummy prefill logits are discarded.
+    for (size_t row = 0; row < selected_inputs.size(); ++row) {
+      if (!consume(
+              selected_inputs[row],
+              logits.const_data_ptr<float>() + row * spec_->vocab_size)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 } // namespace executorch::extension::llm

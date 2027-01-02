@@ -21,10 +21,20 @@ set(EXECUTORCH_LLGUIDANCE_ROOT "" CACHE PATH
 set(EXECUTORCH_LLGUIDANCE_LIBRARY_SHA256 "" CACHE STRING
     "Expected library digest from the trusted build of commit 59008fe59404acbe2f36a5bb95b491d0f623f31f")
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-   NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" OR
-   NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "Only Linux x86_64 LLGuidance SDKs have been validated")
+# CMAKE_OSX_ARCHITECTURES overrides the default target architecture and may
+# be a list (a universal build cannot use a single-slice SDK).
+set(_llg_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_OSX_ARCHITECTURES)
+  set(_llg_arch "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   _llg_arch MATCHES "^(x86_64|amd64|AMD64)$")
+  set(_llg_filename "libllguidance.so")
+elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND
+       _llg_arch STREQUAL "arm64")
+  set(_llg_filename "libllguidance.dylib")
+else()
+  message(FATAL_ERROR "LLGuidance requires a Linux x86_64 or macOS arm64 SDK")
 endif()
 if(NOT IS_ABSOLUTE "${EXECUTORCH_LLGUIDANCE_ROOT}" OR
    NOT IS_DIRECTORY "${EXECUTORCH_LLGUIDANCE_ROOT}")
@@ -32,7 +42,7 @@ if(NOT IS_ABSOLUTE "${EXECUTORCH_LLGUIDANCE_ROOT}" OR
 endif()
 set(_include "${EXECUTORCH_LLGUIDANCE_ROOT}/include")
 set(_header "${_include}/llguidance.h")
-set(_lib "${EXECUTORCH_LLGUIDANCE_ROOT}/lib/libllguidance.so")
+set(_lib "${EXECUTORCH_LLGUIDANCE_ROOT}/lib/${_llg_filename}")
 set(_notice "${EXECUTORCH_LLGUIDANCE_ROOT}/share/licenses/llguidance/LICENSE")
 foreach(_file IN ITEMS "${_header}" "${_lib}" "${_notice}")
   if(NOT EXISTS "${_file}" OR IS_DIRECTORY "${_file}")
@@ -54,13 +64,25 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${_header}" "${_lib}" "${_notice}")
 
-# The upstream Rust cdylib has no ELF SONAME. Do not record the SDK's
-# absolute library path as DT_NEEDED in an executable or shared consumer.
 add_library(llguidance::llguidance SHARED IMPORTED GLOBAL)
 set_target_properties(llguidance::llguidance PROPERTIES
   IMPORTED_LOCATION "${_lib}"
-  IMPORTED_NO_SONAME TRUE
   INTERFACE_INCLUDE_DIRECTORIES "${_include}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # dyld records the dylib's LC_ID_DYLIB, not its path in the SDK prefix.
+  set(_llg_id "@rpath/${_llg_filename}")
+  find_program(_llg_otool NAMES otool REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+  execute_process(COMMAND "${_llg_otool}" -arch arm64 -D "${_lib}"
+    OUTPUT_VARIABLE _llg_id_output OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  if(NOT _llg_id_output STREQUAL "${_lib}:\n${_llg_id}")
+    message(FATAL_ERROR "LLGuidance dylib must have install name ${_llg_id}")
+  endif()
+  set_target_properties(llguidance::llguidance PROPERTIES IMPORTED_SONAME "${_llg_id}")
+else()
+  # Upstream's ELF cdylib has no SONAME; avoid an absolute DT_NEEDED.
+  set_target_properties(llguidance::llguidance PROPERTIES IMPORTED_NO_SONAME TRUE)
+endif()
 
 find_package(Threads REQUIRED)
 add_library(extension_llm_llguidance STATIC constraint.cpp)
