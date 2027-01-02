@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #endif
 
+#include <flatcc/flatcc_builder.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -129,7 +130,6 @@ using ::executorch::runtime::prof_result_t;
 using ::executorch::runtime::Result;
 using ::executorch::runtime::Span;
 using ::executorch::runtime::Tag;
-using torch::executor::etdump_result;
 using torch::executor::ETDumpGen;
 
 namespace executorch {
@@ -2951,6 +2951,19 @@ void write_data_to_file(const std::string& path, void* buf, size_t size) {
   }
 }
 
+bool write_etdump_to_file(ETDumpGen& etdump, const std::string& path) {
+  // Both Python bindings use heap-backed tracers. Own the aligned buffer
+  // before opening the file, since any of the file operations can throw.
+  const auto result = etdump.get_etdump_data();
+  std::unique_ptr<void, decltype(&flatcc_builder_aligned_free)> buffer(
+      result.buf, flatcc_builder_aligned_free);
+  if (!buffer || result.size == 0) {
+    return false;
+  }
+  write_data_to_file(path, buffer.get(), result.size);
+  return true;
+}
+
 void setup_output_storage(
     Method& method,
     const std::vector<Span<uint8_t>>& output_storages) {
@@ -4135,10 +4148,7 @@ struct PyModule final {
       throw std::runtime_error("No etdump found");
     }
     ETDumpGen* etdump = dynamic_cast<ETDumpGen*>(module_->event_tracer());
-    etdump_result result = etdump->get_etdump_data();
-    if (result.buf != nullptr && result.size > 0) {
-      write_data_to_file(path, result.buf, result.size);
-      free(result.buf);
+    if (write_etdump_to_file(*etdump, path)) {
       if (py::isinstance<py::str>(debug_buffer_path)) {
         // Also write out the debug buffer to a separate file if requested.
         std::string debug_buffer_path_str =
@@ -5944,11 +5954,7 @@ struct PyProgram final {
     if (!has_etdump()) {
       throw std::runtime_error("No etdump found");
     }
-    auto& etdump = *state_->event_tracer_;
-    etdump_result result = etdump.get_etdump_data();
-    if (result.buf != nullptr && result.size > 0) {
-      write_data_to_file(path, result.buf, result.size);
-      free(result.buf);
+    if (write_etdump_to_file(*state_->event_tracer_, path)) {
       if (debug_buffer_size_ > 0 &&
           py::isinstance<py::str>(debug_buffer_path)) {
         // Also write out the debug buffer to a separate file if requested.
