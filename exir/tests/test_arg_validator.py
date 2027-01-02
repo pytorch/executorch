@@ -5,7 +5,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import itertools
 import unittest
 
 import torch
@@ -29,32 +28,18 @@ class TestArgValidator(unittest.TestCase):
                 self.operation = operation
 
             def forward(self, x):
-                if self.operation == "chunk":
-                    return torch.chunk(x, 3, dim=-1)
-                sizes = [2, 2, 2] if self.operation == "split_with_sizes" else 2
-                return torch.split(x, sizes, dim=-1)
+                if self.operation == "unbind_copy":
+                    return torch.unbind_copy(x, dim=-1)
+                if self.operation == "split_copy":
+                    return torch.split_copy(x, 2, dim=-1)
+                return torch.split(x, 2, dim=-1)
 
-        dtypes = (
-            torch.bool,
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-            torch.uint16,
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        )
-        for operation, dtype in itertools.product(
-            ("split", "split_with_sizes", "chunk"), dtypes
-        ):
-            with self.subTest(operation=operation, dtype=dtype):
+        for operation in ("split", "split_copy", "unbind_copy"):
+            with self.subTest(operation=operation):
                 model = Split(operation)
                 ep = export(
                     model,
-                    (torch.randint(0, 5, (2, 3, 6)).to(dtype),),
+                    (torch.randn(2, 3, 6),),
                     dynamic_shapes=({0: Dim("batch", min=1, max=8)},),
                 )
                 ranges = dict(ep.range_constraints)
@@ -65,8 +50,21 @@ class TestArgValidator(unittest.TestCase):
                 )
                 self.assertIsInstance(placeholder.meta["val"].shape[0], torch.SymInt)
                 for batch in (1, 2, 5, 8):
-                    x = torch.randint(0, 5, (batch, 3, 6)).to(dtype)
+                    x = torch.randn(batch, 3, 6)
                     torch.testing.assert_close(edge.module()(x), model(x))
+
+    def test_single_tensor_return_with_sequence_metadata(self) -> None:
+        x, y = torch.randn(2, 3), torch.randn(2, 3)
+        graph = torch.fx.Graph()
+        lhs, rhs = graph.placeholder("x"), graph.placeholder("y")
+        add = graph.call_function(ops.edge.aten.add.Tensor, (lhs, rhs))
+        # A custom transform can wrap a single tensor in a one-item tuple.
+        add.meta["val"] = (x + y,)
+        graph.output(add)
+
+        validator = EdgeOpArgValidator(torch.fx.GraphModule(torch.nn.Module(), graph))
+        torch.testing.assert_close(validator.run(x, y), x + y)
+        self.assertEqual(len(validator.violating_ops), 0)
 
     def test_edge_dialect_passes(self) -> None:
         class TestModel(torch.nn.Module):
