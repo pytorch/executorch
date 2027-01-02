@@ -57,7 +57,7 @@ def export(
             Dict[str, List[tuple[torch.Tensor, ...]]],
         ]
     ] = None,
-    export_recipe: ExportRecipe = None,
+    export_recipe: Optional[ExportRecipe] = None,
     name: Optional[str] = None,
     dynamic_shapes: Optional[Union[Any, Dict[str, Any]]] = None,
     constant_methods: Optional[Union[Dict[str, Callable]]] = None,
@@ -81,7 +81,7 @@ def export(
                       First sample (index 0) is used for torch.export.export() to export the model.
                       All samples are used as calibration dataset in PT2E Quantize stage.
                       Optional when model is ExportedProgram (not needed).
-        export_recipe: Contains the configuration for the export process
+        export_recipe: Optional configuration for the export process. Defaults to ExportRecipe() if None.
         name: Optional name for the export
         dynamic_shapes: Optional dynamic shape specifications
         constant_methods: Optional dictionary of constant methods
@@ -137,7 +137,7 @@ class ExportSession:
                 Dict[str, List[tuple[torch.Tensor, ...]]],
             ]
         ] = None,
-        export_recipe: ExportRecipe = None,
+        export_recipe: Optional[ExportRecipe] = None,
         name: Optional[str] = None,
         dynamic_shapes: Optional[Union[Any, Dict[str, Any]]] = None,
         constant_methods: Optional[Union[Dict[str, Callable]]] = None,
@@ -158,7 +158,7 @@ class ExportSession:
                           First sample (index 0) is used for torch.export.export() to export the model.
                           All samples are used as calibration dataset in PT2E Quantize stage,
                           Optional when model is ExportedProgram (not needed).
-            export_recipe: Contains the configuration for the export process
+            export_recipe: Optional configuration for the export process. Defaults to ExportRecipe() if None.
             name: Optional name for the export
             dynamic_shapes: Optional dynamic shape specifications
             constant_methods: Optional dictionary of constant methods
@@ -203,7 +203,9 @@ class ExportSession:
             else:
                 self._dynamic_shapes = {"forward": dynamic_shapes}
 
-        self._export_recipe = export_recipe
+        self._export_recipe: ExportRecipe = (
+            export_recipe if export_recipe is not None else ExportRecipe()
+        )
 
         self._quant_recipe: Optional[QuantizationRecipe] = (
             self._export_recipe.quantization_recipe
@@ -232,7 +234,7 @@ class ExportSession:
             "session_name": name,
             "artifact_dir": artifact_dir,
             "generate_etrecord": generate_etrecord
-            or getattr(export_recipe, "generate_etrecord", False),
+            or self._export_recipe.generate_etrecord,
         }
 
         self._stage_to_artifacts: Dict[StageType, PipelineArtifact] = {}
