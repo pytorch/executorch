@@ -200,3 +200,15 @@ fbcode_target(_kind = runtime.python_test,
         "//executorch/runtime:runtime",
     ],
 )
+
+fbcode_target(_kind = runtime.python_test,
+    name = "test_xnnpack_preprocess",
+    srcs = ["test_xnnpack_preprocess.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
+        "//executorch/backends/xnnpack:xnnpack_preprocess",
+        "//executorch/exir:lib",
+        "//executorch/exir/backend:backend_details",
+    ],
+)
