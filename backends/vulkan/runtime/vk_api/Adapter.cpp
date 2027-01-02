@@ -115,6 +115,9 @@ VkDevice create_logical_device(
 #endif /* VK_KHR_portability_subset */
 #ifdef VK_ANDROID_external_memory_android_hardware_buffer
       VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+#ifdef VK_EXT_queue_family_foreign
+      VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+#endif /* VK_EXT_queue_family_foreign */
 #endif /* VK_ANDROID_external_memory_android_hardware_buffer */
 #ifdef VK_KHR_16bit_storage
       VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
@@ -211,6 +214,14 @@ VkDevice create_logical_device(
   };
 
   void* extension_list_top = nullptr;
+
+  VkPhysicalDeviceSamplerYcbcrConversionFeatures
+      sampler_ycbcr_conversion_features{
+          physical_device.sampler_ycbcr_conversion_features};
+  if (sampler_ycbcr_conversion_features.samplerYcbcrConversion == VK_TRUE) {
+    sampler_ycbcr_conversion_features.pNext = extension_list_top;
+    extension_list_top = &sampler_ycbcr_conversion_features;
+  }
 
 #ifdef VK_KHR_vulkan_memory_model
   VkPhysicalDeviceVulkanMemoryModelFeaturesKHR vulkan_memory_model_features{
@@ -522,7 +533,10 @@ Adapter::Adapter(
       owns_device_{true},
       vulkan_memory_model_enabled_{vulkan_memory_model_enabled(
           enabled_device_extensions_,
-          enabled_device_features_)} {}
+          enabled_device_features_)},
+      sampler_ycbcr_conversion_enabled_{
+          physical_device_.sampler_ycbcr_conversion_features
+              .samplerYcbcrConversion == VK_TRUE} {}
 
 Adapter::Adapter(
     VkInstance instance,

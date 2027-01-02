@@ -38,7 +38,9 @@ struct PhysicalDevice final {
   VkPhysicalDeviceFeatures shader_features;
   VkPhysicalDeviceMemoryProperties memory_properties;
 
-  // Additional features available from extensions
+  // Additional features available from Vulkan 1.1+ / extensions
+  VkPhysicalDeviceSamplerYcbcrConversionFeatures
+      sampler_ycbcr_conversion_features;
 #ifdef VK_KHR_vulkan_memory_model
   VkPhysicalDeviceVulkanMemoryModelFeaturesKHR vulkan_memory_model_features;
 #endif /* VK_KHR_vulkan_memory_model */
