@@ -220,6 +220,18 @@ bool region_can_cover(
   return true;
 }
 
+// The size of the longest tensor whose data starts at `ptr`.
+size_t longest_tensor_at(const void* ptr) {
+  size_t nbytes = 0;
+  for (const auto& entry : tensors) {
+    if (entry.first->const_data_ptr() == ptr &&
+        retired_handles.count(entry.first) == 0) {
+      nbytes = std::max(nbytes, entry.first->nbytes());
+    }
+  }
+  return nbytes;
+}
+
 // Records one more handle at `ptr`, memory the runtime does not own.
 void add_not_own_handle(void* ptr) {
   memory_to_n_tensor[ptr] = NOT_OWN;
@@ -500,7 +512,13 @@ AOTITorchError aoti_torch_create_tensor_from_blob_v2(
       InvalidArgument,
       "aoti_torch_create_tensor_from_blob_v2: the size in bytes overflows");
   const auto nbytes = static_cast<size_t>(checked_nbytes);
-  const auto* blob_end = static_cast<const uint8_t*>(adjusted_data) + nbytes;
+  void* blob_end = nullptr;
+  ET_CHECK_OR_RETURN_ERROR(
+      offset_pointer(adjusted_data, checked_nbytes, 1, &blob_end),
+      InvalidArgument,
+      "aoti_torch_create_tensor_from_blob_v2: %zu bytes at %p wrap around",
+      nbytes,
+      adjusted_data);
   bool registered = false;
   void* owner = nullptr;
   void* key = nullptr;
@@ -1197,8 +1215,13 @@ AOTITorchError aoti_torch__reinterpret_tensor(
         view_byte_span(sizes, strides, element_size, &lowest, &end),
         InvalidArgument,
         "aoti_torch__reinterpret_tensor: the view's extent overflows");
-    const auto* first = static_cast<const uint8_t*>(adjusted_data) + lowest;
-    const auto* last = static_cast<const uint8_t*>(adjusted_data) + end;
+    void* first = nullptr;
+    void* last = nullptr;
+    ET_CHECK_OR_RETURN_ERROR(
+        offset_pointer(adjusted_data, lowest, 1, &first) &&
+            offset_pointer(adjusted_data, end, 1, &last),
+        InvalidArgument,
+        "aoti_torch__reinterpret_tensor: the view's range wraps around");
     const uint8_t* begin = nullptr;
     size_t nbytes = 0;
     void* allocation = owning_allocation(self, data_ptr);
@@ -1341,7 +1364,11 @@ AOTITorchError aoti_torch__reinterpret_tensor(
           region_nbytes = allocation->second;
         } else if (!metal_cpu_view_region(data_ptr, &region)) {
           region = data_ptr;
-          region_nbytes = self->nbytes();
+          // Every handle there is bound through the region from now on, and
+          // another one can be longer than `self`. A region that exists
+          // already covers them.
+          region_nbytes =
+              metal_is_cpu_memory(region) ? 0 : longest_tensor_at(region);
         }
         ET_CHECK_OR_RETURN_ERROR(
             owned ||
@@ -1365,7 +1392,45 @@ AOTITorchError aoti_torch__reinterpret_tensor(
       // Another handle at the address of `self`, or at the start of the
       // allocation it lies in. If that address is a view, deleting either
       // handle must leave it registered for the other one.
-      registered = metal_retain_view(adjusted_data);
+      void* region = nullptr;
+      if (!at_allocation && tensor->nbytes() > self->nbytes() &&
+          metal_is_cpu_memory(adjusted_data)) {
+        // Memory the runtime did not allocate has no known end, so the new
+        // handle can reach past the region `self` is bound through, which
+        // then has to grow, as it does for a view at an offset.
+        if (!metal_cpu_view_region(adjusted_data, &region)) {
+          region = adjusted_data;
+        }
+        ET_CHECK_OR_RETURN_ERROR(
+            region_can_cover(region, 0, adjusted_data, tensor->nbytes()) &&
+                metal_register_cpu_view(
+                    adjusted_data,
+                    tensor->nbytes(),
+                    region,
+                    0,
+                    /*owned=*/false),
+            InvalidArgument,
+            "aoti_torch__reinterpret_tensor: %zu bytes at %p do not fit the "
+            "CPU region at %p",
+            tensor->nbytes(),
+            adjusted_data,
+            region);
+        registered = true;
+      } else {
+        // Without a region, a longer handle must not reach into memory the
+        // runtime binds, as a blob must not.
+        ET_CHECK_OR_RETURN_ERROR(
+            at_allocation || tensor->nbytes() <= self->nbytes() ||
+                metal_is_device_pointer(adjusted_data) ||
+                (!overlaps_cpu_allocation(adjusted_data, tensor->nbytes()) &&
+                 !metal_overlaps_gpu_memory(adjusted_data, tensor->nbytes())),
+            InvalidArgument,
+            "aoti_torch__reinterpret_tensor: %zu bytes at %p reach into "
+            "memory the runtime binds",
+            tensor->nbytes(),
+            adjusted_data);
+        registered = metal_retain_view(adjusted_data);
+      }
       if (!at_allocation) {
         add_not_own_handle(adjusted_data);
       }
