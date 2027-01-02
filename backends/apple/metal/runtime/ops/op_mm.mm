@@ -63,24 +63,9 @@ AOTITorchError aoti_torch_mps_mm_out(
              out_tensor->dim() > 0 ? (int)out_tensor->sizes()[0] : 0,
              out_tensor->dim() > 1 ? (int)out_tensor->sizes()[1] : 0);
 
-      // Check if mat2 is transposed (non-contiguous due to transpose)
-      // A transposed matrix will have stride(-2) == 1 (column-major instead of row-major)
-      // For a 2D tensor with shape [K, N]:
-      //   - Contiguous (row-major): strides = [N, 1]
-      //   - Transposed (column-major): strides = [1, K]
-      bool mat2_is_transposed = false;
-      int64_t mat2_stride_0 = mat2_tensor->strides()[0];  // stride for dimension 0
-      int64_t mat2_stride_1 = mat2_tensor->strides()[1];  // stride for dimension 1
-
-      // Detect transposed layout: stride(-2) == 1 indicates column-major layout
-      if (mat2_stride_0 == 1 && mat2_stride_1 != 1) {
-        mat2_is_transposed = true;
-        ET_LOG(Debug, "aoti_torch_mps_mm_out: mat2 is transposed (strides=[%lld, %lld])",
-               mat2_stride_0, mat2_stride_1);
-      } else {
-        ET_LOG(Debug, "aoti_torch_mps_mm_out: mat2 is contiguous (strides=[%lld, %lld])",
-               mat2_stride_0, mat2_stride_1);
-      }
+      // Either operand can be transposed: the same memory, with the strides swapped
+      const std::vector<int64_t> self_order = get_memory_order(*self_tensor);
+      const std::vector<int64_t> mat2_order = get_memory_order(*mat2_tensor);
 
       // Use the same dispatch pattern as other MPS operations for consistent synchronization
       ETMetalStream* stream = getCurrentMetalStream();
@@ -129,29 +114,17 @@ AOTITorchError aoti_torch_mps_mm_out(
       ET_LOG(Debug, "aoti_torch_mps_mm_out: dtype=%d, element_size=%zu", dtype, element_size);
       ET_LOG(Debug, "aoti_torch_mps_mm_out: M=%lld, K=%lld, N=%lld", M, K, N);
 
-      // Define tensor shapes for placeholders (needed for both cache hit and miss)
-      NSArray<NSNumber*>* selfShape = @[@(M), @(K)];
-
-      // For mat2, we need to handle both contiguous and transposed cases
-      // If mat2 is transposed, its physical layout in memory is [N, K] (column-major)
-      // but logically we need [K, N] for the matrix multiplication
-      NSArray<NSNumber*>* mat2PhysicalShape;
-      if (mat2_is_transposed) {
-        // Physical shape reflects the actual memory layout (transposed)
-        mat2PhysicalShape = @[@(N), @(K)];
-        ET_LOG(Debug, "aoti_torch_mps_mm_out: mat2 physical shape (transposed): [%d,%d]", (int)N, (int)K);
-      } else {
-        // Physical shape is the logical shape (contiguous)
-        mat2PhysicalShape = @[@(K), @(N)];
-        ET_LOG(Debug, "aoti_torch_mps_mm_out: mat2 physical shape (contiguous): [%d,%d]", (int)K, (int)N);
-      }
+      // Shapes the operands have in memory (needed for both cache hit and miss)
+      NSArray<NSNumber*>* selfShape = get_memory_shape(*self_tensor, self_order);
+      NSArray<NSNumber*>* mat2Shape = get_memory_shape(*mat2_tensor, mat2_order);
 
       // Create cache key for this matrix multiplication
       GraphCacheKey cache_key;
       cache_key.op_name = "mm";
-      cache_key.shape_params = {M, K, N};
+      // The orders of two dimensions are told apart by their first one
+      cache_key.shape_params = {M, K, N, self_order[0], mat2_order[0]};
       cache_key.dtype = dtype;
-      cache_key.transpose_flag = mat2_is_transposed;
+      cache_key.transpose_flag = false;
 
       // Check if we have a cached graph
       MPSGraph* mpsGraph = nullptr;
@@ -179,39 +152,21 @@ AOTITorchError aoti_torch_mps_mm_out(
         cache_stats.logStats();
         ET_LOG(Debug, "aoti_torch_mps_mm_out: Created new MPSGraph instance (cache miss, %zu total misses)", cache_stats.misses);
 
-        ET_LOG(Debug, "aoti_torch_mps_mm_out: Creating placeholders with shapes self:[%d,%d] mat2:[%d,%d]",
-                (int)M, (int)K,
-                mat2_is_transposed ? (int)N : (int)K,
-                mat2_is_transposed ? (int)K : (int)N);
-
         // Create placeholders for input tensors
         selfPlaceholder = [mpsGraph placeholderWithShape:selfShape
                                                 dataType:mps_dtype
                                                     name:@"self"];
-        mat2Placeholder = [mpsGraph placeholderWithShape:mat2PhysicalShape
+        mat2Placeholder = [mpsGraph placeholderWithShape:mat2Shape
                                                 dataType:mps_dtype
-                                                    name:@"mat2_physical"];
+                                                    name:@"mat2"];
 
         ET_LOG(Debug, "aoti_torch_mps_mm_out: Created input placeholders");
 
-        // If mat2 is transposed, apply transpose operation in the graph to get the logical shape
-        MPSGraphTensor* mat2Logical;
-        if (mat2_is_transposed) {
-          // Transpose from physical [N, K] to logical [K, N]
-          // MPSGraph transposeTensor swaps the last two dimensions for 2D tensors
-          mat2Logical = [mpsGraph transposeTensor:mat2Placeholder
-                                        dimension:-2
-                                    withDimension:-1
-                                              name:@"mat2_transposed"];
-          ET_LOG(Debug, "aoti_torch_mps_mm_out: Applied transpose operation to mat2 in graph");
-        } else {
-          // No transpose needed, use placeholder directly
-          mat2Logical = mat2Placeholder;
-          ET_LOG(Debug, "aoti_torch_mps_mm_out: Using mat2 placeholder directly (no transpose needed)");
-        }
+        MPSGraphTensor* selfLogical = permute_to_logical_shape(mpsGraph, selfPlaceholder, self_order);
+        MPSGraphTensor* mat2Logical = permute_to_logical_shape(mpsGraph, mat2Placeholder, mat2_order);
 
-        // Perform matrix multiplication using MPSGraph with the logical mat2 tensor
-        mmOutput = [mpsGraph matrixMultiplicationWithPrimaryTensor:selfPlaceholder
+        // Perform matrix multiplication using MPSGraph with the logical tensors
+        mmOutput = [mpsGraph matrixMultiplicationWithPrimaryTensor:selfLogical
                                                                     secondaryTensor:mat2Logical
                                                                               name:@"matrix_multiplication"];
 
@@ -236,18 +191,18 @@ AOTITorchError aoti_torch_mps_mm_out(
       NSMutableDictionary* feeds = [NSMutableDictionary dictionary];
 
       // Create MPSGraphTensorData objects for input tensors
-      // Use physical shapes to match how data is actually laid out in memory
+      // Use the memory shapes to match how data is actually laid out
       MPSGraphTensorData* selfData = [[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer
                                                                               shape:selfShape
                                                                            dataType:mps_dtype];
       MPSGraphTensorData* mat2Data = [[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
-                                                                              shape:mat2PhysicalShape
+                                                                              shape:mat2Shape
                                                                            dataType:mps_dtype];
 
       feeds[selfPlaceholder] = selfData;
       feeds[mat2Placeholder] = mat2Data;
 
-      ET_LOG(Debug, "aoti_torch_mps_mm_out: Created feeds dictionary with physical shapes");
+      ET_LOG(Debug, "aoti_torch_mps_mm_out: Created feeds dictionary with memory shapes");
 
       // Create results dictionary
       MPSGraphTensorData* outputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:out_buffer
