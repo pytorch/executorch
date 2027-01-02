@@ -20,6 +20,44 @@ class AtemText(str):
         return obj
 
 
+def _decode_runs(raw, parts):
+    try:
+        data = raw.encode("utf-8")
+    except UnicodeError as e:
+        raise WorkerError("invalid Unicode in selective ATEM frame") from e
+    runs = []
+    off = chars = 0
+    for part in parts:
+        if type(part) is not list or len(part) != 2:
+            raise WorkerError("invalid selective ATEM text part")
+        role, size = part
+        if (
+            type(role) is not str
+            or role not in ("hidden", "user", "commentary", "self")
+            or type(size) is not int
+            or not 0 < size <= len(data) - off
+        ):
+            raise WorkerError("invalid selective ATEM role or byte count")
+        try:
+            chars += (
+                len(raw)
+                if off == 0 and size == len(data)
+                else len(data[off : off + size].decode("utf-8"))
+            )
+        except UnicodeError as e:
+            raise WorkerError(
+                "selective ATEM role boundary splits a UTF-8 scalar"
+            ) from e
+        off += size
+        if runs and runs[-1][0] == role:
+            runs[-1] = (role, chars)
+        else:
+            runs.append((role, chars))
+    if off != len(data):
+        raise WorkerError("selective ATEM parts do not cover text frame")
+    return runs
+
+
 class AtemLiveReceipt:
     def __init__(self, max_ranges=None):
         self.frames = self.chars = 0
@@ -39,40 +77,7 @@ class AtemLiveReceipt:
             or not sideband["parts"]
         ):
             raise WorkerError("missing or out-of-order selective ATEM text receipt")
-        try:
-            data = raw.encode("utf-8")
-        except UnicodeError as e:
-            raise WorkerError("invalid Unicode in selective ATEM frame") from e
-        runs = []
-        off = chars = 0
-        for part in sideband["parts"]:
-            if type(part) is not list or len(part) != 2:
-                raise WorkerError("invalid selective ATEM text part")
-            role, size = part
-            if (
-                type(role) is not str
-                or role not in ("hidden", "user", "commentary", "self")
-                or type(size) is not int
-                or not 0 < size <= len(data) - off
-            ):
-                raise WorkerError("invalid selective ATEM role or byte count")
-            try:
-                chars += (
-                    len(raw)
-                    if off == 0 and size == len(data)
-                    else len(data[off : off + size].decode("utf-8"))
-                )
-            except UnicodeError as e:
-                raise WorkerError(
-                    "selective ATEM role boundary splits a UTF-8 scalar"
-                ) from e
-            off += size
-            if runs and runs[-1][0] == role:
-                runs[-1] = (role, chars)
-            else:
-                runs.append((role, chars))
-        if off != len(data):
-            raise WorkerError("selective ATEM parts do not cover text frame")
+        runs = _decode_runs(raw, sideband["parts"])
         if (
             self.ranges
             and runs
@@ -104,7 +109,7 @@ class AtemLiveReceipt:
             prev = end
         value = AtemText(raw, self.frames, runs)
         self.frames += 1
-        self.chars += chars
+        self.chars += len(raw)
         return value
 
     def seal(self, count):

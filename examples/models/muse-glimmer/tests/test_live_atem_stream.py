@@ -9,17 +9,13 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from executorch.examples.models.muse_glimmer.serving.worker_extension import (
-    GlimmerWireExtension,
-    AtemResult,
-)
-from executorch.examples.models.muse_glimmer.serving.atem_stream import AtemLiveReceipt
 from executorch.examples.llm_server.python.server import build_app
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.llm_server.python.tests.test_multiplexed_worker_client import (
     _fake_client,
 )
 from executorch.examples.llm_server.python.worker_client import WorkerError
+from executorch.examples.models.muse_glimmer.serving.atem_stream import AtemLiveReceipt
 from executorch.examples.models.muse_glimmer.serving.framing import (
     ASSISTANT_HEADER,
     EOM,
@@ -32,14 +28,19 @@ from executorch.examples.models.muse_glimmer.serving.serve import MuseGlimmerSer
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
     AtemToolCallDetector,
 )
+from executorch.examples.models.muse_glimmer.serving.worker_extension import (
+    AtemResult,
+    GlimmerWireExtension,
+)
+from executorch.examples.models.muse_glimmer.tests import test_selective_atem
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (
     request,
     response_message,
 )
-from executorch.examples.models.muse_glimmer.tests.test_selective_atem import (
-    Trace,
-    tmpl,
-)  # noqa: F401 fixture
+
+tmpl = test_selective_atem.tmpl
+
+ASGI_URL = "http://test"  # @lint-ignore: in-process ASGI test URL
 
 
 def spec(seq, *parts):
@@ -198,12 +199,12 @@ def test_untrusted_native_error_and_late_cancel_are_request_scoped():
             proc,
         ):
             for msg in [
-                dict(
-                    error="PRIVATE_CANARY",
-                    code="PRIVATE_CANARY",
-                    reason="PRIVATE_CANARY",
-                ),
-                dict(done=True, finish_reason="length", cancelled=True),
+                {
+                    "error": "PRIVATE_CANARY",
+                    "code": "PRIVATE_CANARY",
+                    "reason": "PRIVATE_CANARY",
+                },
+                {"done": True, "finish_reason": "length", "cancelled": True},
             ]:
                 a = w.generate("a", SimpleNamespace(model_request="{}"))
                 b = w.generate("b", SimpleNamespace())
@@ -232,8 +233,8 @@ def test_bounded_stop_matcher_deferred_with_no_disclosure():
     from executorch.examples.llm_server.python.stop_matcher import StopMatcher
 
     p = LiveProjection(["x" * StopMatcher.MAX_NODES], True)
-    l = AtemLiveReceipt()
-    f = l.accept("private", spec(0, ("self", "private")))
+    receipt = AtemLiveReceipt()
+    f = receipt.accept("private", spec(0, ("self", "private")))
     assert p.deferred and list(p.feed(f)) == [] and p.seq == 1
 
 
@@ -272,30 +273,32 @@ def test_incomplete_public_marker_flushes_at_a_real_channel_boundary():
     )
 
 
-def test_ambiguous_prefix_waits_for_earliest_visible_stop():
-    for ending, expected in [("d", ""), ("X", "a")]:
-        p = LiveProjection(["abcd", "bc"], True)
-        l = AtemLiveReceipt()
+@pytest.mark.parametrize(("ending", "expected"), [("d", ""), ("X", "a")])
+def test_ambiguous_prefix_waits_for_earliest_visible_stop(ending, expected):
+    live = LiveProjection(["abcd", "bc"], True)
+    receipt = AtemLiveReceipt()
 
-        def feed(raw, role):
-            return [
-                d.content for d in p.feed(l.accept(raw, spec(l.frames, (role, raw))))
-            ]
+    def feed(raw):
+        frame = receipt.accept(raw, spec(receipt.frames, ("user", raw)))
+        return [delta.content for delta in live.feed(frame)]
 
-        assert not feed("abc", "user")
-        assert "".join(feed(ending, "user")) == expected and p.stopped
-    # A partial stop must be released at the end of this visible channel.
-    p = LiveProjection(["STOP"], True)
-    l = AtemLiveReceipt()
+    assert not feed("abc")
+    assert "".join(feed(ending)) == expected and live.stopped
+
+
+def test_partial_stop_flushes_at_channel_end():
+    live = LiveProjection(["STOP"], True)
+    receipt = AtemLiveReceipt()
     out = []
     for role, text in [("user", "x ST"), ("hidden", "h"), ("commentary", "OP")]:
-        out += [d.content for d in p.feed(l.accept(text, spec(l.frames, (role, text))))]
-    assert "".join(out) == "x ST\n\nOP" and not p.stopped
+        frame = receipt.accept(text, spec(receipt.frames, (role, text)))
+        out.extend(d.content for d in live.feed(frame))
+    assert "".join(out) == "x ST\n\nOP" and not live.stopped
 
 
 class Turn:
     def __init__(self, template):
-        self.t = Trace(template)
+        self.t = test_selective_atem.Trace(template)
         self.pieces = []
 
     def header(self, name):
@@ -328,15 +331,15 @@ class Turn:
         )
 
     def terminal(self):
-        return dict(
-            done=True,
-            finish_reason="stop",
-            matched_stop=None,
-            completion_tokens=len(self.t.ids),
-            generated_token_ids=self.t.ids,
-            atem_channel_headers=self.t.headers,
-            atem_body_spans=self.t.spans,
-        )
+        return {
+            "done": True,
+            "finish_reason": "stop",
+            "matched_stop": None,
+            "completion_tokens": len(self.t.ids),
+            "generated_token_ids": self.t.ids,
+            "atem_channel_headers": self.t.headers,
+            "atem_body_spans": self.t.spans,
+        }
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
@@ -461,7 +464,7 @@ def test_terminal_role_mismatch_fails_closed_for_all_calls(tmpl):
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=build_app(srv, "test-model")),
-                base_url="http://test",
+                base_url=ASGI_URL,
             ) as http:
                 for stream in (False, True):
                     req = dict(request({}, stream), session_id="mismatch")
@@ -561,7 +564,7 @@ def test_worker_pipe_to_http_reconciles_exactly(tmpl, stopped, reason):
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=build_app(srv, "test-model")),
-                base_url="http://test",
+                base_url=ASGI_URL,
             ) as http:
                 for stream in (False, True):
                     req = request({"properties": {"q": {"type": "string"}}}, stream)
@@ -600,9 +603,9 @@ def test_worker_pipe_to_http_reconciles_exactly(tmpl, stopped, reason):
                     ] == (["early"] if stopped else ["early", "late"])
                     if stream:
                         lines = [
-                            json.loads(l[6:])
-                            for l in body.text.splitlines()
-                            if l.startswith("data: {")
+                            json.loads(line[6:])
+                            for line in body.text.splitlines()
+                            if line.startswith("data: {")
                         ]
                         deltas = [
                             r["choices"][0]["delta"] for r in lines if r.get("choices")

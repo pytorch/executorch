@@ -5,15 +5,18 @@
 # LICENSE file in the root directory of this source tree.
 
 # The batching executor for programs the CUDA backend compiled: the CUDA
-# counterpart of extension_llm_batching_module. Added from the root after
-# extension/llm/batching, whose executor seam it implements.
+# counterpart of extension_llm_batching_module.
 
 if(NOT EXECUTORCH_ROOT)
   set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 endif()
 
 add_library(cuda_batching cuda_executor.cpp token_mask_rows.cpp)
-if(TARGET cuda_token_mask_kernel)
+if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)
+  add_library(cuda_token_mask_kernel OBJECT token_mask_kernel.cu)
+  set_target_properties(
+    cuda_token_mask_kernel PROPERTIES POSITION_INDEPENDENT_CODE ON
+  )
   target_sources(cuda_batching PRIVATE $<TARGET_OBJECTS:cuda_token_mask_kernel>)
   target_compile_definitions(cuda_batching PRIVATE ET_CUDA_TOKEN_MASK_KERNEL)
 endif()

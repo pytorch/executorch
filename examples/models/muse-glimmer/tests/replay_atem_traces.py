@@ -8,9 +8,9 @@
 import argparse
 import hashlib
 import json
+import subprocess
 from collections import Counter
 from pathlib import Path
-import subprocess
 
 # Hashes pin the input IDs, effective name scope, outcomes and original native
 # span/header oracles together. These are test fixture captures, not model runs.

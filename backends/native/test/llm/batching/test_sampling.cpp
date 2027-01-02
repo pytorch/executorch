@@ -20,6 +20,8 @@ using b::testing::ScriptConstraint;
 using ptn::detail::sample_output;
 constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
+// Cppcheck parses this file without the GoogleTest TEST macro definition.
+// cppcheck-suppress syntaxError
 TEST(NativeSamplingTest, RefusesOnlyTheUnavailableOwnerWithoutDrawing) {
   for (size_t failed : {0u, 1u}) {
     for (bool refuse_fill : {false, true}) {

@@ -147,12 +147,11 @@ TEST(GlimmerAtemBodyGrammar, ByteTokensAndLiteralCloseRemainData) {
   auto marker = hf.decode(0, kMessage);
   ASSERT_TRUE(marker.ok());
   auto provider = make_provider(path, 202048, {kEos, kEot});
-  auto prepared = provider.compile(
-      Json{
-          {"type", "atem_selective_v1"},
-          {"names", {"save_document"}},
-          {"preamble", " to=save_document" + *marker}}
-          .dump());
+  auto prepared = provider.compile(Json{
+      {"type", "atem_selective_v1"},
+      {"names", {"save_document"}},
+      {"preamble",
+       " to=save_document" + *marker}}.dump());
   // Use a disposable cursor: 0xff is a legal raw token, not a UTF-8 frame.
   auto live = prepared.constraint->fork();
   auto trial = live->fork();

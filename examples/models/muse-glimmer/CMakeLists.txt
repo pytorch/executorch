@@ -19,9 +19,7 @@ set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 include(${EXECUTORCH_ROOT}/tools/cmake/Utils.cmake)
 
 set(_common_include_directories ${EXECUTORCH_ROOT}/..)
-set(_json_include
-    ${EXECUTORCH_ROOT}/third-party/json/single_include
-)
+set(_json_include ${EXECUTORCH_ROOT}/third-party/json/single_include)
 
 # gflags
 set(gflags_DIR ${EXECUTORCH_ROOT}/cmake-out/third-party/gflags)
@@ -382,8 +380,12 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       PRIVATE extension_llm_batching_executor_utils
     )
     if(TARGET muse_glimmer_atem)
-      target_link_libraries(muse_glimmer_batching_runtime PRIVATE muse_glimmer_atem)
-      target_compile_definitions(muse_glimmer_batching_runtime PRIVATE EXECUTORCH_BUILD_LLGUIDANCE)
+      target_link_libraries(
+        muse_glimmer_batching_runtime PRIVATE muse_glimmer_atem
+      )
+      target_compile_definitions(
+        muse_glimmer_batching_runtime PRIVATE EXECUTORCH_BUILD_LLGUIDANCE
+      )
     endif()
     if(TARGET multiplexed_worker)
       set(_batching_transport multiplexed_worker)
@@ -406,11 +408,15 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     # Protocol fixtures script the model's token IDs; output still passes
     # through the real provider, batching Runner, text renderer and transport.
     if(TARGET muse_glimmer_atem)
-      add_executable(atem_scripted_http_worker EXCLUDE_FROM_ALL
-                     tests/atem_scripted_http_worker.cpp)
-      target_link_libraries(atem_scripted_http_worker PRIVATE muse_glimmer_atem
-                            ${_batching_transport} extension_llm_batching
-                            tokenizers::tokenizers Threads::Threads)
+      add_executable(
+        atem_scripted_http_worker EXCLUDE_FROM_ALL
+        tests/atem_scripted_http_worker.cpp
+      )
+      target_link_libraries(
+        atem_scripted_http_worker
+        PRIVATE muse_glimmer_atem ${_batching_transport} extension_llm_batching
+                tokenizers::tokenizers Threads::Threads
+      )
     endif()
     add_executable(
       muse_glimmer_batching_runner

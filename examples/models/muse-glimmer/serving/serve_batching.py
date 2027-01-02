@@ -305,20 +305,25 @@ def _parse_args(argv=None):
     _validate_vision_flags(parser, args)
     _validate_backend(parser, args)
     _validate_paths(parser, args)
-    if args.constrain_atem:
-        worker_tokenizer = Path(args.tokenizer_path)
-        if worker_tokenizer.is_dir():
-            worker_tokenizer /= "tokenizer.json"
-        hf_tokenizer = Path(args.hf_tokenizer).expanduser() / "tokenizer.json"
-        if not hf_tokenizer.is_file() or not (
-            worker_tokenizer.samefile(hf_tokenizer)
-            or filecmp.cmp(worker_tokenizer, hf_tokenizer, shallow=False)
-        ):
-            parser.error(
-                "--constrain-atem requires the same local tokenizer.json for the worker and HF template"
-            )
+    _validate_atem_tokenizer(parser, args)
     _check_vision_provenance(parser, args)
     return args
+
+
+def _validate_atem_tokenizer(parser, args):
+    if not args.constrain_atem:
+        return
+    worker_tokenizer = Path(args.tokenizer_path)
+    if worker_tokenizer.is_dir():
+        worker_tokenizer /= "tokenizer.json"
+    hf_tokenizer = Path(args.hf_tokenizer).expanduser() / "tokenizer.json"
+    if not hf_tokenizer.is_file() or not (
+        worker_tokenizer.samefile(hf_tokenizer)
+        or filecmp.cmp(worker_tokenizer, hf_tokenizer, shallow=False)
+    ):
+        parser.error(
+            "--constrain-atem requires the same local tokenizer.json for the worker and HF template"
+        )
 
 
 def _validate_image_byte_limits(parser, args):

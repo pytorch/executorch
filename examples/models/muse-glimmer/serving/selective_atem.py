@@ -8,22 +8,23 @@
 import json
 import re
 from bisect import bisect_left
+from dataclasses import dataclass
+from functools import cached_property
 
 from executorch.examples.llm_server.python.errors import APIError
 
 from .framing import (
     ASSISTANT_HEADER,
+    body_spans,
     EOM,
     EOT,
     MESSAGE_CONTROL,
     RECIPIENT,
     RESERVED_RECIPIENTS,
     START_CONTROL,
-    body_spans,
 )
 from .tool_parsers.atem import AtemToolCallDetector, parameter_value_spans
 from .tool_parsers.schema import ToolOutputBudget, ToolOutputError
-
 
 from .worker_extension import AtemResult
 
@@ -163,13 +164,7 @@ def _public_body(text, start, end, candidates, typed, protected):
     return "".join(parts), True
 
 
-def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
-    """Return ordered (recipient, body text, committed tool body?) records.
-
-    Offsets are generated *ID* positions, not locations found by searching the
-    decoded transcript. Split decoding only at native control tokens and supplied
-    boundaries and require an exact match to the actual text delivered to HTTP.
-    """
+def _receipt_tokens(tokenizer, preamble, stats):
     receipt = getattr(stats, "model_result", None)
     if (
         not isinstance(receipt, AtemResult)
@@ -189,13 +184,14 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
         or any(type(i) is not int or not 0 <= i < vocab for i in ids)
     ):
         invalid()
-    all_names = names | RESERVED_RECIPIENTS
     native_stops = {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids(EOT)}
     if any(i in native_stops for i in ids):
         invalid()  # Native TextOutput excludes terminal IDs, not their ordinary spellings.
-    markers = control_ids(tokenizer)
+    return receipt, ids
+
+
+def _body_boundaries(receipt, ids, names, markers):
     bounds = {0, len(ids)}
-    typed = {}
     for i, token in enumerate(ids):
         if token in markers:
             bounds.update((i, i + 1))
@@ -218,6 +214,49 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
         bounds.update((a, b))
         bodies[a] = (b, name)
         last = b
+    return bounds, bodies
+
+
+@dataclass
+class _DecodedTurn:
+    text: str
+    offsets: dict
+    typed: dict
+    damaged: list
+    has_replacement: bool
+
+    @cached_property
+    def display_controls(self):
+        return [
+            p
+            for p, token in self.typed.items()
+            if token in (START_CONTROL, MESSAGE_CONTROL)
+        ]
+
+    @cached_property
+    def protected(self):
+        return parameter_value_spans(self.text)
+
+    def reserved_body(self, name, start, end, context):
+        lo = bisect_left(self.display_controls, start)
+        hi = bisect_left(self.display_controls, end, lo)
+        if name == "self" or lo == hi:
+            return self.text[start:end]
+        body, changed = _public_body(
+            self.text,
+            start,
+            end,
+            self.display_controls[lo:hi],
+            self.typed,
+            self.protected,
+        )
+        if changed and context is not None:
+            context.skip_replay = True
+        return body
+
+
+def _decode_turn(tokenizer, ids, bounds, markers, preamble, output, length_limited):
+    typed = {}
     offsets = {0: len(preamble)}
     chunks = [preamble]
     damaged = []
@@ -237,7 +276,7 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
                         offsets[lo] - len(preamble),
                         offsets[lo] + len(chunk) - len(preamble),
                         hi == len(ids)
-                        and stats.finish_reason == "length"
+                        and length_limited
                         and _ends_in_partial_scalar(raw),
                     )
                 )
@@ -251,10 +290,13 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
     text = "".join(chunks)
     if text != preamble + output:
         invalid()
+    return _DecodedTurn(text, offsets, typed, damaged, special_ids is not None)
 
-    channels = (
-        []
-    )  # (start of structural transition in chars, body start in IDs, recipient)
+
+def _channel_headers(preamble, receipt, ids, markers, all_names, turn):
+    text, offsets, typed = turn.text, turn.offsets, turn.typed
+    # (start of structural transition in chars, body start in IDs, recipient)
+    channels = []
     if preamble:
         if not preamble.startswith(" to=") or not preamble.endswith(MESSAGE_CONTROL):
             invalid()
@@ -291,89 +333,32 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
             invalid()
         channels.append((begin, i + 1, name))
         prev = i
+    return channels
 
-    # Incomplete native header suffixes have no channel receipt yet. Only a
-    # dedicated EOM can begin one; ordinary bytes with that spelling are data.
-    live_ranges = receipt.stream_ranges
-    expected_ranges = []
-    pending = stats.finish_reason == "length" and not channels
-    records = []
-    display_controls = [
-        p for p, token in typed.items() if token in (START_CONTROL, MESSAGE_CONTROL)
-    ]
-    protected = None
-    unfinished_body = None
-    for j, (_, a, name) in enumerate(channels):
-        final = j + 1 == len(channels)
-        end = len(text) if final else channels[j + 1][0]
-        if name in RESERVED_RECIPIENTS:
-            if final and stats.finish_reason == "length":
-                marker = max(
-                    (p for p, v in typed.items() if v == EOM and p >= offsets[a]),
-                    default=None,
-                )
-                if marker is not None:
-                    tail = text[marker + len(EOM) :]
-                    lead = ASSISTANT_HEADER + " to="
-                    if not tail or (
-                        typed.get(marker + len(EOM)) == START_CONTROL
-                        and (lead.startswith(tail) or tail.startswith(lead))
-                    ):
-                        # Only the live receipt can distinguish a literal EOM
-                        # in a fence from a transition without a complete header.
-                        retained_literal = live_ranges is not None and any(
-                            lo <= marker - len(preamble) < hi and role == name
-                            for lo, hi, role in live_ranges
-                        )
-                        if not retained_literal:
-                            pending, end = True, marker
-            if (live_ranges is not None or damaged) and end > offsets[a]:
-                expected_ranges.append(
-                    (offsets[a] - len(preamble), end - len(preamble), name)
-                )
-            start = offsets[a]
-            lo = bisect_left(display_controls, start)
-            hi = bisect_left(display_controls, end, lo)
-            if name != "self" and lo != hi:
-                if protected is None:
-                    protected = parameter_value_spans(text)
-                body, changed = _public_body(
-                    text, start, end, display_controls[lo:hi], typed, protected
-                )
-                if changed and context is not None:
-                    context.skip_replay = True
-            else:
-                body = text[start:end]
-            records.append((name, body, False))
-            continue
-        span = bodies.pop(a, None)
-        if span is None:
-            if stats.finish_reason != "length" or j + 1 != len(channels):
-                invalid()
-            unfinished_body = offsets[a] - len(preamble)
-            records.append((name, "", False))
-            continue
-        b, wire = span
-        if wire != name or (
-            offsets[b] != end
-            and not (
-                stats.finish_reason == "length"
-                and j + 1 == len(channels)
-                and b < len(ids)
-                and markers.get(ids[b]) == EOM
-            )
-        ):
-            invalid()
-        if final and stats.finish_reason == "length":
-            pending = True
-        records.append((name, text[offsets[a] : offsets[b]], True))
-    if live_ranges is not None and expected_ranges != live_ranges:
-        invalid()  # Live labels and immutable terminal channel receipts must agree, even after an HTTP stop.
-    if bodies or (not channels and stats.finish_reason != "length"):
-        invalid()
-    # A literal U+FFFD and damaged bytes can have identical display text.
-    if context is not None and special_ids is not None:
-        context.skip_replay = True
+
+def _partial_header(turn, start, name, prefix_size, live_ranges):
+    # A dedicated EOM can start a transition; the same bytes in prose are data.
+    marker = max(
+        (p for p, v in turn.typed.items() if v == EOM and p >= start), default=None
+    )
+    if marker is None:
+        return None
+    tail = turn.text[marker + len(EOM) :]
+    lead = ASSISTANT_HEADER + " to="
+    if tail and not (
+        turn.typed.get(marker + len(EOM)) == START_CONTROL
+        and (lead.startswith(tail) or tail.startswith(lead))
+    ):
+        return None
+    # Only the live receipt can distinguish a literal EOM in a fence.
+    if live_ranges is not None and any(
+        lo <= marker - prefix_size < hi and role == name for lo, hi, role in live_ranges
+    ):
+        return None
+    return marker
+
+
+def _validate_damaged_ranges(damaged, expected_ranges, unfinished_body):
     idx = 0
     for lo, hi, partial_suffix in damaged:
         while idx < len(expected_ranges) and expected_ranges[idx][1] <= lo:
@@ -385,14 +370,82 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
         if partial_suffix and unfinished_body is not None and unfinished_body <= lo:
             continue  # Discarded length-limited body, never returned as a call.
         raise ToolOutputError("Invalid UTF-8 in constrained tool output")
+
+
+def _project_channels(
+    turn, channels, bodies, live_ranges, prefix_size, length_limited, context
+):
+    expected_ranges = []
+    pending = length_limited and not channels
+    records = []
+    unfinished_body = None
+    for j, (_, a, name) in enumerate(channels):
+        final = j + 1 == len(channels)
+        cutoff = final and length_limited
+        start = turn.offsets[a]
+        end = len(turn.text) if final else channels[j + 1][0]
+        if name in RESERVED_RECIPIENTS:
+            if cutoff:
+                marker = _partial_header(turn, start, name, prefix_size, live_ranges)
+                if marker is not None:
+                    pending, end = True, marker
+            if (live_ranges is not None or turn.damaged) and end > start:
+                expected_ranges.append((start - prefix_size, end - prefix_size, name))
+            records.append((name, turn.reserved_body(name, start, end, context), False))
+            continue
+        span = bodies.pop(a, None)
+        if span is None:
+            if not cutoff:
+                invalid()
+            unfinished_body = start - prefix_size
+            records.append((name, "", False))
+            continue
+        b, wire = span
+        # _body_boundaries already verified the EOM at every nonterminal body end.
+        if wire != name or (turn.offsets[b] != end and not cutoff):
+            invalid()
+        pending = pending or cutoff
+        records.append((name, turn.text[start : turn.offsets[b]], True))
+    if live_ranges is not None and expected_ranges != live_ranges:
+        invalid()  # Even after an HTTP stop, live and terminal labels must agree.
+    if bodies or (not channels and not length_limited):
+        invalid()
+    # A literal U+FFFD and damaged bytes can have identical display text.
+    if context is not None and turn.has_replacement:
+        context.skip_replay = True
+    _validate_damaged_ranges(turn.damaged, expected_ranges, unfinished_body)
     return records, pending
 
 
-def extract_selective(tokenizer, names, preamble, text, stats, context, stops):
-    channels, pending = native_channels(
-        tokenizer, names, preamble, text, stats, context=context
+def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
+    """Return ordered (recipient, body text, committed tool body?) records.
+
+    Offsets are generated *ID* positions, not locations found by searching the
+    decoded transcript. Split decoding only at native control tokens and supplied
+    boundaries and require an exact match to the actual text delivered to HTTP.
+    """
+    receipt, ids = _receipt_tokens(tokenizer, preamble, stats)
+    markers = control_ids(tokenizer)
+    bounds, bodies = _body_boundaries(receipt, ids, names, markers)
+    length_limited = stats.finish_reason == "length"
+    turn = _decode_turn(
+        tokenizer, ids, bounds, markers, preamble, output, length_limited
     )
-    result = stats.model_result
+    channels = _channel_headers(
+        preamble, receipt, ids, markers, names | RESERVED_RECIPIENTS, turn
+    )
+    return _project_channels(
+        turn,
+        channels,
+        bodies,
+        receipt.stream_ranges,
+        len(preamble),
+        length_limited,
+        context,
+    )
+
+
+def _self_origin(result, channels, names, context):
     origin = result.tool_set_from_self
     if result.unresolved_self_transition or origin is not None:
         context.skip_replay = True
@@ -408,6 +461,30 @@ def extract_selective(tokenizer, names, preamble, text, stats, context, stops):
             or not any(name in names for name, _, _ in channels)
         ):
             invalid()
+    return origin
+
+
+def _finish_tool_set(calls, pending, origin, stopped_before_origin, context, stats):
+    # A length cutoff may leave a new header or even just its EOM without a
+    # completed receipt. Never return a partial call set or record it for replay.
+    if (pending or context.incomplete) and not context.content_stopped:
+        context.incomplete = True
+        calls.clear()
+    if origin is not None and not stopped_before_origin:
+        calls.clear()
+        if stats.finish_reason == "stop" or context.content_stopped:
+            if stats.model_result.tool_set_from_self is not None:
+                raise ToolOutputError(
+                    "A tool call may be missing; refusing an incomplete tool set"
+                )
+            raise ToolOutputError("Unresolved quoted transition in reasoning")
+
+
+def extract_selective(tokenizer, names, preamble, text, stats, context, stops):
+    channels, pending = native_channels(
+        tokenizer, names, preamble, text, stats, context=context
+    )
+    origin = _self_origin(stats.model_result, channels, names, context)
     calls, visible, reasoning = [], [], []
     detector = AtemToolCallDetector()
     budget = ToolOutputBudget()
@@ -437,17 +514,5 @@ def extract_selective(tokenizer, names, preamble, text, stats, context, stops):
                 raise ToolOutputError("Invalid committed ATEM tool output") from None
         else:
             context.incomplete = True
-    # A length cutoff may leave a new header or even just its EOM without a
-    # completed receipt. Never return a partial call set or record it for replay.
-    if (pending or context.incomplete) and not context.content_stopped:
-        context.incomplete = True
-        calls.clear()
-    if origin is not None and not stopped_before_origin:
-        calls.clear()
-        if stats.finish_reason == "stop" or context.content_stopped:
-            if result.tool_set_from_self is not None:
-                raise ToolOutputError(
-                    "A tool call may be missing; refusing an incomplete tool set"
-                )
-            raise ToolOutputError("Unresolved quoted transition in reasoning")
+    _finish_tool_set(calls, pending, origin, stopped_before_origin, context, stats)
     return calls, "\n".join(reasoning) or None, "\n\n".join(visible) or None

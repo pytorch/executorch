@@ -50,12 +50,12 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     recipient_bodies,
     wire_tool_name,
 )
-from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
-    AtemToolCallDetector,
-)
 from executorch.examples.models.muse_glimmer.serving.selective_atem import (
     checked_recipients,
     extract_selective,
+)
+from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
+    AtemToolCallDetector,
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
     parameter_value_spans,
@@ -512,6 +512,14 @@ class MuseGlimmerServingChat(ServingChat):
                 req, "".join(raw), preamble=preamble, context=tool_context
             )
         )
+        last = self._finish_live_projection(
+            projection, response, tool_context, visible, reasoning
+        )
+        if last:
+            yield last
+
+    @staticmethod
+    def _finish_live_projection(projection, response, tool_context, visible, reasoning):
         if projection.deferred:
             # A public marker spelling can require terminal token IDs. Do not
             # re-emit its already-streamed prefix (or any prior private deltas).
@@ -541,8 +549,7 @@ class MuseGlimmerServingChat(ServingChat):
             raise ToolOutputError(
                 "Live ATEM projection differs from committed terminal response"
             )
-        if last:
-            yield last
+        return last
 
     def _tool_stream_parser(self, req):
         parser = super()._tool_stream_parser(req)
@@ -692,14 +699,7 @@ class MuseGlimmerServingChat(ServingChat):
             }
         )
 
-    async def _create(
-        self, req: ChatCompletionRequest, lease, admission, observer: Turn | None = None
-    ):
-        # The inherited create() owns the transaction around preparation and
-        # response cleanup; only image-aware prompt construction differs here.
-        req = self._normalize_reasoning(req)
-        self._reject_unsupported_params(req)
-        self._reject_unsupported_images(req)
+    def _prepare_tool_context(self, req):
         tool_context = ToolContext()
         recipients = None
         if self._tools_active(req):
@@ -716,6 +716,17 @@ class MuseGlimmerServingChat(ServingChat):
                 name: ToolSchema(schema, budget=budget)
                 for name, schema in schemas.items()
             }
+        return tool_context, recipients
+
+    async def _create(
+        self, req: ChatCompletionRequest, lease, admission, observer: Turn | None = None
+    ):
+        # The inherited create() owns the transaction around preparation and
+        # response cleanup; only image-aware prompt construction differs here.
+        req = self._normalize_reasoning(req)
+        self._reject_unsupported_params(req)
+        self._reject_unsupported_images(req)
+        tool_context, recipients = self._prepare_tool_context(req)
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
 

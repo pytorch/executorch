@@ -2135,11 +2135,10 @@ TEST(CudaRuntimeColumnNative, GrowAndCompactPreserveLogits) {
               return true;
             }));
         ASSERT_EQ(logits[resize].size(), outputs_before + 1);
-        EXPECT_TRUE(
-            std::all_of(
-                logits[resize].back().begin(),
-                logits[resize].back().end(),
-                [](float value) { return std::isfinite(value); }));
+        EXPECT_TRUE(std::all_of(
+            logits[resize].back().begin(),
+            logits[resize].back().end(),
+            [](float value) { return std::isfinite(value); }));
       };
       std::vector<int32_t> owners;
       for (const int width : {2, 3, 5, 5, 9}) {

@@ -925,9 +925,8 @@ bool CudaExecutor::execute_raw(
         ? slice.width
         : std::max<std::size_t>(selected.size(), min_selected_rows_);
     selected.resize(rows, selected.empty() ? 0 : selected.back());
-    if (!ctl_->declare_step(
-            std::vector<std::int32_t>(
-                step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    if (!ctl_->declare_step(std::vector<std::int32_t>(
+            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
       return false;
     }
     std::vector<std::int64_t> token_values(
@@ -1399,9 +1398,8 @@ bool CudaExecutor::execute_embeddings(
     const std::size_t rows =
         std::max<std::size_t>(selected.size(), min_selected_rows_);
     selected.resize(rows, selected.empty() ? 0 : selected.back());
-    if (!ctl_->declare_step(
-            std::vector<std::int32_t>(
-                step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    if (!ctl_->declare_step(std::vector<std::int32_t>(
+            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
       return false;
     }
     // Rows past n are padding the cache writes to its scratch cell.

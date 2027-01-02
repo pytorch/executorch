@@ -250,9 +250,8 @@ std::unique_ptr<Matcher> Tokenizer::compile(
     error = "invalid native tokenizer callback or mask width";
     return nullptr;
   }
-  return std::unique_ptr<Matcher>(new Matcher(
-      std::make_unique<Matcher::Impl>(
-          Matcher::Impl{impl_, std::move(matcher)})));
+  return std::unique_ptr<Matcher>(new Matcher(std::make_unique<Matcher::Impl>(
+      Matcher::Impl{impl_, std::move(matcher)})));
 }
 
 Matcher::Matcher(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -271,9 +270,8 @@ std::unique_ptr<Matcher> Matcher::clone() const {
   if (!copy || llg_matcher_is_error(copy.get()) ||
       llg_matcher_is_cancelled(copy.get()) || impl_->tokenizer->callback_failed)
     return nullptr;
-  return std::unique_ptr<Matcher>(new Matcher(
-      std::make_unique<Impl>(
-          Impl{impl_->tokenizer, std::move(copy), impl_->consumed_stop})));
+  return std::unique_ptr<Matcher>(new Matcher(std::make_unique<Impl>(
+      Impl{impl_->tokenizer, std::move(copy), impl_->consumed_stop})));
 }
 
 std::unique_ptr<batching::TokenConstraint> Matcher::fork() const {

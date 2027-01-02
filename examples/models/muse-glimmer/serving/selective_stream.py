@@ -5,11 +5,11 @@
 
 """Incremental HTTP projection of native-classified selective ATEM bytes."""
 
+from executorch.examples.llm_server.python.protocol import DeltaMessage
 from executorch.examples.llm_server.python.stop_matcher import StopMatcher
 
 from .atem_stream import AtemText
 from .framing import MESSAGE_CONTROL, START_CONTROL
-from executorch.examples.llm_server.python.protocol import DeltaMessage
 
 from .tool_parsers.schema import ToolOutputError
 
