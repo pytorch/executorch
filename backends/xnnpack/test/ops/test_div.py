@@ -59,6 +59,19 @@ class TestDiv(unittest.TestCase):
         inputs = (torch.randn(1) + 4, torch.randn(1) + 4)
         self._test_div(inputs)
 
+    class FloorDivScalar(torch.nn.Module):
+        def forward(self, x):
+            return x // 0.3
+
+    def test_fp16_floor_div_scalar(self):
+        # Only the cast of the scalar is delegated, so that partition's sole
+        # input is a lifted constant; it used to fail with mismatched fake modes.
+        inputs = (torch.arange(8, dtype=torch.float16),)
+        tester = Tester(self.FloorDivScalar(), inputs)
+        tester.export()
+        tester.to_edge_transform_and_lower()
+        tester.check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+
     def test_fp32_div_single_input(self):
         # Adding 4 to move distribution away from 0, 4 Std Dev should be far enough
         inputs = (torch.randn(1) + 4,)
