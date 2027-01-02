@@ -129,6 +129,7 @@ class Adapter final {
   // logical device: known for a device this Adapter created or borrows through
   // a shared device, false for an external VkDevice.
   bool vulkan_memory_model_enabled_ = false;
+  bool sampler_ycbcr_conversion_enabled_ = false;
   // Test-only capability overrides; empty unless a ScopedCapabilityOverride
   // is live.
   AdapterCapabilityOverrides capability_overrides_;
@@ -241,6 +242,10 @@ class Adapter final {
 
   inline bool linear_tiling_3d_enabled() const {
     return linear_tiling_3d_enabled_;
+  }
+
+  inline bool sampler_ycbcr_conversion_enabled() const {
+    return sampler_ycbcr_conversion_enabled_;
   }
 
   // Physical Device Features

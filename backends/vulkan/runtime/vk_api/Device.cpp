@@ -50,6 +50,10 @@ PhysicalDevice::PhysicalDevice(
       properties{},
       shader_features{},
       memory_properties{},
+      sampler_ycbcr_conversion_features{
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
+          nullptr,
+          VK_FALSE},
 #ifdef VK_KHR_vulkan_memory_model
       vulkan_memory_model_features{
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR,
@@ -276,6 +280,9 @@ void PhysicalDevice::query_extensions_vk_1_1() {
 
   // Create linked list to query availability of extensions
   void* extension_list_top = nullptr;
+
+  sampler_ycbcr_conversion_features.pNext = extension_list_top;
+  extension_list_top = &sampler_ycbcr_conversion_features;
 
 #ifdef VK_KHR_vulkan_memory_model
   // Runtime requests Vulkan 1.1, so use the advertised extension even on 1.2+.
