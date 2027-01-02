@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 using executorch::runtime::resize_tensor;
@@ -17,7 +16,6 @@ using executorch::runtime::tensor_is_default_dim_order;
 using executorch::runtime::tensors_have_same_dim_order;
 using executorch::runtime::tensors_have_same_dtype;
 using torch::executor::Error;
-using torch::executor::get_view_copy_target_size;
 using torch::executor::KernelRuntimeContext;
 
 namespace impl {
@@ -39,8 +37,8 @@ Tensor& view_copy_out(
       expected_output_size[executorch::runtime::kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
-      get_view_copy_target_size(
-          self, size_int64_t, out.dim(), expected_output_size),
+      executorch::runtime::infer_view_shape(
+          self.numel(), size_int64_t, out.dim(), expected_output_size),
       InvalidArgument,
       out);
 
