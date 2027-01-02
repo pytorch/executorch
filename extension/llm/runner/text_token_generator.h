@@ -81,6 +81,9 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    * random predictions, while a lower temperature results in more deterministic
    * predictions.
    * @param token_callback what to do after a token is generated.
+   * @param clear_pending_stop clear an earlier stop() before generating.
+   * Runners that call reset_stop() themselves before prefill pass false, so a
+   * stop() that arrives during prefill still ends the generation.
    * @return how many tokens are generated.
    */
   inline ::executorch::runtime::Result<int64_t> generate(
@@ -88,7 +91,8 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       int64_t start_pos,
       int32_t max_new_tokens,
       float temperature = 0.0f,
-      const std::function<void(const std::string&)>& token_callback = {}) {
+      const std::function<void(const std::string&)>& token_callback = {},
+      bool clear_pending_stop = true) {
     ET_CHECK_OR_RETURN_ERROR(
         !tokens.empty(), InvalidArgument, "Token generation requires tokens");
     ET_CHECK_OR_RETURN_ERROR(
@@ -101,10 +105,20 @@ class ET_EXPERIMENTAL TextTokenGenerator {
     switch (input_type.get()) {
       case executorch::aten::ScalarType::Int:
         return generate_impl<int32_t>(
-            tokens, start_pos, max_new_tokens, temperature, token_callback);
+            tokens,
+            start_pos,
+            max_new_tokens,
+            temperature,
+            token_callback,
+            clear_pending_stop);
       case executorch::aten::ScalarType::Long:
         return generate_impl<int64_t>(
-            tokens, start_pos, max_new_tokens, temperature, token_callback);
+            tokens,
+            start_pos,
+            max_new_tokens,
+            temperature,
+            token_callback,
+            clear_pending_stop);
       default:
         ET_LOG(Error, "Token inputs must use INT32 or INT64");
         return ::executorch::runtime::Error::InvalidArgument;
@@ -116,6 +130,22 @@ class ET_EXPERIMENTAL TextTokenGenerator {
    */
   inline void stop() {
     should_stop_.store(true, std::memory_order_relaxed);
+  }
+
+  /**
+   * Clear an earlier stop(). Runners call this when a turn starts, before
+   * prefill, and then pass clear_pending_stop = false to generate().
+   */
+  inline void reset_stop() {
+    should_stop_.store(false, std::memory_order_relaxed);
+  }
+
+  /**
+   * Whether stop() was called since the stop was last cleared, by
+   * reset_stop() or by generate() with clear_pending_stop.
+   */
+  inline bool stop_requested() const {
+    return should_stop_.load(std::memory_order_relaxed);
   }
 
   /**
@@ -141,7 +171,8 @@ class ET_EXPERIMENTAL TextTokenGenerator {
       int64_t start_pos,
       int32_t max_new_tokens,
       float temperature,
-      const std::function<void(const std::string&)>& token_callback) {
+      const std::function<void(const std::string&)>& token_callback,
+      bool clear_pending_stop) {
     int64_t pos = start_pos; // position in the sequence
     auto model_dtype = text_decoder_runner_->model_token_input_scalar_type();
     ET_CHECK_OK_OR_RETURN_ERROR(model_dtype.error());
@@ -185,10 +216,15 @@ class ET_EXPERIMENTAL TextTokenGenerator {
           resize_tensor_ptr(tokens_managed, token_shape));
     }
 
-    should_stop_.store(false, std::memory_order_relaxed);
+    if (clear_pending_stop) {
+      should_stop_.store(false, std::memory_order_relaxed);
+    }
 
     // Generate our tokens
     while (pos < start_pos + max_new_tokens) {
+      if (should_stop_.load(std::memory_order_relaxed)) {
+        break;
+      }
       // Run the model
       auto logits_res = text_decoder_runner_->step(tokens_managed, pos);
 
@@ -231,10 +267,6 @@ class ET_EXPERIMENTAL TextTokenGenerator {
         return ::executorch::runtime::Error::InvalidArgument;
       }
       token_callback(std::move(*decode_result));
-
-      if (should_stop_.load(std::memory_order_relaxed)) {
-        break;
-      }
 
       // data-dependent terminating condition: we have n_eos_ number of EOS
       if (!ignore_eos_ && eos_ids_->find(cur_token) != eos_ids_->end()) {
