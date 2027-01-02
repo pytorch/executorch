@@ -31,6 +31,10 @@ AOTITorchError aoti_torch_mps_mm_out(
     AOTITensorHandle out,
     AOTITensorHandle self,
     AOTITensorHandle mat2);
+AOTITorchError aoti_torch_mps_bmm_out(
+    AOTITensorHandle out,
+    AOTITensorHandle self,
+    AOTITensorHandle mat2);
 } // extern "C"
 } // namespace metal
 } // namespace backends
@@ -98,4 +102,29 @@ TEST_F(MetalOpsTest, MmReadsEachOperandInItsOwnLayout) {
       EXPECT_EQ(read(out, 4), std::vector<float>({7, 10, 15, 22}));
     }
   }
+}
+
+TEST_F(MetalOpsTest, BmmReadsEachOperandInItsOwnLayout) {
+  // All hold [[[1, 2], [3, 4]], [[5, 6], [7, 8]]].
+  const std::vector<AOTITensorHandle> layouts = {
+      make({2, 2, 2}, {4, 2, 1}, {1, 2, 3, 4, 5, 6, 7, 8}),
+      make({2, 2, 2}, {4, 1, 2}, {1, 3, 2, 4, 5, 7, 6, 8}),
+      make({2, 2, 2}, {2, 1, 4}, {1, 3, 5, 7, 2, 4, 6, 8}),
+  };
+  AOTITensorHandle out = make({2, 2, 2}, {4, 2, 1}, std::vector<float>(8));
+  for (AOTITensorHandle self : layouts) {
+    for (AOTITensorHandle mat2 : layouts) {
+      ASSERT_EQ(aoti_torch_mps_bmm_out(out, self, mat2), Error::Ok);
+      EXPECT_EQ(
+          read(out, 8),
+          std::vector<float>({7, 10, 15, 22, 67, 78, 91, 106}));
+    }
+  }
+}
+
+// The result is written row-major, so another layout has to be refused.
+TEST_F(MetalOpsTest, BmmRefusesTransposedOutput) {
+  AOTITensorHandle in = make({2, 2, 2}, {4, 2, 1}, std::vector<float>(8));
+  AOTITensorHandle out = make({2, 2, 2}, {4, 1, 2}, std::vector<float>(8));
+  EXPECT_EQ(aoti_torch_mps_bmm_out(out, in, in), Error::InvalidArgument);
 }

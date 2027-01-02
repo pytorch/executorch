@@ -91,50 +91,17 @@ AOTITorchError aoti_torch_mps_bmm_out(
 
       int32_t dtype = self_dtype;
 
-      // Validate layout: BMM requires strictly contiguous 3D tensors
-      // For shape [B, M, K], contiguous strides MUST be [M*K, K, 1]
-      //
-      // Why strict contiguity is required:
-      // - MPSGraphTensorData initWithMTLBuffer:shape:dataType: interprets the MTLBuffer
-      //   as containing dense row-major data for the given shape
-      // - Non-contiguous layouts (transposed, views with strides, etc.) have different
-      //   memory layouts that don't match what MPS expects
-      // - This would result in SILENT WRONG RESULTS
-      // - This is an _out op: we must NOT create implicit copies
-      // - Policy: Reject non-contiguous inputs explicitly (transposed/view tensors unsupported)
-      //
-      // Limitation: This implementation does not explicitly check storage offset (no API available).
-      // Tensors with non-zero storage offsets are not explicitly rejected but may work if they
-      // happen to have contiguous strides. Users should ensure tensors are base tensors without offsets.
-      auto self_strides = self_tensor->strides();
-      auto mat2_strides = mat2_tensor->strides();
+      // Either operand can be transposed or permuted: the same memory, with other
+      // strides
+      const std::vector<int64_t> self_order = get_memory_order(*self_tensor);
+      const std::vector<int64_t> mat2_order = get_memory_order(*mat2_tensor);
+
+      // The graph writes its result row-major. As in PyTorch, the stride of a
+      // dimension of size 1 is not looked at.
       auto out_strides = out_tensor->strides();
-
-      // Check self tensor is contiguous [B, M, K] with strides [M*K, K, 1]. As
-      // in PyTorch, the stride of a dimension of size 1 is not looked at.
-      if (!is_row_major_dense(*self_tensor)) {
-        ET_LOG(Error, "aoti_torch_mps_bmm_out: self tensor must be contiguous. "
-               "Only dense row-major layout supported; transposed/view tensors are unsupported. "
-               "Expected strides=[%lld,%lld,1] for shape=[%lld,%lld,%lld], got strides=[%lld,%lld,%lld].",
-               (long long)(M * K), (long long)K, (long long)B, (long long)M, (long long)K,
-               self_strides[0], self_strides[1], self_strides[2]);
-        return Error::InvalidArgument;
-      }
-
-      // Check mat2 tensor is contiguous [B, K, N] with strides [K*N, N, 1]
-      if (!is_row_major_dense(*mat2_tensor)) {
-        ET_LOG(Error, "aoti_torch_mps_bmm_out: mat2 tensor must be contiguous. "
-               "Only dense row-major layout supported; transposed/view tensors are unsupported. "
-               "Expected strides=[%lld,%lld,1] for shape=[%lld,%lld,%lld], got strides=[%lld,%lld,%lld].",
-               (long long)(K * N), (long long)N, (long long)B, (long long)K, (long long)N,
-               mat2_strides[0], mat2_strides[1], mat2_strides[2]);
-        return Error::InvalidArgument;
-      }
-
-      // Check out tensor is contiguous [B, M, N] with strides [M*N, N, 1]
       if (!is_row_major_dense(*out_tensor)) {
         ET_LOG(Error, "aoti_torch_mps_bmm_out: out tensor must be contiguous. "
-               "Only dense row-major layout supported; transposed/view tensors are unsupported. "
+               "Only dense row-major layout supported. "
                "Expected strides=[%lld,%lld,1] for shape=[%lld,%lld,%lld], got strides=[%lld,%lld,%lld].",
                (long long)(M * N), (long long)N, (long long)B, (long long)M, (long long)N,
                out_strides[0], out_strides[1], out_strides[2]);
@@ -183,18 +150,24 @@ AOTITorchError aoti_torch_mps_bmm_out(
         return Error::InvalidArgument;
       }
 
-      // Define shapes for graph placeholders and tensor data
-      NSArray<NSNumber*>* selfShape = @[@(B), @(M), @(K)];
-      NSArray<NSNumber*>* mat2Shape = @[@(B), @(K), @(N)];
+      // Define shapes for graph placeholders and tensor data. The operands are fed
+      // with the shapes they have in memory
+      NSArray<NSNumber*>* selfShape = get_memory_shape(*self_tensor, self_order);
+      NSArray<NSNumber*>* mat2Shape = get_memory_shape(*mat2_tensor, mat2_order);
       NSArray<NSNumber*>* outShape = @[@(B), @(M), @(N)];
 
       // Create cache key for this batched matrix multiplication
-      // Cache key includes: op_name, shape params {B, M, K, N}, dtype, transpose_flag
+      // Cache key includes: op_name, shape params {B, M, K, N}, the operands'
+      // memory orders, dtype
       GraphCacheKey cache_key;
       cache_key.op_name = "bmm";
       cache_key.shape_params = {B, M, K, N};
+      for (const auto* order : {&self_order, &mat2_order}) {
+        cache_key.shape_params.insert(
+            cache_key.shape_params.end(), order->begin(), order->end());
+      }
       cache_key.dtype = dtype;
-      cache_key.transpose_flag = false;  // BMM has no transpose handling
+      cache_key.transpose_flag = false;
 
       // Check if we have a cached graph
       MPSGraph* mpsGraph = nullptr;
@@ -221,7 +194,6 @@ AOTITorchError aoti_torch_mps_bmm_out(
         cache_stats.logStats();
 
         // Create 3D placeholders for batched matrices
-        // These represent the logical shapes for the batched matrix multiplication
         selfPlaceholder = [mpsGraph placeholderWithShape:selfShape
                                                 dataType:mps_dtype
                                                     name:@"self"];
@@ -229,10 +201,13 @@ AOTITorchError aoti_torch_mps_bmm_out(
                                                 dataType:mps_dtype
                                                     name:@"mat2"];
 
+        MPSGraphTensor* selfLogical = permute_to_logical_shape(mpsGraph, selfPlaceholder, self_order);
+        MPSGraphTensor* mat2Logical = permute_to_logical_shape(mpsGraph, mat2Placeholder, mat2_order);
+
         // MPSGraph matrixMultiplication handles batched case natively when given 3D tensors
         // For 3D inputs [B,M,K] @ [B,K,N] -> [B,M,N]
-        outputTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:selfPlaceholder
-                                                       secondaryTensor:mat2Placeholder
+        outputTensor = [mpsGraph matrixMultiplicationWithPrimaryTensor:selfLogical
+                                                       secondaryTensor:mat2Logical
                                                                   name:@"bmm_result"];
 
         // Cache the compiled graph and tensor references for reuse

@@ -295,6 +295,36 @@ MODULE_REGISTRY["bmm_singleton_dim"] = {
 
 
 # -------------------------------------------------------------------------
+class BmmTransposed(nn.Module):
+    """Operands of one shape, so that only their layout tells the calls apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.a = nn.Parameter(torch.randn(4, 4, 4))
+        self.b = nn.Parameter(torch.randn(4, 4, 4))
+
+    def forward(self, x: torch.Tensor):
+        a = x * self.a
+        return torch.cat(
+            [
+                a.bmm(self.b),
+                a.transpose(1, 2).bmm(self.b),
+                a.bmm(self.b.transpose(1, 2)),
+                a.transpose(1, 2).bmm(self.b.transpose(1, 2)),
+                a.permute(1, 2, 0).bmm(self.b),
+                self.b.bmm(a.permute(1, 2, 0)),
+            ]
+        )
+
+
+MODULE_REGISTRY["bmm_transposed"] = {
+    "model_class": BmmTransposed,
+    "input_shapes": [(4, 4, 4)],
+    "description": "Batched matrix multiplication of transposed and permuted operands",
+}
+
+
+# -------------------------------------------------------------------------
 # View / copy Modules
 # -------------------------------------------------------------------------
 
