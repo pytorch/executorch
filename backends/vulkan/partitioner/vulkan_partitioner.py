@@ -76,34 +76,6 @@ logger: logging.Logger = logging.getLogger("")
 logger.setLevel(logging.INFO)
 
 
-def reads_tensor_data(node: torch.fx.Node) -> bool:
-    """Whether the data of an input, parameter, buffer or constant tensor, other
-    than a scalar constant, reaches `node`.
-
-    Then its partition has a tensor input that is not a scalar constant, and
-    partition() does not drop it. Otherwise that depends on the other nodes of
-    the partition, which are not known yet, so an op on generated data, e.g.
-    torch.full or torch.randn, gives False even where it would be delegated. The
-    walk follows tensor values only, because a partition can also start at a
-    symbolic int, which is not a tensor input.
-    """
-    stack, seen = [node], {node}
-    while stack:
-        for arg in stack.pop().all_input_nodes:
-            # A tuple can hold tensors next to other values, e.g. from torch.cond.
-            if arg in seen or not any(
-                isinstance(value, torch.Tensor)
-                for value in tree_leaves(arg.meta.get("val"))
-            ):
-                continue
-            seen.add(arg)
-            if arg.op == "call_function":
-                stack.append(arg)
-            elif maybe_get_fake_constant(arg.meta["val"]) is None:
-                return True
-    return False
-
-
 class VulkanSupportedOperators(OperatorSupportBase):
     def __init__(
         self,
@@ -583,9 +555,16 @@ class VulkanPartitioner(Partitioner):
         nn_module_allowlist: Optional[List[str]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
         unsupported_dtypes: Optional[Set[torch.dtype]] = None,
+        preserved_ops: Optional[Set[OpKey]] = None,
     ) -> None:
         self.op_features_overrides = op_features_overrides
         self.unsupported_dtypes = unsupported_dtypes
+        # The edge forms of the ops that ops_to_not_decompose keeps whole
+        self.preserved_ops: Set[OpKey] = (
+            preserved_ops
+            if preserved_ops is not None
+            else {aten_to_edge(op) for op in ops_not_to_decompose}
+        )
         self.options: Dict[str, Any] = {}
         if compile_options is not None:
             self.options = compile_options
@@ -625,10 +604,9 @@ class VulkanPartitioner(Partitioner):
         # Keep an op whole only where this partitioner will take it. A node it
         # declines (operator or module filters, limits, dtypes) is decomposed
         # instead, so its pieces can run elsewhere; kept whole, it would reach
-        # no backend and fail the export. The same goes for an op on
-        # generated data, whose partition may be dropped (reads_tensor_data),
-        # and for control-flow submodules, e.g. a torch.cond branch: only the
-        # top-level graph is partitioned.
+        # no backend and fail the export. The same goes for control-flow
+        # submodules, e.g. a torch.cond branch: only the top-level graph is
+        # partitioned.
         preserved = {op: aten_to_edge(op) for op in ops_not_to_decompose}
         edge_ops = set(preserved.values())
         supported = self.make_supported_operators(
@@ -643,7 +621,7 @@ class VulkanPartitioner(Partitioner):
             edge_op = target if target in edge_ops else preserved.get(target)
             if node.op != "call_function" or edge_op is None:
                 return True
-            if node.graph is not ep.graph_module.graph or not reads_tensor_data(node):
+            if node.graph is not ep.graph_module.graph:
                 return False
             node.target = edge_op
             try:
@@ -746,6 +724,14 @@ class VulkanPartitioner(Partitioner):
             # The export stops if one returns nothing or reads only scalars (see #22310)
             if not outputs or (is_scalar and all(is_scalar)):
                 for node in partition.nodes:
+                    # An op kept whole must still be delegated, or the export
+                    # fails. In a partition of its own it does not read the
+                    # scalars, which are operands of the ops around it.
+                    if outputs and node.target in self.preserved_ops:
+                        tag = f"tag{partition.id}_{node.name}"
+                        node.meta["delegation_tag"] = tag
+                        partition_tags[tag] = self.delegation_spec
+                        continue
                     operator_support.log_skip(node, "no outputs or only scalar inputs")
                 continue
             for node in partition.nodes:

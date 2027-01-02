@@ -18,7 +18,6 @@ from executorch.backends.vulkan.op_registry import (
     vulkan_supported_ops,
 )
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
-    reads_tensor_data,
     VulkanPartitioner,
     VulkanSupportedOperators,
 )
@@ -316,6 +315,7 @@ class WebGPUPartitioner(Partitioner):
             nn_module_allowlist=nn_module_allowlist,
             op_features_overrides=_WEBGPU_OP_FEATURES,
             unsupported_dtypes=_UNSUPPORTED_DTYPES,
+            preserved_ops=set(_KEPT_EDGE_OPS.values()),
         )
 
     def ops_to_not_decompose(
@@ -379,13 +379,11 @@ class WebGPUPartitioner(Partitioner):
     ) -> bool:
         """Whether the partitioner will delegate `node` if it is kept whole. A
         kept op that is not delegated fails lowering, so keep it only in the
-        top-level graph (control-flow submodules are not partitioned), where it
-        reads tensor data (its partition may be dropped otherwise) and where it passes the partitioner's support check, e.g. fp32 for a
-        kernel that reads fp32. Elsewhere it decomposes as usual."""
-        return (
-            node.graph is ep.graph_module.graph
-            and reads_tensor_data(node)
-            and support.is_node_supported({}, node)
+        top-level graph (control-flow submodules are not partitioned) and where
+        it passes the partitioner's support check, e.g. fp32 for a kernel that
+        reads fp32. Elsewhere it decomposes as usual."""
+        return node.graph is ep.graph_module.graph and support.is_node_supported(
+            {}, node
         )
 
     def _keeps_silu(
