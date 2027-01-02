@@ -1340,8 +1340,10 @@ AOTITorchError aoti_torch__reinterpret_tensor(
         } else if (!metal_cpu_view_region(data_ptr, &region)) {
           region = data_ptr;
           // Every handle there is bound through the region from now on, and
-          // another one can be longer than `self`.
-          region_nbytes = longest_tensor_at(region);
+          // another one can be longer than `self`. A region that exists
+          // already covers them.
+          region_nbytes =
+              metal_is_cpu_memory(region) ? 0 : longest_tensor_at(region);
         }
         ET_CHECK_OR_RETURN_ERROR(
             owned ||

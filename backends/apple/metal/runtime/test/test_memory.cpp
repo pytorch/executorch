@@ -1054,6 +1054,15 @@ TEST_F(MetalGraphViewTest, LongerHandleOverOtherMemoryIsRefused) {
       Error::Ok);
   // No region at `blob`, but one within reach.
   EXPECT_NE(longer_than(blob), Error::Ok);
+  // Nor one that reaches into an allocation of the runtime's.
+  AOTITensorHandle allocated = nullptr;
+  createMatrix(kDeviceCpu, &allocated);
+  auto* allocated_data = static_cast<float*>(allocated->mutable_data_ptr());
+  AOTITensorHandle before = nullptr;
+  ASSERT_EQ(
+      createStridedBlob(allocated_data - 2, {two}, {kStride}, &before),
+      Error::Ok);
+  EXPECT_NE(longer_than(before), Error::Ok);
   // A region at `blob`, which would have to grow into the other one.
   AOTITensorHandle view = nullptr;
   ASSERT_EQ(
@@ -2136,10 +2145,15 @@ TEST_F(MetalGraphViewTest, RegionsIgnoreHandlesWhoseMemoryWasFreed) {
   auto* memory = static_cast<float*>(host);
   AOTITensorHandle old = nullptr;
   ASSERT_EQ(createFromBlob(memory + 8, &old), Error::Ok);
+  AOTITensorHandle old_start = nullptr;
+  ASSERT_EQ(createStridedBlob(memory, {64}, {1}, &old_start), Error::Ok);
   ASSERT_EQ(aoti_torch_mps_free(host), Error::Ok);
 
   AOTITensorHandle blob = nullptr;
   ASSERT_EQ(createStridedBlob(memory, {16}, {1}, &blob), Error::Ok);
+  // A region as long as `old_start` would take this in, and be refused.
+  AOTITensorHandle neighbour = nullptr;
+  ASSERT_EQ(createFromBlob(memory + 32, &neighbour), Error::Ok);
   const int64_t four = 4;
   AOTITensorHandle view = nullptr;
   EXPECT_EQ(
@@ -2148,7 +2162,9 @@ TEST_F(MetalGraphViewTest, RegionsIgnoreHandlesWhoseMemoryWasFreed) {
       Error::Ok);
   ASSERT_EQ(aoti_torch_delete_tensor_object(view), Error::Ok);
   ASSERT_EQ(aoti_torch_delete_tensor_object(blob), Error::Ok);
+  ASSERT_EQ(aoti_torch_delete_tensor_object(neighbour), Error::Ok);
   ASSERT_EQ(aoti_torch_delete_tensor_object(old), Error::Ok);
+  ASSERT_EQ(aoti_torch_delete_tensor_object(old_start), Error::Ok);
   free(host);
 }
 
@@ -2957,6 +2973,20 @@ TEST_F(MetalGraphViewTest, RangesThatWrapAreRefused) {
           reinterpret_cast<void*>(UINTPTR_MAX - 15), {8}, {1}, &blob),
       Error::Ok);
   EXPECT_EQ(blob, nullptr);
+
+  // A view backwards from a blob in the first bytes of the address space.
+  AOTITensorHandle low = nullptr;
+  ASSERT_EQ(
+      createStridedBlob(reinterpret_cast<void*>(16), {2}, {1}, &low),
+      Error::Ok);
+  const int64_t eight = 8;
+  const int64_t backwards = -1;
+  AOTITensorHandle low_view = nullptr;
+  EXPECT_NE(
+      aoti_torch__reinterpret_tensor(
+          low, 1, &eight, &backwards, /*storage_offset=*/0, &low_view),
+      Error::Ok);
+  EXPECT_EQ(low_view, nullptr);
 
   // A view that starts 2^63 - 4 bytes past `base` and reaches 2^63 - 2^32 + 4
   // bytes further: its end wraps to 2^32 bytes before `base`.
