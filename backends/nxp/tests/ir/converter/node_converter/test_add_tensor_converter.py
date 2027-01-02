@@ -108,6 +108,26 @@ class TestAddTensor:
             use_qat=True,
         )
 
+    def test__basic_nsys_inference_inplace(self, mocker, request, use_qat):
+        x_input_spec = ModelInputSpec((2, 4, 3, 15))
+        model = AddTensorModule(inplace=True)
+        graph_verifier = DetailedGraphVerifier(
+            mocker, expected_delegated_ops={AddTensor: 1}, expected_non_delegated_ops={}
+        )
+        dataset_creator = RandomDatasetCreator(low=-1.0, high=1.0)
+        comparator = AllCloseOutputComparator(atol=1)
+
+        lower_run_compare(
+            model,
+            [x_input_spec, x_input_spec],
+            graph_verifier,
+            request,
+            dataset_creator,
+            comparator,
+            remove_quant_io_ops=True,
+            use_qat=use_qat,
+        )
+
     @pytest.mark.parametrize(
         "input_spec",
         [

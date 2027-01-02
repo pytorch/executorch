@@ -23,7 +23,8 @@ lower it without materializing the dequantized weight:
   MLX-supported group size (>= 32), else the fused kernels in :mod:`.q6k`;
   ``ET_MLX_EMIT_DIRECT_GGUF=1`` forces fused.
 
-All cover linear and embedding.
+The K-quants cover linear and embedding. Q4_1 and Q8_0 linear use native
+MLX group-32 affine matmul regardless of the direct-kernel setting.
 
 Other quant types are left unmatched (the caller is expected to convert them to a
 torchao ``Int4Tensor`` / ``IntxUnpackedToInt8Tensor`` first).
@@ -33,6 +34,7 @@ Importing this module registers the patterns as a side effect.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional, Tuple
 
 import torch
@@ -48,6 +50,7 @@ from executorch.backends.mlx.builder.slot_manager import Slot
 from executorch.backends.mlx.custom_kernel_ops.gguf.q4k.common import Q4K_BLOCK_BYTES
 from executorch.backends.mlx.custom_kernel_ops.gguf.q5k.common import Q5K_BLOCK_BYTES
 from executorch.backends.mlx.custom_kernel_ops.gguf.q6k.common import Q6K_BLOCK_BYTES
+from executorch.backends.mlx.custom_kernel_ops.gguf.repack_mlx import Q4_1, Q8_0
 from executorch.backends.mlx.pattern_utils import has_single_user, match_target
 from executorch.backends.mlx.serialization.mlx_graph_schema import IntOrVid, ReshapeNode
 from torch.export.exported_program import ExportedProgram
@@ -56,10 +59,13 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 # Quant types each pattern can lower (MLX-native repack by default, or fused
 # custom Metal kernels via ``ET_MLX_EMIT_DIRECT_GGUF=1``).
-_LINEAR_TYPES = {"q4_k", "q5_k", "q6_k"}
 _EMBEDDING_TYPES = {"q4_k", "q5_k", "q6_k"}
+_AFFINE_LINEAR_FORMATS = {fmt.ggml_type: fmt for fmt in (Q4_1, Q8_0)}
+_LINEAR_TYPES = _EMBEDDING_TYPES | _AFFINE_LINEAR_FORMATS.keys()
 
 _BLOCK_BYTES = {
+    "q4_1": 20,
+    "q8_0": 34,
     "q4_k": Q4K_BLOCK_BYTES,
     "q5_k": Q5K_BLOCK_BYTES,
     "q6_k": Q6K_BLOCK_BYTES,
@@ -158,7 +164,15 @@ class GGUFQuantizedLinearHandler(PatternHandler):
         assert n == self.head
         x_node = n.args[0]
         bias_node = n.args[2] if len(n.args) > 2 else None
-        if self.ggml_type == "q6_k":
+        if self.ggml_type in _AFFINE_LINEAR_FORMATS:
+            from executorch.backends.mlx.custom_kernel_ops.gguf.q4k.linear_mlx_native import (
+                emit_linear as emit_affine_linear,
+            )
+
+            emit_linear = partial(
+                emit_affine_linear, fmt=_AFFINE_LINEAR_FORMATS[self.ggml_type]
+            )
+        elif self.ggml_type == "q6_k":
             from executorch.backends.mlx.custom_kernel_ops.gguf.q6k.linear import (
                 emit_linear,
             )

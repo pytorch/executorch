@@ -248,6 +248,42 @@ def test_remove_permutes_around_singleton_view_and_gate_region_tosa_INT() -> Non
     torch.testing.assert_close(actual, expected)
 
 
+def test_remove_permutes_around_rescaled_singleton_gate_region_tosa_INT() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.zeros(1, 8, 4, dtype=torch.int32)
+    gate_source = graph.placeholder("gate_source")
+    gate_source.meta["val"] = torch.zeros(1, 1, 1, 4, dtype=torch.int16)
+
+    layout_in = graph.create_node("call_function", PERMUTE_TARGET, args=(x, [0, 2, 1]))
+    layout_in.meta["val"] = torch.zeros(1, 4, 8, dtype=torch.int32)
+    clamp = graph.create_node(
+        "call_function", exir_ops.edge.aten.clamp.default, args=(layout_in, 0, None)
+    )
+    clamp.meta["val"] = torch.zeros(1, 4, 8, dtype=torch.int32)
+    gate = graph.create_node(
+        "call_function", VIEW_TARGET, args=(gate_source, [1, 4, 1])
+    )
+    gate.meta["val"] = torch.zeros(1, 4, 1, dtype=torch.int16)
+    rescaled_gate = create_rescale_node(graph, args=(gate, torch.int32, [1.0], 0, 0))
+    gated = graph.create_node("call_function", MUL_TARGET, args=(clamp, rescaled_gate))
+    gated.meta["val"] = torch.zeros(1, 4, 8, dtype=torch.int32)
+    layout_out = graph.create_node(
+        "call_function", PERMUTE_TARGET, args=(gated, [0, 2, 1])
+    )
+    layout_out.meta["val"] = torch.zeros(1, 8, 4, dtype=torch.int32)
+    graph.output(layout_out)
+
+    with TosaLoweringContext(TOSA_INT_SPEC):
+        result = RemovePermutesAroundElementwiseTosaOps(_fake_exported_program()).call(
+            torch.fx.GraphModule({}, graph)
+        )
+
+    assert result.modified
+    assert _count_nodes(result.graph_module, PERMUTE_TARGET) == 0
+    assert gate.args[1] == [1, 1, 4]
+
+
 def test_remove_permutes_around_amax_reduction_region_tosa_INT() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")

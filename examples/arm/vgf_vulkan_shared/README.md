@@ -5,6 +5,9 @@ The delegates share a VGF-capable `VkDevice` and queue; command pools and
 per-delegate resources remain independent. This example does **not** implement
 GPU-to-GPU zero-copy or fused submissions.
 
+For a complete Android build and a diagnostic exercise, follow the
+[Android tutorial](../../../docs/source/backends/arm-vgf/tutorials/vgf-vulkan-shared-android.md).
+
 ## Requirements and registration contract
 
 Use the ExecuTorch Python environment, Vulkan SDK, Model Converter and ML SDK
@@ -96,6 +99,15 @@ with three executions per cycle. The shared path checks that supported optional
 integer-dot-product, subgroup, FP64 and KHR cooperative-matrix features are
 reported enabled. Unsupported optional features remain optional.
 
+## Check an incompatible registration
+
+Run `"$RUNNER" vgf_vulkan_shared_out --check-registration` with the default
+export. Each cycle runs three baseline forwards, temporarily omits the enabled
+`arm_data_graph_shader_module` flag from an external registration and expects
+`DelegateInvalidCompatibility` during method load. The runner restores the
+original owner and checks three more forwards. No inference runs with the
+incomplete entry. Verify the VGF feature diagnostic as well as the exit status.
+
 ## Regression modes and CI
 
 ```bash
@@ -110,4 +122,5 @@ python -m examples.arm.vgf_vulkan_shared.export \
 The runner's `*-vulkan-first` modes initialize ET-VK before any VGF registration
 or probe. The legacy modes pass **no sharing options**. Invoke modes separately
 so an earlier test cannot mask singleton-initialization bugs. `test_runtime_vgf`
-builds and executes all four combinations through the Vulkan validation wrapper.
+runs all four combinations and the incompatible registration check through
+the Vulkan validation wrapper.

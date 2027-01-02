@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any, Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -22,7 +22,7 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
 
 
-class LowerDynamicW8A8LinearPass(ArmPass):
+class LowerDynamicW8A8LinearPass(ArmOpTargetedPass):
     """Lower detected dynamic-W8A8 Linear patterns to INT8 TOSA MATMUL.
 
     This pass consumes the metadata attached by DetectDynamicW8A8LinearPass.
@@ -76,6 +76,7 @@ class LowerDynamicW8A8LinearPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.linear.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     @staticmethod
@@ -343,10 +344,7 @@ class LowerDynamicW8A8LinearPass(ArmPass):
     def call(self, graph_module: GraphModule) -> PassResult:
         modified = False
         for node in list(graph_module.graph.nodes):
-            if (
-                node.op == "call_function"
-                and node.target == exir_ops.edge.aten.linear.default
-            ):
+            if node.op == "call_function" and node.target in self.target_ops:
                 modified |= self._lower_one(graph_module, node)
 
         if modified:

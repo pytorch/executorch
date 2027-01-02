@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -141,6 +142,34 @@ set(optional_lib_list
     enn_backend
     enn_logging
 )
+
+if(TARGET vgf_backend)
+  get_target_property(_vgf_backend_type vgf_backend TYPE)
+  set(_vgf_backend_available OFF)
+  if(TARGET vgf OR _vgf_backend_type STREQUAL "SHARED_LIBRARY")
+    set(_vgf_backend_available ON)
+  endif()
+  if(TARGET executorch_backends)
+    get_target_property(_backends executorch_backends INTERFACE_LINK_LIBRARIES)
+    list(REMOVE_ITEM _backends vgf_backend)
+    if(_vgf_backend_available)
+      list(APPEND _backends vgf_backend)
+    endif()
+    set_property(
+      TARGET executorch_backends PROPERTY INTERFACE_LINK_LIBRARIES
+                                          "${_backends}"
+    )
+  endif()
+  if(_vgf_backend_available)
+    list(APPEND optional_lib_list vgf_backend)
+  else()
+    message(
+      WARNING
+        "VGF SDK unavailable; omitting the static VGF backend from EXECUTORCH_LIBRARIES. "
+        "Consumers linking vgf_backend directly must provide its SDK dependency."
+    )
+  endif()
+endif()
 
 foreach(lib ${optional_lib_list})
   if(TARGET ${lib})

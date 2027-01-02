@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -174,7 +174,7 @@ def topk_indices_only_feed_int32_casts(node: torch.fx.Node) -> bool:
     return True
 
 
-class DecomposeTopKPass(ArmPass):
+class DecomposeTopKPass(ArmOpTargetedPass):
     """Lower finite-score TopK using repeated ARGMAX and index masking.
 
     Runs after Arm partitioning. Every used TopK index extraction must feed
@@ -205,6 +205,7 @@ class DecomposeTopKPass(ArmPass):
 
     """
 
+    target_ops = TOPK_OPS
     _passes_required_after: set[type[ExportPass]] = {
         PrepareGatherIndicesPass,
         CanonicalizeGatherPass,

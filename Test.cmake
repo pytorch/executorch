@@ -9,7 +9,12 @@
 #
 
 if(BUILD_TESTING)
-  # This contains the list of tests which are always built
+  # Tests in this list are always built when BUILD_TESTING is enabled.
+
+  # Samsung lifecycle regressions use a fake ENN API and need no LiteCore SDK.
+  if(NOT TARGET enn_executor_allocator_test)
+    add_subdirectory(backends/samsung/runtime/test)
+  endif()
   add_subdirectory(extension/evalue_util/test)
   add_subdirectory(extension/kernel_util/test)
   add_subdirectory(extension/memory_allocator/test)

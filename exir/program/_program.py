@@ -9,8 +9,10 @@
 import copy
 import io
 import logging
+import operator
 import os
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
 
 import torch
@@ -25,6 +27,7 @@ from executorch.exir._serialize.data_serializer import DataSerializer
 from executorch.exir._warnings import experimental
 from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.capture._config import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.delegate import executorch_call_delegate, is_lowered_module
 from executorch.exir.emit import emit_program, EmitterOutput
 from executorch.exir.emit._emitter import _DelegateDebugIdentifierMap
@@ -94,6 +97,7 @@ from executorch.exir.verification.verifier import (
 from torch._export.passes import ReplaceViewOpsWithViewCopyOpsPass
 from torch._export.utils import _detect_fake_mode_from_gm
 from torch._export.verifier import Verifier
+from torch._prims_common import is_contiguous_or_false
 from torch.export import ExportedProgram
 from torch.export._remove_auto_functionalized_pass import (
     unsafe_remove_auto_functionalized_pass,
@@ -139,6 +143,15 @@ from executorch.exir._program_utils import (  # noqa: E402
     _get_updated_graph_signature,
     _get_updated_range_constraints,
 )
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
 
 
 def _transform(
@@ -269,23 +282,30 @@ def _lift_constant_get_attr_node(
     first_user_input: Optional[torch.fx.Node],
     fake_mode,
     buffers: list[str],
+    reserved_names: set[str],
 ) -> Optional[InputSpec]:
     constant_tensor = getattr(ep.graph_module, node.target)
     if not isinstance(constant_tensor, torch.Tensor):
         return None
 
-    constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
+    index = len(buffers)
+    constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    while constant_tensor_fqn in reserved_names:
+        index += 1
+        constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    reserved_names.add(constant_tensor_fqn)
     with ep.graph.inserting_before(first_user_input):
         const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
         for k, v in node.meta.items():
             const_placeholder_node.meta[k] = v
+        const_placeholder_node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
         if fake_mode is not None:
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True
             )
+            set_fake_constant(const_placeholder_node.meta["val"], constant_tensor)
         else:
             const_placeholder_node.meta["val"] = constant_tensor
-        const_placeholder_node.meta["val"].constant = constant_tensor
         node.replace_all_uses_with(const_placeholder_node)
         ep.graph.erase_node(node)
 
@@ -322,11 +342,20 @@ def lift_constant_tensor_pass(ep):
     Takes an ExportedProgram and returns the ExportedProgram modified in-place,
     with the constant tensors as buffers.
     """
-    if len([node for node in ep.graph.nodes if node.op == "placeholder"]) == 0:
+    placeholder_targets = {
+        node.target for node in ep.graph.nodes if node.op == "placeholder"
+    }
+    if not placeholder_targets:
         return ep
 
     graph_signature = ep.graph_signature
     buffers = list(graph_signature.buffers)
+    # A lifted buffer is a top-level attribute; it must not shadow a submodule.
+    reserved_names = placeholder_targets | {
+        fqn.partition(".")[0]
+        for state in (ep.state_dict, ep.constants)
+        for fqn in state
+    }
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 
@@ -339,7 +368,7 @@ def lift_constant_tensor_pass(ep):
         if node.op != "get_attr":
             continue
         lifted_input_spec = _lift_constant_get_attr_node(
-            ep, node, first_user_input, fake_mode, buffers
+            ep, node, first_user_input, fake_mode, buffers, reserved_names
         )
         if lifted_input_spec is not None:
             lifted_constants.append(lifted_input_spec)
@@ -689,7 +718,49 @@ def _get_aten_to_edge_passes(config: EdgeCompileConfig):
     return pre_op_replace_passes, post_op_replace_passes
 
 
+def _check_as_strided(gm: torch.fx.GraphModule, marked=()) -> List[bool]:
+    # PyTorch stores a nonzero result in columns, the Edge program in rows. A view keeps
+    # that order, and so does an operator if its result is not contiguous. marked says
+    # which inputs of gm are stored like that, the result says which outputs are.
+    aten, named = torch.ops.aten, dict(gm.named_modules())
+    copy, scatter = aten.as_strided_copy.default, aten.as_strided_scatter.default
+    marks = {n for n, m in zip(gm.graph.find_nodes(op="placeholder"), marked) if m}
+    for node in gm.graph.nodes:
+        op, inputs = node.target, node.all_input_nodes
+        if op in (aten.as_strided.default, copy, scatter) and inputs[0] in marks:
+            raise RuntimeError(
+                f"The input of {op} comes from torch.nonzero. PyTorch stores that in "
+                "columns, the Edge program in rows. Use indexing instead.\n"
+                f"{node.meta.get('stack_trace', '')}"
+            )
+        found = op == aten.nonzero.default or not marks.isdisjoint(inputs)
+        for n in inputs:
+            if isinstance(body := named.get(n.target), torch.fx.GraphModule):
+                # cond, map, scan and while_loop pass the inputs of a body last.
+                size = len(body.graph.find_nodes(op="placeholder"))
+                args = pytree.tree_leaves(node.args)[-size:]
+                outputs = _check_as_strided(body, [arg in marks for arg in args])
+                marks |= {(node, i) for i, m in enumerate(outputs) if m}
+                found = (node, 0) in marks and torch.is_tensor(node.meta["val"])
+        if op is operator.getitem:
+            op, found = inputs[0].target, found or node.args in marks
+        is_view = isinstance(op, torch._ops.OpOverload) and (
+            op.is_view or torch.Tag.view_copy in op.tags
+        )
+        if found and not is_view:
+            # The strides of an index result are wrong in the exported program if an
+            # index is not contiguous. A column of a nonzero result is contiguous.
+            nodes = [node, *(node.args[1] if op == aten.index.Tensor else ())]
+            vals = pytree.tree_leaves([n.meta.get("val") for n in nodes if n])
+            tensors = [v for v in vals if isinstance(v, torch.Tensor)]
+            found = not all(map(is_contiguous_or_false, tensors))
+        if found:
+            marks.add(node)
+    return [n in marks for n in pytree.tree_leaves(gm.graph.output_node().args)]
+
+
 def _to_edge(ep, config: EdgeCompileConfig) -> "ExirExportedProgram":
+    _check_as_strided(ep.exported_program.graph_module)
     if config._check_ir_validity:
         try:
             EXIRATenDialectVerifier()(ep.exported_program.graph_module)
@@ -858,6 +929,7 @@ def _generate_edge_program(
     Returns:
         An ExportedProgram in edge dialect.
     """
+    _check_as_strided(program.graph_module)
     # Remove unused parameters
     program = remove_unused_parameters_pass(program)
 
@@ -2122,28 +2194,49 @@ class ExecutorchProgramManager:
         """
         self._pte_data.write_to_file(open_file)
 
-    def write_tensor_data_to_file(self, outdir) -> None:
-        """
-        Writes the serialized ExecuTorch data files to the directory at `outdir`.
-        """
+    def _tensor_data_files(self) -> Iterator[tuple[str, Cord]]:
         assert self._tensor_data is not None
         for filename, cord in self._tensor_data.items():
             if not filename.endswith(".ptd"):
                 filename += ".ptd"
-            with open(os.path.join(outdir, f"{filename}"), "wb") as f:
+            yield filename, cord
+
+    @property
+    def tensor_data_filenames(self) -> tuple[str, ...]:
+        """Filenames written by write_tensor_data_to_file, in write order."""
+        return tuple(name for name, _ in self._tensor_data_files())
+
+    def write_tensor_data_to_file(self, outdir) -> None:
+        """
+        Writes the serialized ExecuTorch data files to the directory at `outdir`.
+
+        Raises:
+            RuntimeError: File-backed data to write changed. The .ptd file being
+                written keeps what was written before the error.
+            OSError: A file could not be read or written.
+        """
+        for filename, cord in self._tensor_data_files():
+            with open(os.path.join(outdir, filename), "wb") as f:
                 logging.info(f"Writing data file to {filename}")
                 cord.write_to_file(f)
 
     def save(self, path: str) -> None:
         """
         Saves the serialized ExecuTorch binary to the file at `path`.
+
+        Raises:
+            ValueError: `path` does not end with ".pte".
+            RuntimeError: File-backed data for the .pte or a .ptd file changed. If
+                it changed before the call, `path` is left as it was.
+            OSError: A file could not be read or written.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
-        try:
-            with open(path, "wb") as file:
-                self.write_to_file(file)
-                logging.info(f"Saved exported program to {path}")
-        except Exception as e:
-            logging.error(f"Error while saving to {path}: {e}")
+        # Also the .ptd data, since callers write the .ptd files after the .pte.
+        for cord in [self._pte_data, *self._tensor_data.values()]:
+            for data in cord.file_backed_buffers():
+                data._checked_stat()
+        with open(path, "wb") as file:
+            self.write_to_file(file)
+        logging.info(f"Saved exported program to {path}")

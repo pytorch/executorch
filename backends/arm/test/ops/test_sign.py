@@ -7,6 +7,7 @@ from typing import Tuple
 
 import pytest
 import torch
+
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import (
     EthosU55PipelineINT,
@@ -41,7 +42,15 @@ class Sign(torch.nn.Module):
         return torch.sign(x)
 
 
-@common.parametrize("test_data", test_data_suite)
+@common.parametrize(
+    "test_data",
+    test_data_suite
+    | {
+        "nan_and_infinities": lambda: torch.tensor(
+            [-torch.inf, 0.0, torch.inf, torch.nan]
+        )
+    },
+)
 def test_sign_tosa_FP(test_data: Tuple):
     pipeline = TosaPipelineFP[input_t1](
         Sign(),

@@ -31,6 +31,20 @@ class RopeWithAttentionSinkTest(unittest.TestCase):
             sink_size=4,
         )
 
+    def test_a_table_shorter_than_sink_plus_ring_is_refused(self):
+        params = ModelArgs(
+            use_kv_cache=True, enable_dynamic_shape=True, max_context_len=251
+        )
+        # Positions map into [0, 4 + 2 * 124), one past the 251 rows of the table.
+        with self.assertRaisesRegex(ValueError, "needs 252 RoPE positions"):
+            RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+        params.max_context_len = 252
+        RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+        # ffn_dim_multiplier doubles the table, so 128 is then long enough.
+        params.max_context_len = 128
+        params.ffn_dim_multiplier = 1.3
+        RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+
     @parameterized.expand(
         [
             [0, 10],
@@ -364,6 +378,15 @@ class KVCacheWithAttentionSinkTest(unittest.TestCase):
                 float("-inf"),
                 f"Unfilled slot {i} should be masked",
             )
+
+    def test_update_and_mask_run_on_the_cache_device(self):
+        """The meta device stands in for CUDA, so this needs no GPU."""
+        self.kv_cache.to("meta")
+        k, v = (t.to("meta") for t in self._rand_kv(5))
+        k_out, _ = self.kv_cache.update(torch.tensor([0], dtype=torch.long), k, v)
+        mask = self.kv_cache.create_causal_mask_for_ring_buffer(start_pos=0, seq_len=5)
+        self.assertEqual(k_out.device.type, "meta")
+        self.assertEqual(mask.device.type, "meta")
 
     @parameterized.expand(
         [

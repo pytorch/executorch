@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <variant>
@@ -712,7 +713,7 @@ inline ::mlx::core::Dtype resolve_dtype(int8_t d) {
 // Maximum allocation size for any single tensor created from untrusted data.
 // This bounds GPU memory allocation from malformed payloads.
 constexpr size_t kMaxAllocationBytes =
-    static_cast<size_t>(4) * 1024 * 1024 * 1024; // 4 GB
+    static_cast<size_t>(4) * 1024 * 1024 * 1024; // 4 GiB
 
 /// Validate that a tensor with the given shape and dtype does not exceed
 /// kMaxAllocationBytes. Throws std::runtime_error on invalid dimensions
@@ -732,8 +733,11 @@ inline void check_allocation_bounded(
   }
   size_t total_bytes = safe_mul(numel, elem_size, context);
   if (total_bytes > kMaxAllocationBytes) {
-    throw std::runtime_error(
-        std::string(context) + ": allocation exceeds 4GB limit");
+    std::ostringstream msg;
+    msg << context << ": checked " << dtype << " shape=" << shape << ": "
+        << total_bytes << " bytes > per-tensor limit " << kMaxAllocationBytes
+        << " bytes";
+    throw std::runtime_error(msg.str());
   }
 }
 
@@ -770,16 +774,27 @@ inline std::vector<int32_t> resolve_ints(
   return out;
 }
 
-inline float resolve_float(
+/// Ints fill through int64, which MLX wraps to the dtype: casting a double to a
+/// narrow int is undefined when it does not fit. Eager raises for fills that
+/// do not fit, except a small negative int into an unsigned dtype.
+inline Tensor resolve_fill(
     const std::variant<double, Vid>& v,
+    ::mlx::core::Dtype dtype,
     const ExecutionState& st) {
-  if (std::holds_alternative<double>(v)) {
-    return static_cast<float>(std::get<double>(v));
-  }
-  // The value may be stored as int32_t (from SymInt computations) or float.
-  const auto& val = st.const_value(std::get<Vid>(v));
-  return std::visit(
-      [](auto&& arg) -> float { return static_cast<float>(arg); }, val);
+  const bool is_float = ::mlx::core::issubdtype(dtype, ::mlx::core::inexact);
+  auto fill = [&](auto x) {
+    if (is_float) {
+      return Tensor(static_cast<float>(x), dtype);
+    }
+    if (dtype != ::mlx::core::bool_ && !(x >= -0x1p63 && x < 0x1p63)) {
+      throw std::runtime_error("resolve_fill: value does not fit int64");
+    }
+    return dtype == ::mlx::core::bool_ ? Tensor(x, dtype)
+                                       : Tensor(static_cast<int64_t>(x), dtype);
+  };
+  return std::holds_alternative<double>(v)
+      ? fill(std::get<double>(v))
+      : std::visit(fill, st.const_value(std::get<Vid>(v)));
 }
 
 inline ::mlx::core::Shape to_shape(

@@ -523,3 +523,4 @@ Cortex-M builds, `/executorch-kb` for backend-specific debugging.
 - Try other models: `resnet18`, or bring your own `.py` model file
 - Explore the [hello-executorch sample](https://github.com/pytorch/executorch/tree/main/zephyr/samples/hello-executorch) for a minimal starting point
 - See the {doc}`Ethos-U Getting Started tutorial <backends/arm-ethos-u/tutorials/ethos-u-getting-started>` for the baremetal (non-Zephyr) flow
+- To generate an AI layer for a Zephyr application with CMSIS-Toolbox MLOps, see {doc}`/cortex-m-deployment`

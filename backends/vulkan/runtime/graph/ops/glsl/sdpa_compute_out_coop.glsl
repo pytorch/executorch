@@ -61,6 +61,7 @@ layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 ${layout_declare_spec_const(C, "float", "inv_scale", "1.0")}
 $if GQA:
   ${layout_declare_spec_const(C, "int", "group_size", "1")}
+${layout_declare_spec_const(5, "int", "is_causal", "1")}
 
 #include "sdpa_fp_attn_weight_tile_load.glslh"
 #include "sdpa_fp_v_cache_tile_load.glslh"
@@ -123,7 +124,7 @@ void main() {
   const int q_h_base = kv_h * G;
 
   // current context length
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
   const int context_texel_len = div_up_4(context_len);
 
   // bounds check
@@ -289,7 +290,7 @@ void main() {
   }
 
   // current context length
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
   const int context_texel_len = div_up_4(context_len);
 
   // bounds check

@@ -45,6 +45,20 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import PassResult
 from torch.fx.passes.infra.pass_base import PassBase
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 # A map to represent ops that:
 # (a) are functionally equivalent; and
 # (b) have identical arguments
@@ -2359,7 +2373,7 @@ class ReplaceMulTensorWithMulAndFullOpsPass(RemoveOrReplacePassInterface):
             )
             full_node.meta = node.meta.copy()
             # Create a proper FakeTensor for metadata instead of Python list
-            fake_mode = node.meta["val"].fake_mode
+            fake_mode = get_fake_mode(node.meta["val"])
             if fake_mode is not None:
                 with fake_mode:
                     full_node.meta["val"] = torch.full(

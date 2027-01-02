@@ -12,6 +12,7 @@
 
 #include <executorch/backends/arm/runtime/VGFCommandStream.h>
 #include <executorch/backends/arm/runtime/VGFExecutionStats.h>
+#include <executorch/backends/arm/runtime/VGFExternalIO.h>
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
@@ -41,6 +42,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 using namespace mlsdk;
 
@@ -544,18 +546,22 @@ static VkResult submit_and_wait_with_fence(
     return result;
   }
 
-  result = repr.submit_to_queue(submit_info, fence);
-  if (result != VK_SUCCESS) {
-    ET_LOG(Error, "Vulkan queue submit failed, error %d", result);
+  const VkResult submit_result = repr.submit_to_queue(submit_info, fence);
+  if (submit_result != VK_SUCCESS && submit_result != VK_ERROR_DEVICE_LOST) {
+    ET_LOG(Error, "Vulkan queue submit failed, error %d", submit_result);
     vkDestroyFence(device, fence, nullptr);
-    return result;
+    return submit_result;
   }
 
+  // Even a submit reporting device loss may have put the upload in flight.
   result = vkWaitForFences(
       device, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot free VGF upload resources while fence completion is unknown (%d)",
+      static_cast<int>(result));
   vkDestroyFence(device, fence, nullptr);
-  return result;
+  return submit_result == VK_ERROR_DEVICE_LOST ? submit_result : result;
 }
 
 static void record_image_layout_transition(
@@ -1152,7 +1158,8 @@ VkResult create_tensor_unbound(
     bool image_aliasing,
     VkTensorDescriptionARM* description,
     VkTensorARM* tensor,
-    VkMemoryRequirements2* memory_requirements) {
+    VkMemoryRequirements2* memory_requirements,
+    VkMemoryDedicatedRequirements* dedicated = nullptr) {
   const VkTensorUsageFlagsARM tensor_usage =
       vgf_tensor_usage_flags(image_aliasing);
 
@@ -1193,7 +1200,7 @@ VkResult create_tensor_unbound(
 
   *memory_requirements = VkMemoryRequirements2{
       .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-      .pNext = nullptr,
+      .pNext = dedicated,
   };
 
   vkGetTensorMemoryRequirementsARM(
@@ -1294,13 +1301,14 @@ VkResult bind_tensor_memory_and_create_view(
     VkFormat format,
     VkTensorARM tensor,
     VkDeviceMemory memory,
-    VkTensorViewARM* tensor_view) {
+    VkTensorViewARM* tensor_view,
+    VkDeviceSize offset = 0) {
   const VkBindTensorMemoryInfoARM bind_info = {
       .sType = VK_STRUCTURE_TYPE_BIND_TENSOR_MEMORY_INFO_ARM,
       .pNext = nullptr,
       .tensor = tensor,
       .memory = memory,
-      .memoryOffset = 0,
+      .memoryOffset = offset,
   };
   VkResult result = vkBindTensorMemoryARM(device, 1, &bind_info);
   if (result != VK_SUCCESS) {
@@ -1781,11 +1789,142 @@ static void debug_print_modules(
   }
 }
 
+// Decode the complete boundary before creating tensors or calling a provider.
+// Keep MRT indices here. The CPU path compacts resource indices into IOs.
+static bool describe_external_io(
+    const vgflib::ModelSequenceTableDecoder& sequence,
+    unique_ptr<vgflib::ModelResourceTableDecoder>& resources,
+    const std::array<uint32_t, 3>& indices,
+    std::vector<VgfZeroCopyIoMetadata>& metadata) {
+  metadata.clear();
+  metadata.resize(resources->size());
+  for (size_t arg = 0; arg < indices.size(); ++arg) {
+    const auto index = indices[arg];
+    auto& m = metadata[index];
+    const auto category = arg == 0 ? vgflib::ResourceCategory::INPUT
+                                   : vgflib::ResourceCategory::OUTPUT;
+    if (m.mapped_to_model_boundary ||
+        resources->getCategory(index) != category) {
+      ET_LOG(
+          Error,
+          "VGF external_io: invalid or repeated resource %u at argument %zu",
+          index,
+          arg);
+      return false;
+    }
+    const auto shape = resources->getTensorShape(index);
+    const auto strides = resources->getTensorStride(index);
+    if (shape.size() != 4 || (strides.size() && strides.size() != 4)) {
+      ET_LOG(
+          Error,
+          "VGF external_io: invalid rank or strides at argument %zu",
+          arg);
+      return false;
+    }
+    m.is_model_boundary_resource = true;
+    m.mapped_to_model_boundary = true;
+    m.executorch_argument_index = static_cast<int64_t>(arg);
+    m.is_input = arg == 0;
+    m.descriptor_type = resolve_descriptor_type(resources, index);
+    m.tensor_backed = m.descriptor_type == VK_DESCRIPTOR_TYPE_TENSOR_ARM;
+    m.has_alias_group =
+        get_resource_alias_group_id(resources, index).has_value();
+    m.format = vgflib::ToVkFormat(resources->getVkFormat(index));
+    m.usage = vgf_tensor_usage_flags(false);
+    m.dimensions.assign(shape.begin(), shape.end());
+    m.has_explicit_strides = strides.size() != 0;
+    if (m.has_explicit_strides) {
+      m.strides.assign(strides.begin(), strides.end());
+    }
+  }
+  for (uint32_t segment = 0; segment < sequence.modelSequenceTableSize();
+       ++segment) {
+    if (sequence.getSegmentDescriptorSetInfosSize(segment) != 1 ||
+        sequence.getSegmentDescriptorSetIndex(segment, 0) != 0) {
+      ET_LOG(
+          Error,
+          "VGF external_io: unsupported descriptor sets in segment %u",
+          segment);
+      return false;
+    }
+    const auto slots = sequence.getDescriptorBindingSlotsHandle(segment, 0);
+    std::unordered_set<uint32_t> seen;
+    for (size_t i = 0; i < sequence.getBindingsSize(slots); ++i) {
+      const auto binding = sequence.getBindingSlotBinding(slots, i);
+      const auto resource = sequence.getBindingSlotMrtIndex(slots, i);
+      // Include collisions with internal resources as well as other slots.
+      if (!seen.insert(binding).second) {
+        ET_LOG(
+            Error,
+            "VGF external_io: ambiguous binding %u in segment %u",
+            binding,
+            segment);
+        return false;
+      }
+      auto& m =
+          metadata[resource]; // checked by validate_vgf_cross_table_references
+      if (m.mapped_to_model_boundary) {
+        m.bindings.push_back({segment, 0, binding});
+      }
+    }
+  }
+  return true;
+}
+
+runtime::Error VgfRepr::query_external_io(VgfExternalIoPlan& plan) {
+  // Binding::claim has verified every index and layout. Keep the unbound
+  // tensors in the normal teardown list, including on partial failure.
+  extra_allocs.reserve(plan.resources.size());
+  for (size_t i = 0; i < plan.resources.size(); ++i) {
+    if (plan.resources[i] >= plan.metadata.size()) {
+      return runtime::Error::InvalidArgument;
+    }
+    const auto& m = plan.metadata[plan.resources[i]];
+    VkTensorDescriptionARM description{};
+    VkMemoryRequirements2 info{};
+    VkMemoryDedicatedRequirements requirement{};
+    requirement.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+    ResourceAlloc allocation;
+    allocation.descriptor_type = VK_DESCRIPTOR_TYPE_TENSOR_ARM;
+    allocation.owns_memory = false;
+    const auto status = create_tensor_unbound(
+        vk_device,
+        m.format,
+        static_cast<uint32_t>(m.dimensions.size()),
+        m.dimensions.data(),
+        static_cast<uint32_t>(m.strides.size()),
+        m.strides.data(),
+        false,
+        &description,
+        &allocation.tensor,
+        &info,
+        &requirement);
+    if (status != VK_SUCCESS) {
+      ET_LOG(
+          Error,
+          "VGF external_io: tensor query failed at argument %zu (%d)",
+          i,
+          status);
+      if (application) {
+        application->fail(
+            i, "tensor creation failed", runtime::Error::Internal);
+      }
+      return runtime::Error::Internal;
+    }
+    extra_allocs.push_back(allocation);
+    plan.descriptions[i] = description;
+    plan.requirements[i] = info.memoryRequirements;
+    plan.dedicated[i] = requirement.requiresDedicatedAllocation == VK_TRUE;
+  }
+  return runtime::Error::Ok;
+}
+
 bool VgfRepr::process_vgf(
     const char* vgf_data,
     size_t vgf_size,
     ArrayRef<CompileSpec> specs,
-    executorch::runtime::EventTracer* event_tracer) {
+    executorch::runtime::EventTracer* event_tracer,
+    VgfExternalIoPlan* external_plan) {
   VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_PROCESS_VGF");
 
   ET_LOG(Info, "Preparing VGF as Vulkan objects");
@@ -2064,6 +2203,34 @@ bool VgfRepr::process_vgf(
         break;
       }
       entry_start = entry_end + 1;
+    }
+  }
+
+  std::array<gpu_io::BoundSlot, 3> bound{};
+  if (external_plan) {
+    if (input_mrt_indices.size() != 1 || !input_mrt_indices[0] ||
+        output_mrt_indices.size() != 2 || !mutable_buffer_pairs.empty()) {
+      ET_LOG(
+          Error,
+          "VGF external_io requires one input and two outputs without mutable pairs");
+      return false;
+    }
+    // Output slots follow serialized position, not descriptor binding ID.
+    external_plan->resources = {
+        *input_mrt_indices[0], *output_mrt_indices[0], *output_mrt_indices[1]};
+    if (!describe_external_io(
+            *sequence_decoder,
+            resource_decoder,
+            external_plan->resources,
+            external_plan->metadata)) {
+      return false;
+    }
+    // A caller without a load hook requests metadata inspection only.
+    if (!external_plan->prepare) {
+      return application == nullptr;
+    }
+    if (!external_plan->prepare()) {
+      return false;
     }
   }
 
@@ -2497,6 +2664,17 @@ bool VgfRepr::process_vgf(
           bool is_in = resource_decoder->getCategory(i) ==
               vgflib::ResourceCategory::INPUT;
 
+          size_t argument = 0;
+          if (external_plan) {
+            const auto& indices = external_plan->resources;
+            auto found = std::find(indices.begin(), indices.end(), i);
+            if (found == indices.end() || !application || uses_alias_group ||
+                image_aliasing ||
+                resource_type != VK_DESCRIPTOR_TYPE_TENSOR_ARM) {
+              return false;
+            }
+            argument = static_cast<size_t>(found - indices.begin());
+          }
           if (resource_type == VK_DESCRIPTOR_TYPE_TENSOR_ARM) {
             VkTensorARM tensor = VK_NULL_HANDLE;
             VkTensorViewARM tensor_view = VK_NULL_HANDLE;
@@ -2505,17 +2683,48 @@ bool VgfRepr::process_vgf(
                 .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
                 .pNext = nullptr,
             };
-            result = create_tensor_unbound(
-                vk_device,
-                resource_format,
-                shape_size == 0 ? 1 : static_cast<uint32_t>(shape_size),
-                shape_size == 0 ? &kScalarSentinelDimension : shape.begin(),
-                static_cast<uint32_t>(stride.size()),
-                stride.begin(),
-                image_aliasing,
-                &tensor_description,
-                &tensor,
-                &tensor_memory_requirements);
+            if (external_plan) {
+              // The first three extra allocations hold the queried, unbound
+              // tensors until transferred to IOs. Check the real buffer
+              // requirements as well as the application-supplied metadata.
+              const auto& alloc = application->allocation(argument);
+              VkMemoryDedicatedRequirements dedicated{
+                  VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+              VkMemoryRequirements2 buffer{
+                  VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+              VkBufferMemoryRequirementsInfo2 query{
+                  VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+                  nullptr,
+                  alloc.buffer};
+              vkGetBufferMemoryRequirements2(vk_device, &query, &buffer);
+              const auto& req = buffer.memoryRequirements;
+              if (dedicated.requiresDedicatedAllocation || !req.size ||
+                  !req.alignment || alloc.offset % req.alignment ||
+                  !(req.memoryTypeBits & (1u << alloc.memory_type_index)) ||
+                  req.size > alloc.capacity - alloc.offset) {
+                application->fail(
+                    argument, "buffer memory requirements mismatch");
+                return false;
+              }
+              tensor_description = external_plan->descriptions[argument];
+              tensor_memory_requirements.memoryRequirements =
+                  external_plan->requirements[argument];
+              tensor =
+                  std::exchange(extra_allocs[argument].tensor, VK_NULL_HANDLE);
+              result = VK_SUCCESS;
+            } else {
+              result = create_tensor_unbound(
+                  vk_device,
+                  resource_format,
+                  shape_size == 0 ? 1 : static_cast<uint32_t>(shape_size),
+                  shape_size == 0 ? &kScalarSentinelDimension : shape.begin(),
+                  static_cast<uint32_t>(stride.size()),
+                  stride.begin(),
+                  image_aliasing,
+                  &tensor_description,
+                  &tensor,
+                  &tensor_memory_requirements);
+            }
             if (result != VK_SUCCESS) {
               ET_LOG(Error, "Failed to allocate tensor for VGF resource %d", i);
               return false;
@@ -2528,7 +2737,15 @@ bool VgfRepr::process_vgf(
             VkDeviceSize tensor_memory_allocation_size =
                 tensor_memory_requirements.memoryRequirements.size;
             auto* alias_backing = get_alias_backing();
-            if (alias_backing != nullptr) {
+            VkDeviceSize offset = 0;
+            if (external_plan) {
+              const auto& alloc = application->allocation(argument);
+              tensor_memory = alloc.memory;
+              owns_memory = false;
+              tensor_memory_type_index = alloc.memory_type_index;
+              tensor_memory_allocation_size = alloc.capacity;
+              offset = alloc.offset;
+            } else if (alias_backing != nullptr) {
               if (!prepare_alias_memory(
                       tensor_memory_requirements,
                       "tensor",
@@ -2603,12 +2820,17 @@ bool VgfRepr::process_vgf(
                 resource_format,
                 tensor,
                 tensor_memory,
-                &tensor_view);
+                &tensor_view,
+                offset);
             if (result != VK_SUCCESS) {
+              destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
               if (owns_memory) {
                 vkFreeMemory(vk_device, tensor_memory, nullptr);
               }
-              destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
+              if (external_plan) {
+                application->fail(
+                    argument, "tensor bind or view creation failed");
+              }
               ET_LOG(Error, "Failed to bind tensor for VGF resource %d", i);
               return false;
             }
@@ -2633,9 +2855,26 @@ bool VgfRepr::process_vgf(
                    true,
                    is_in});
 
-            // Only isolated tensor allocations are exposed for direct
-            // Method-boundary binding. Alias/image-backed resources keep
-            // the existing import/copy behavior.
+            if (external_plan) {
+              bound[argument] = {tensor_memory, tensor, tensor_view};
+              if (is_in) {
+                application_input_bytes += logical_byte_size;
+              } else {
+                application_output_bytes += logical_byte_size;
+              }
+              ET_LOG(
+                  Info,
+                  "VGF external_io arg=%zu resource=%d logical=%zu required=%llu capacity=%llu offset=%llu",
+                  argument,
+                  i,
+                  logical_byte_size,
+                  static_cast<unsigned long long>(
+                      tensor_memory_requirements.memoryRequirements.size),
+                  static_cast<unsigned long long>(
+                      tensor_memory_allocation_size),
+                  static_cast<unsigned long long>(offset));
+            }
+            // Only isolated, owned allocations may be mapped for host I/O.
             IO& boundary_io = IOs.back();
             boundary_io.memory_allocation_size = tensor_memory_allocation_size;
             boundary_io.memory_type_index = tensor_memory_type_index;
@@ -3429,6 +3668,16 @@ bool VgfRepr::process_vgf(
           ET_LOG(Info, "Unsupported resource category UNKNOWN");
           return false;
       }
+    }
+  }
+
+  if (external_plan) {
+    if (IOs.size() != bound.size() ||
+        gpu_io::check_storage(
+            gpu_io::Storage::ApplicationMemory, {bound.data(), bound.size()})
+                .error != runtime::Error::Ok) {
+      ET_LOG(Error, "VGF external_io did not bind three independent tensors");
+      return false;
     }
   }
 
@@ -4601,7 +4850,9 @@ bool VgfRepr::process_vgf(
   {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_MAP_IO_MEMORY");
 
-    if (!map_persistent_io_memory()) {
+    // External memory may be unmappable or already mapped by its owner.
+    // This path has no CPU copies or mutable state alias groups.
+    if (!external_plan && !map_persistent_io_memory()) {
       ET_LOG(Error, "Failed to persistently map VGF IO memory");
       return false;
     }
@@ -4717,6 +4968,46 @@ bool VgfRepr::is_import_active(size_t io_index) const {
       zero_copy_binding_states_[io_index].import_active;
 }
 
+VkResult VgfRepr::wait_for_pending_execute() {
+  if (!execute_submission_pending_) {
+    return VK_SUCCESS;
+  }
+  ET_CHECK_MSG(vk_execute_fence != VK_NULL_HANDLE, "Missing pending VGF fence");
+  const VkResult result = vkWaitForFences(
+      vk_device,
+      1,
+      &vk_execute_fence,
+      VK_TRUE,
+      std::numeric_limits<uint64_t>::max());
+  if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+    execute_submission_pending_ = false;
+  }
+  return result;
+}
+
+VkResult VgfRepr::wait_for_completion_locked() {
+  if (vk_device == VK_NULL_HANDLE) {
+    return VK_SUCCESS;
+  }
+  const VkResult result = uses_shared_device() ? wait_for_pending_execute()
+                                               : vkDeviceWaitIdle(vk_device);
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot release VGF resources while GPU completion is unknown (%d)",
+      static_cast<int>(result));
+  execute_submission_pending_ = false;
+  return result;
+}
+
+void VgfRepr::invalidate_on_device_loss(VkResult result) {
+  if (result == VK_ERROR_DEVICE_LOST) {
+    if (execute_submission_pending_) {
+      wait_for_completion_locked();
+    }
+    invalidate_execution_state();
+  }
+}
+
 bool VgfRepr::release_execution_zero_copy_imports() {
   bool has_imported_slot = false;
   for (size_t io_index = 0; io_index < zero_copy_import_manager_.slot_count();
@@ -4736,7 +5027,7 @@ bool VgfRepr::release_execution_zero_copy_imports() {
   // reference imported EValue storage. execute_vgf() normally waits on its
   // fence, but a failed wait can leave a submission outstanding.
   if (execute_submission_pending_) {
-    const VkResult wait_result = wait_for_queue_idle();
+    const VkResult wait_result = wait_for_completion_locked();
 
     // Device loss is terminal for this representation, but Vulkan permits its
     // child objects to be destroyed. free_vgf() synchronously ends every
@@ -4749,17 +5040,6 @@ bool VgfRepr::release_execution_zero_copy_imports() {
       invalidate_execution_state();
       return false;
     }
-
-    // Any other failure leaves completion unknown. There is no safe way to
-    // return control while Vulkan may still reference caller-owned memory, so
-    // use a fail-stop path rather than leaking the lifetime obligation across
-    // BackendInterface::execute().
-    ET_CHECK_MSG(
-        wait_result == VK_SUCCESS,
-        "Cannot establish VGF queue completion while caller-owned zero-copy "
-        "memory is imported (vkQueueWaitIdle=%d)",
-        static_cast<int>(wait_result));
-    execute_submission_pending_ = false;
   }
 
   // From this point no submitted work can reference the imported resources.
@@ -4850,6 +5130,7 @@ bool VgfRepr::flush_boundary_bindings(
           Error,
           "Failed to query VGF execute fence before binding refresh, error %d",
           fence_status);
+      invalidate_on_device_loss(fence_status);
       return false;
     }
 
@@ -5378,40 +5659,37 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
     result = vkResetFences(vk_device, 1, &vk_execute_fence);
     if (result != VK_SUCCESS) {
       ET_LOG(Error, "VGF/VkFence reset failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
 
     // Submit + fence wait only; reset is above.
     VGF_STATS_TIME(submit_wait_ns);
     result = submit_to_queue(&submit, vk_execute_fence);
+    // A submit reporting device loss still counts as pending for lifetimes.
+    execute_submission_pending_ =
+        result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
     if (fused != nullptr) {
       fused->submit_result = result;
       fused->submitted = result == VK_SUCCESS;
     }
     if (result != VK_SUCCESS) {
-      ET_LOG(Error, "VGF/VkFence wait failed, error %d", result);
+      ET_LOG(Error, "VGF queue submit failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
-    execute_submission_pending_ = true;
 
-    result = vkWaitForFences(
-        vk_device,
-        1,
-        &vk_execute_fence,
-        VK_TRUE,
-        std::numeric_limits<uint64_t>::max());
+    result = wait_for_pending_execute();
     if (fused != nullptr) {
       fused->wait_result = result;
       fused->completed = result == VK_SUCCESS;
-    }
-    if (result == VK_SUCCESS) {
-      execute_submission_pending_ = false;
     }
   }
 
   if (result != VK_SUCCESS) {
     ET_LOG(
         Error, "VGF/VkCommandBuffer command submission or fence wait failed");
+    invalidate_on_device_loss(result);
     return false;
   }
 
@@ -5483,7 +5761,7 @@ void VgfRepr::invalidate_execution_state() {
 }
 
 VgfRepr::~VgfRepr() {
-  wait_for_device_idle_locked();
+  wait_for_completion_locked();
   free_vgf();
   if (vk_pipeline_cache != VK_NULL_HANDLE) {
     // This cache is private to the representation.

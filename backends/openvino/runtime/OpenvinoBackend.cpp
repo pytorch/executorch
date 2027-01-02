@@ -185,6 +185,16 @@ constexpr char kHeaderMagic[] = "ETOVHDR1";
 constexpr size_t kHeaderMagicSize = sizeof(kHeaderMagic) - 1;
 constexpr size_t kHeaderMinLength = kHeaderMagicSize + sizeof(uint32_t);
 
+constexpr char kLocationPrefix[] = "Exception from ";
+constexpr size_t kLocationPrefixSize = sizeof(kLocationPrefix) - 1;
+constexpr size_t kMaxMessageLines = 32;
+constexpr size_t kMaxErrorBytes = 704;
+// ET_LOG keeps at most 255 bytes of an entry, so 245 after "OpenVINO: ".
+constexpr size_t kMaxLoggedLineBytes = 245;
+// The "OpenVINO: " prefix and the "; " that the Python bindings put between
+// error lines.
+constexpr size_t kErrorLineOverhead = 12;
+
 } // namespace
 
 void DlCloser::operator()(void* handle) {
@@ -274,6 +284,8 @@ bool OpenvinoBackend::ensure_loaded() const {
     LOAD_SYM(shape_create, ov_shape_create)
     LOAD_SYM(shape_free, ov_shape_free)
     LOAD_SYM(partial_shape_free, ov_partial_shape_free)
+    LOAD_SYM(get_last_err_msg, ov_get_last_err_msg)
+    LOAD_SYM(free_string, ov_free)
 
 #undef LOAD_SYM
 
@@ -299,6 +311,80 @@ bool OpenvinoBackend::ensure_loaded() const {
   return loaded_;
 }
 
+void OpenvinoBackend::log_openvino_message(ov_status_e status) const {
+  // OpenVINO sets no message for OV_STATUS_INVALID_C_PARAM, so any message
+  // then belongs to an earlier call.
+  if (status == OV_STATUS_OK || status == OV_STATUS_INVALID_C_PARAM) {
+    return;
+  }
+  const char* message = ov_.get_last_err_msg();
+  if (!message) {
+    return;
+  }
+  // OpenVINO can repeat text from the compile specs, such as the device name,
+  // line breaks included. So only the last kMaxMessageLines non-blank lines of
+  // the message are logged. ExecuTorch's Python bindings copy only the first
+  // 1024 bytes of error lines into the RuntimeError (kRuntimeErrorsCapacity).
+  // So only the last lines that fit in kMaxErrorBytes, each counted as the
+  // bytes it takes there, are logged at Error, and the lines above them at
+  // Info. This leaves room there for the backend's own line, at most 255
+  // bytes, and the runtime's "Init failed" line that follow.
+  const char* end = message + std::strlen(message);
+  while (end > message && end[-1] == '\n') {
+    --end;
+  }
+  const char* start = end;
+  const char* error_start = end;
+  size_t kept_lines = 0;
+  size_t error_bytes = 0;
+  while (start > message && kept_lines < kMaxMessageLines) {
+    const char* line = start - 1;
+    while (line > message && line[-1] != '\n') {
+      --line;
+    }
+    start = line;
+    const size_t length = std::strcspn(line, "\n");
+    if (length == 0) {
+      continue;
+    }
+    if (std::strncmp(line, kLocationPrefix, kLocationPrefixSize) != 0) {
+      error_bytes += std::min(length, kMaxLoggedLineBytes) + kErrorLineOverhead;
+    }
+    ++kept_lines;
+    if (error_bytes <= kMaxErrorBytes) {
+      error_start = start;
+    }
+  }
+  if (start > message) {
+    ET_LOG(
+        Info,
+        "OpenVINO: skipped the first %zu lines of the message",
+        static_cast<size_t>(std::count(message, start, '\n')));
+  }
+  // ET_LOG cuts an entry at 255 bytes, so each line is logged on its own. With
+  // the "OpenVINO: " prefix, a line longer than 245 bytes is still cut. The
+  // "Exception from" lines name source locations and go to Info, so they stay
+  // out of the RuntimeError. A "Check '...' failed at" line names the failed
+  // check, so it is part of the reason and goes to Error if it fits.
+  const char* line = start;
+  while (line < end) {
+    const size_t length = std::strcspn(line, "\n");
+    if (length > 0) {
+      if (line < error_start ||
+          std::strncmp(line, kLocationPrefix, kLocationPrefixSize) == 0) {
+        ET_LOG(Info, "OpenVINO: %.*s", static_cast<int>(length), line);
+      } else {
+        ET_LOG(Error, "OpenVINO: %.*s", static_cast<int>(length), line);
+      }
+    }
+    line += length;
+    if (*line == '\n') {
+      line++;
+    }
+  }
+  ov_.free_string(message);
+}
+
 bool OpenvinoBackend::is_available() const {
   if (!ensure_loaded()) {
     return false;
@@ -306,12 +392,20 @@ bool OpenvinoBackend::is_available() const {
 
   ov_core_t* core = nullptr;
   ov_status_e status = ov_.core_create(&core);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || !core) {
+    ET_LOG(Error, "OpenVINO: failed to create core (status=%d)", status);
     return false;
   }
 
   ov_available_devices_t devices = {};
   status = ov_.core_get_available_devices(core, &devices);
+  log_openvino_message(status);
+  if (status != OV_STATUS_OK) {
+    ET_LOG(Error, "OpenVINO: failed to list devices (status=%d)", status);
+  } else if (devices.size == 0) {
+    ET_LOG(Error, "OpenVINO: found no devices");
+  }
   bool available = (status == OV_STATUS_OK && devices.size > 0);
 
   if (devices.devices) {
@@ -355,6 +449,7 @@ exr::Result<exr::DelegateHandle*> OpenvinoBackend::init(
 
   ov_core_t* core = nullptr;
   ov_status_e status = ov_.core_create(&core);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || !core) {
     ET_LOG(Error, "OpenVINO: failed to create core (status=%d)", status);
     return exr::Error::Internal;
@@ -398,6 +493,7 @@ exr::Result<exr::DelegateHandle*> OpenvinoBackend::init(
   if (!precision.empty()) {
     status = ov_.core_set_property(
         core, device.c_str(), "INFERENCE_PRECISION_HINT", precision.c_str());
+    log_openvino_message(status);
     if (status != OV_STATUS_OK) {
       ET_LOG(
           Error,
@@ -414,6 +510,7 @@ exr::Result<exr::DelegateHandle*> OpenvinoBackend::init(
   ov_compiled_model_t* compiled_model = nullptr;
   status = ov_.core_import_model(
       core, data_ptr, data_size, device.c_str(), &compiled_model);
+  log_openvino_message(status);
   ov_.core_free(core);
 
   if (status != OV_STATUS_OK || !compiled_model) {
@@ -434,6 +531,7 @@ exr::Result<exr::DelegateHandle*> OpenvinoBackend::init(
   ov_infer_request_t* infer_request = nullptr;
   status =
       ov_.compiled_model_create_infer_request(compiled_model, &infer_request);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || !infer_request) {
     ET_LOG(
         Error, "OpenVINO: failed to create infer request (status=%d)", status);
@@ -461,6 +559,7 @@ exr::Result<exr::DelegateHandle*> OpenvinoBackend::init(
   if (status == OV_STATUS_OK && num_outputs > 0) {
     owned_outputs = allocator->allocateList<ov_tensor_t*>(num_outputs);
   }
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || (num_outputs > 0 && !owned_outputs)) {
     ET_LOG(Error, "OpenVINO: failed to set up outputs (status=%d)", status);
     ov_.infer_request_free(infer_request);
@@ -492,12 +591,16 @@ exr::Error OpenvinoBackend::execute(
   size_t num_outputs = 0;
   ov_status_e status = ov_.compiled_model_inputs_size(
       execution_handle->compiled_model, &num_inputs);
-  if (status != OV_STATUS_OK) {
-    return exr::Error::Internal;
+  if (status == OV_STATUS_OK) {
+    status = ov_.compiled_model_outputs_size(
+        execution_handle->compiled_model, &num_outputs);
   }
-  status = ov_.compiled_model_outputs_size(
-      execution_handle->compiled_model, &num_outputs);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK) {
+    ET_LOG(
+        Error,
+        "OpenVINO: failed to count inputs and outputs (status=%d)",
+        status);
     return exr::Error::Internal;
   }
 
@@ -521,13 +624,18 @@ exr::Error OpenvinoBackend::execute(
       int64_t dims[] = {1};
       ov_shape_t shape = {};
       status = ov_.shape_create(1, dims, &shape);
-      if (status != OV_STATUS_OK) {
-        return exr::Error::Internal;
+      if (status == OV_STATUS_OK) {
+        status = ov_.tensor_create_from_host_ptr(
+            OV_ELEMENT_I64, shape, val, &tensor);
+        ov_.shape_free(&shape);
       }
-      status =
-          ov_.tensor_create_from_host_ptr(OV_ELEMENT_I64, shape, val, &tensor);
-      ov_.shape_free(&shape);
+      log_openvino_message(status);
       if (status != OV_STATUS_OK || !tensor) {
+        ET_LOG(
+            Error,
+            "OpenVINO: failed to create a tensor for int input %zu (status=%d)",
+            i,
+            status);
         return exr::Error::Internal;
       }
     } else if (args[i]->isTensor()) {
@@ -552,6 +660,7 @@ exr::Error OpenvinoBackend::execute(
     // C wrapper here only decrements the refcount; the tensor stays alive
     // inside the infer_request until it is freed or overwritten.
     ov_.tensor_free(tensor);
+    log_openvino_message(status);
     if (status != OV_STATUS_OK) {
       ET_LOG(
           Error, "OpenVINO: failed to bind input %zu (status=%d)", i, status);
@@ -597,6 +706,7 @@ exr::Error OpenvinoBackend::execute(
     if (tensor != owned) {
       ov_.tensor_free(tensor);
     }
+    log_openvino_message(status);
     if (status != OV_STATUS_OK) {
       ET_LOG(
           Error, "OpenVINO: failed to bind output %zu (status=%d)", i, status);
@@ -605,6 +715,7 @@ exr::Error OpenvinoBackend::execute(
   }
 
   status = ov_.infer_request_infer(execution_handle->infer_request);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK) {
     ET_LOG(Error, "OpenVINO: inference failed (status=%d)", status);
     return exr::Error::Internal;
@@ -618,6 +729,7 @@ exr::Error OpenvinoBackend::execute(
     ov_tensor_t* ov_output = nullptr;
     status = ov_.infer_request_get_output_tensor_by_index(
         execution_handle->infer_request, i, &ov_output);
+    log_openvino_message(status);
     if (status != OV_STATUS_OK) {
       ET_LOG(
           Error, "OpenVINO: failed to get output %zu (status=%d)", i, status);
@@ -670,6 +782,7 @@ exr::Error OpenvinoBackend::copy_output(
     bool sizes_in_memory_order) const {
   ov_shape_t shape = {};
   ov_status_e status = ov_.tensor_get_shape(ov_output, &shape);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK) {
     ET_LOG(
         Error, "OpenVINO: failed to get an output shape (status=%d)", status);
@@ -702,9 +815,13 @@ exr::Error OpenvinoBackend::copy_output(
   }
   size_t nbytes = 0;
   void* data = nullptr;
-  if (ov_.tensor_get_byte_size(ov_output, &nbytes) != OV_STATUS_OK ||
-      ov_.tensor_data(ov_output, &data) != OV_STATUS_OK) {
-    ET_LOG(Error, "OpenVINO: failed to read an output");
+  status = ov_.tensor_get_byte_size(ov_output, &nbytes);
+  if (status == OV_STATUS_OK) {
+    status = ov_.tensor_data(ov_output, &data);
+  }
+  log_openvino_message(status);
+  if (status != OV_STATUS_OK) {
+    ET_LOG(Error, "OpenVINO: failed to read an output (status=%d)", status);
     return exr::Error::Internal;
   }
   ET_CHECK_OR_RETURN_ERROR(
@@ -738,6 +855,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_owned_output(
     status = ov_.port_get_partial_shape(port, &compiled);
     ov_.output_const_port_free(port);
   }
+  log_openvino_message(status);
   if (status != OV_STATUS_OK) {
     ET_LOG(
         Error,
@@ -768,6 +886,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_owned_output(
   ov_.partial_shape_free(&compiled);
   ov_tensor_t* owned = nullptr;
   status = ov_.tensor_create(ov_type, {rank, dims.get()}, &owned);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || !owned) {
     ET_LOG(
         Error,
@@ -815,6 +934,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_ov_tensor(
     status = ov_.shape_create(rank, dims, &shape);
   }
   dims_heap.reset(); // Release heap dims (no-op if stack was used).
+  log_openvino_message(status);
   if (status != OV_STATUS_OK) {
     ET_LOG(
         Error,
@@ -828,6 +948,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_ov_tensor(
   status = ov_.tensor_create_from_host_ptr(
       ov_type, shape, tensor.mutable_data_ptr(), &ov_tensor);
   ov_.shape_free(&shape);
+  log_openvino_message(status);
   if (status != OV_STATUS_OK || !ov_tensor) {
     ET_LOG(Error, "OpenVINO: failed to create a tensor (status=%d)", status);
     return exr::Error::Internal;

@@ -17,6 +17,9 @@ from executorch.backends.arm._passes.cast_zero_dim_int64_operands_pass import (
     ZERO_DIM_INT32_OPS,
     ZERO_DIM_NARROW_OPS,
 )
+from executorch.backends.arm._passes.convert_int64_output_ops_to_int32 import (
+    _create_index_cast,
+)
 from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -237,12 +240,13 @@ class CastInt64BuffersToInt32Pass(ArmPass):
         graph: torch.fx.Graph, node: torch.fx.Node, user: torch.fx.Node
     ):
         with graph.inserting_before(user):
-            cast = graph.call_function(
+            cast = _create_index_cast(
+                graph,
                 exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
-                (node,),
-                {"dtype": torch.int64},
+                node,
+                torch.int64,
+                origin=node if user.op == "output" else user,
             )
-        cast.meta["val"] = node.meta["val"].to(torch.int64)
         user.replace_input_with(node, cast)
 
     def _to_int32(self, graph_module: torch.fx.GraphModule) -> int:

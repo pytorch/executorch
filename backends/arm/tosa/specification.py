@@ -409,8 +409,6 @@ class Tosa_1_1(Tosa_1_00):
             "var",
             "cf",
             "random",
-            "mxfp",
-            "blockscale_ue5m3",
             "mx_common",
             "matmul_t",
             *sorted(_MX_FORMAT_EXTENSIONS),

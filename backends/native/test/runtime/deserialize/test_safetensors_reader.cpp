@@ -90,6 +90,18 @@ TEST(SafeTensorsReaderTest, RejectsNonEmptyMetadata) {
       std::runtime_error);
 }
 
+TEST(SafeTensorsReaderTest, RejectsMalformedStandaloneMetadata) {
+  for (const char* metadata : {R"([])", R"({"epoch":300})"}) {
+    EXPECT_THROW(
+        SafeTensorsReader::open(
+            make_safetensors(
+                std::string(R"({"__metadata__":)") + metadata + "}", ""),
+            SafeTensorsReader::Format::Standalone),
+        std::runtime_error)
+        << metadata;
+  }
+}
+
 TEST(SafeTensorsReaderTest, ReadsHeaderWithoutPayload) {
   const std::string header =
       R"({"x":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}})";
@@ -99,6 +111,68 @@ TEST(SafeTensorsReaderTest, ReadsHeaderWithoutPayload) {
 
   ASSERT_NE(reader.find("x"), nullptr);
   EXPECT_EQ(reader.find("x")->nbytes, 2);
+}
+
+TEST(SafeTensorsReaderTest, RejectsDuplicateTensorName) {
+  const auto bytes = make_safetensors(
+      R"({"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},)"
+      R"("x":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}})",
+      "ab");
+
+  try {
+    SafeTensorsReader::open(bytes, SafeTensorsReader::Format::Standalone);
+    FAIL() << "expected a duplicate tensor name error";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "json: duplicate object key: x");
+  }
+}
+
+TEST(SafeTensorsReaderTest, RejectsUnindexedStandalonePayloadBytes) {
+  for (
+      const char* header : {
+          R"({"x":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}})",
+          R"({"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"y":{"dtype":"U8","shape":[1],"data_offsets":[2,3]}})",
+          R"({"x":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}})",
+      }) {
+    EXPECT_THROW(
+        SafeTensorsReader::open(
+            make_safetensors(header, "abc"),
+            SafeTensorsReader::Format::Standalone),
+        std::runtime_error)
+        << header;
+  }
+}
+
+TEST(SafeTensorsReaderTest, ValidatesPackedStandaloneDtypes) {
+  const auto bytes = make_safetensors(
+      R"({"packed":{"dtype":"F6_E2M3","shape":[4],"data_offsets":[0,3]},"x":{"dtype":"F32","shape":[],"data_offsets":[3,7]}})",
+      "abcdefg");
+  const auto reader =
+      SafeTensorsReader::open(bytes, SafeTensorsReader::Format::Standalone);
+  EXPECT_EQ(reader.total_bytes(), 7);
+  ASSERT_NE(reader.find("x"), nullptr);
+  EXPECT_EQ(reader.find("x")->dtype, kFloat);
+  EXPECT_THROW(reader.find("packed"), std::runtime_error);
+  EXPECT_THROW(SafeTensorsReader::open(bytes), std::runtime_error);
+}
+
+TEST(SafeTensorsReaderTest, RejectsInvalidStandaloneSiblingDtypesAndSizes) {
+  for (const char* sibling : {
+           R"({"dtype":"UNKNOWN","shape":[1],"data_offsets":[1,2]})",
+           R"({"dtype":"F8_E5M2","shape":[2],"data_offsets":[1,2]})",
+           R"({"dtype":"F4","shape":[3],"data_offsets":[1,2]})",
+       }) {
+    const std::string header =
+        std::string(
+            R"({"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"other":)") +
+        sibling + "}";
+    EXPECT_THROW(
+        SafeTensorsReader::open(
+            make_safetensors(header, "ab"),
+            SafeTensorsReader::Format::Standalone),
+        std::runtime_error)
+        << sibling;
+  }
 }
 
 TEST(SafeTensorsReaderTest, RejectsInvalidMetadata) {

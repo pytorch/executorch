@@ -117,7 +117,13 @@ void after_commit(const Input& input, int position, const Sessions& sessions) {
   if (!armed || position != 512 || input.produce_output)
     return;
   using namespace executorch::extension::llm::batching;
-  const auto* prepared = std::get_if<PreparedInputPtr>(&input.payload);
+  // The runner drops the batch's payloads right after execute, but the staged
+  // rest of the prompt still holds the same input.
+  const auto& staged =
+      sessions.at(input.sid).active_generation->prefill_segments;
+  const auto* prepared = staged.empty()
+      ? nullptr
+      : std::get_if<PreparedInputPtr>(&staged.back().front().input.payload);
   if (!prepared)
     throw std::logic_error("512 boundary is not prepared image input");
   auto identity = (*prepared)->prefix_identity();

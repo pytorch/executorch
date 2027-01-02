@@ -37,7 +37,7 @@ Tensor& t_copy_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
         ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
 
     if (in.numel() > 0) {
-      ET_SWITCH_ALL_TYPES(in_type, ctx, __func__, CTYPE, [&]() {
+      ET_SWITCH_ALL_TYPES(in_type, ctx, "t_copy.out", CTYPE, [&]() {
         const CTYPE* in_data = in.const_data_ptr<CTYPE>();
         CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
         memcpy(out_data, in_data, in.nbytes());
@@ -63,7 +63,7 @@ Tensor& t_copy_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
       InvalidArgument,
       out);
 
-  ET_SWITCH_ALL_TYPES(in_type, ctx, __func__, CTYPE, [&] {
+  ET_SWITCH_ALL_TYPES(in_type, ctx, "t_copy.out", CTYPE, [&] {
     transpose_tensors<CTYPE>(in, 1, 0, out);
   });
 

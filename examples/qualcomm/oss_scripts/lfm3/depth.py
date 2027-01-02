@@ -129,7 +129,9 @@ class StaticDepthDecoder(nn.Module):
         for layer in self.layers:
             x = layer(x, self.cos, self.sin)
         x = self.embedding_norm(x).unsqueeze(1)  # [n_cb, 1, dim]
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.head_eps)
+        # On HTP, QNN's fused FP16 RMSNorm corrupts this weightless head norm
+        # with a size-1 middle dimension.
+        x = x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + self.head_eps)
         return torch.bmm(x, self.out_tables.transpose(1, 2)).squeeze(1)
 
 

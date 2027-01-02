@@ -6,10 +6,9 @@
 import torch
 
 from executorch.backends.arm._passes.arm_pass_utils import (
+    get_clamp_bounds,
+    get_constant_tensor,
     get_first_fake_tensor,
-    get_param_tensor,
-    is_mutable_buffer,
-    is_param_node,
 )
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -25,7 +24,7 @@ CLAMP_OPS = {
 }
 
 
-def _constant_tensor(exported_program, node):
+def _constant_bound(exported_program, node):
     copies = {
         torch.ops.aten.to.dtype,
         torch.ops.aten._to_copy.default,
@@ -34,7 +33,7 @@ def _constant_tensor(exported_program, node):
         exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
     }
     if node.target in copies:
-        value = _constant_tensor(exported_program, node.args[0])
+        value = _constant_bound(exported_program, node.args[0])
         if value is None:
             return None
         # Evaluate the actual cast: INT64 bounds may wrap when narrowed.
@@ -44,13 +43,7 @@ def _constant_tensor(exported_program, node):
             else node.kwargs.get("dtype", value.dtype)
         )
         return value.to(dtype=dtype)
-    if exported_program is not None and is_param_node(exported_program, node):
-        if is_mutable_buffer(exported_program, node):
-            return None
-        value = get_param_tensor(exported_program, node)
-        if isinstance(value, torch.Tensor) and not isinstance(value, FakeTensor):
-            return value
-    return None
+    return get_constant_tensor(node, exported_program)
 
 
 def integer_clamp_bounds(
@@ -69,10 +62,9 @@ def integer_clamp_bounds(
         return None
     limits = torch.iinfo(dtype)
     bounds = []
-    for index, name in ((1, "min"), (2, "max")):
-        value = node.args[index] if len(node.args) > index else node.kwargs.get(name)
+    for value in get_clamp_bounds(node):
         if isinstance(value, torch.fx.Node):
-            value = _constant_tensor(exported_program, value)
+            value = _constant_bound(exported_program, value)
             if value is None:
                 return None
         if value is not None and not isinstance(value, (int, torch.Tensor)):

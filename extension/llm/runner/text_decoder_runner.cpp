@@ -13,8 +13,8 @@
 #include <executorch/kernels/portable/cpu/util/arange_util.h>
 
 #include <algorithm>
+#include <cstring>
 #include <ctime>
-#include <limits>
 
 #include <executorch/extension/llm/runner/stats.h>
 
@@ -31,17 +31,82 @@ TextDecoderRunner::TextDecoderRunner(
     std::string method_name,
     std::unique_ptr<Sampler> sampler,
     Stats* stats,
-    bool enable_dynamic_shape)
+    bool enable_dynamic_shape,
+    bool use_model_token_dtype)
     : module_(module),
       io_manager_(io_manager),
       method_name_(std::move(method_name)),
       sampler_(std::move(sampler)),
       stats_(stats),
-      enable_dynamic_shape_(enable_dynamic_shape) {}
+      enable_dynamic_shape_(enable_dynamic_shape),
+      use_model_token_dtype_(use_model_token_dtype) {}
 
-// This function is functional, meaning it shouldn't modify any state of the
-// input. It should be safe to call multiple times with the same inputs. The
-// outer loop (call site) is responsible for managing state.
+::executorch::runtime::Result<executorch::aten::ScalarType>
+TextDecoderRunner::token_input_scalar_type() const {
+  if (!use_model_token_dtype_) {
+    return aten::ScalarType::Long;
+  }
+  return model_token_input_scalar_type();
+}
+
+runtime::Result<aten::ScalarType>
+TextDecoderRunner::model_token_input_scalar_type() const {
+  return get_model_token_input_scalar_type(method_name_.c_str());
+}
+
+runtime::Result<aten::ScalarType>
+TextDecoderRunner::get_model_token_input_scalar_type(
+    const char* method_name) const {
+  if (module_ == nullptr) {
+    ET_CHECK_OR_RETURN_ERROR(
+        !use_model_token_dtype_,
+        InvalidState,
+        "Model token dtype requires a module");
+    return aten::ScalarType::Long;
+  }
+  auto input_type = get_first_input_scalar_type(module_, method_name);
+  if (input_type.ok() &&
+      (*input_type == aten::ScalarType::Int ||
+       *input_type == aten::ScalarType::Long)) {
+    return input_type;
+  }
+  if (!use_model_token_dtype_) {
+    return aten::ScalarType::Long;
+  }
+  ET_CHECK_OK_OR_RETURN_ERROR(input_type.error());
+  ET_LOG(Error, "Model token inputs must use INT32 or INT64");
+  return runtime::Error::InvalidArgument;
+}
+
+runtime::Result<TensorPtr> TextDecoderRunner::prepare_token_input(
+    const TensorPtr& tokens,
+    aten::ScalarType model_dtype) const {
+  ET_CHECK_OR_RETURN_ERROR(
+      tokens->numel() > 0, InvalidArgument, "Token inputs must not be empty");
+  if (tokens->scalar_type() == aten::ScalarType::Long) {
+    const auto* data = tokens->const_data_ptr<int64_t>();
+    ET_CHECK_OR_RETURN_ERROR(
+        std::all_of(
+            data,
+            data + tokens->numel(),
+            [](int64_t value) { return value >= 0; }),
+        InvalidArgument,
+        "Token IDs must be nonnegative");
+  } else if (tokens->scalar_type() == aten::ScalarType::Int) {
+    const auto* data = tokens->const_data_ptr<int32_t>();
+    ET_CHECK_OR_RETURN_ERROR(
+        std::all_of(
+            data,
+            data + tokens->numel(),
+            [](int32_t value) { return value >= 0; }),
+        InvalidArgument,
+        "Token IDs must be nonnegative");
+  }
+  return cast_tensor_int32_or_int64(tokens, model_dtype);
+}
+
+// Token inputs are unchanged, but position storage and IO-manager state are
+// reused. Calls on the same runner must be serialized.
 ::executorch::runtime::Result<executorch::aten::Tensor> TextDecoderRunner::step(
     TensorPtr& tokens,
     int64_t start_pos) {
@@ -54,6 +119,13 @@ TextDecoderRunner::TextDecoderRunner(
   // If only 1 input, we are not using kv cache
   bool use_kv_cache = method_meta.num_inputs() > 1;
 
+  auto token_meta = method_meta.input_tensor_meta(0);
+  ET_CHECK_OK_OR_RETURN_ERROR(token_meta.error());
+  auto model_tokens_result =
+      prepare_token_input(tokens, token_meta->scalar_type());
+  ET_CHECK_OK_OR_RETURN_ERROR(model_tokens_result.error());
+  auto model_tokens = std::move(*model_tokens_result);
+
   std::vector<int64_t> cache_positions;
 
   if (use_kv_cache) {
@@ -62,15 +134,16 @@ TextDecoderRunner::TextDecoderRunner(
         start_pos,
         cache_positions,
         tokens->numel(),
-        method_name_.c_str());
+        method_name_.c_str(),
+        &cache_positions_int32_);
     if (!start_pos_tensor_result.ok()) {
       return start_pos_tensor_result.error();
     }
     auto start_pos_tensor = std::move(*start_pos_tensor_result);
 
     std::vector<runtime::EValue> inputs;
-    auto inputs_res =
-        io_manager_->prepare_decode(tokens, start_pos_tensor, method_name_);
+    auto inputs_res = io_manager_->prepare_decode(
+        model_tokens, start_pos_tensor, method_name_);
     ET_CHECK_OK_OR_RETURN_ERROR(inputs_res.error());
     inputs = inputs_res.get();
     if (stats_ != nullptr) {
@@ -98,9 +171,7 @@ TextDecoderRunner::TextDecoderRunner(
   } else { // no kv cache
     (void)start_pos; // unused
 
-    auto input_meta = method_meta.input_tensor_meta(0);
-    ET_CHECK_OK_OR_RETURN_ERROR(input_meta.error());
-    const auto sizes = input_meta->sizes();
+    const auto sizes = token_meta->sizes();
     ET_CHECK_OR_RETURN_ERROR(
         sizes.size() == 2 && sizes[0] == 1 && tokens->dim() == 2 &&
             tokens->size(0) == 1,
@@ -113,29 +184,13 @@ TextDecoderRunner::TextDecoderRunner(
         valid_length > 0 && valid_length <= input_length,
         InvalidArgument,
         "Token count exceeds the static non-KV input window");
-    ET_CHECK_OR_RETURN_ERROR(
-        tokens->scalar_type() == aten::ScalarType::Long &&
-            (input_meta->scalar_type() == aten::ScalarType::Int ||
-             input_meta->scalar_type() == aten::ScalarType::Long),
-        InvalidArgument,
-        "Non-KV text input must use int32 or int64 tokens");
-    TensorPtr model_tokens;
-    if (input_meta->scalar_type() == aten::ScalarType::Int) {
-      std::vector<int32_t> padded(input_length, 0);
-      const auto* data = tokens->const_data_ptr<int64_t>();
-      for (int64_t i = 0; i < valid_length; ++i) {
-        ET_CHECK_OR_RETURN_ERROR(
-            data[i] >= 0 && data[i] <= std::numeric_limits<int32_t>::max(),
-            InvalidArgument,
-            "Token ID cannot be represented as int32");
-        padded[i] = static_cast<int32_t>(data[i]);
-      }
-      model_tokens = make_tensor_ptr({1, input_length}, std::move(padded));
-    } else {
-      std::vector<int64_t> padded(input_length, 0);
-      const auto* data = tokens->const_data_ptr<int64_t>();
-      std::copy(data, data + valid_length, padded.begin());
-      model_tokens = make_tensor_ptr({1, input_length}, std::move(padded));
+    if (valid_length < input_length) {
+      auto padded = zeros({1, input_length}, model_tokens->scalar_type());
+      std::memcpy(
+          padded->mutable_data_ptr(),
+          model_tokens->const_data_ptr(),
+          model_tokens->nbytes());
+      model_tokens = std::move(padded);
     }
     std::vector<runtime::EValue> inputs{model_tokens};
     if (stats_ != nullptr) {

@@ -132,6 +132,15 @@ window, so a model that mixes both stays coherent. Offers `SequenceControl` and
 **`CellCache`** holds many sequences over a shared pool of per-token cells. A
 cell is freed once no sequence owns it. Offers `BatchControl` and `CellStepper`.
 
+A `CellCache` whose geometry sets `dflash_block_size` serves DFlash drafts. A
+step's queries are each owner's last block rows (its last row for a block size
+of 0), which attend that owner's context and whole block, non-causally and
+within a symmetric window on sliding layers; `update_and_attend`'s q then holds
+only those rows. The block rows' cells stay owned after the step, so the caller
+rewinds each owner to its context end, `rewind(seq, context_end)`, after every
+draft step; otherwise the next step is refused, since it does not continue the
+sequence.
+
 ## Cache kinds
 
 | constant                 | value              | layout                            |

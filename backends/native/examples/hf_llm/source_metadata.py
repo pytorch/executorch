@@ -15,7 +15,12 @@ import struct
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-from huggingface_hub import hf_hub_download, ModelInfo, ResolvedRevision
+from huggingface_hub import (
+    hf_hub_download,
+    ModelInfo,
+    ResolvedRevision,
+    try_to_load_from_cache,
+)
 from huggingface_hub.utils import (
     HfHubHTTPError,
     HFValidationError,
@@ -27,9 +32,54 @@ from transformers.utils.hub import extract_commit_hash, hf_api, resolve_revision
 logger: logging.Logger = logging.getLogger(__name__)
 
 
+# The files of a local model directory that its compatibility identity covers,
+# where present, in this sorted order: its model definition, processor,
+# tokenizer and chat template, not its weights.
+CONFIG_IDENTITY_FILES = (
+    "chat_template.jinja",
+    "chat_template.json",
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "video_preprocessor_config.json",
+)
+
+
+def config_identity(directory: Path) -> dict[str, str]:
+    """The compatibility identity of a local model directory with a
+    ``config.json``, or nothing without one.
+
+    ``general.source.config.sha256`` is a SHA-256 over each present file of
+    ``CONFIG_IDENTITY_FILES``, in order, framed as its name, a NUL, its byte
+    length in decimal, a NUL and its bytes; ``general.source.config.files``
+    lists the names hashed. Checkpoints that share these files share the
+    identity: it says what model, processor and tokenizer a PTN expects, and
+    binds no weights.
+    """
+    names = [name for name in CONFIG_IDENTITY_FILES if (directory / name).is_file()]
+    if "config.json" not in names:
+        return {}
+    digest = hashlib.sha256()
+    for name in names:
+        data = (directory / name).read_bytes()
+        digest.update(f"{name}\0{len(data)}\0".encode())
+        digest.update(data)
+    return {
+        "general.source.config.sha256": digest.hexdigest(),
+        "general.source.config.files": ",".join(names),
+    }
+
+
 def resolve_hf_source(path: str) -> tuple[str | None, dict[str, str]]:
+    """The revision to load ``path`` at, and its source metadata: the Hub
+    repository and revision of a Hub model ID, or the config identity of a
+    local model directory."""
     if Path(path).exists():
-        return None, {}
+        return None, config_identity(Path(path)) if Path(path).is_dir() else {}
     try:
         validate_repo_id(path)
     except HFValidationError:
@@ -50,6 +100,27 @@ def resolve_hf_source(path: str) -> tuple[str | None, dict[str, str]]:
     if commit is not None:
         metadata["general.source.revision"] = commit
     return revision, metadata
+
+
+def config_json_digest(path: str, revision: str | None) -> dict[str, str]:
+    """``general.source.config_json.sha256``: the SHA-256 of the
+    ``config.json`` an export loaded, from a local model directory or, for a
+    Hub model ID, the file cached at ``revision`` once the export has loaded
+    its config; nothing without one. It makes no Hub request."""
+    if Path(path).is_dir():
+        config = Path(path) / "config.json"
+    elif revision:
+        cached = try_to_load_from_cache(path, "config.json", revision=revision)
+        config = Path(cached) if isinstance(cached, str) else None
+    else:
+        config = None
+    if config is None or not config.is_file():
+        return {}
+    return {
+        "general.source.config_json.sha256": hashlib.sha256(
+            config.read_bytes()
+        ).hexdigest()
+    }
 
 
 _MAX_GGUF_KV_BYTES = 64 << 20

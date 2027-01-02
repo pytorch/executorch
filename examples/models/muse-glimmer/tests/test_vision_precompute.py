@@ -100,6 +100,26 @@ class PosEmbInterpTest(unittest.TestCase):
         pos = interpolate_pos_emb(table, 8, 8, cfg)
         self.assertEqual(pos.shape, (1, 64, cfg.latent_dim))
 
+    def _non_square(self, pos_emb_ij: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        # A 32x16 grid samples rows on texel centers and columns halfway
+        # between texel pairs (or the transpose, for the legacy xy grid); all
+        # coordinates are exact in float32.
+        torch.manual_seed(0)
+        cfg = MuseGlimmerVisionConfig(latent_dim=8, pos_emb_ij=pos_emb_ij)
+        table = torch.randn(cfg.pos_emb_grid_h * cfg.pos_emb_grid_w, 8)
+        pos = interpolate_pos_emb(table, 32, 16, cfg)[0]
+        return pos, table.view(cfg.pos_emb_grid_h, cfg.pos_emb_grid_w, 8)
+
+    def test_ij_grid_is_row_major_over_the_image(self):
+        pos, t = self._non_square(pos_emb_ij=True)
+        expected = 0.5 * (t[:, 0::2] + t[:, 1::2])  # [row 32, col 16]
+        torch.testing.assert_close(pos, expected.reshape(-1, 8), rtol=0, atol=1e-6)
+
+    def test_legacy_xy_grid_is_transposed(self):
+        pos, t = self._non_square(pos_emb_ij=False)
+        expected = 0.5 * (t[0::2, :] + t[1::2, :])  # [16, 32]
+        torch.testing.assert_close(pos, expected.reshape(-1, 8), rtol=0, atol=1e-6)
+
 
 class Rope2DTest(unittest.TestCase):
     def test_shape_and_range(self):

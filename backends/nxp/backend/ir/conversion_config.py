@@ -1,7 +1,9 @@
-# Copyright 2024-2025 NXP
+# Copyright 2024-2026 NXP
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+
+from executorch.backends.nxp.backend.compile_spec_defaults import DEFAULT_COMPILE_SPEC
 
 
 class ConversionConfig:
@@ -13,7 +15,9 @@ class ConversionConfig:
 
         :param args: Optional dictionary with conversion arguments. Unknown arguments are ignored.
         """
-        self.use_neutron_for_format_conversion: bool = True
+        self.use_neutron_for_format_conversion: bool = (
+            DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion
+        )
         self.allow_inputs_stripping: bool = True
         self.qdq_aware_conversion: bool = True
         self.symbolic_dimensions_mapping: dict[str, int] | None = None

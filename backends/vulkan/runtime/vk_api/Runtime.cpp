@@ -93,7 +93,11 @@ VkInstance create_instance(
   if (enumerate_instance_version != nullptr) {
     VK_CHECK(enumerate_instance_version(&loader_version));
   }
-  instance_api_version = std::min(loader_version, uint32_t{VK_API_VERSION_1_3});
+  // Request at least Vulkan 1.1 so a 1.0-only loader rejects the instance.
+  instance_api_version = std::clamp(
+      loader_version,
+      uint32_t{VK_API_VERSION_1_1},
+      uint32_t{VK_API_VERSION_1_3});
   const VkApplicationInfo application_info{
       VK_STRUCTURE_TYPE_APPLICATION_INFO, // sType
       nullptr, // pNext

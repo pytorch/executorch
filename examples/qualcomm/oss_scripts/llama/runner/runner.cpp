@@ -283,6 +283,7 @@ Error Runner::load() {
     ET_ASSIGN_OR_RETURN(
         sliding_window_evalue__, module_->get("get_sliding_window"));
     sliding_window = sliding_window_evalue__.toInt();
+    cache_mode_ = CacheMode::HybridCache;
   }
   // Gemma4 uses YOCO: only self-decoder layers have KV I/O; use
   // get_n_self_layers when available so KVManager allocates the correct number

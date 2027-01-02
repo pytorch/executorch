@@ -1,6 +1,9 @@
 # mypy: disable-error-code=import-not-found
 
+import contextlib
+import io
 import itertools
+import operator
 import unittest
 from unittest import mock
 
@@ -10,6 +13,7 @@ from executorch.backends.openvino._passes import (
     fold_constant_cumsum_pass,
     FoldConstantCumsumPass,
 )
+from executorch.backends.openvino.partitioner import OpenvinoOperatorsSupport
 from executorch.backends.openvino.tests.ops.base_openvino_op_test import (
     BaseOpenvinoOpTest,
 )
@@ -140,7 +144,58 @@ class TestBoolMinMax(BaseOpenvinoOpTest):
         x = torch.randn(3, 7)
         x[0] = x[0].abs() + 0.1
         x[1] = -x[1].abs() - 0.1
-        self.execute_layer_test(BoolMinMax(), (x,), expected_partitions=2)
+        # x > 0 and its flip form one partition, since the getitems of m.min(1)
+        # and m.max(1) stay on the CPU with those ops.
+        self.execute_layer_test(BoolMinMax(), (x,))
+
+    def test_getitem_is_supported_like_its_source(self):
+        class MaxOfMask(torch.nn.Module):
+            def forward(self, x):
+                return (x > 0).max(1)
+
+        program = to_edge(torch.export.export(MaxOfMask(), (torch.randn(3, 7),)))
+        support = OpenvinoOperatorsSupport()
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            supported = {
+                node.name
+                for node in program.exported_program().graph.nodes
+                if support.is_node_supported({}, node)
+            }
+        # The getitems of the bool max stay out with it, and its reason is
+        # printed once, though each getitem checks it again.
+        self.assertEqual(supported, {"aten_gt_scalar"})
+        self.assertEqual(log.getvalue().count("aten.max.dim"), 1)
+        # Only a hand-built graph has a getitem whose input is not a node.
+        getitem = torch.fx.Graph().call_function(operator.getitem, ((1, 2), 0))
+        self.assertFalse(support.is_node_supported({}, getitem))
+
+    def test_bool_mask_returned_as_a_copy(self):
+        class MinAndCopy(torch.nn.Module):
+            def forward(self, x):
+                m = x > 0
+                return (*m.min(1), m.clone())
+
+        # The partition returns x > 0 for the min on the CPU, and its copy, which
+        # stays in the partition.
+        program = self.execute_layer_test(MinAndCopy(), (torch.randn(3, 7),))
+        operators = program.executorch_program.execution_plan[0].operators
+        self.assertNotIn(
+            "dim_order_ops::_clone_dim_order", [op.name for op in operators]
+        )
+
+    def test_copies_of_a_returned_copy(self):
+        class MinOfCopy(torch.nn.Module):
+            def forward(self, x):
+                c = (x > 0).clone()
+                return (*c.min(1), c.clone().clone())
+
+        # The partition returns c for the min on the CPU, and a copy of a copy of
+        # c, which stays in the partition.
+        program = self.execute_layer_test(MinOfCopy(), (torch.randn(3, 7),))
+        operators = program.executorch_program.execution_plan[0].operators
+        self.assertNotIn(
+            "dim_order_ops::_clone_dim_order", [op.name for op in operators]
+        )
 
     def test_bool_min_of_a_buffer(self):
         class BufferMin(torch.nn.Module):

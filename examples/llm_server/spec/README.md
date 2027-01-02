@@ -354,8 +354,10 @@ to that request. EOF initiates runtime shutdown, drains generation and lifecycle
 callbacks, and joins the Runner for physical cleanup before draining wire output.
 
 Generation/lifecycle entries are bounded by `max_inflight_requests`, including
-completed responses not yet written. A separate equally sized budget handles
-cancel acknowledgements and capacity rejection responses; exhausting it fails the
+completed responses not yet written. Session `close` and `reset`, which free
+capacity, have their own equally sized budget, so they are admitted while
+generations fill theirs. A separate equally sized budget handles cancel
+acknowledgements and capacity rejection responses; exhausting it fails the
 transport. Every registered operation reserves one terminal/control record up to
 the frame limit. Each generation additionally permits 64 queued token frames and
 256 KiB of queued token bytes by default, plus at most one globally active writer

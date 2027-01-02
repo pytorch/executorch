@@ -141,6 +141,9 @@ class XnnpackBackend final
       // destroy() won't be called on this handle, so we need to clean it up
       // now.
       executor->~XNNExecutor();
+      if (compiler_options.use_weight_cache) {
+        weights_cache->free_unpacked_data();
+      }
 
       ET_LOG(
           Error, "XNNCompiler::compileModel failed: 0x%x", (unsigned int)err);

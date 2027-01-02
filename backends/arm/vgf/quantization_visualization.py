@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from executorch.backends.arm.vgf.quantization_assessment import (
+    VgfGraphNodeMetadata,
     VgfGraphQuantizationAssessment,
 )
-
 from torch.export import ExportedProgram
 from torch.fx import Node
 
@@ -39,6 +39,7 @@ class VgfQuantizationVisualizationEntry:
     snr_db: float
     cosine: float
     saturation_percent: float | None
+    nodes: tuple[VgfGraphNodeMetadata, ...] = ()
 
 
 def build_vgf_quantization_visualization_entries(
@@ -52,6 +53,7 @@ def build_vgf_quantization_visualization_entries(
             VgfQuantizationVisualizationEntry(
                 module_fqn=module_fqn,
                 fp32_node_ids=tuple(node.fp32_fx_node for node in module.nodes),
+                nodes=module.nodes,
                 precision=module.precision or "UNKNOWN",
                 mse=module.metrics.mse,
                 snr_db=module.metrics.snr_db,
@@ -107,6 +109,24 @@ def _entry_attributes(
         "SNR": f"{_format_number(entry.snr_db, 5)} dB",
         "Cosine": _format_number(entry.cosine, 6),
         "Saturation": saturation,
+    }
+
+
+def _format_handles(handles: tuple[int, ...]) -> str:
+    return ", ".join(map(str, handles)) or "N/A"
+
+
+def _provenance_attributes(node: VgfGraphNodeMetadata) -> dict[str, str]:
+    """Show the aligned operators and where their activations were measured."""
+    return {
+        "FP32 FX Node": node.fp32_fx_node,
+        "FP32 Target": node.fp32_target,
+        "FP32 Capture Node": node.fp32_capture_node,
+        "FP32 Debug Handles": _format_handles(node.fp32_debug_handles),
+        "Quantized FX Node": node.quantized_fx_node,
+        "Quantized Target": node.quantized_target,
+        "Quantized Capture Node": node.quantized_capture_node,
+        "Quantized Debug Handles": _format_handles(node.quantized_debug_handles),
     }
 
 
@@ -194,13 +214,13 @@ def _build_node_data(
     )
 
 
-def _decorate_graph(
+def _decorate_graph(  # noqa: C901
     exported_program: ExportedProgram,
     graph: Any,
     entries: tuple[VgfQuantizationVisualizationEntry, ...],
     key_value_type: Any,
 ) -> None:
-    """Apply module-FQN hierarchy and metrics to graph."""
+    """Apply module metrics and per-occurrence FX provenance to the graph."""
     fx_nodes = list(exported_program.graph_module.graph.nodes)
     if len(fx_nodes) != len(graph.nodes):
         raise ValueError(
@@ -214,9 +234,13 @@ def _decorate_graph(
             explorer_node.namespace = _namespace_from_fqn(module_fqn)
 
     entries_by_node: dict[str, VgfQuantizationVisualizationEntry] = {}
+    metadata_by_node: dict[str, VgfGraphNodeMetadata] = {}
     for entry in entries:
         for node_id in entry.fp32_node_ids:
             entries_by_node[node_id] = entry
+        # A shared module can have several calls with different debug handles.
+        for node in entry.nodes:
+            metadata_by_node[node.fp32_fx_node] = node
 
     for explorer_node in graph.nodes:
         node_entry = entries_by_node.get(explorer_node.id)
@@ -230,7 +254,11 @@ def _decorate_graph(
             )
             for attr in explorer_node.attrs
         }
-        for key, value in _entry_attributes(node_entry).items():
+        attributes = _entry_attributes(node_entry)
+        metadata = metadata_by_node.get(explorer_node.id)
+        if metadata is not None:
+            attributes.update(_provenance_attributes(metadata))
+        for key, value in attributes.items():
             if key not in existing_keys:
                 explorer_node.attrs.append(key_value_type(key=key, value=value))
 

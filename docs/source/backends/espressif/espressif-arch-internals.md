@@ -77,7 +77,7 @@ Nothing is allocated during `execute`.
 
 ## Testing
 
-- `pytest backends/espressif/test` runs on the host:
+- With the scratch bindings built, `pytest backends/espressif/test -k 'not implementation'` runs on the host:
   - operator-by-operator lowering checked against the reference and the quantized PyTorch model;
   - CPU fallback programs;
   - quantizer and partitioner contracts;

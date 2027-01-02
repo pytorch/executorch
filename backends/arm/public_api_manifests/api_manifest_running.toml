@@ -16,6 +16,10 @@ signature = "EthosUBackend()"
 kind = "function"
 signature = "EthosUBackend.preprocess(edge_program: torch.export.exported_program.ExportedProgram, compile_specs: List[executorch.exir.backend.compile_spec_schema.CompileSpec]) -> executorch.exir.backend.backend_details.PreprocessResult"
 
+[python.EthosUBackend.preprocess_multimethod]
+kind = "function"
+signature = "EthosUBackend.preprocess_multimethod(edge_programs: dict[str, list[torch.export.exported_program.ExportedProgram]], compile_specs: dict[str, list[list[executorch.exir.backend.compile_spec_schema.CompileSpec]]]) -> dict[str, list[executorch.exir.backend.backend_details.PreprocessResult]]"
+
 [python.EthosUCompileSpec]
 kind = "class"
 signature = "EthosUCompileSpec(target: str, system_config: str | None = None, memory_mode: str | None = None, extra_flags: list[str] | None = None, config_ini: str | None = 'Arm/vela.ini', external_block_placements: executorch.backends.arm.ethosu.compile_spec.VelaExternalBlockPlacements | None = None, max_scratch_size: int | None = None, plan_delegate_scratch: bool = False)"
@@ -34,7 +38,7 @@ signature = "EthosUCompileSpec.__repr__(self)"
 
 [python.EthosUCompileSpec.dump_debug_info]
 kind = "function"
-signature = "EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None)"
+signature = "EthosUCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None)"
 
 [python.EthosUCompileSpec.dump_intermediate_artifacts_to]
 kind = "function"
@@ -136,6 +140,10 @@ signature = "VgfBackend()"
 kind = "function"
 signature = "VgfBackend.preprocess(edge_program: torch.export.exported_program.ExportedProgram, compile_specs: List[executorch.exir.backend.compile_spec_schema.CompileSpec]) -> executorch.exir.backend.backend_details.PreprocessResult"
 
+[python.VgfBackend.preprocess_multimethod]
+kind = "function"
+signature = "VgfBackend.preprocess_multimethod(edge_programs: dict[str, list[torch.export.exported_program.ExportedProgram]], compile_specs: dict[str, list[list[executorch.exir.backend.compile_spec_schema.CompileSpec]]]) -> dict[str, list[executorch.exir.backend.backend_details.PreprocessResult]]"
+
 [python.VgfCompileSpec]
 kind = "class"
 signature = "VgfCompileSpec(tosa_spec: executorch.backends.arm.tosa.specification.TosaSpecification | str | None = None, compiler_flags: list[str] | None = None, emit_debug_info: bool = False, alias_buffer_mutations: bool = False)"
@@ -154,7 +162,7 @@ signature = "VgfCompileSpec.__repr__(self)"
 
 [python.VgfCompileSpec.dump_debug_info]
 kind = "function"
-signature = "VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | None)"
+signature = "VgfCompileSpec.dump_debug_info(self, debug_mode: executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode | list[executorch.backends.arm.common.arm_compile_spec.ArmCompileSpec.DebugMode] | None)"
 
 [python.VgfCompileSpec.dump_intermediate_artifacts_to]
 kind = "function"

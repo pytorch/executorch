@@ -45,6 +45,15 @@ class TestVulkanCompileOptions(unittest.TestCase):
         round_tripped = self._round_trip({"alias_buffer_mutations": True})
         self.assertTrue(round_tripped.get("alias_buffer_mutations"))
 
+    def test_skip_decode_activation_qparams_round_trips(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                options = {
+                    "skip_decode_activation_qparams": enabled,
+                    "skip_fusion_patterns": {"rms_norm"},
+                }
+                self.assertEqual(self._round_trip(options), options)
+
     def test_force_fp16_round_trips(self) -> None:
         round_tripped = self._round_trip({"force_fp16": True})
         self.assertTrue(round_tripped.get("force_fp16"))
@@ -158,6 +167,7 @@ class TestVulkanCompileOptions(unittest.TestCase):
         self.assertNotIn("alias_buffer_mutations", round_tripped)
         self.assertNotIn("small_texture_limits", round_tripped)
         self.assertNotIn("skip_memory_planning", round_tripped)
+        self.assertNotIn("skip_decode_activation_qparams", round_tripped)
         self.assertNotIn("external_constants_max_data_bytes", round_tripped)
 
 

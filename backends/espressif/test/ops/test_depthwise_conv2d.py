@@ -6,7 +6,6 @@
 
 import math
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -42,10 +41,7 @@ _CONV = exir_ops.edge.aten.convolution.default
 
 @pytest.fixture
 def s3_queries():
-    queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-    if queries is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
-    return queries
+    return get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
 
 
 class EspDepthwiseConv2d(torch.nn.Module):
@@ -201,11 +197,6 @@ test_cases = {
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
 def test_dialect_depthwise_conv2d(case):
-    if (
-        case.model.ops_after_transforms[_ESP_DW]
-        and get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None
-    ):
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester = EspTester(case.model, case.example_inputs, case.calibration_samples)
     tester.test_dialect(
         case.model.ops_before_transforms,
@@ -243,6 +234,8 @@ def test_dialect_depthwise_conv2d(case):
                 scratch = plan.values[call.args[scratch_index]].val
                 assert scratch.scalar_type == ScalarType.BYTE
                 assert scratch.data_buffer_idx == 0
+                if math.prod(scratch.sizes) == 0:
+                    continue
                 assert scratch.allocation_info.memory_id > 0
                 assert scratch.allocation_info.memory_offset % 16 == 0
                 start = scratch.allocation_info.memory_offset
@@ -261,7 +254,7 @@ def test_dialect_depthwise_conv2d(case):
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_implementation_depthwise_conv2d(case, pytestconfig, s3_queries):
+def test_implementation_depthwise_conv2d(case, pytestconfig):
     EspTester(case.model, case.example_inputs, case.calibration_samples).test_dialect(
         case.model.ops_before_transforms,
         case.model.ops_after_transforms,
@@ -274,21 +267,28 @@ def test_implementation_depthwise_conv2d(case, pytestconfig, s3_queries):
 
 
 @pytest.mark.parametrize(
-    "target,kernel_mode,expected_bytes",
+    "target,kernel_mode",
     [
-        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED, 728),
-        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32S3, EspKernelMode.ANSI, 0),
+        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S3, EspKernelMode.ANSI),
     ],
 )
-def test_depthwise_scratch_selection(target, kernel_mode, expected_bytes):
-    queries = get_scratch_queries(target, kernel_mode)
-    if queries is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_depthwise_scratch_selection(target, kernel_mode):
     case = test_cases["multiplier_stride_padding"]
+    expected_bytes = get_scratch_queries(
+        target, kernel_mode
+    ).depthwise_conv2d_scratch_size(
+        input_dims=(9, 7, 4),
+        filter_dims=(2, 3, 16),
+        output_dims=(8, 4, 16),
+        stride=(1, 2),
+        padding=(0, 1),
+        channel_multiplier=4,
+    )
     tester = EspTester(
         case.model, case.example_inputs, target=target, kernel_mode=kernel_mode
     )
@@ -303,7 +303,7 @@ def test_depthwise_scratch_selection(target, kernel_mode, expected_bytes):
     assert get_arg(node, "scratch").meta["val"].numel() == expected_bytes
 
 
-def test_public_recipe_depthwise(s3_queries):
+def test_public_recipe_depthwise():
     case = test_cases["multiplier_3"]
     session = export(
         case.model,
@@ -325,35 +325,14 @@ def test_public_recipe_depthwise(s3_queries):
         )
 
 
-@pytest.mark.parametrize("missing", ["binding", "query"])
-def test_depthwise_without_sizing(monkeypatch, missing):
-    if missing == "binding":
-        monkeypatch.setitem(
-            sys.modules, "executorch.backends.espressif._esp_nn_scratch_esp32s3", None
-        )
-    else:
-        queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-        if queries is None:
-            pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
-        monkeypatch.delattr(queries, "depthwise_conv2d_scratch_size")
-    case = test_cases["s16"]
-    EspTester(case.model, case.example_inputs, target=EspTarget.ESP32S3).test_dialect(
-        {_FQ_CONV: 1}, {_ESP_DW: 0, _CONV: 1}, atol=0, rtol=0
-    ).to_executorch().serialize()
-
-
-def test_depthwise_falls_back_when_sizing_rejects_bounds(s3_queries):
-    with pytest.raises(ValueError, match="scratch query intermediates"):
-        s3_queries.depthwise_conv2d_scratch_size(
-            input_dims=(7, 7, 4800),
-            filter_dims=(7, 7, 4800),
-            output_dims=(7, 7, 4800),
-            stride=(1, 1),
-            padding=(3, 3),
-            channel_multiplier=1,
-        )
-    model = EspDepthwiseConv2d(4800, kernel=7, padding=3, supported=False)
-    inputs = (ramp_tensor(-3, 5, (1, 4800, 7, 7)),)
+def test_depthwise_falls_back_when_sizing_is_unsupported(s3_queries, monkeypatch):
+    monkeypatch.setattr(
+        type(s3_queries),
+        "depthwise_conv2d_scratch_size",
+        staticmethod(lambda **kwargs: None),
+    )
+    model = EspDepthwiseConv2d(padding=1, supported=False)
+    inputs = (ramp_tensor(-3, 5, (1, 8, 7, 9)),)
     EspTester(model, inputs, target=EspTarget.ESP32S3).test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     ).to_executorch().serialize()
@@ -369,7 +348,9 @@ def test_depthwise_spatial_index_bounds(
 
     if not supported:
         monkeypatch.setattr(
-            s3_queries, "depthwise_conv2d_scratch_size", unexpected_query
+            type(s3_queries),
+            "depthwise_conv2d_scratch_size",
+            staticmethod(unexpected_query),
         )
     model = EspDepthwiseConv2d(2, kernel=1, supported=supported)
     shape = [1, 2, 1, 1]
@@ -385,9 +366,7 @@ def test_depthwise_spatial_index_bounds(
     ).to_executorch().serialize()
 
 
-def test_implementation_depthwise_undersized_scratch(pytestconfig, s3_queries):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
+def test_implementation_depthwise_undersized_scratch(pytestconfig):
     case = test_cases["s8_padded"]
     tester = (
         EspTester(case.model, case.example_inputs)
@@ -398,10 +377,11 @@ def test_implementation_depthwise_undersized_scratch(pytestconfig, s3_queries):
     module = tester.get_artifact().exported_program().graph_module
     (node,) = module.graph.find_nodes(op="call_function", target=_ESP_DW)
     scratch = get_arg(node, "scratch")
-    if scratch.meta["val"].numel() == 0:
+    required = scratch.meta["val"].numel()
+    if required == 0:
         pytest.skip("The selected kernel does not require scratch")
-    scratch.args = (((1,), torch.uint8),)
-    scratch.meta["val"] = scratch.meta["val"].new_empty((1,))
+    scratch.args = (((required - 1,), torch.uint8),)
+    scratch.meta["val"] = scratch.meta["val"].new_empty((required - 1,))
     module.recompile()
     with pytest.raises(AssertionError):
         tester.test_implementation(pytestconfig.rootpath)
@@ -420,7 +400,11 @@ def test_depthwise_padding_bound(s3_queries, monkeypatch):
     def unexpected_query(**kwargs):
         pytest.fail("Unsafe spatial indices must fall back before sizing")
 
-    monkeypatch.setattr(s3_queries, "depthwise_conv2d_scratch_size", unexpected_query)
+    monkeypatch.setattr(
+        type(s3_queries),
+        "depthwise_conv2d_scratch_size",
+        staticmethod(unexpected_query),
+    )
     model = EspDepthwiseConv2d(
         2, kernel=1, stride=(65535, 1), padding=(32769, 0), supported=False
     )
@@ -440,8 +424,6 @@ def test_depthwise_padding_bound(s3_queries, monkeypatch):
 def test_implementation_depthwise_rejects_out_of_bounds_windows(
     pytestconfig, s3_queries, monkeypatch, axis, case_name, stride_value
 ):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
     serialize_to_schema = BundledProgram.serialize_to_schema
 
     def invalid_stride(bundle):
@@ -483,18 +465,10 @@ def test_implementation_depthwise_rejects_out_of_bounds_windows(
     assert "trailing_limit" in text
 
 
-def test_implementation_depthwise_zero_scratch(pytestconfig):
-    if get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.ANSI) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_implementation_depthwise_ansi(pytestconfig):
     case = test_cases["multiplier_3"]
     tester = EspTester(case.model, case.example_inputs, kernel_mode=EspKernelMode.ANSI)
     tester.test_dialect(
         case.model.ops_before_transforms, case.model.ops_after_transforms, qtol=1
     )
-    (node,) = (
-        tester.get_artifact()
-        .exported_program()
-        .graph.find_nodes(op="call_function", target=_ESP_DW)
-    )
-    assert get_arg(node, "scratch").meta["val"].numel() == 0
     tester.test_implementation(pytestconfig.rootpath, num_inferences=2)

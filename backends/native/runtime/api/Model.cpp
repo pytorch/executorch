@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -130,6 +131,14 @@ void validate_executable(
   }
 }
 
+const Package& package_of(
+    const std::shared_ptr<const detail::ModelImpl>& impl) {
+  if (impl == nullptr) {
+    throw std::logic_error("model has been moved from");
+  }
+  return *impl->package;
+}
+
 } // namespace
 
 Model::Model(std::shared_ptr<const detail::ModelImpl> impl)
@@ -167,6 +176,23 @@ MethodInfo Model::method_info(std::string_view name) const {
     throw std::invalid_argument("unknown method name");
   }
   return it->second;
+}
+
+std::optional<int64_t> Model::metadata_int(std::string_view name) const {
+  return package_of(impl_).metadata_int(std::string(name));
+}
+
+std::optional<double> Model::metadata_double(std::string_view name) const {
+  return package_of(impl_).metadata_double(std::string(name));
+}
+
+std::optional<std::string> Model::metadata_string(std::string_view name) const {
+  return package_of(impl_).metadata_string(std::string(name));
+}
+
+std::optional<std::vector<int64_t>> Model::metadata_ints(
+    std::string_view name) const {
+  return package_of(impl_).metadata_ints(std::string(name));
 }
 
 Session Model::create_session(EngineHost& host) const {

@@ -140,8 +140,8 @@ def test_empty_visible_completion_preserves_id_presence_through_http_runtime_tra
                 assert response.text.rstrip().endswith("data: [DONE]")
             else:
                 choice = response.json()["choices"][0]
-                assert "content" not in choice["message"]
-                visible = choice["message"].get("content") or ""
+                assert choice["message"]["content"] is None
+                visible = choice["message"]["content"] or ""
                 assert choice["finish_reason"] == "stop"
             assert visible == ""
             expected_ids = [] if completion == "eos" else None

@@ -17,6 +17,7 @@ from executorch.backends.transforms.fused_quant.optimization_passes.to_channels_
     ToChannelsFirst,
 )
 from executorch.backends.transforms.fused_quant.passes import get_fused_quant_passes
+from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir import ExportedProgram
 from executorch.exir._warnings import ExperimentalWarning
 from executorch.exir.pass_manager import PassType
@@ -27,12 +28,14 @@ from executorch.export import (
     LoweringRecipe,
     StageType,
 )
+from executorch.frontends.fused_quant.quantizer import presets
 from executorch.frontends.fused_quant.quantizer.quantizer import (
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     OpQuantizer,
     QuantizerBase,
 )
+from executorch.frontends.fused_quant.quantizer.scheme import QuantizationScheme
 from executorch.frontends.fused_quant.recipe import (
     get_fused_quant_aten_transform_passes,
     get_fused_quant_edge_compile_config,
@@ -296,6 +299,36 @@ class PortableRecipeTest(unittest.TestCase):
             "aten.linear.default",
             _targets(session.get_executorch_program_manager().exported_program().graph),
         )
+        (example,) = inputs[0]
+        with torch.no_grad():
+            expected = model(example)
+        (actual,) = session.run_method("forward", (example,))
+        tolerance = 0.1 * expected.abs().max().item()
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=0.0)
+
+    def test_quantizes_a_scoped_scheme(self) -> None:
+        model = ConvReluLinear()
+        inputs = _calibration_inputs()
+        scheme = (
+            QuantizationScheme(presets.A8W8)
+            .set_module_name("^conv$", presets.A16W8)
+            .set_module_type(nn.ReLU, presets.FP)
+        )
+
+        session = export(
+            model=model,
+            example_inputs=inputs,
+            export_recipe=get_fused_quant_portable_recipe(scheme),
+        )
+
+        graph = (
+            session.get_stage_artifacts()[StageType.TORCH_EXPORT].data["forward"].graph
+        )
+        (conv,) = graph.find_nodes(
+            op="call_function", target=torch.ops.fused_quant.convolution.default
+        )
+        self.assertEqual(get_arg(conv, "out_dtype"), torch.int16)
+        self.assertIn("aten.relu.default", _targets(graph))
         (example,) = inputs[0]
         with torch.no_grad():
             expected = model(example)

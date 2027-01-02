@@ -48,7 +48,12 @@ from executorch.backends.native.serialization.graph_serialize import (
     validate_program,
 )
 from executorch.backends.native.serialization.schema import OutputKind, Program
-from executorch.exir._serialize._ptn import _check_metadata, MetadataValue, write_ptn
+from executorch.exir._serialize._ptn import (
+    _check_metadata,
+    _check_mutable_storage_aliases,
+    MetadataValue,
+    write_ptn,
+)
 from torch.export.graph_signature import InputKind
 from torch.utils import _pytree as pytree
 
@@ -114,18 +119,38 @@ class NativeProgramManager:
         return self._lowered[method]
 
     def save(
-        self, path: str, annotations: dict[str, dict[str, object]] | None = None
+        self,
+        path: str,
+        annotations: dict[str, dict[str, object]] | None = None,
+        imports: dict[str, str] | None = None,
     ) -> None:
         """Write the program and its constants to ``path`` as a .ptn package,
-        with ``annotations``, when given, as its annotations.json."""
+        with ``annotations``, when given, as its annotations.json. Each of
+        ``imports``, an immutable constant the program binds, is left out of
+        the package for a base package to supply, from the constant the base's
+        llm annotations give the name it maps to (write_ptn's imports)."""
         mutable_keys = frozenset(_mutable_data_keys(self.program))
+        _check_mutable_storage_aliases(self._constants, mutable_keys)
+        if imports is None:
+            imports = {}
+        for key in imports:
+            if key not in self._constants or key in mutable_keys:
+                raise ValueError(
+                    f"save: import {key!r} is not an immutable constant of the "
+                    "program."
+                )
         write_ptn(
             path,
             self._ptg,
-            self._constants,
+            {
+                key: value
+                for key, value in self._constants.items()
+                if key not in imports
+            },
             mutable_keys=mutable_keys,
             metadata=self._metadata,
             annotations=annotations,
+            imports=imports,
         )
 
 

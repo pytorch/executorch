@@ -1,9 +1,19 @@
 # Any targets that should be shared between fbcode and xplat must be defined in
 # targets.bzl.
 
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbsource//tools/build_defs:fbsource_utils.bzl", "is_fbcode")
 load(":targets.bzl", "define_common_targets")
 
 oncall("executorch")
 
 define_common_targets(is_fbcode = is_fbcode())
+
+# The fbcode runtime links SwiftShader directly. Use the xplat runtime with
+# the Vulkan loader so Lavapipe can exercise native FP16 buffer storage.
+fbcode_target(
+    _kind = native.cxx_library,
+    name = "lavapipe_runtime",
+    exported_deps = ["@fbsource//xplat/executorch/backends/vulkan:vulkan_graph_runtime"],
+    visibility = ["//executorch/backends/vulkan/test/..."],
+)
