@@ -423,6 +423,137 @@ class TestWebGPUPartitioner(unittest.TestCase):
             clamp, self._targets(self._delegated_nodes(VulkanPartitioner(), module, x))
         )
 
+    def _is_delegated(self, fn: Callable, x: torch.Tensor, op: object) -> bool:
+        nodes = self._delegated_nodes(WebGPUPartitioner(), ElementwiseModule(fn), x)
+        return op in self._targets(nodes)
+
+    def test_integer_binary_ops_stay_on_cpu(self) -> None:
+        # The kernels read fp32: add, sub and mul returned zeros for integers,
+        # the others failed at delegate init.
+        aten = exir_ops.edge.aten
+        ops = {
+            aten.add.Tensor: lambda x: x + x,
+            aten.sub.Tensor: lambda x: x - x.flip(0),
+            aten.mul.Tensor: lambda x: x * x,
+            aten.div.Tensor_mode: lambda x: torch.div(
+                x, x.flip(0), rounding_mode="floor"
+            ),
+            aten.minimum.default: lambda x: torch.minimum(x, x.flip(0)),
+            aten.pow.Tensor_Tensor: lambda x: torch.pow(x, x),
+            aten.eq.Tensor: lambda x: x == x.flip(0),
+            aten.lt.Tensor: lambda x: x < x.flip(0),
+            aten.le.Tensor: lambda x: x <= x.flip(0),
+            aten.gt.Tensor: lambda x: x > x.flip(0),
+            aten.ge.Tensor: lambda x: x >= x.flip(0),
+        }
+        x = torch.arange(1, 9).reshape(2, 4)
+        for op, fn in ops.items():
+            for dtype in (torch.int32, torch.int64, torch.float32):
+                with self.subTest(op=str(op), dtype=dtype):
+                    self.assertEqual(
+                        self._is_delegated(fn, x.to(dtype), op),
+                        dtype == torch.float32,
+                    )
+
+    def test_mixed_dtype_binary_ops_are_delegated(self) -> None:
+        # Operands of different dtypes are cast to fp32 before the kernel.
+        aten = exir_ops.edge.aten
+        x = torch.arange(1, 9, dtype=torch.int32).reshape(2, 4)
+        for op, fn in {
+            aten.add.Tensor: lambda x: x.float() + x,
+            aten.div.Tensor: lambda x: x / x.flip(0),
+            aten.lt.Tensor: lambda x: x.float() < x,
+        }.items():
+            with self.subTest(op=str(op)):
+                self.assertTrue(self._is_delegated(fn, x, op))
+        # int32 with int64 is cast to fp32 too, which rounds above 2^24.
+        self.assertFalse(self._is_delegated(lambda x: x == x.long(), x, aten.eq.Tensor))
+
+    def test_integer_add_of_a_constant_stays_on_cpu(self) -> None:
+        # The constant is cast to int32 in a partition with no other input.
+        module = ElementwiseModule(lambda x: x + 3)
+        x = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+        non_lowered, in_delegate = self._lower_split(WebGPUPartitioner(), module, (x,))
+        add = exir_ops.edge.aten.add.Tensor
+        self.assertIn(add, self._targets(non_lowered))
+        self.assertNotIn(add, in_delegate)
+
+    def test_broadcasting_comparisons_stay_on_cpu(self) -> None:
+        aten = exir_ops.edge.aten
+        x = torch.randn(4, 8)
+        for name, op, fn, delegated in (
+            ("same_shape", aten.lt.Tensor, lambda x: x < x.flip(0), True),
+            ("leading_1", aten.lt.Tensor, lambda x: x < x.flip(0)[None], True),
+            ("lower_rank", aten.lt.Tensor, lambda x: x < x[0], False),
+            ("scalar", aten.lt.Tensor, lambda x: x < x[0, 0], False),
+            ("lt", aten.lt.Tensor, lambda x: x < x[:, :1], False),
+            ("le", aten.le.Tensor, lambda x: x <= x[:, :1], False),
+            ("gt", aten.gt.Tensor, lambda x: x > x[:, :1], False),
+            ("ge", aten.ge.Tensor, lambda x: x >= x[:, :1], False),
+            ("eq", aten.eq.Tensor, lambda x: x == x[:, :1], False),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(self._is_delegated(fn, x, op), delegated)
+
+    def test_dynamic_comparisons_follow_the_webgpu_kernel(self) -> None:
+        lt = exir_ops.edge.aten.lt.Tensor
+        dynamic = {"x": {0: torch.export.Dim("n", min=2, max=16)}}
+        for name, fn, delegated in (
+            ("same_shape", lambda x: x.exp() < x, True),
+            ("broadcast", lambda x: x[:1] < x, False),
+            ("first_operand_lower_rank", lambda x: x < x.unsqueeze(0), False),
+        ):
+            with self.subTest(case=name):
+                _, in_delegate = self._lower_split(
+                    WebGPUPartitioner(),
+                    ElementwiseModule(fn),
+                    (torch.randn(4, 8),),
+                    dynamic,
+                )
+                self.assertEqual(lt in in_delegate, delegated)
+
+    def test_constant_pad_follows_the_webgpu_kernel(self) -> None:
+        pad = exir_ops.edge.aten.constant_pad_nd.default
+        for name, shape, amounts, delegated in (
+            ("pad", (2, 4), (1, 1), True),
+            ("zero_amounts_4d", (1, 2, 4, 4), (0, 0, 1, 2), True),
+            ("crop", (2, 4), (-1, -1), False),
+            ("pad_and_crop", (2, 4), (2, -1), False),
+            ("5d", (1, 1, 2, 4, 4), (1, 1), False),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(
+                    self._is_delegated(
+                        lambda x, amounts=amounts: torch.nn.functional.pad(x, amounts),
+                        torch.randn(shape),
+                        pad,
+                    ),
+                    delegated,
+                )
+
+    def test_integer_constant_pad_is_delegated_for_zero_only(self) -> None:
+        pad = exir_ops.edge.aten.constant_pad_nd.default
+        x = torch.ones(2, 4)
+        for dtype, value, delegated in (
+            (torch.float32, 5, True),
+            (torch.int32, 0, True),
+            (torch.int64, 0, True),
+            (torch.int32, 5, False),
+            (torch.int64, 5, False),
+            (torch.bool, 0, False),
+        ):
+            with self.subTest(dtype=dtype, value=value):
+                self.assertEqual(
+                    self._is_delegated(
+                        lambda x, value=value: torch.nn.functional.pad(
+                            x, (1, 1), value=value
+                        ),
+                        x.to(dtype),
+                        pad,
+                    ),
+                    delegated,
+                )
+
     def test_copies_and_permutes_follow_the_webgpu_kernels(self) -> None:
         # The WebGPU copy kernels copy within one dtype and convert int32 or
         # bool to fp32 and fp32 to int32 (int64 runs as int32); Vulkan also
@@ -620,6 +751,10 @@ class TestWebGPUPartitioner(unittest.TestCase):
         # require_dynamic_shapes.
         cases = {
             "leaky_relu": (LeakyReluModule(), exir_ops.edge.aten.leaky_relu.default),
+            "constant_pad_nd": (
+                ElementwiseModule(lambda x: torch.nn.functional.pad(x, (1, 1))),
+                exir_ops.edge.aten.constant_pad_nd.default,
+            ),
         }
         dynamic = {"x": {0: torch.export.Dim("n", min=2, max=16)}}
         x = torch.randn(4, 8)

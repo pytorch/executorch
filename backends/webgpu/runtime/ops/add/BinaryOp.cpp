@@ -63,6 +63,11 @@ void add_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   fill_tensor_meta_broadcast(in1_tensor, out_ndim, &in1_meta);
   fill_tensor_meta_broadcast(in2_tensor, out_ndim, &in2_meta);
 
+  // The shader reads array<f32>, and int32 passes the size check below.
+  if (in1_tensor.is_int || in2_tensor.is_int || out_tensor.is_int) {
+    throw std::runtime_error("add: int dtype unsupported");
+  }
+
   // fp32-only: nbytes must equal numel * 4 for every operand.
   if (out_tensor.nbytes !=
           static_cast<size_t>(out_meta.numel) * sizeof(float) ||
