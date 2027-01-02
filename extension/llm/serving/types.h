@@ -63,6 +63,11 @@ struct ET_EXPERIMENTAL GenerationOptions {
   // max_new_tokens is the server's default rather than the client's: it is
   // clamped to the context left even when truncated completions are refused.
   bool max_new_tokens_is_default = false;
+  // A cold compile runs on the bounded preparation lane, not on runtime
+  // control, the model engine or the wire reader. Failure rejects before
+  // history changes. Mutually exclusive with a prepared sampling.constraint.
+  std::function<std::shared_ptr<batching::TokenConstraint>()>
+      prepare_constraint;
 };
 
 enum class ET_EXPERIMENTAL FinishReason {

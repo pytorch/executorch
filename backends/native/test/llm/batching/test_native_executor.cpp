@@ -26,6 +26,7 @@
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 #include <executorch/backends/native/test/runtime/TestProgram.h>
+#include <executorch/extension/llm/batching/test/script_constraint.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -2382,6 +2383,73 @@ TEST_F(NativeExecutorTest, BatchedSessionsMatchSessionsAlone) {
   }
   EXPECT_EQ(got_a, want_a);
   EXPECT_EQ(got_b, want_b);
+}
+
+TEST_F(NativeExecutorTest, MasksMixedRowsBeforeCutsAndClearsOnNewGeneration) {
+  ASSERT_TRUE(executor_->supports_token_constraints());
+  const std::vector<Token> prompt{3, 14, 15};
+  const auto ordinary = generate_alone(prompt, 1).front();
+  const Token forced = (ordinary + 33) % executor_->vocab_size();
+  const auto mask = std::make_shared<batching::testing::ScriptConstraint>(
+      std::vector<Token>{forced});
+  for (const float temperature : {0.0f, 1.0f}) {
+    const auto reference = open();
+    const auto constrained = open(
+        {.temperature = temperature,
+         .top_p = .1f,
+         .top_k = 1,
+         .constraint = mask});
+    const auto plain = open();
+    EXPECT_EQ(
+        step({input(constrained, prompt, 0), input(plain, prompt, 0)}),
+        (std::vector<Token>{forced, ordinary}));
+    EXPECT_FALSE(mask->terminated());
+    executor_->set_sampling(constrained, {}, 0);
+    auto prefix = prompt;
+    prefix.push_back(forced);
+    const auto got = step(
+        {input(constrained, {forced}, prompt.size()),
+         input(reference, prefix, 0)});
+    ASSERT_EQ(got.size(), 2u);
+    EXPECT_EQ(got[0], got[1]);
+    executor_->close_session(constrained);
+    executor_->close_session(plain);
+    executor_->close_session(reference);
+  }
+}
+
+TEST_F(NativeExecutorTest, UnavailableSamplingRowDoesNotFailItsNeighbor) {
+  const std::vector<Token> prompt{3, 14, 15};
+  const auto want = generate_alone(prompt, 2);
+  ASSERT_EQ(want.size(), 2u);
+  for (size_t failed : {0u, 1u}) {
+    SCOPED_TRACE(failed);
+    const size_t peer = 1 - failed;
+    auto cursor = std::make_shared<batching::testing::ScriptConstraint>(
+        std::vector<Token>{7});
+    cursor->fail_fill = true;
+    const auto bad = open({.constraint = cursor});
+    const auto good = open();
+    batching::BatchInput batch{{input(bad, prompt, 0), input(good, prompt, 0)}};
+    if (failed != 0) {
+      std::swap(batch.inputs.front(), batch.inputs.back());
+    }
+    batching::BatchOutput out;
+    ASSERT_TRUE(executor_->execute(batch, out));
+    EXPECT_FALSE(out.refused);
+    ASSERT_EQ(out.outputs.size(), 2u);
+    ASSERT_TRUE(out.outputs[failed]);
+    EXPECT_EQ(out.outputs[failed]->sid, bad);
+    EXPECT_TRUE(out.outputs[failed]->constraint_failed);
+    EXPECT_TRUE(out.outputs[failed]->tokens.empty());
+    ASSERT_TRUE(out.outputs[peer]);
+    EXPECT_EQ(out.outputs[peer]->sid, good);
+    EXPECT_FALSE(out.outputs[peer]->constraint_failed);
+    EXPECT_EQ(out.outputs[peer]->tokens, (std::vector<Token>{want[0]}));
+    executor_->close_session(bad);
+    EXPECT_EQ(step({input(good, {want[0]}, 3)}), (std::vector<Token>{want[1]}));
+    executor_->close_session(good);
+  }
 }
 
 // A seeded sampled session draws the same tokens alone, batched beside

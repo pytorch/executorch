@@ -7,6 +7,7 @@
  */
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
+#include <executorch/backends/cuda/batching/token_mask_rows.h>
 
 #include <cuda_runtime.h>
 
@@ -749,6 +750,10 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   return executor;
 }
 
+bool CudaExecutor::supports_token_constraints() const {
+  return has_cuda_token_mask_kernel();
+}
+
 bool CudaExecutor::initialize() {
   if (helion_wanted_) {
     // The worker's device: forward_others_helion's kernels run only on the
@@ -920,8 +925,9 @@ bool CudaExecutor::execute_raw(
         ? slice.width
         : std::max<std::size_t>(selected.size(), min_selected_rows_);
     selected.resize(rows, selected.empty() ? 0 : selected.back());
-    if (!ctl_->declare_step(std::vector<std::int32_t>(
-            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    if (!ctl_->declare_step(
+            std::vector<std::int32_t>(
+                step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
       return false;
     }
     std::vector<std::int64_t> token_values(
@@ -1085,14 +1091,25 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
     std::vector<std::int64_t> row_positions;
     row_sessions.reserve(inputs.size());
     row_positions.reserve(inputs.size());
+    TokenMaskRows masks(inputs.size(), vocab_size_);
     for (const std::size_t input_index : inputs) {
       const auto& input = batch.inputs[input_index];
+      const auto* constraint = sessions_.constraint(input.sid);
+      if (constraint && !masks.fill(row_sessions.size(), constraint) &&
+          !masks.row_failed(row_sessions.size())) {
+        return false;
+      }
       row_sessions.push_back(input.sid);
       // The position of the token this row samples.
       row_positions.push_back(
           static_cast<std::int64_t>(input.position) + input.offset +
           input.size);
     }
+    extension::TensorPtr masked;
+    if (!masks.apply(logits, masked, /*tentative=*/true)) {
+      return false;
+    }
+    auto sampling_logits = masked ? *masked : logits;
     std::vector<Token> tokens_out;
     const bool device_logits =
         logits.device_type() == ::executorch::aten::DeviceType::CUDA;
@@ -1112,15 +1129,16 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
             kSampleMethod);
         return false;
       }
-      auto sampled = sample_on_device(logits, row_sessions, row_positions);
+      auto sampled =
+          sample_on_device(sampling_logits, row_sessions, row_positions);
       if (!sampled) {
         return false;
       }
       tokens_out = std::move(*sampled);
     } else {
       for (std::size_t row = 0; row < row_sessions.size(); ++row) {
-        const std::optional<Token> token =
-            sessions_.sample(row_sessions[row], logits, static_cast<int>(row));
+        const std::optional<Token> token = sessions_.sample(
+            row_sessions[row], sampling_logits, static_cast<int>(row));
         if (!token) {
           return false;
         }
@@ -1128,6 +1146,13 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
       }
     }
     for (std::size_t row = 0; row < inputs.size(); ++row) {
+      if (masks.row_failed(row)) {
+        out.outputs[inputs[row]] = Output::constraint_error(row_sessions[row]);
+        continue;
+      }
+      if (!masks.allows(row, tokens_out[row])) {
+        return false;
+      }
       out.outputs[inputs[row]] = Output{row_sessions[row], {tokens_out[row]}};
     }
     return true;
@@ -1374,8 +1399,9 @@ bool CudaExecutor::execute_embeddings(
     const std::size_t rows =
         std::max<std::size_t>(selected.size(), min_selected_rows_);
     selected.resize(rows, selected.empty() ? 0 : selected.back());
-    if (!ctl_->declare_step(std::vector<std::int32_t>(
-            step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    if (!ctl_->declare_step(
+            std::vector<std::int32_t>(
+                step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
       return false;
     }
     // Rows past n are padding the cache writes to its scratch cell.

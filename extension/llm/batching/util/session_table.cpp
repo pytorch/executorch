@@ -500,6 +500,11 @@ void SessionTable::set_sampling(
   it->second.seed = rng_seed;
 }
 
+const TokenConstraint* SessionTable::constraint(SessionId session) const {
+  const auto it = sessions_.find(session);
+  return it == sessions_.end() ? nullptr : it->second.params.constraint.get();
+}
+
 std::optional<DeviceSamplingRow> SessionTable::device_sampling(
     SessionId session,
     std::optional<Position> position) {

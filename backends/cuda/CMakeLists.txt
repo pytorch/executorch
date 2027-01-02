@@ -170,6 +170,12 @@ endif()
 
 if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
+  if(EXECUTORCH_BUILD_EXTENSION_LLM)
+    # Compile the batching kernel in the same CUDA language / architecture
+    # scope as the shims; batching itself is added later, from the root.
+    add_library(cuda_token_mask_kernel OBJECT batching/token_mask_kernel.cu)
+    set_target_properties(cuda_token_mask_kernel PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  endif()
   # nvcc compiles host code with cl.exe on Windows, and the CCCL that ships with
   # CUDA 13.2 and newer stops with an #error under cl.exe's traditional
   # preprocessor. The standard one is what CCCL asks for, and older toolkits

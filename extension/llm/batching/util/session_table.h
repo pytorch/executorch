@@ -206,6 +206,9 @@ class ET_EXPERIMENTAL SessionTable {
   std::optional<DeviceSamplingRow> device_sampling(
       SessionId session,
       std::optional<Position> position = std::nullopt);
+  // The current generation's cursor; borrowed until the next set_sampling or
+  // close. Read-only: Runner commits retained tokens.
+  const TokenConstraint* constraint(SessionId session) const;
   // Whether the session samples greedily (temperature 0).
   bool greedy(SessionId session) const;
   // The seed of the session's sampling policy, which keys a device sampler's

@@ -25,6 +25,7 @@
 #include <executorch/backends/native/llm/batching/native_embedding_prefill.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/extension/llm/batching/test/script_constraint.h>
 #include <executorch/runtime/platform/log.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <gtest/gtest.h>
@@ -603,6 +604,82 @@ TEST_F(NativeDFlashExecutorTest, KeepsTheProposalsTheTargetAccepts) {
   EXPECT_EQ(got.tokens, (std::vector<std::vector<Token>>{first, second}));
   // 3 tokens a burst after the first token: 7 bursts each.
   EXPECT_EQ(got.bursts, (std::vector<int>{7, 7}));
+}
+
+TEST_F(
+    NativeDFlashExecutorTest,
+    VerifiesConstrainedCountingDraftsAtTemperature) {
+  auto spec = make_spec(config("counting_draft", "counting_target"));
+  ASSERT_TRUE(spec->supports_token_constraints());
+  const auto session = open(*spec, 1).front();
+  // Ordinary prediction after 7 is 8. Force 31, allow the next draft (32),
+  // then force a correction (45) and end on a draft hit (46).
+  auto cursor = std::make_shared<batching::testing::ScriptConstraint>(
+      std::vector<Token>{31, 32, 45, 46});
+  spec->set_sampling(
+      session, {.temperature = 1.f, .top_k = 1, .constraint = cursor}, 31);
+  batching::BatchOutput out;
+  ASSERT_TRUE(spec->execute({{input(session, {5, 6, 7}, 0)}}, out));
+  ASSERT_EQ(out.outputs.at(0)->tokens, (std::vector<Token>{31}));
+  ASSERT_TRUE(cursor->accept(31));
+  ASSERT_TRUE(spec->execute({{input(session, {31}, 3)}}, out));
+  ASSERT_EQ(out.outputs.at(0)->tokens, (std::vector<Token>{32, 45}));
+  ASSERT_TRUE(cursor->accept(32));
+  ASSERT_TRUE(cursor->accept(45));
+  ASSERT_TRUE(spec->execute({{input(session, {45}, 5)}}, out));
+  EXPECT_EQ(out.outputs.at(0)->tokens, (std::vector<Token>{46}));
+  EXPECT_FALSE(cursor->terminated());
+  EXPECT_EQ(spec->target()->frontier(session), 6);
+  EXPECT_GT(spec->drafter()->draft_calls(), 0u);
+}
+
+TEST_F(NativeDFlashExecutorTest, UnavailableOwnerDoesNotLoseNeighborsDrafts) {
+  auto spec = make_spec(config("counting_draft", "counting_target"));
+  for (bool fail_prefill : {true, false}) {
+    SCOPED_TRACE(fail_prefill);
+    const auto sessions = open(*spec, 2);
+    const auto bad = sessions[0], good = sessions[1];
+    auto cursor = std::make_shared<batching::testing::ScriptConstraint>(
+        std::vector<Token>{31, 32});
+    cursor->fail_fill = fail_prefill;
+    spec->set_sampling(bad, {.constraint = cursor}, 0);
+    batching::BatchOutput out;
+    ASSERT_TRUE(spec->execute(
+        {{input(bad, {5, 6, 7}, 0), input(good, {40, 41}, 0)}}, out));
+    ASSERT_EQ(out.outputs.size(), 2u);
+    ASSERT_TRUE(out.outputs[0]);
+    ASSERT_TRUE(out.outputs[1]);
+    EXPECT_EQ(out.outputs[1]->tokens, (std::vector<Token>{42}));
+    if (!fail_prefill) {
+      ASSERT_EQ(out.outputs[0]->tokens, (std::vector<Token>{31}));
+      ASSERT_TRUE(cursor->accept(31));
+      cursor->fail_fill = true;
+      ASSERT_TRUE(
+          spec->execute({{input(bad, {31}, 3), input(good, {42}, 2)}}, out));
+      ASSERT_EQ(out.outputs.size(), 2u);
+      ASSERT_TRUE(out.outputs[0]);
+      ASSERT_TRUE(out.outputs[1]);
+      EXPECT_FALSE(out.outputs[1]->constraint_failed);
+      EXPECT_EQ(out.outputs[1]->tokens, (std::vector<Token>{43, 44, 45}));
+      EXPECT_EQ(spec->target()->frontier(bad), 3); // Abandoned verify.
+    }
+    EXPECT_FALSE(out.refused);
+    EXPECT_EQ(out.outputs[0]->sid, bad);
+    EXPECT_TRUE(out.outputs[0]->constraint_failed);
+    EXPECT_TRUE(out.outputs[0]->tokens.empty());
+    spec->close_session(bad);
+    const Token anchor = fail_prefill ? 42 : 45;
+    ASSERT_TRUE(
+        spec->execute({{input(good, {anchor}, fail_prefill ? 2 : 5)}}, out));
+    ASSERT_EQ(out.outputs.size(), 1u);
+    ASSERT_TRUE(out.outputs[0]);
+    EXPECT_EQ(out.outputs[0]->sid, good);
+    EXPECT_FALSE(out.outputs[0]->constraint_failed);
+    EXPECT_EQ(
+        out.outputs[0]->tokens,
+        (std::vector<Token>{anchor + 1, anchor + 2, anchor + 3}));
+    spec->close_session(good);
+  }
 }
 
 // A named session that turns greedy, then samples at a temperature, then

@@ -44,6 +44,7 @@ _DEPS = [
     "//executorch/backends/native/llm/dflash:native_dflash_drafter",
     "//executorch/backends/native/llm/dflash:native_dflash_executor",
     "//executorch/backends/native/runtime/deserialize:package",
+    "//executorch/extension/llm/batching/test:script_constraint",
     "//executorch/runtime/platform:platform",
 ]
 

@@ -12,6 +12,7 @@
 // @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
 
 #include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/batching/token_mask.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -107,6 +108,11 @@ class SpeculativeExecutor final : public Executor {
     return base_.initialize();
   }
 
+  bool supports_token_constraints() const override {
+    return base_.supports_token_constraints() &&
+        target_->samples_masked_verify_rows();
+  }
+
   size_t preferred_batch_tokens() const override {
     return base_.preferred_batch_tokens();
   }
@@ -143,6 +149,10 @@ class SpeculativeExecutor final : public Executor {
   }
 
   std::optional<SessionId> clone(SessionId source, Position upto) override {
+    const auto it = sessions_.find(source);
+    if (it == sessions_.end() || it->second.constraint_failed) {
+      return std::nullopt;
+    }
     const auto sid = base_.clone(source, upto);
     if (!sid) {
       return std::nullopt;
@@ -152,8 +162,7 @@ class SpeculativeExecutor final : public Executor {
       return std::nullopt;
     }
     std::optional<DraftHandle> draft;
-    const auto it = sessions_.find(source);
-    if (it != sessions_.end() && refresh_draft(it->second)) {
+    if (refresh_draft(it->second)) {
       attempt([&] {
         draft = drafter_->clone(*it->second.draft, upto);
         return true;
@@ -183,7 +192,9 @@ class SpeculativeExecutor final : public Executor {
     std::vector<SessionId> diverged;
     for (const Input& input : batch.inputs) {
       const auto it = sessions_.find(input.sid);
-      if (it == sessions_.end() || input.size == 0) {
+      if (it == sessions_.end() || it->second.constraint_failed ||
+          input.size == 0 ||
+          (it->second.sampling.constraint && !supports_token_constraints())) {
         return false;
       }
       const std::optional<Position> begin =
@@ -351,6 +362,7 @@ class SpeculativeExecutor final : public Executor {
     Stats stats;
     // An output since the last stats line.
     bool generated = false;
+    bool constraint_failed = false;
   };
 
   std::optional<SessionId> publish(
@@ -384,6 +396,12 @@ class SpeculativeExecutor final : public Executor {
     }
     session.draft.reset();
     session.proposals.reset();
+  }
+
+  void reject_constraint(Session& session) {
+    session.constraint_failed = true;
+    session.pending.reset();
+    drop(session);
   }
 
   // Drops the session's draft handle, and its proposals, if a reset bumped
@@ -509,6 +527,9 @@ class SpeculativeExecutor final : public Executor {
     r.anchor = anchor;
     r.max_n = max_n;
     r.sampling = session.sampling;
+    // Proposals are guesses. Only the target sees a cursor at the correct
+    // causal prefix; an ahead-of-time draft must not use the runner's cursor.
+    r.sampling.constraint.reset();
     r.seed = session.seed.value_or(0);
     return r;
   }
@@ -604,6 +625,16 @@ class SpeculativeExecutor final : public Executor {
       const Input& input = plain.inputs[j];
       const auto& output = plain_out.outputs[j];
       Session& session = sessions_.at(input.sid);
+      if (output && output->constraint_failed) {
+        if (output->sid != input.sid || !input.produce_output ||
+            !output->tokens.empty()) {
+          return false;
+        }
+        reject_constraint(session);
+      }
+      if (session.constraint_failed) {
+        continue;
+      }
       session.proposals.reset();
       session.pending.reset();
       if (output && !output->tokens.empty()) {
@@ -661,6 +692,9 @@ class SpeculativeExecutor final : public Executor {
     std::vector<std::pair<SessionId, ProposeRequest>> requests;
     for (Pending& entry : spans) {
       Session& session = sessions_.at(entry.sid);
+      if (session.constraint_failed) {
+        continue; // An earlier chunk of this failed owner contributed a span.
+      }
       if (taps_ &&
           (!entry.taps_in_order ||
            entry.span.taps.rows != entry.span.tokens.size())) {
@@ -793,32 +827,74 @@ class SpeculativeExecutor final : public Executor {
       if (first >= logit_rows || n >= logit_rows - first) {
         return false;
       }
-      const bool argmax = greedy(sessions_.at(owner.sid));
-      // Row k predicts the token at frontier + 1 + k.
-      const auto draw = [&](size_t k) -> std::optional<Token> {
-        float* logits = result.logits.data() + (first + k) * vocab_;
-        if (argmax) {
-          return static_cast<Token>(
-              std::max_element(logits, logits + vocab_) - logits);
-        }
-        // A draw that throws fails the batch as a refused one does.
-        std::optional<Token> token;
-        attempt([&] {
-          token = target_->sample(
-              owner.sid, logits, frontiers[j] + 1 + static_cast<Position>(k));
-          return true;
-        });
-        return token;
-      };
+      Session& session = sessions_.at(owner.sid);
+      const bool argmax = greedy(session);
       size_t k = 0;
-      std::optional<Token> drawn = draw(0);
-      while (drawn && k < n && owner.proposals[k] == *drawn) {
-        drawn = draw(++k);
+      Token correction = 0;
+      bool terminal = false;
+      bool constraint_failed = false;
+      if (!attempt([&] {
+            // The anchor is an input, not an output of this step. Runner has
+            // already accepted it (or opened a fresh generation cursor).
+            const auto& constraint = session.sampling.constraint;
+            auto cursor = constraint ? constraint->fork() : nullptr;
+            if (constraint && !cursor) {
+              constraint_failed = true;
+              return false;
+            }
+            for (;; ++k) {
+              float* logits = result.logits.data() + (first + k) * vocab_;
+              if (cursor) {
+                if (!mask_.fill(*cursor, vocab_)) {
+                  constraint_failed = true;
+                  return false;
+                }
+                const auto masked = mask_.apply_checked(logits, vocab_);
+                if (masked != TokenMask::ApplyResult::Applied) {
+                  constraint_failed =
+                      masked == TokenMask::ApplyResult::NoCandidate;
+                  return false;
+                }
+              }
+              const std::optional<Token> drawn = argmax
+                  ? static_cast<Token>(
+                        std::max_element(logits, logits + vocab_) - logits)
+                  : target_->sample(
+                        owner.sid,
+                        logits,
+                        frontiers[j] + 1 + static_cast<Position>(k));
+              if (!drawn || *drawn >= vocab_ ||
+                  (cursor && !mask_.allows(*drawn))) {
+                return false; // The sampler did not return a valid target draw.
+              }
+              if (cursor && !cursor->accept(*drawn)) {
+                constraint_failed = true;
+                return false;
+              }
+              terminal = cursor && cursor->terminated();
+              if (terminal || k == n || *drawn != owner.proposals[k]) {
+                // The last prediction stays pending, even when a draft hit
+                // the terminal token. No bonus draw follows a terminal.
+                correction = *drawn;
+                return true;
+              }
+            }
+          })) {
+        // No row from this owner, not even the anchor, is reported to Runner.
+        // Continue with the others only after the target confirms a clean
+        // empty commit at the original frontier. Its tap lease remains live.
+        if (!constraint_failed ||
+            !attempt([&] { return target_->commit(owner.sid, {}); })) {
+          return false;
+        }
+        abandon.committed[j] = true;
+        if (target_->frontier(owner.sid) != frontiers[j]) {
+          return false;
+        }
+        reject_constraint(session);
+        out.outputs.at(inputs.at(j)) = Output::constraint_error(owner.sid);
+        continue;
       }
-      if (!drawn) {
-        return false;
-      }
-      const Token correction = *drawn;
       std::vector<int32_t> path(k + 1);
       std::iota(path.begin(), path.end(), 0);
       // A commit that throws fails the batch as a refused one does.
@@ -837,7 +913,6 @@ class SpeculativeExecutor final : public Executor {
           owner.proposals.begin(), owner.proposals.begin() + k);
       output.tokens.push_back(correction);
 
-      Session& session = sessions_.at(owner.sid);
       if (log_stats_) {
         for (Stats* stats : {&session.stats, &totals_}) {
           stats->proposed += n;
@@ -869,7 +944,7 @@ class SpeculativeExecutor final : public Executor {
         rows = ContextRows{result.lease.taps, first, k + 1};
       }
       if (const int max_n = drafts_within_limit(target_->frontier(owner.sid));
-          max_n > 0) {
+          !terminal && max_n > 0) {
         ahead.emplace_back(
             owner.sid,
             request(
@@ -928,6 +1003,7 @@ class SpeculativeExecutor final : public Executor {
   const size_t vocab_;
   int n_draft_ = 0;
   Stats totals_;
+  TokenMask mask_;
   // Every verify writes here, so a target can reuse its logits' storage.
   VerifyResult verified_;
   // Whether the target refused the call that failed this execute.

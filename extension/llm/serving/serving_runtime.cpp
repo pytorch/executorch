@@ -82,6 +82,8 @@ struct TextRequest {
   }
 };
 
+enum class Preparation { None, Prompt, Constraint };
+
 struct RequestState {
   enum class Delivery { Streaming, Settling, Finalizing };
 
@@ -218,7 +220,8 @@ struct RequestState {
   // thread.
   bool queued = false;
   // A preparing request remains in the admission inbox as a same-key barrier.
-  bool preparing = false;
+  Preparation preparing = Preparation::None;
+  bool preparation_claimed = false;
   std::shared_ptr<RequestState> next_capture;
   Delivery delivery = Delivery::Streaming;
   bool sink_ok = true;
@@ -236,6 +239,7 @@ struct RequestState {
 
 struct ServingRuntime::Impl {
   using Request = std::shared_ptr<detail::RequestState>;
+  using Preparation = detail::Preparation;
   using SessionKey = std::variant<std::string, RequestId>;
   enum class Operation { Open, Close, Reset, Generate };
   enum class Lifecycle { Running, Stopping, Stopped };
@@ -297,7 +301,8 @@ struct ServingRuntime::Impl {
 #endif
         dispatcher_ = std::thread([this] { dispatch(); });
         if (config_.prepare_in_background && model_preparer_) {
-          preparer_ = std::thread([this] { prepare_background(); });
+          preparer_ =
+              std::thread([this] { prepare_background(Preparation::Prompt); });
         }
         control_ = std::thread([this] { run(); });
 #if ET_HAS_EXCEPTIONS
@@ -944,16 +949,47 @@ struct ServingRuntime::Impl {
         [state = request.get()] { return state->cancelled.load(); }};
   }
 
-  void prepare_background() {
+  void defer_preparation(const Request& request, Preparation kind) {
+    if (kind == Preparation::Constraint && !compiler_.joinable()) {
+      compiler_ =
+          std::thread([this] { prepare_background(Preparation::Constraint); });
+    }
+    std::lock_guard<std::mutex> lock(request->mutex);
+    request->wake_preparation = [this] {
+      std::lock_guard<std::mutex> guard(mutex_);
+      cv_.notify_one();
+    };
+    request->preparing = kind;
+  }
+
+  static void compile_constraint(detail::TextRequest& text) {
+    decltype(text.options.prepare_constraint) compile;
+    compile.swap(text.options.prepare_constraint);
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      text.options.sampling.constraint = compile();
+#if ET_HAS_EXCEPTIONS
+    } catch (...) {
+      // Never surface compiler diagnostics containing request data.
+    }
+#endif
+    if (!text.options.sampling.constraint) {
+      text.background_result = ServingError{
+          ErrorCode::InvalidArgument, "constraint compilation failed"};
+    }
+  }
+
+  void prepare_background(Preparation kind) {
     for (;;) {
       Request request;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         preparation_cv_.wait(lock, [&] {
           for (const auto& command : inbox_) {
-            if (command.request && command.request->preparing) {
+            if (command.request && command.request->preparing == kind) {
               request = command.request;
-              active_preparation_ = request->id;
+              request->preparation_claimed = true;
               return true;
             }
           }
@@ -968,11 +1004,15 @@ struct ServingRuntime::Impl {
       try {
 #endif
         if (!request->cancelled.load()) {
-          text.background_result = detail::prepare_prompt(
-              preparation_context(request),
-              text.input,
-              text.prepare,
-              model_preparer_);
+          if (kind == Preparation::Constraint) {
+            compile_constraint(text);
+          } else {
+            text.background_result = detail::prepare_prompt(
+                preparation_context(request),
+                text.input,
+                text.prepare,
+                model_preparer_);
+          }
         }
 #if ET_HAS_EXCEPTIONS
       } catch (...) {
@@ -982,8 +1022,8 @@ struct ServingRuntime::Impl {
 #endif
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        request->preparing = false;
-        active_preparation_ = 0;
+        request->preparing = Preparation::None;
+        request->preparation_claimed = false;
       }
       cv_.notify_one();
     }
@@ -1032,12 +1072,7 @@ struct ServingRuntime::Impl {
                                                  model_preparer_,
                                                  config_.prepare_in_background);
     if (std::holds_alternative<detail::BackgroundPreparation>(prepared)) {
-      std::lock_guard<std::mutex> lock(request->mutex);
-      request->wake_preparation = [this] {
-        std::lock_guard<std::mutex> guard(mutex_);
-        cv_.notify_one();
-      };
-      request->preparing = true;
+      defer_preparation(request, Preparation::Prompt);
       return std::nullopt;
     }
     if (std::holds_alternative<std::monostate>(prepared)) {
@@ -1079,6 +1114,16 @@ struct ServingRuntime::Impl {
     if (wanted <= 0) {
       return ServingError{
           ErrorCode::InvalidArgument, "no generation budget available"};
+    }
+    if (options.prepare_constraint) {
+      if (options.sampling.constraint) {
+        return ServingError{ErrorCode::InvalidArgument, "duplicate constraint"};
+      }
+      // Resume with this exact prompt; do not repeat tokenization or media
+      // prep.
+      text.background_result = text.prepared;
+      defer_preparation(request, Preparation::Constraint);
+      return std::nullopt;
     }
     auto& config = request->request.config;
     config.max_new_tokens = static_cast<std::int32_t>(
@@ -1284,7 +1329,7 @@ struct ServingRuntime::Impl {
         request->reject(std::move(error));
         return;
       }
-      if (request->preparing) {
+      if (request->preparing != Preparation::None) {
         return;
       }
     }
@@ -1794,7 +1839,7 @@ struct ServingRuntime::Impl {
   // Scanning this bounded inbox avoids another queue or a polling wakeup.
   auto runnable_command() {
     for (auto it = inbox_.begin(); it != inbox_.end(); ++it) {
-      if (it->request && it->request->preparing) {
+      if (it->request && it->request->preparing != Preparation::None) {
         // A later fence can interrupt decode without overtaking this request.
         if (!it->key.empty() &&
             std::any_of(it + 1, inbox_.end(), [&](const Command& later) {
@@ -1805,10 +1850,10 @@ struct ServingRuntime::Impl {
         // A cancelled queued request need not wait for an unrelated decode.
         // An active preparer owns the input until it publishes completion.
         if (!it->request->cancelled.load() ||
-            active_preparation_ == it->request->id) {
+            it->request->preparation_claimed) {
           continue;
         }
-        it->request->preparing = false;
+        it->request->preparing = Preparation::None;
       }
       if (!it->key.empty() &&
           std::any_of(inbox_.begin(), it, [&](const Command& earlier) {
@@ -1871,12 +1916,12 @@ struct ServingRuntime::Impl {
       if (!command.processed) {
         if (command.operation == Operation::Generate) {
           generate(command.request);
-          if (command.request->preparing) {
+          if (command.request->preparing != Preparation::None) {
             {
               std::lock_guard<std::mutex> lock(mutex_);
               inbox_.insert(inbox_.begin() + command_index, std::move(command));
             }
-            preparation_cv_.notify_one();
+            preparation_cv_.notify_all();
             continue;
           }
           schedule(command.request);
@@ -1961,10 +2006,13 @@ struct ServingRuntime::Impl {
       std::lock_guard<std::mutex> lock(mutex_);
       workers_stopping_ = true;
     }
-    preparation_cv_.notify_one();
+    preparation_cv_.notify_all();
     dispatch_cv_.notify_one();
     if (preparer_.joinable()) {
       preparer_.join();
+    }
+    if (compiler_.joinable()) {
+      compiler_.join();
     }
     if (dispatcher_.joinable()) {
       dispatcher_.join();
@@ -2029,9 +2077,9 @@ struct ServingRuntime::Impl {
   std::deque<Request> finalizers_;
   Request pending_captures_;
   Request pending_captures_tail_;
-  RequestId active_preparation_ = 0;
   std::condition_variable preparation_cv_;
   std::thread preparer_;
+  std::thread compiler_;
   std::condition_variable dispatch_cv_;
   bool workers_stopping_ = false;
   std::thread dispatcher_;

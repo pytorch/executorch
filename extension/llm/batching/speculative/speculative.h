@@ -147,6 +147,12 @@ class ET_EXPERIMENTAL SpeculativeTarget {
   virtual bool samples_by_position() const {
     return false;
   }
+  // True if sample() draws from the logits passed to it, even when the
+  // caller masked them after verify(). Targets that cache eager draws cannot
+  // support constrained verification that way.
+  virtual bool samples_masked_verify_rows() const {
+    return false;
+  }
   // Draws the session's token at `position` from one verify row of
   // `vocab_size()` logits, which it may overwrite.
   virtual std::optional<Token>

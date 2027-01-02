@@ -2,6 +2,18 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets():
     """Mirrors extension_llm_batching_test in CMakeLists.txt."""
+    runtime.cxx_library(
+        name = "script_constraint",
+        exported_headers = ["script_constraint.h"],
+        exported_deps = ["//executorch/extension/llm/batching:batching"],
+        visibility = ["PUBLIC"],
+    )
+    runtime.cxx_library(
+        name = "fake_executor",
+        exported_headers = ["fake_executor.h"],
+        exported_deps = ["//executorch/extension/llm/batching:batching"],
+        visibility = ["//executorch/examples/models/muse-glimmer/tests:atem_scripted_http_worker"],
+    )
     runtime.cxx_test(
         name = "test",
         srcs = [

@@ -13,6 +13,7 @@
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/test/fake_executor.h>
+#include <executorch/extension/llm/batching/token_constraint.h>
 #include <executorch/runtime/platform/runtime.h>
 
 #include <algorithm>
@@ -1895,6 +1896,315 @@ TEST(CloneTest, AbandonedFutureReleasesItsOwnedSession) {
     EXPECT_EQ(source.position(), 4);
     fixture.runner.shutdown();
     EXPECT_EQ(executor.closed().size(), executor.opened().size());
+  }
+}
+
+// Disallow a particular token, and record the prefix seen by each fork to
+// distinguish the cursor in the executor from the caller's reusable seed.
+class RecordingConstraint final
+    : public executorch::extension::llm::batching::TokenConstraint {
+ public:
+  explicit RecordingConstraint(Token forbidden) : forbidden_(forbidden) {}
+
+  std::unique_ptr<TokenConstraint> fork() const override {
+    return std::make_unique<RecordingConstraint>(*this);
+  }
+  bool accept(Token token) override {
+    if (token == forbidden_) {
+      return false;
+    }
+    seen.push_back(token);
+    return true;
+  }
+  bool terminated() const override {
+    return terminal && !seen.empty() && seen.back() == *terminal;
+  }
+  bool fill_mask(std::int32_t* words, std::size_t n) const override {
+    if (refuse_mask) {
+      return false;
+    }
+    std::fill_n(words, n, -1);
+    if (forbidden_ / 32 < n) {
+      words[forbidden_ / 32] &= ~(std::uint32_t{1} << (forbidden_ % 32));
+    }
+    return true;
+  }
+  bool on_retained(const std::vector<Token>& ids, bool finished) noexcept
+      override {
+    commits.emplace_back(ids, finished);
+    return !refuse_commit;
+  }
+  std::vector<std::pair<std::vector<Token>, bool>> commits;
+  bool refuse_commit = false;
+  bool refuse_mask = false;
+  std::vector<Token> seen;
+  std::optional<Token> terminal;
+
+ private:
+  Token forbidden_;
+};
+
+class ConstraintExecutor : public FakeExecutor {
+ public:
+  bool supports_token_constraints() const override {
+    return true;
+  }
+  void set_sampling(
+      SessionId session,
+      const SamplingParams& params,
+      std::optional<std::uint64_t> seed) override {
+    installed =
+        std::static_pointer_cast<RecordingConstraint>(params.constraint);
+    FakeExecutor::set_sampling(session, params, seed);
+  }
+  std::shared_ptr<RecordingConstraint> installed;
+};
+
+TEST(GenerationTest, UnsupportedConstraintRejectedBeforeRunning) {
+  FakeExecutor executor;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  auto cfg = config(3);
+  cfg.sampling.constraint = std::make_shared<RecordingConstraint>(999);
+  auto updates = std::make_shared<Updates>();
+  auto handle = generate(session, tokens(1), cfg, updates);
+  handle.wait();
+  EXPECT_EQ(handle.finish_reason(), FinishReason::Failed);
+  EXPECT_TRUE(executor.seen().empty());
+}
+
+TEST(GenerationTest, ConstraintAdvancesOnlyForRetainedBurstPrefix) {
+  ConstraintExecutor executor;
+  executor.tokens_per_decode = executor.tokens_per_prefill = 4;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  auto cfg = config(6);
+  auto initial =
+      std::make_shared<RecordingConstraint>(std::numeric_limits<Token>::max());
+  cfg.sampling.constraint = initial;
+  for (int turn = 0; turn < 2; ++turn) {
+    auto updates = std::make_shared<Updates>();
+    auto handle = generate(session, tokens(1), cfg, updates);
+    handle.wait();
+    ASSERT_EQ(handle.finish_reason(), FinishReason::NewTokenLimit);
+    ASSERT_EQ(updates->tokens().size(), 6u);
+    ASSERT_NE(executor.installed, initial);
+    const auto retained = updates->tokens();
+    EXPECT_EQ(executor.installed->seen, retained);
+    const auto& commits = executor.installed->commits;
+    ASSERT_EQ(commits.size(), 2u);
+    EXPECT_EQ(
+        commits[0].first,
+        std::vector<Token>(retained.begin(), retained.begin() + 4));
+    EXPECT_FALSE(commits[0].second);
+    EXPECT_EQ(
+        commits[1].first,
+        std::vector<Token>(retained.begin() + 4, retained.end()));
+    EXPECT_TRUE(commits[1].second);
+    EXPECT_TRUE(initial->seen.empty());
+    EXPECT_TRUE(initial->commits.empty());
+  }
+}
+
+TEST(GenerationTest, ConstraintTerminalStopsWithinBurstWithoutAnotherDraw) {
+  ConstraintExecutor executor;
+  executor.tokens_per_prefill = 4;
+  executor.stop_token = 42;
+  executor.emit_before_stop = 2;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  auto cfg = config(8);
+  auto initial = std::make_shared<RecordingConstraint>(999);
+  initial->terminal = 42;
+  cfg.sampling.constraint = initial;
+  auto updates = std::make_shared<Updates>();
+  auto handle = generate(session, tokens(2), cfg, updates);
+  handle.wait();
+  ASSERT_EQ(handle.finish_reason(), FinishReason::StopToken);
+  ASSERT_EQ(updates->tokens().size(), 3u);
+  EXPECT_EQ(updates->tokens().back(), 42u);
+  EXPECT_EQ(executor.installed->seen, updates->tokens());
+  ASSERT_EQ(executor.installed->commits.size(), 1u);
+  EXPECT_EQ(executor.installed->commits[0].first, updates->tokens());
+  EXPECT_TRUE(executor.installed->commits[0].second);
+  EXPECT_EQ(executor.seen().size(), 1u);
+}
+
+TEST(GenerationTest, IllegalRetainedTokenSuppressesEntireBurst) {
+  ConstraintExecutor executor;
+  executor.tokens_per_prefill = 4;
+  executor.stop_token = 99;
+  executor.emit_before_stop = 2;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  auto cfg = config(4);
+  cfg.sampling.constraint = std::make_shared<RecordingConstraint>(99);
+  auto updates = std::make_shared<Updates>();
+  auto handle = generate(session, tokens(2), cfg, updates);
+  handle.wait();
+  EXPECT_EQ(handle.finish_reason(), FinishReason::Failed);
+  EXPECT_TRUE(updates->tokens().empty());
+  EXPECT_TRUE(executor.installed->commits.empty());
+}
+
+TEST(GenerationTest, FailedRetainedCommitPublishesNothingAndPreventsReuse) {
+  ConstraintExecutor executor;
+  Fixture fixture(executor);
+  auto session = open(fixture.runner);
+  auto cfg = config(1);
+  auto constraint = std::make_shared<RecordingConstraint>(999);
+  constraint->refuse_commit = true;
+  cfg.sampling.constraint = constraint;
+  for (int i = 0; i < 2; ++i) {
+    auto updates = std::make_shared<Updates>();
+    auto handle = generate(session, tokens(1), cfg, updates);
+    handle.wait();
+    EXPECT_EQ(handle.finish_reason(), FinishReason::Failed);
+    EXPECT_TRUE(updates->tokens().empty());
+  }
+  EXPECT_EQ(executor.seen().size(), 1u);
+}
+
+TEST(FailureTest, ConstraintErrorIsOwnerLocalEvenWhenCancelled) {
+  class MaskExecutor : public ConstraintExecutor {
+   public:
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& out) override {
+      if (!FakeExecutor::execute(batch, out)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+        const auto& input = batch.inputs[i];
+        const auto policy = sampling_params(input.sid);
+        std::int32_t mask;
+        if (input.produce_output && policy->constraint &&
+            !policy->constraint->fill_mask(&mask, 1)) {
+          out.outputs[i] =
+              executorch::extension::llm::batching::Output::constraint_error(
+                  input.sid);
+        }
+      }
+      return true;
+    }
+  };
+  for (bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    MaskExecutor executor;
+    executor.stop_token = 7;
+    Fixture fixture(executor, 4, 2);
+    auto failing = open(fixture.runner);
+    const auto failed_id = last_opened(executor);
+    auto peer = open(fixture.runner);
+    auto seed = std::make_shared<RecordingConstraint>(999);
+    seed->refuse_mask = true;
+    auto cfg = config(2);
+    cfg.sampling.constraint = seed;
+    cfg.prefill_breakpoints = {6};
+    Updates failed_updates, peer_updates;
+    GenerationHandle failed, healthy;
+    int prefill_calls = 0;
+
+    // Submit from one engine-thread callback: the next batch contains the
+    // peer's output, then both chunks of the failing owner's second turn.
+    auto first = failing.generate_async(tokens(2), config(1), [&](const auto&) {
+      healthy = peer.generate_async(tokens(2), config(2), [&](const auto& u) {
+        EXPECT_EQ(failing.position(), 2);
+        if (cancel) {
+          failed.cancel();
+        }
+        peer_updates(u);
+      });
+      failed = failing.generate_async(
+          tokens(3), cfg, std::ref(failed_updates), {}, [&](Position) {
+            ++prefill_calls;
+          });
+    });
+    first.wait();
+    ASSERT_EQ(first.finish_reason(), FinishReason::NewTokenLimit);
+    failed.wait();
+    healthy.wait();
+    const auto reason = cancel ? FinishReason::Cancelled : FinishReason::Failed;
+    EXPECT_EQ(failed.finish_reason(), reason);
+    EXPECT_EQ(failed_updates.finish(), reason);
+    EXPECT_EQ(
+        failed.error_message(),
+        cancel ? "" : "executor token constraint failed");
+    EXPECT_EQ(failed_updates.terminal_calls(), 1);
+    EXPECT_TRUE(failed_updates.tokens().empty());
+    EXPECT_FALSE(failed_updates.resource_exhausted());
+    EXPECT_EQ(prefill_calls, 0);
+    EXPECT_EQ(failing.position(), 2);
+    EXPECT_EQ(failed.metrics().n_prefilled_tokens, 0);
+    EXPECT_EQ(healthy.finish_reason(), FinishReason::NewTokenLimit);
+    EXPECT_EQ(peer_updates.tokens(), (std::vector<Token>{7, 7}));
+    EXPECT_EQ(peer.position(), 3);
+    EXPECT_EQ(executor.batch_sizes(), (std::vector<int>{1, 3, 1}));
+
+    auto retry = failing.generate_async(tokens(1), config(1), {});
+    retry.wait();
+    EXPECT_EQ(retry.finish_reason(), FinishReason::Failed);
+    EXPECT_EQ(
+        retry.error_message(),
+        "session cannot continue after an executor failure");
+    failing = Session{};
+    auto next = peer.generate_async(tokens(1), config(1), {});
+    next.wait();
+    EXPECT_EQ(next.finish_reason(), FinishReason::NewTokenLimit);
+    EXPECT_EQ(peer.position(), 5); // Exactly one carried token, no replay.
+    EXPECT_EQ(executor.batch_sizes(), (std::vector<int>{1, 3, 1, 1}));
+    EXPECT_EQ(executor.closed(), std::vector<SessionId>{failed_id});
+    EXPECT_FALSE(executor.has_sampling_state(failed_id));
+  }
+}
+
+TEST(FailureTest, MalformedConstraintErrorIsNotAProviderFailure) {
+  using executorch::extension::llm::batching::Output;
+  enum class Invalid { Owner, Tokens, Slot };
+  class BadDescriptorExecutor : public FakeExecutor {
+   public:
+    Invalid invalid;
+    SessionId owner;
+    SessionId peer;
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& out) override {
+      if (!FakeExecutor::execute(batch, out)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+        const auto& input = batch.inputs[i];
+        if (input.sid == owner &&
+            input.produce_output != (invalid == Invalid::Slot)) {
+          out.outputs[i] = Output::constraint_error(
+              invalid == Invalid::Owner ? peer : owner);
+          if (invalid == Invalid::Tokens) {
+            out.outputs[i]->tokens = {42};
+          }
+        }
+      }
+      return true;
+    }
+  };
+  for (auto invalid : {Invalid::Owner, Invalid::Tokens, Invalid::Slot}) {
+    SCOPED_TRACE(static_cast<int>(invalid));
+    BadDescriptorExecutor executor;
+    executor.invalid = invalid;
+    Fixture fixture(executor, 4, 2);
+    auto owner = open(fixture.runner);
+    executor.owner = last_opened(executor);
+    auto peer = open(fixture.runner);
+    executor.peer = last_opened(executor);
+    Updates updates;
+    auto failed = owner.generate_async(tokens(4), config(1), std::ref(updates));
+    failed.wait();
+    EXPECT_EQ(failed.finish_reason(), FinishReason::Failed);
+    EXPECT_EQ(failed.error_message(), "executor returned an invalid output");
+    EXPECT_TRUE(updates.tokens().empty());
+    EXPECT_EQ(owner.position(), 0);
+    auto healthy = peer.generate_async(tokens(1), config(1), {});
+    healthy.wait();
+    EXPECT_EQ(healthy.finish_reason(), FinishReason::NewTokenLimit);
   }
 }
 

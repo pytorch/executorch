@@ -1,4 +1,5 @@
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+load("@fbcode//tools/build/buck:nvcc_flags.bzl", "get_nvcc_arch_args")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
 
 def define_common_targets(is_fbcode = False):
@@ -17,15 +18,27 @@ def define_common_targets(is_fbcode = False):
     )
 
     runtime.cxx_library(
+        name = "cuda_token_mask_kernel",
+        srcs = ["token_mask_kernel.cu"],
+        exported_headers = ["token_mask_kernel.h"],
+        nvcc_flags = get_nvcc_arch_args() + ["-_NVCC_HOST_COMPILER_FLAG_", "gcc"],
+        external_deps = [("cuda", None, "cuda-lazy")],
+    )
+
+    runtime.cxx_library(
         name = "cuda_executor",
         srcs = [
             "cuda_executor.cpp",
+            "token_mask_rows.cpp",
         ],
         exported_headers = [
             "cuda_executor.h",
+            "draft_mask.h",
+            "token_mask_rows.h",
         ],
         preprocessor_flags = [
             "-DCUDA_AVAILABLE=1",
+            "-DET_CUDA_TOKEN_MASK_KERNEL",
         ],
         visibility = ["PUBLIC"],
         exported_deps = [
@@ -37,7 +50,9 @@ def define_common_targets(is_fbcode = False):
             "//executorch/extension/module:module",
         ],
         deps = [
+            ":cuda_token_mask_kernel",
             "//executorch/extension/cuda:caller_stream",
+            "//executorch/extension/cuda:cuda_allocator",
             "//executorch/extension/llm/batching:executor_utils",
             "//executorch/extension/llm/runner:stats",
             "//executorch/extension/llm/sampler:sampler",
@@ -57,6 +72,16 @@ def define_common_targets(is_fbcode = False):
         ],
         deps = [
             ":step_plan",
+            "//executorch/test/utils:utils",
+        ],
+    )
+
+    cpp_unittest(
+        name = "test_token_mask_rows",
+        srcs = ["test/test_token_mask_rows.cpp"],
+        deps = [
+            ":cuda_executor",
+            "//executorch/extension/tensor:tensor",
             "//executorch/test/utils:utils",
         ],
     )

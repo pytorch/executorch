@@ -91,16 +91,35 @@ Id unsigned_integer(const Json& value, bool positive = false) {
   return result;
 }
 
-void fields(const Json& object, std::initializer_list<const char*> allowed) {
+using FieldList = std::initializer_list<const char*>;
+const FieldList kGenerateFields = {
+    "op",
+    "request_id",
+    "prompt",
+    "prompt_segments",
+    "session_id",
+    "max_new_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "stop",
+    "ignore_eos",
+    "max_new_tokens_is_default"};
+
+bool has_field(FieldList names, const std::string& key) {
+  return std::find(names.begin(), names.end(), key) != names.end();
+}
+
+void fields(
+    const Json& object,
+    FieldList allowed,
+    const std::string* extra = nullptr) {
   if (!object.is_object()) {
     throw std::invalid_argument("expected object");
   }
   for (auto it = object.begin(); it != object.end(); ++it) {
-    bool known = false;
-    for (auto name : allowed) {
-      known |= it.key() == name;
-    }
-    if (!known) {
+    if (!has_field(allowed, it.key()) && (!extra || it.key() != *extra)) {
       throw std::invalid_argument("unsupported field: " + it.key());
     }
   }
@@ -227,7 +246,60 @@ serving::GenerationOptions generation_options(const Json& request) {
   return options;
 }
 
-Json terminal_json(const serving::TerminalEvent& event) {
+// A provider may add data, but cannot change a frame's kind, routing, replay
+// state or standard metadata, even for fields absent from this particular
+// frame.
+void add_metadata(Json& frame, Json extra) {
+  static const FieldList reserved = {
+      "request_id",
+      "session_id",
+      "target_request_id",
+      "op",
+      "token",
+      "done",
+      "error",
+      "code",
+      "reason",
+      "context_overflow",
+      "ready",
+      "multiplexed",
+      "opened",
+      "closed",
+      "reset",
+      "existed",
+      "admitted",
+      "cancelled",
+      "finish_reason",
+      "matched_stop",
+      "generated_token_ids",
+      "supports_image",
+      "supports_video",
+      "supports_ignore_eos",
+      "max_named_sessions",
+      "max_inflight_requests",
+      "default_stop_strings",
+      "prompt_tokens",
+      "completion_tokens",
+      "reused_prompt_tokens",
+      "prefilled_prompt_tokens",
+      "prefill_ms",
+      "decode_ms",
+      "total_ms",
+      "prefill_tok_s",
+      "decode_tok_s",
+      "session_reset_reason"};
+  if (!extra.is_object()) {
+    throw std::invalid_argument("expected extension metadata object");
+  }
+  for (auto& [key, value] : extra.items()) {
+    if (key.empty() || has_field(reserved, key) || frame.contains(key)) {
+      throw std::invalid_argument("invalid extension metadata field");
+    }
+    frame[key] = std::move(value);
+  }
+}
+
+Json terminal_json(const serving::TerminalEvent& event, bool discard = false) {
   if (event.error)
     return failure(*event.error);
   if (event.finish_reason == serving::FinishReason::Failed) {
@@ -237,9 +309,11 @@ Json terminal_json(const serving::TerminalEvent& event) {
   Json out = {
       {"done", true},
       {"finish_reason",
-       event.finish_reason == serving::FinishReason::Length ? "length"
-                                                            : "stop"},
-      {"cancelled", event.finish_reason == serving::FinishReason::Cancelled},
+       !discard && event.finish_reason == serving::FinishReason::Length
+           ? "length"
+           : "stop"},
+      {"cancelled",
+       discard || event.finish_reason == serving::FinishReason::Cancelled},
       {"prompt_tokens", s.prompt_tokens},
       {"completion_tokens", s.completion_tokens},
       {"reused_prompt_tokens", s.reused_prompt_tokens},
@@ -253,14 +327,19 @@ Json terminal_json(const serving::TerminalEvent& event) {
       {"decode_tok_s",
        s.decode_ms > 0 ? s.completion_tokens * 1000.0 / s.decode_ms : 0},
       {"session_reset_reason", s.session_reset_reason}};
-  out["matched_stop"] = s.matched_stop ? nlohmann::json(*s.matched_stop)
-                                       : nlohmann::json(nullptr);
-  if (s.generated_token_ids)
+  out["matched_stop"] = !discard && s.matched_stop
+      ? nlohmann::json(*s.matched_stop)
+      : nlohmann::json(nullptr);
+  if (!discard && s.generated_token_ids)
     out["generated_token_ids"] = *s.generated_token_ids;
   return out;
 }
 
 struct Operation {
+  bool requires_proof = false;
+  bool proof_failed = false;
+  // A cold compile binds this on the preparation thread before generation.
+  std::shared_ptr<GenerationOutputProof> proof;
   Id id;
   bool control = false;
   // A session close or reset: it frees capacity, so it has its own budget.
@@ -333,11 +412,22 @@ class Worker {
            // @lint-ignore CLANGTIDY facebook-hte-Deprecated
            {"max_inflight_requests", config_.max_inflight_requests}});
       // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      if (const auto& provider = config_.constraint_provider) {
+        if (!provider->compile || provider->request_field.empty() ||
+            has_field(kGenerateFields, provider->request_field)) {
+          throw std::invalid_argument("invalid generation constraint provider");
+        }
+        add_metadata(ready, provider->capabilities);
+      }
       if (config_.supports_image.has_value()) {
         // @lint-ignore CLANGTIDY facebook-hte-Deprecated
         ready["supports_image"] = *config_.supports_image;
       }
-      queue_.push_back({nullptr, ready.dump() + "\n", false});
+      auto hello = ready.dump() + "\n";
+      if (hello.size() > config_.max_frame_bytes) {
+        throw std::invalid_argument("ready frame exceeds limit");
+      }
+      queue_.push_back({nullptr, std::move(hello), false});
       writer_ = std::thread([this] { write_loop(); });
       read_loop();
     } catch (...) {
@@ -362,16 +452,44 @@ class Worker {
       hooks_.checkpoint(point, id);
   }
 
+  // mutex_ held. A frame already handed to the single writer precedes any
+  // subsequent cancel acknowledgement. Drop only this operation's unsent text.
+  void discard_text(const std::shared_ptr<Operation>& op) {
+    queue_.erase(
+        std::remove_if(
+            queue_.begin(),
+            queue_.end(),
+            [&](const Frame& f) { return f.operation == op && !f.terminal; }),
+        queue_.end());
+    op->bytes = op->frames = 0;
+  }
+
   void complete(const std::shared_ptr<Operation>& op, Json message) {
     // mutex_ held; one terminal slot of max_frame_bytes reserved per operation.
     if (op->terminal)
       return;
     op->terminal = true;
-    if (op->overflow)
+    if (op->proof_failed)
+      message = failure("internal", "generation output metadata invalid");
+    else if (op->overflow)
       message = failure("slow_consumer", "worker output backlog exceeded");
     message["request_id"] = op->id;
-    auto bytes =
-        message.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
+    std::string bytes;
+    try {
+      bytes = message.dump(
+                  -1,
+                  ' ',
+                  false,
+                  op->requires_proof ? Json::error_handler_t::strict
+                                     : Json::error_handler_t::replace) +
+          "\n";
+    } catch (const Json::exception&) {
+      bytes = Json({{"request_id", op->id},
+                    {"error", "invalid terminal metadata"},
+                    {"code", "internal"}})
+                  .dump() +
+          "\n";
+    }
     if (bytes.size() > config_.max_frame_bytes) {
       bytes = Json({{"request_id", op->id},
                     {"error", "terminal frame exceeds limit"},
@@ -392,28 +510,69 @@ class Worker {
       if (failed_ || op->terminal)
         return;
       if (const auto* terminal = std::get_if<serving::TerminalEvent>(&event)) {
-        complete(op, terminal_json(*terminal));
+        // Cancellation may beat delivery of an already settled natural stop.
+        // With unsent proof-bearing frames discarded, no replay is valid.
+        const bool discard = op->requires_proof &&
+            (op->cancelled ||
+             terminal->finish_reason == serving::FinishReason::Cancelled);
+        auto message = terminal_json(*terminal, discard);
+        if (op->requires_proof && !discard && message.value("done", false)) {
+          try {
+            const auto proof = std::atomic_load(&op->proof);
+            const auto& ids = terminal->stats.generated_token_ids;
+            Json extra = Json::object();
+            if (proof && ids && proof->finish(*ids, extra) && !extra.empty()) {
+              add_metadata(message, std::move(extra));
+            } else {
+              op->proof_failed = true;
+            }
+          } catch (...) {
+            op->proof_failed = true;
+          }
+        }
+        complete(op, std::move(message));
         return;
       }
-      if (op->overflow)
+      if (op->overflow || (op->requires_proof && op->cancelled))
         return;
-      auto bytes = Json({{"request_id", op->id},
-                         {"token", std::get<serving::TextEvent>(event).text}})
-                       .dump(-1, ' ', false, Json::error_handler_t::replace) +
-          "\n";
-      if (bytes.size() > config_.max_frame_bytes ||
+      const auto& text = std::get<serving::TextEvent>(event).text;
+      Json frame = {{"request_id", op->id}, {"token", text}};
+      std::string bytes;
+      if (op->requires_proof) {
+        try {
+          const auto proof = std::atomic_load(&op->proof);
+          Json extra = Json::object();
+          std::optional<std::string> replacement;
+          if (proof && proof->annotate_for_wire(text, extra, replacement) &&
+              !extra.empty()) {
+            if (replacement) {
+              // A provider may account for the wire's normal Unicode repair,
+              // never rewrite text or request replacement for its metadata.
+              if (Json(*replacement).dump() !=
+                  frame.at("token").dump(
+                      -1, ' ', false, Json::error_handler_t::replace)) {
+                throw std::invalid_argument("inconsistent rendered text");
+              }
+              frame["token"] = std::move(*replacement);
+            }
+            add_metadata(frame, std::move(extra));
+            bytes = frame.dump() + "\n";
+          } else {
+            op->proof_failed = true;
+          }
+        } catch (...) {
+          op->proof_failed = true;
+        }
+      } else {
+        bytes =
+            frame.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
+      }
+      if (op->proof_failed || bytes.size() > config_.max_frame_bytes ||
           op->frames >= config_.token_frames_per_request ||
           bytes.size() > config_.token_bytes_per_request - op->bytes) {
         op->overflow = op->cancelled = true;
         cancel = op->handle;
-        // Discard unsent text only with an explicit failure terminal.
-        for (auto it = queue_.begin(); it != queue_.end();) {
-          if (it->operation == op && !it->terminal)
-            it = queue_.erase(it);
-          else
-            ++it;
-        }
-        op->bytes = op->frames = 0;
+        discard_text(op);
       } else {
         ++op->frames;
         op->bytes += bytes.size();
@@ -464,25 +623,51 @@ class Worker {
         response["admitted"] = false;
         complete(op, std::move(response));
       } else if (name == "generate") {
+        const auto& provider = config_.constraint_provider;
         fields(
             message,
-            {"op",
-             "request_id",
-             "prompt",
-             "prompt_segments",
-             "session_id",
-             "max_new_tokens",
-             "temperature",
-             "top_p",
-             "top_k",
-             "seed",
-             "stop",
-             "ignore_eos",
-             "max_new_tokens_is_default"});
+            kGenerateFields,
+            provider ? &provider->request_field : nullptr);
         std::optional<std::string> key;
         if (message.contains("session_id"))
           key = session_key(message);
         auto options = generation_options(message);
+        if (provider && message.contains(provider->request_field)) {
+          auto& spec = message.at(provider->request_field);
+          if (!spec.is_string() || spec.get_ref<const std::string&>().empty() ||
+              spec.get_ref<const std::string&>().size() > 65536 ||
+              options.ignore_eos) {
+            throw std::invalid_argument(
+                "invalid generation constraint options");
+          }
+          op->requires_proof = provider->requires_output_proof;
+          auto bind = [op](PreparedGenerationConstraint prepared) {
+            if (!prepared.constraint ||
+                op->requires_proof != bool(prepared.proof)) {
+              throw std::invalid_argument("incomplete generation constraint");
+            }
+            std::atomic_store(&op->proof, std::move(prepared.proof));
+            return std::move(prepared.constraint);
+          };
+          auto& descriptor = spec.get_ref<std::string&>();
+          if (provider->lookup) {
+            try {
+              auto hit = provider->lookup(descriptor);
+              if (hit.constraint || hit.proof) {
+                options.sampling.constraint = bind(std::move(hit));
+              }
+            } catch (...) {
+              throw std::invalid_argument("constraint cache lookup failed");
+            }
+          }
+          if (!options.sampling.constraint) {
+            options.prepare_constraint = [bind,
+                                          compile = provider->compile,
+                                          spec = std::move(descriptor)] {
+              return bind(compile(spec));
+            };
+          }
+        }
         // Register first. This serial reader retains op through handle binding,
         // even if a callback publishes its terminal and the writer retires it.
         auto sink = [this, weak = std::weak_ptr<Operation>(op)](
@@ -553,6 +738,9 @@ class Worker {
           const auto it = operations_.find(target);
           if (it != operations_.end() && !it->second->terminal) {
             it->second->cancelled = true;
+            if (it->second->requires_proof) {
+              discard_text(it->second);
+            }
             cancel = it->second->handle;
           }
           complete(op, {{"cancelled", true}});

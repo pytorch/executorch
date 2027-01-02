@@ -16,6 +16,7 @@
 
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -26,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -34,11 +36,15 @@
 
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/test/fake_executor.h>
+#include <executorch/extension/llm/batching/token_constraint.h>
 
 namespace {
 namespace batching = executorch::extension::llm::batching;
 namespace serving = executorch::extension::llm::serving;
+using executorch::examples::llm_server::GenerationConstraintProvider;
+using executorch::examples::llm_server::GenerationOutputProof;
 using executorch::examples::llm_server::MultiplexedWorkerConfig;
+using executorch::examples::llm_server::PreparedGenerationConstraint;
 using executorch::examples::llm_server::testing::Checkpoint;
 using executorch::examples::llm_server::testing::run_multiplexed_worker;
 using executorch::examples::llm_server::testing::WorkerTestHooks;
@@ -48,11 +54,14 @@ using namespace std::chrono_literals;
 class Tokenizer : public tokenizers::Tokenizer {
  public:
   std::string piece = "x\n\"";
+  std::function<void()> before_decode;
   tokenizers::Error load(const std::string&) override {
     return tokenizers::Error::Ok;
   }
   tokenizers::Result<std::string> decode(uint64_t, uint64_t, bool)
       const override {
+    if (before_decode)
+      before_decode();
     return piece;
   }
   tokenizers::Result<std::vector<uint64_t>>
@@ -69,6 +78,20 @@ class Tokenizer : public tokenizers::Tokenizer {
 
 class Executor : public batching::testing::FakeExecutor {
  public:
+  bool supports_token_constraints() const override {
+    return true;
+  }
+  std::atomic<size_t> constrained_generations{0};
+  void set_sampling(
+      batching::SessionId session,
+      const batching::SamplingParams& params,
+      std::optional<uint64_t> seed) override {
+    if (params.constraint) {
+      ++constrained_generations;
+    }
+    FakeExecutor::set_sampling(session, params, seed);
+  }
+
   // Installed before start(); invoked only on the engine thread.
   std::function<void(std::size_t)> before_execute;
 
@@ -148,6 +171,9 @@ class ProtocolTest : public ::testing::Test {
     ASSERT_TRUE(ready.value("ready", false));
     ASSERT_TRUE(ready.value("multiplexed", false));
     ASSERT_TRUE(ready.value("supports_ignore_eos", false));
+    ASSERT_EQ(
+        ready.value("supports_fixture_constraint", false),
+        config.constraint_provider.has_value());
     ASSERT_FALSE(ready.contains("request_id"));
     ASSERT_EQ(ready.at("max_named_sessions"), max_sessions);
     ASSERT_EQ(ready.at("max_inflight_requests"), config.max_inflight_requests);
@@ -660,6 +686,363 @@ TEST_F(ProtocolTest, StrictFieldsAndUnsupportedModalitiesAreIsolated) {
   }
   send({{"op", "close"}, {"request_id", id}, {"session_id", "absent"}});
   EXPECT_TRUE(receive().value("closed", false));
+  EXPECT_EQ(finish(), 0);
+}
+
+class AcceptAll final : public batching::TokenConstraint {
+ public:
+  std::unique_ptr<batching::TokenConstraint> fork() const override {
+    return std::make_unique<AcceptAll>();
+  }
+  bool accept(batching::Token) override {
+    return true;
+  }
+  bool terminated() const override {
+    return false;
+  }
+  bool fill_mask(int32_t* words, size_t count) const override {
+    std::fill_n(words, count, -1);
+    return true;
+  }
+};
+
+GenerationConstraintProvider fixture_provider() {
+  GenerationConstraintProvider provider;
+  provider.request_field = "fixture_constraint";
+  provider.capabilities = {{"supports_fixture_constraint", true}};
+  return provider;
+}
+
+class CountingProof final : public GenerationOutputProof {
+ public:
+  explicit CountingProof(std::string mode) : mode_(std::move(mode)) {}
+  bool annotate(const std::string& text, Json& fields) override {
+    if (mode_ == "reserved") {
+      fields["done"] = true;
+    } else {
+      fields["piece_ordinal"] = pieces_++;
+      fields["piece_bytes"] = text.size();
+    }
+    return true;
+  }
+  bool annotate_for_wire(
+      const std::string& text,
+      Json& fields,
+      std::optional<std::string>& replacement) override {
+    if (mode_ == "other text")
+      replacement = "not the ordinary rendering";
+    if (mode_ == "replace" || mode_ == "bad metadata") {
+      EXPECT_EQ(text, "\xe2\x82");
+      replacement = "\xef\xbf\xbd";
+      fields["size"] = replacement->size();
+      if (mode_ == "bad metadata")
+        fields["unrelated"] = "\xff";
+      return true;
+    }
+    return GenerationOutputProof::annotate_for_wire(text, fields, replacement);
+  }
+  bool finish(const std::vector<uint64_t>& ids, Json& fields) override {
+    fields["receipt_size"] = ids.size();
+    if (mode_ == "throw")
+      throw std::runtime_error("private diagnostics");
+    return true;
+  }
+
+ private:
+  std::string mode_;
+  size_t pieces_ = 0;
+};
+
+MultiplexedWorkerConfig proof_config() {
+  MultiplexedWorkerConfig config;
+  auto provider = fixture_provider();
+  provider.requires_output_proof = true;
+  provider.compile = [](const std::string& spec) {
+    return PreparedGenerationConstraint{
+        std::make_shared<AcceptAll>(),
+        spec == "no proof" ? nullptr : std::make_shared<CountingProof>(spec)};
+  };
+  provider.lookup = [make = provider.compile](const std::string& spec) {
+    return spec == "cached" ? make(spec) : PreparedGenerationConstraint{};
+  };
+  config.constraint_provider = std::move(provider);
+  return config;
+}
+
+TEST_F(
+    ProtocolTest,
+    OutputProofIsBoundOnColdAndWarmPathsAndCannotOverrideProtocol) {
+  start(proof_config());
+  for (const char* mode : {"cold", "reserved", "cached", "throw", "no proof"}) {
+    auto request = generate(1, 2);
+    request["fixture_constraint"] = mode;
+    send(request);
+    size_t count = 0;
+    Json result;
+    do {
+      result = receive();
+      ASSERT_EQ(result.at("request_id"), 1);
+      if (result.contains("token")) {
+        EXPECT_EQ(result.at("piece_ordinal"), count++);
+        EXPECT_EQ(result.at("piece_bytes"), tokenizer_.piece.size());
+      }
+    } while (result.contains("token"));
+    if (std::string(mode) == "cold" || std::string(mode) == "cached") {
+      EXPECT_TRUE(result.value("done", false));
+      EXPECT_EQ(count, 2u);
+      EXPECT_EQ(
+          result.at("receipt_size"), result.at("generated_token_ids").size());
+    } else {
+      EXPECT_FALSE(result.contains("done"));
+      EXPECT_TRUE(result.contains("error"));
+      EXPECT_FALSE(result.contains("generated_token_ids"));
+      EXPECT_FALSE(result.contains("receipt_size"));
+      EXPECT_EQ(result.dump().find("private diagnostics"), std::string::npos);
+      if (std::string(mode) != "throw")
+        EXPECT_EQ(count, 0u);
+    }
+  }
+  send(generate(1, 1));
+  auto plain = receive();
+  EXPECT_TRUE(plain.contains("token"));
+  EXPECT_FALSE(plain.contains("piece_ordinal"));
+  auto terminal = receive();
+  EXPECT_TRUE(terminal.value("done", false));
+  EXPECT_FALSE(terminal.contains("receipt_size"));
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(
+    ProtocolTest,
+    TextRepairRequiresExplicitExactProjectionAndStrictMetadata) {
+  tokenizer_.piece = "\xe2\x82";
+  start(proof_config());
+  for (const char* mode : {"cold", "other text", "bad metadata", "replace"}) {
+    auto request = generate(1, 1);
+    request["fixture_constraint"] = mode;
+    send(request);
+    const auto frame = receive();
+    if (std::string(mode) == "replace") {
+      EXPECT_EQ(frame.at("token"), "\xef\xbf\xbd");
+      EXPECT_EQ(frame.at("size"), 3);
+      EXPECT_TRUE(receive().value("done", false));
+    } else {
+      EXPECT_TRUE(frame.contains("error"));
+      EXPECT_FALSE(frame.contains("token"));
+      EXPECT_FALSE(frame.contains("generated_token_ids"));
+    }
+  }
+  // No provider needed for the original ordinary serializer.
+  send(generate(1, 1));
+  EXPECT_EQ(receive().at("token"), "\xef\xbf\xbd");
+  EXPECT_TRUE(receive().value("done", false));
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(
+    ProtocolTest,
+    CancelBeforeProofDeliveryDiscardsLateReplayAndAnnotations) {
+  auto decoding = gate();
+  tokenizer_.before_decode = [decoding] { decoding->pause(); };
+  start(proof_config());
+  auto request = generate(1, 1);
+  request["fixture_constraint"] = "cached";
+  send(request);
+  ASSERT_TRUE(decoding->wait());
+  send({{"op", "cancel"}, {"request_id", 2}, {"target_request_id", 1}});
+  ASSERT_EQ(receive().at("request_id"), 2);
+  decoding->release();
+  auto terminal = receive();
+  ASSERT_EQ(terminal.at("request_id"), 1);
+  EXPECT_TRUE(terminal.value("done", false));
+  EXPECT_TRUE(terminal.value("cancelled", false));
+  EXPECT_EQ(terminal.at("finish_reason"), "stop");
+  EXPECT_TRUE(terminal.at("matched_stop").is_null());
+  EXPECT_FALSE(terminal.contains("generated_token_ids"));
+  EXPECT_FALSE(terminal.contains("receipt_size"));
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, ColdGrammarCompileDoesNotBlockWireCancellation) {
+  auto compiling = gate();
+  MultiplexedWorkerConfig config;
+  config.constraint_provider = fixture_provider();
+  config.constraint_provider->compile = [compiling](const std::string&) {
+    compiling->pause();
+    return PreparedGenerationConstraint{std::make_shared<AcceptAll>(), nullptr};
+  };
+  start(config);
+  auto request = generate(1, 1);
+  request["fixture_constraint"] = "fixture";
+  send(request);
+  ASSERT_TRUE(compiling->wait());
+  send({{"op", "cancel"}, {"request_id", 2}, {"target_request_id", 1}});
+  const auto ack = receive();
+  EXPECT_EQ(ack.at("request_id"), 2);
+  EXPECT_TRUE(ack.value("cancelled", false));
+  compiling->release();
+  const auto done = receive();
+  EXPECT_EQ(done.at("request_id"), 1);
+  EXPECT_TRUE(done.value("cancelled", false));
+  EXPECT_TRUE(executor_.seen().empty());
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, ColdGrammarDoesNotBlockPlainOrCachedPeersOrOvertakeFence) {
+  auto compiling = gate();
+  MultiplexedWorkerConfig config;
+  config.constraint_provider = fixture_provider();
+  config.constraint_provider->lookup = [](const std::string& tag) {
+    return PreparedGenerationConstraint{
+        tag == "warm" ? std::make_shared<AcceptAll>() : nullptr, nullptr};
+  };
+  config.constraint_provider->compile = [compiling](const std::string& tag) {
+    EXPECT_EQ(tag, "cold");
+    compiling->pause();
+    return PreparedGenerationConstraint{std::make_shared<AcceptAll>(), nullptr};
+  };
+  start(config);
+  auto cold = generate(1, 1);
+  cold["session_id"] = "busy";
+  cold["fixture_constraint"] = "cold";
+  send(cold);
+  ASSERT_TRUE(compiling->wait());
+  send({{"op", "close"}, {"request_id", 2}, {"session_id", "busy"}});
+  auto successor = generate(3, 1);
+  successor["session_id"] = "busy";
+  send(successor);
+  for (uint64_t id : {4, 5}) {
+    auto peer = generate(id, 1);
+    if (id == 5)
+      peer["fixture_constraint"] = "warm";
+    send(peer);
+    Json event;
+    do {
+      event = receive();
+      ASSERT_EQ(event.at("request_id"), id);
+    } while (event.contains("token"));
+    ASSERT_TRUE(event.value("done", false)) << event;
+  }
+  EXPECT_EQ(executor_.constrained_generations.load(), 1u);
+  compiling->release();
+  auto terminal = receive();
+  EXPECT_EQ(terminal.at("request_id"), 1);
+  EXPECT_TRUE(terminal.value("cancelled", false));
+  auto closed = receive();
+  EXPECT_EQ(closed.at("request_id"), 2);
+  EXPECT_TRUE(closed.value("closed", false));
+  Json next;
+  do {
+    next = receive();
+    ASSERT_EQ(next.at("request_id"), 3);
+  } while (next.contains("token"));
+  EXPECT_TRUE(next.value("done", false));
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, ColdGrammarQueueUsesAdmissionAndShutdownJoinsCompiler) {
+  auto compiling = gate();
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  MultiplexedWorkerConfig config;
+  config.constraint_provider = fixture_provider();
+  config.constraint_provider->compile = [compiling, calls](const std::string&) {
+    ++*calls;
+    compiling->pause();
+    return PreparedGenerationConstraint{std::make_shared<AcceptAll>(), nullptr};
+  };
+  start(config, 4, /*max_requests=*/2);
+  auto cold = generate(1, 1);
+  cold["fixture_constraint"] = "cold";
+  send(cold);
+  ASSERT_TRUE(compiling->wait());
+  cold["request_id"] = 2;
+  send(cold);
+  send(generate(3, 1));
+  auto full = receive();
+  ASSERT_EQ(full.at("request_id"), 3);
+  EXPECT_EQ(full.at("code"), "capacity_exhausted");
+  // A queued miss can be cancelled and release its slot even though the
+  // compiler is still busy with another request.
+  send({{"op", "cancel"}, {"request_id", 4}, {"target_request_id", 2}});
+  std::set<uint64_t> cancelled;
+  for (int i = 0; i < 2; ++i) {
+    auto event = receive();
+    ASSERT_TRUE(event.value("cancelled", false)) << event;
+    cancelled.insert(event.at("request_id").get<uint64_t>());
+  }
+  EXPECT_EQ(cancelled, (std::set<uint64_t>{2, 4}));
+  close(input_[1]);
+  input_[1] = -1;
+  // EOF calls shutdown. Even a cancelled active compile owns its callback
+  // until it returns. No detached work may outlive the worker.
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (runtime_->info().ready && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  ASSERT_FALSE(runtime_->info().ready);
+  EXPECT_EQ(result_.wait_for(0ms), std::future_status::timeout);
+  compiling->release();
+  ASSERT_EQ(result_.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(result_.get(), 0);
+  EXPECT_EQ(calls->load(), 1);
+  EXPECT_TRUE(executor_.seen().empty());
+}
+
+TEST_F(ProtocolTest, ConfiguredConstraintRejectedOnUnconfiguredWorker) {
+  start();
+  auto request = generate(1);
+  request["fixture_constraint"] = "{}";
+  send(request);
+  auto error = receive();
+  EXPECT_EQ(error.at("request_id"), 1);
+  EXPECT_EQ(error.at("code"), "invalid_argument");
+  EXPECT_TRUE(executor_.seen().empty());
+}
+
+TEST_F(ProtocolTest, ConfiguredConstraintIsRequestLocalAndFailsClosed) {
+  MultiplexedWorkerConfig config;
+  config.constraint_provider = fixture_provider();
+  config.constraint_provider->compile =
+      [](const std::string& spec) -> PreparedGenerationConstraint {
+    if (spec == "null matcher")
+      return {};
+    if (spec != "fixture")
+      throw std::invalid_argument("invalid structural tag");
+    return PreparedGenerationConstraint{std::make_shared<AcceptAll>(), nullptr};
+  };
+  start(config);
+  uint64_t id = 0;
+  for (auto invalid : std::vector<Json>{
+           nullptr,
+           Json::object(),
+           "",
+           "bad spec",
+           "null matcher",
+           std::string(65537, 'x')}) {
+    auto request = generate(++id, 1);
+    request["fixture_constraint"] = invalid;
+    send(request);
+    auto error = receive();
+    EXPECT_EQ(error.at("request_id"), id);
+    EXPECT_EQ(error.at("code"), "invalid_argument");
+  }
+  auto ignore = generate(++id, 1);
+  ignore["fixture_constraint"] = "fixture";
+  ignore["ignore_eos"] = true;
+  send(ignore);
+  EXPECT_EQ(receive().at("code"), "invalid_argument");
+  EXPECT_TRUE(executor_.seen().empty());
+  for (bool constrained : {true, false}) {
+    auto request = generate(++id, 1);
+    if (constrained)
+      request["fixture_constraint"] = "fixture";
+    send(request);
+    Json event;
+    do {
+      event = receive();
+    } while (event.contains("token"));
+    ASSERT_TRUE(event.value("done", false)) << event;
+    EXPECT_EQ(executor_.constrained_generations.load(), 1u);
+  }
   EXPECT_EQ(finish(), 0);
 }
 

@@ -31,7 +31,7 @@
 // An Input's slice covers absolute positions [position + offset,
 // position + offset + size). Call that range's upper bound the input's end.
 //
-// Committing:
+// Committing (except for an owner reporting a constraint error; see execute):
 //   - Every input commits its slice.
 //   - An input with produce_output also commits all but the last token of its
 //     Output, consecutively from the input's end, leaving the session at
@@ -129,6 +129,10 @@ class ET_EXPERIMENTAL Executor {
     return std::nullopt;
   }
 
+  virtual bool supports_token_constraints() const {
+    return false;
+  }
+
   // Installs the session's sampling policy, immediately before the generation's
   // tasks are submitted, and holds until the next generation replaces it, so it
   // does not ride on each input.
@@ -167,10 +171,15 @@ class ET_EXPERIMENTAL Executor {
   // splits inside execute; it cannot constrain what the runner sends.
   //
   // An entry is nullopt exactly when its input had produce_output unset, as on
-  // the leading chunks of a prompt, whose predictions are discarded. Otherwise
-  // Output::tokens carries every token that input produced: usually one, but a
-  // speculative executor returns the tokens it accepted plus the model's own
-  // next token.
+  // the leading chunks of a prompt, whose predictions are discarded.
+  // Normally Output::tokens is nonempty: usually one token, or for a
+  // speculative executor the accepted tokens plus the model's own next token.
+  // On a constraint failure isolated to that output-producing input's owner,
+  // return Output::constraint_error(input.sid) in its slot (no tokens), answer
+  // the other inputs normally, and return true. No slice or token for that
+  // session in this batch is known to have committed. Runner poisons it even
+  // when cancellation wins; other sessions keep their results. If a failure
+  // cannot be isolated to one owner, fail the batch instead.
   //
   // No position is reported: the runner tracks length from what it fed and, by
   // the rule above, which returned tokens committed. A rejected speculative

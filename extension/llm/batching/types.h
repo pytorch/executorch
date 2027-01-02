@@ -192,10 +192,15 @@ using InputPayload ET_EXPERIMENTAL =
 
 // Sampling policy for a generation. Installed on the session before its tasks
 // are submitted, so it does not ride on every Input.
+class TokenConstraint;
+
 struct ET_EXPERIMENTAL SamplingParams {
   float temperature = 0.0f;
   float top_p = 1.0f;
   std::int32_t top_k = 0;
+  // At submission, an initial cursor. Runner gives each generation and its
+  // executor a private fork, even if callers reuse one GenConfig.
+  std::shared_ptr<TokenConstraint> constraint = nullptr;
 };
 
 struct ET_EXPERIMENTAL Input {
@@ -218,6 +223,11 @@ struct ET_EXPERIMENTAL Output {
   // What this input produced: usually one token, can be more than one for
   // speculative decoding
   std::vector<Token> tokens;
+  bool constraint_failed = false;
+
+  static Output constraint_error(SessionId sid) {
+    return {sid, {}, true};
+  }
 };
 
 struct ET_EXPERIMENTAL Task {

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from signal import Signals
 from typing import Callable, Optional, Sequence
 
+from .worker_extension import GenerationWireReader, WorkerWireExtension, validate_fields
 from .worker_client import (
     _decode_worker_json,
     _PROCESS_WAIT_TIMEOUT_SECONDS,
@@ -38,6 +39,10 @@ _INT64_MIN = -(2**63)
 # Give the process watcher a turn to observe termination after stdout closes,
 # without delaying cleanup of a worker that stays alive.
 _STARTUP_EXIT_WAIT_SECONDS = 0.1
+
+
+class _CancelledAtLength(WorkerError):
+    """A contradictory terminal that nevertheless unambiguously settles its operation."""
 
 
 class _WorkerOutputClosed(WorkerError):
@@ -69,7 +74,7 @@ def _validate_integer(value, name, low, high):
 def _validate_limits(**limits):
     for name, value in limits.items():
         if type(value) is not int or value < (0 if name == "max_named_sessions" else 1):
-            raise WorkerError(f"invalid {name}: {value!r}")
+            raise WorkerError(f"invalid {name}")
 
 
 async def _startup_exit_error(proc):
@@ -158,6 +163,8 @@ class _Request:
     cancel_requested: bool = False
     cancel_pending: bool = False
     tokens: deque[str] = field(default_factory=deque)
+    extension: Optional[GenerationWireReader] = None
+    bad_extension: bool = False
     token_chars: int = 0
     local_error: Optional[WorkerError] = None
     on_first_text: Optional[Callable[[float], None]] = None
@@ -279,6 +286,7 @@ class MultiplexedWorkerClient:
         *,
         supports_image: bool | None = None,
         supports_video: bool = False,
+        model_extension: Optional[WorkerWireExtension] = None,
     ):
         _validate_limits(
             max_named_sessions=max_named_sessions,
@@ -302,6 +310,9 @@ class MultiplexedWorkerClient:
         self.supports_ignore_eos = supports_ignore_eos
         self.supports_image = supports_image
         self.supports_video = supports_video
+        self.model_extension = model_extension
+        if model_extension is not None:
+            validate_fields(model_extension)
         self.max_named_sessions = max_named_sessions
         self.max_inflight_requests = max_inflight_requests
         self._mailbox_capacity = mailbox_capacity
@@ -609,7 +620,7 @@ class MultiplexedWorkerClient:
                 self._fail(WorkerError("worker writer interrupted"))
             raise
         except BaseException as error:  # noqa: B036 - settle transport failures
-            self._fail(WorkerError(f"worker write failed: {error}"))
+            self._fail(WorkerError("worker write failed"))
 
     @staticmethod
     def _validate_message(msg):  # noqa: C901
@@ -622,7 +633,7 @@ class MultiplexedWorkerClient:
         if "cancelled" in msg and "done" not in msg:
             kinds.append("cancelled")
         if len(kinds) != 1:
-            raise WorkerError(f"invalid worker response shape: {msg}")
+            raise WorkerError("invalid worker response shape")
         kind = kinds[0]
         value = msg[kind]
         if kind in ("token", "error"):
@@ -649,8 +660,6 @@ class MultiplexedWorkerClient:
         for flag, expected_kind in (("existed", "closed"), ("admitted", "error")):
             if flag in msg and (kind != expected_kind or type(msg[flag]) is not bool):
                 raise WorkerError(f"invalid worker {flag} flag")
-        if kind == "done":
-            MultiplexedWorkerClient._validate_generation_terminal(msg)
         return kind
 
     @staticmethod
@@ -691,8 +700,6 @@ class MultiplexedWorkerClient:
             raise WorkerError("invalid worker finish_reason")
         if "cancelled" in msg and type(msg["cancelled"]) is not bool:
             raise WorkerError("invalid worker cancelled flag")
-        if msg.get("cancelled") and msg.get("finish_reason") != "stop":
-            raise WorkerError("cancelled completion must have finish_reason stop")
         if "session_reset_reason" in msg and not isinstance(
             msg["session_reset_reason"], str
         ):
@@ -702,6 +709,37 @@ class MultiplexedWorkerClient:
             or any(type(t) is not int or t < 0 for t in msg["generated_token_ids"])
         ):
             raise WorkerError("invalid worker generated_token_ids")
+        if msg.get("cancelled") and msg.get("finish_reason") != "stop":
+            if msg.get("finish_reason") == "length":
+                raise _CancelledAtLength(
+                    "cancelled completion must have finish_reason stop"
+                )
+            raise WorkerError("cancelled completion must have finish_reason stop")
+
+    @staticmethod
+    def _wire_error(msg, *, redact):
+        code = msg.get("code")
+        if redact and code not in {
+            "invalid_argument",
+            "not_ready",
+            "session_not_found",
+            "session_busy",
+            "capacity_exhausted",
+            "session_capacity_exhausted",
+            "internal",
+            "context_length_exceeded",
+            "device_memory_exhausted",
+            "unsupported_parameter",
+            "unsupported_session",
+        }:
+            code = "internal"
+        return WorkerError(
+            "worker extension operation failed" if redact else msg["error"],
+            code=code,
+            admitted=msg.get("admitted"),
+            context_overflow=msg.get("context_overflow"),
+            reason=None if redact else msg.get("reason"),
+        )
 
     def _dispatch_cancel(self, msg, kind):
         control = self._controls[msg["request_id"]]
@@ -717,7 +755,9 @@ class MultiplexedWorkerClient:
         ):
             target.tokens.clear()
             target.token_chars = 0
-            target.local_error = WorkerError(msg["error"], code=msg.get("code"))
+            cancel_error = self._wire_error(msg, redact=target.extension is not None)
+            # This ACK belongs to the cancel control, not generation admission.
+            target.local_error = WorkerError(str(cancel_error), code=cancel_error.code)
             target.changed.set()
         for pending in self._requests.values():
             if pending.cancel_pending and not pending.completion.done():
@@ -731,18 +771,68 @@ class MultiplexedWorkerClient:
             or state.token_chars + len(token) > self._max_buffered_chars
         )
 
+    def _extension_error(self, state, error, *, terminal):
+        # The operation is known and already sent. Never publish queued or
+        # future bytes from it, but keep its wire reservation until settlement.
+        state.tokens.clear()
+        state.token_chars = 0
+        state.bad_extension = True
+        state.local_error = WorkerError(
+            str(error), code=self.model_extension.error_code
+        )
+        state.on_first_text = None
+        if terminal:
+            self._complete(state, state.local_error)
+        else:
+            self._cancel(state)
+            state.changed.set()
+
     def _dispatch(self, msg, kind):
+        ext = self.model_extension
+        misplaced = ext is not None and (
+            (kind != "token" and not ext.text_fields.isdisjoint(msg))
+            or (kind != "done" and not ext.terminal_fields.isdisjoint(msg))
+        )
         request_id = msg["request_id"]
         if request_id in self._controls:
+            if misplaced:
+                raise WorkerError("extension metadata on cancel control")
             self._dispatch_cancel(msg, kind)
             return
         state = self._requests.get(request_id)
         if state is None or not state.sending or state.completion.done():
             raise WorkerError(f"response for inactive request {request_id}")
+        if kind == "done" and state.op == "generate":
+            try:
+                self._validate_generation_terminal(msg)
+            except _CancelledAtLength as error:
+                # Only a proof-bearing request has a quarantine lifecycle. The
+                # validator has already checked all general protocol statistics.
+                if state.extension is None:
+                    raise
+                self._extension_error(state, error, terminal=True)
+                return
+        if misplaced:
+            if state.op != "generate" or kind not in ("token", "done", "error"):
+                raise WorkerError("extension metadata on wrong wire event")
+            self._extension_error(
+                state, "misplaced extension metadata", terminal=kind != "token"
+            )
+            return
         if kind == "token" and state.op == "generate":
             if state.local_error is not None or state.consumed:
                 return
             token = msg["token"]
+            try:
+                if state.extension is not None:
+                    token = state.extension.text(token, msg)
+                elif ext is not None and not ext.text_fields.isdisjoint(msg):
+                    raise WorkerError(
+                        "unexpected extension metadata on ordinary stream"
+                    )
+            except WorkerError as error:
+                self._extension_error(state, error, terminal=False)
+                return
             if token and state.on_first_text is not None:
                 self._loop.call_soon(state.on_first_text, time.monotonic())
                 state.on_first_text = None
@@ -759,16 +849,34 @@ class MultiplexedWorkerClient:
             state.changed.set()
         elif kind in (state.ack, "error"):
             result = (
-                WorkerError(
-                    msg["error"],
-                    code=msg.get("code"),
-                    context_overflow=msg.get("context_overflow"),
-                    reason=msg.get("reason"),
-                    admitted=msg.get("admitted"),
-                )
+                self._wire_error(msg, redact=state.extension is not None)
                 if kind == "error"
                 else WorkerStats.from_message(msg) if state.op == "generate" else msg
             )
+            if state.bad_extension:
+                # This is the awaited settlement of the quarantined operation;
+                # the untrusted success/receipt cannot restore its result.
+                result = state.local_error
+            elif kind == "done" and state.op == "generate":
+                try:
+                    if (
+                        state.extension is not None
+                        and not result.cancelled
+                        and not state.consumed
+                        and state.local_error is None
+                    ):
+                        result.model_result = state.extension.finish(msg)
+                    elif (
+                        state.extension is None
+                        and ext is not None
+                        and not ext.terminal_fields.isdisjoint(msg)
+                    ):
+                        raise WorkerError(
+                            "unexpected terminal extension metadata on ordinary stream"
+                        )
+                except WorkerError as error:
+                    self._extension_error(state, error, terminal=True)
+                    return
             self._complete(state, result)
         else:
             raise WorkerError(f"unexpected response for {state.op}: {kind}")
@@ -806,7 +914,7 @@ class MultiplexedWorkerClient:
             self._fail(
                 error
                 if isinstance(error, WorkerError)
-                else WorkerError(f"worker read failed: {error}")
+                else WorkerError("worker read failed")
             )
 
     def generate(
@@ -830,6 +938,33 @@ class MultiplexedWorkerClient:
                 "seed": getattr(config, "seed", 0),
                 "stop": list(getattr(config, "stop", []) or []),
             }
+            value = getattr(config, "model_request", None)
+            reader = None
+            if value is not None:
+                ext = self.model_extension
+                if ext is None:
+                    raise WorkerError(
+                        "worker does not support request extensions",
+                        code="unsupported_parameter",
+                    )
+                if (
+                    not isinstance(value, str)
+                    or not value
+                    or len(value) > self._max_request_bytes
+                ):
+                    raise WorkerError(
+                        "invalid model request payload", code="invalid_argument"
+                    )
+                reader = ext.bind(
+                    value,
+                    ignore_eos=getattr(config, "ignore_eos", False),
+                    max_frame_bytes=self._max_message_bytes,
+                )
+                if reader is None:
+                    raise WorkerError(
+                        "worker extension refused request", code="unsupported_parameter"
+                    )
+                request[ext.request_field] = value
             if getattr(config, "ignore_eos", False):
                 request["ignore_eos"] = config.ignore_eos
             if getattr(config, "max_new_tokens_is_default", False):
@@ -842,6 +977,7 @@ class MultiplexedWorkerClient:
             if session_id:
                 request["session_id"] = session_id
             state = self._submit(request, request_id=request_id)
+            state.extension = reader
             state.on_first_text = on_first_text
             return WorkerGeneration(self, state)
         except BaseException:
@@ -905,6 +1041,7 @@ async def spawn_multiplexed_worker(
     cwd: Optional[str] = None,
     *,
     stderr=None,
+    negotiate_extension: Optional[Callable[[dict], WorkerWireExtension]] = None,
     mailbox_capacity: int = 64,
     max_buffered_chars: int = 1024 * 1024,
     max_message_bytes: int = _MAX_MESSAGE_BYTES,
@@ -940,7 +1077,7 @@ async def spawn_multiplexed_worker(
         except _WorkerOutputClosed as error:
             raise await _startup_exit_error(proc) from error
         if msg.get("ready") is not True:
-            raise WorkerError(f"worker did not report ready: {msg}")
+            raise WorkerError("worker did not report ready")
         if msg.get("multiplexed") is not True:
             raise WorkerError(
                 "worker does not support required multiplexing",
@@ -956,6 +1093,9 @@ async def spawn_multiplexed_worker(
                 else None
             ),
             supports_video=msg.get("supports_video") is True,
+            model_extension=(
+                negotiate_extension(msg) if negotiate_extension is not None else None
+            ),
             default_stop_strings=msg.get("default_stop_strings"),
             max_inflight_requests=msg.get("max_inflight_requests", 64),
             mailbox_capacity=mailbox_capacity,

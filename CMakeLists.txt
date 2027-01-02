@@ -112,6 +112,7 @@ include(${PROJECT_SOURCE_DIR}/tools/cmake/Utils.cmake)
 include(CMakeDependentOption)
 include(ExternalProject)
 include(GNUInstallDirs)
+option(EXECUTORCH_BUILD_LLGUIDANCE "Build native LLGuidance token constraints" OFF)
 
 if(NOT CMAKE_CXX_STANDARD)
   # The vendored c10 is mirrored byte for byte from PyTorch, which builds at
@@ -1061,6 +1062,10 @@ if(EXECUTORCH_BUILD_EXTENSION_LLM)
     # builds here rather than with backends/cuda.
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda/batching)
   endif()
+endif()
+
+if(EXECUTORCH_BUILD_LLGUIDANCE)
+  add_subdirectory(extension/llm/llguidance)
 endif()
 
 if(EXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL)

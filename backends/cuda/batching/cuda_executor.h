@@ -234,6 +234,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
 
   // Loads every method here, so the delegate that resolves the cache binds on
   // the thread that runs it.
+  bool supports_token_constraints() const override;
   bool initialize() override;
 
   std::optional<llm_batching::SessionId> open_session() override;
