@@ -939,6 +939,19 @@ class TestProgramManagers(unittest.TestCase):
 
         self._test_model_with_non_decomp_partitioner(TestLSTM())
 
+    def test_to_edge_transform_and_lower_empty_transform_passes(self):
+        model = TestLinear()
+        inputs = model._get_random_inputs()
+
+        for passes in ({}, {"forward": []}):
+            with self.subTest(transform_passes=passes):
+                edge = to_edge_transform_and_lower(
+                    export(model, inputs), transform_passes=passes
+                )
+                torch.testing.assert_close(
+                    edge.exported_program().module()(*inputs), model(*inputs)
+                )
+
     def test_to_edge_transform_and_lower_complex_rotary_embedding(self):
         class Rope(torch.nn.Module):
             def __init__(self, precision):

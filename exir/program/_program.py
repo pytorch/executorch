@@ -1776,11 +1776,7 @@ class EdgeProgramManager:
 
         for name, program in self._edge_programs.items():
             # If the method name is enforced, but not matched, we skip transformation.
-            if (
-                isinstance(passes, dict)
-                and passes_dict
-                and name not in passes_dict.keys()
-            ):
+            if passes_dict is not None and name not in passes_dict:
                 new_programs[name] = copy.deepcopy(program)
                 continue
 
