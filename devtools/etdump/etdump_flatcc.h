@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -191,6 +192,7 @@ class ETDumpGen : public ::executorch::runtime::EventTracer {
   Result<long> write_tensor_or_return_error(executorch::aten::Tensor tensor);
 
   struct flatcc_builder* builder_;
+  size_t string_ref_buckets_ = 0;
   size_t num_blocks_ = 0;
   DataSinkBase* data_sink_;
 
