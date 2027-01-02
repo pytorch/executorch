@@ -8,11 +8,15 @@
 
 #include <executorch/backends/native/runtime/api/MethodInfo.h>
 #include <executorch/backends/native/runtime/api/Model.h>
+#include <executorch/backends/native/runtime/api/SafeTensors.h>
 #include <executorch/backends/native/runtime/api/Session.h>
 #include <executorch/backends/native/runtime/api/Tensor.h>
 
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -22,13 +26,20 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 
+#include <executorch/backends/native/runtime/Program.h>
+#include <executorch/backends/native/runtime/deserialize/DeserializeError.h>
+#include <executorch/backends/native/runtime/deserialize/Limits.h>
+#include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
+#include <executorch/extension/testing_util/temp_file.h>
 
 namespace ptn {
 namespace {
+
+using executorch::extension::testing::TempFile;
 
 // The API budget: a Model is a shareable handle, a Session is an exclusive
 // state domain. Copying a Session would duplicate a KV-cache owner.
@@ -42,18 +53,22 @@ static_assert(std::is_nothrow_move_constructible_v<Session>);
 static_assert(std::is_trivially_copyable_v<ConstTensorView>);
 static_assert(std::is_trivially_copyable_v<MutableTensorView>);
 
-std::vector<uint8_t> make_empty_package() {
+std::vector<uint8_t> make_empty_program() {
   flatbuffers::FlatBufferBuilder builder;
   const auto version = builder.CreateString("1.0");
   const auto methods = builder.CreateVector(
       std::vector<flatbuffers::Offset<native_backend::Method>>{});
-  const auto program = native_backend::CreateProgram(builder, version, methods);
-  native_backend::FinishProgramBuffer(builder, program);
-  return testing::make_zip({
-      {kProgramEntry,
-       {builder.GetBufferPointer(),
-        builder.GetBufferPointer() + builder.GetSize()}},
-  });
+  native_backend::FinishProgramBuffer(
+      builder, native_backend::CreateProgram(builder, version, methods));
+  return {
+      builder.GetBufferPointer(),
+      builder.GetBufferPointer() + builder.GetSize()};
+}
+
+std::vector<uint8_t> make_empty_package(
+    std::vector<testing::StoredMember> metadata = {}) {
+  metadata.insert(metadata.begin(), {kProgramEntry, make_empty_program()});
+  return testing::make_zip(metadata);
 }
 
 std::vector<uint8_t> make_tensor_package() {
@@ -292,6 +307,98 @@ TEST(ModelTest, LoadsAndCreatesAnIsolatedSession) {
   EXPECT_THROW(session.release("missing"), std::invalid_argument);
 }
 
+TEST(ModelTest, ReadsMetadataByName) {
+  const std::string json =
+      R"({"model":"phonon","sample_rate":24000,"temperature":0.3,"ids":[1,5]})";
+  Model model = Model::load_bytes(make_empty_package({
+      {kMetadataEntry, {json.begin(), json.end()}},
+  }));
+
+  EXPECT_EQ(model.metadata_string("model"), "phonon");
+  EXPECT_EQ(model.metadata_int("sample_rate"), 24000);
+  EXPECT_EQ(model.metadata_double("sample_rate"), 24000.0);
+  EXPECT_EQ(model.metadata_double("temperature"), 0.3);
+  EXPECT_EQ(model.metadata_ints("ids"), (std::vector<int64_t>{1, 5}));
+
+  EXPECT_FALSE(model.metadata_int("missing"));
+  EXPECT_FALSE(model.metadata_ints("missing"));
+  EXPECT_THROW(model.metadata_int("model"), std::runtime_error);
+  EXPECT_THROW(model.metadata_ints("sample_rate"), std::runtime_error);
+
+  Model moved = std::move(model);
+  EXPECT_THROW(model.metadata_string("model"), std::logic_error); // NOLINT
+}
+
+TEST(LoadSafetensorTest, ReadsNamedTensorIntoOwnedStorage) {
+  const std::string header =
+      R"({"__metadata__":{"format":"pt"},)"
+      R"("fp8":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]},)"
+      R"("__padding__.voice":{"dtype":"U8","shape":[1,2],"data_offsets":[1,3]},)"
+      R"("empty":{"dtype":"F32","shape":[0],"data_offsets":[3,3]}})";
+  auto bytes = testing::make_safetensors(header, 3);
+  bytes[bytes.size() - 2] = 5;
+  bytes.back() = 7;
+  const auto path = std::filesystem::temp_directory_path() /
+      ("ptn_voice_" +
+       std::to_string(reinterpret_cast<uintptr_t>(bytes.data())) +
+       ".safetensors");
+  ASSERT_TRUE(
+      std::ofstream(path, std::ios::binary)
+          .write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+  const OwnedTensor voice = load_safetensor(path.string(), "__padding__.voice");
+  EXPECT_TRUE(load_safetensor(path.string(), "empty").data.empty());
+  EXPECT_THROW(load_safetensor(path.string(), "fp8"), std::runtime_error);
+  EXPECT_THROW(load_safetensor(path.string(), "missing"), std::runtime_error);
+
+  ASSERT_TRUE(std::ofstream(path, std::ios::binary).write("bad", 3));
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+  std::filesystem::remove(path);
+  EXPECT_THROW(
+      load_safetensor(path.string(), "__padding__.voice"), std::runtime_error);
+
+  EXPECT_EQ(voice.dtype, kByte);
+  EXPECT_EQ(voice.sizes, (std::vector<int64_t>{1, 2}));
+  EXPECT_EQ(voice.data, (std::vector<uint8_t>{5, 7}));
+}
+
+TEST(LoadSafetensorTest, RejectsNullByteInPath) {
+  EXPECT_THROW(
+      load_safetensor(std::string_view("a\0b", 3), "voice"),
+      std::invalid_argument);
+}
+
+TEST(LoadSafetensorTest, RejectsHeaderPastEndOfFile) {
+  const auto bytes = testing::make_safetensors("{}");
+  const TempFile file(bytes.data(), bytes.size() - 1);
+
+  try {
+    load_safetensor(file.path(), "x");
+    FAIL() << "expected a truncated header error";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(error.what(), "safetensors: header length exceeds the file");
+  }
+}
+
+TEST(LoadSafetensorTest, RejectsHeaderOverJsonLimit) {
+  std::vector<uint8_t> prefix(sizeof(uint64_t));
+  testing::write_le<uint64_t>(prefix, 0, detail::kMaxJsonBytes + 1);
+  const TempFile file(prefix.data(), prefix.size());
+
+  EXPECT_THROW(load_safetensor(file.path(), "x"), ResourceLimitError);
+}
+
+TEST(LoadSafetensorTest, RejectsFileOverPackageLimit) {
+#ifdef _WIN32
+  GTEST_SKIP() << "This test requires sparse file extension";
+#else
+  const TempFile file("");
+  std::filesystem::resize_file(file.path(), detail::kMaxPackageBytes + 1);
+
+  EXPECT_THROW(load_safetensor(file.path(), "x"), ResourceLimitError);
+#endif
+}
+
 TEST(ModelTest, RejectsMalformedBytes) {
   EXPECT_THROW(Model::load_bytes({0, 1, 2, 3}), std::runtime_error);
 }
@@ -301,6 +408,29 @@ TEST(ModelTest, PropagatesEngineExceptions) {
   ThrowingHost host;
 
   EXPECT_THROW(model.create_session(host), std::runtime_error);
+}
+
+// An engine host that shares no constants accepts only the inherited
+// execution policy for a context sharing them.
+TEST(EngineHostTest, SharingContextsTakeOnlyTheInheritedPolicyByDefault) {
+  auto package = std::make_shared<const Package>(
+      Package::load(OwnedBytes::from_vector(make_empty_package())));
+  const ByteSpan bytes = package->program_bytes();
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  EmptyHost host;
+  EXPECT_NE(
+      host.create_context_sharing_constants_with_policy(
+          program, package, {}, {}, {}),
+      nullptr);
+  for (const EngineExecutionPolicy& policy :
+       {EngineExecutionPolicy{.cpu_threads = 2},
+        EngineExecutionPolicy{.f32_attention_kv_for_testing = true}}) {
+    EXPECT_THROW(
+        host.create_context_sharing_constants_with_policy(
+            program, package, {}, {}, policy),
+        std::runtime_error);
+  }
 }
 
 TEST(EngineExecutableTest, RejectsResizeByDefault) {

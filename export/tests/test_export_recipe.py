@@ -8,7 +8,7 @@
 
 import unittest
 from typing import Any, Dict, List, Optional, Sequence
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -65,9 +65,24 @@ class ConcreteBackendProvider(BackendRecipeProvider):
         return None
 
 
+class QuantizationRecipeTest(unittest.TestCase):
+    def test_calibration_factory_for(self) -> None:
+        decode = Mock()
+        default = Mock()
+        recipe = QuantizationRecipe(calibration_inputs_by_method={"decode": decode})
+        self.assertIsNone(recipe.calibration_factory_for("encode"))
+
+        recipe.calibration_inputs_fn = default
+        self.assertIs(recipe.calibration_factory_for("encode"), default)
+        self.assertIs(recipe.calibration_factory_for("decode"), decode)
+        default.assert_not_called()
+        decode.assert_not_called()
+
+
 class TestExportRecipeGetRecipe(unittest.TestCase):
 
     def setUp(self) -> None:
+        self.enterContext(patch.dict(recipe_registry._providers, clear=True))
         self.provider = ConcreteBackendProvider(
             "test_backend", [TestRecipeType.FP32, TestRecipeType.INT8]
         )
@@ -77,10 +92,6 @@ class TestExportRecipeGetRecipe(unittest.TestCase):
             "another_backend", [AnotherTestRecipeType.DYNAMIC]
         )
         recipe_registry.register_backend_recipe_provider(self.another_provider)
-
-    def tearDown(self) -> None:
-        if recipe_registry._initialized:
-            recipe_registry._providers.clear()
 
     def test_get_recipe_success(self) -> None:
         result = ExportRecipe.get_recipe(TestRecipeType.FP32)

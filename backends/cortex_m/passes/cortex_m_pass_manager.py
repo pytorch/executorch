@@ -21,6 +21,9 @@ from executorch.backends.transforms.aten_to_dialect_pass import AtenToDialectPas
 from executorch.backends.transforms.convert_conv1d_to_conv2d_pass import (
     ConvertConv1dToConv2dPass,
 )
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.backends.transforms.fuse_cascaded_transpose_or_permute_ops import (
     FuseCascadedTransposeOrPermuteOps,
 )
@@ -62,10 +65,12 @@ from .explicit_layout_pass import (
     ValidateCortexMExplicitLayoutPass,
 )
 from .fuse_conv_padding_pass import FuseConvPaddingPass
+from .fuse_elementwise_to_lut_pass import FuseQuantizedElementwiseToLUTPass
 from .initialize_scratch_buffers_pass import InitializeScratchBuffersPass
 from .matmul_to_bmm_pass import MatmulToBmmPass
 from .quantized_clamp_activation_pass import QuantizedClampActivationPass
 from .replace_quant_nodes_pass import ReplaceQuantNodesPass
+from .strip_clone_of_parameter_operands_pass import StripCloneOfParameterOperandsPass
 
 PassClass = Type[ExportPass | ExportedProgramPassBase]
 
@@ -92,9 +97,11 @@ class LiftConstantTensorsPass(ExportedProgramPassBase):
         )
 
 
-# Once Q/DQ is folded these ops take int8, but their ATen fake kernels promote
-# it to float, so each retrace would label them and everything behind them float.
-_FLOAT_PROMOTING_OPS = frozenset({*_ACTIVATION_FNS, exir_ops.edge.aten.div.Tensor})
+# Folded ATen activations and division promote int8 to float; a linear bias
+# promotes it to int32. Retracing must retain their logical quantized outputs.
+_DTYPE_PROMOTING_OPS = frozenset(
+    {*_ACTIVATION_FNS, exir_ops.edge.aten.div.Tensor, exir_ops.edge.aten.linear.default}
+)
 
 
 class _PreserveQuantizedDtype(ExportPass):
@@ -102,8 +109,8 @@ class _PreserveQuantizedDtype(ExportPass):
         result = super().call_operator(op, args, kwargs, meta)
         input_qparams = meta.data.get("input_qparams")
         output_qparams = meta.data.get("output_qparams")
-        # Match AtenToCortexMPass, which only lowers these ops with both qparams.
-        if op not in _FLOAT_PROMOTING_OPS or not input_qparams or not output_qparams:
+        # Both kernel and LUT lowering require input and output qparams.
+        if op not in _DTYPE_PROMOTING_OPS or not input_qparams or not output_qparams:
             return result
         dtype = next(iter(output_qparams.values())).dtype
         data = torch.empty_like(result.data, dtype=dtype)
@@ -137,7 +144,12 @@ class _CortexMLoweringPass(ExportedProgramPassBase):
             if "target_config" in signature.parameters:
                 kwargs["target_config"] = self.target_config
 
+            if pass_cls is RemovePermutesAroundElementwiseOps:
+                kwargs["extra_permutable_ops"] = {exir_ops.edge.aten.hardswish.default}
             transform_pass = _preserving_quantized_dtype(pass_cls)(**kwargs)
+            if isinstance(transform_pass, FuseQuantizedElementwiseToLUTPass):
+                # Constant creation must update the pass manager's shallow copy.
+                transform_pass = ExportedProgramGraphPassAdapter(transform_pass)
             transformed = _transform(exported_program, transform_pass)
             modified |= transformed is not exported_program
             exported_program = transformed
@@ -157,6 +169,7 @@ class CortexMPassManager(ExportedProgramPassManager):
         ConvertFullLikeToFullPass,
         ComputeQuantizedConstantOpsPass,
         DecomposeHardswishPass,
+        FuseQuantizedElementwiseToLUTPass,
         AtenToCortexMPass,
         # Retrace only after quantized ATen ops have become Cortex-M kernels.
         ReplaceQuantNodesPass,
@@ -184,6 +197,7 @@ class CortexMPassManager(ExportedProgramPassManager):
         RemovePermutesAroundElementwiseOps,
         CortexMCanonicalizeViewCopyPermutePass,
         ValidateCortexMExplicitLayoutPass,
+        FuseQuantizedElementwiseToLUTPass,
         ReplaceQuantNodesPass,
         AtenToCortexMPass,
         FuseConvPaddingPass,
@@ -195,6 +209,7 @@ class CortexMPassManager(ExportedProgramPassManager):
     pass_list = legacy_pass_list
 
     pass_list_transform_for_annotation: list[Type[ExportPass]] = [
+        StripCloneOfParameterOperandsPass,
         DecomposeSDPAPass,
         ScalarsToAttributePass,
         ReplaceScalarWithTensorArgPass,

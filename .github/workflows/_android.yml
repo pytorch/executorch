@@ -18,6 +18,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Set up JDK 17 for Gradle
+        run: |
+          echo "JAVA_HOME=${JAVA_HOME_17_X64:?}" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:

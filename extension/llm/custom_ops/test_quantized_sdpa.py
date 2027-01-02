@@ -548,3 +548,33 @@ class SDPATestForCustomQuantizedSDPA(unittest.TestCase):
             seq_len,
             is_seq_at_dim_2=False,
         )
+
+    def test_custom_quantized_sdpa_without_value_scales_raises(self):
+        # [B, H, S, D]
+        q = torch.ones((1, 2, 1, 4), dtype=torch.int8)
+        kv = torch.ones((1, 2, 4, 4), dtype=torch.int8)
+        q_zero_points = torch.zeros((1, 2, 1, 1), dtype=torch.int8)
+        q_scales = torch.ones((1, 2, 1, 1))
+        kv_zero_points = torch.zeros((1, 2, 4, 1), dtype=torch.int8)
+        kv_scales = torch.ones((1, 2, 4, 1))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "custom_quantized_sdpa failed with Error::InvalidArgument"
+        ):
+            torch.ops.llama.custom_quantized_sdpa(
+                q,
+                kv,
+                kv,
+                0,
+                None,
+                0,
+                True,
+                None,
+                q_zero_points,
+                q_scales,
+                kv_zero_points,
+                kv_scales,
+                kv_zero_points,
+                None,
+                True,
+            )

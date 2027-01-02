@@ -49,6 +49,7 @@ def define_common_targets():
         srcs = ["decompose_sdpa.py"],
         visibility = ["PUBLIC"],
         deps = [
+            ":utils",
             "//caffe2:torch",
             "//executorch/exir:pass_base",
         ],
@@ -154,6 +155,73 @@ def define_common_targets():
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
             "//executorch/exir/dialects/edge:lib",
+        ],
+    )
+
+    runtime.python_library(
+        name = "aten_affine_utils",
+        srcs = ["aten_affine_utils.py"],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_library(
+        name = "expose_conv_bn_fusion",
+        srcs = ["expose_conv_bn_fusion.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_test(
+        name = "test_expose_conv_bn_fusion",
+        srcs = ["test/test_expose_conv_bn_fusion.py"],
+        deps = [
+            ":expose_conv_bn_fusion",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
+        name = "move_relu_before_permute",
+        srcs = ["move_relu_before_permute.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_library(
+        name = "fuse_consecutive_linears",
+        srcs = ["fuse_consecutive_linears.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_depthwise_conv_affine",
+        srcs = ["fuse_depthwise_conv_affine.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":aten_affine_utils",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_depthwise_conv_affine",
+        srcs = ["test/test_fuse_depthwise_conv_affine.py"],
+        deps = [
+            ":fuse_depthwise_conv_affine",
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_consecutive_linears",
+        srcs = ["test/test_fuse_consecutive_linears.py"],
+        deps = [
+            ":fuse_consecutive_linears",
+            "//caffe2:torch",
         ],
     )
 
@@ -378,6 +446,41 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "exported_program_graph_pass",
+        srcs = ["exported_program_graph_pass.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/exir:_program_utils",
+            "//executorch/exir:lib",
+            "//executorch/exir:pass_base",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_elementwise_to_lut",
+        srcs = ["fuse_elementwise_to_lut.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = [
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:pass_base",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_fuse_elementwise_to_lut",
+        srcs = ["test/test_fuse_elementwise_to_lut.py"],
+        deps = [
+            ":fuse_elementwise_to_lut",
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:lib",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
         name = "fuse_identical_input_transforms_pass",
         srcs = ["fuse_identical_input_transforms_pass.py"],
         visibility = ["//executorch/backends/..."],
@@ -416,6 +519,7 @@ def define_common_targets():
         deps = [
             "//caffe2:torch",
             ":propagate_view_copy_permute_pass",
+            ":remove_permutes_around_elementwise_ops",
             "//executorch/exir:lib",
             "//executorch/exir/dialects:lib",
             "fbsource//third-party/pypi/pytest:pytest",
@@ -818,6 +922,7 @@ def define_common_targets():
             "@EXECUTORCH_CLIENTS",
         ],
         deps = [
+            ":canonicalize_view_copy_permute_pass",
             ":channels_last_layout",
             ":permute_pass_utils",
             "//caffe2:torch",
@@ -1064,6 +1169,33 @@ def define_common_targets():
             "//executorch/exir/dialects/edge:lib",
             "//executorch/exir/dialects:lib",
             ":permute_pass_utils",
+        ],
+    )
+
+    runtime.python_library(
+        name = "remove_redundant_scatter_gather",
+        srcs = ["remove_redundant_scatter_gather.py"],
+        visibility = [
+            "//executorch/backends/...",
+        ],
+        deps = [
+            ":permute_pass_utils",
+            ":utils",
+            "//caffe2:torch",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
+        name = "test_remove_redundant_scatter_gather",
+        srcs = ["test/test_remove_redundant_scatter_gather.py"],
+        deps = [
+            ":remove_redundant_scatter_gather",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/exir:lib",
+            "//executorch/exir/dialects:lib",
         ],
     )
 

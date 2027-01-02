@@ -296,7 +296,9 @@ EventTracerEntry ETDumpGen::start_profiling(
     ChainID chain_id,
     DebugHandle debug_handle) {
   EventTracerEntry prof_entry;
-  prof_entry.event_id = name != nullptr ? create_string_entry(name) : -1;
+  // Do not grow a finished trace; Method::step() past the end never ends this.
+  prof_entry.event_id =
+      name != nullptr && state_ != State::Done ? create_string_entry(name) : -1;
   prof_entry.delegate_event_id_type = DelegateDebugIdType::kNone;
 
   if (chain_id == -1) {
@@ -605,10 +607,13 @@ ETDumpResult ETDumpGen::get_etdump_data() {
     result.size = 0;
     return result;
   }
-  etdump_ETDump_run_data_push_end(builder_);
-  etdump_ETDump_run_data_end(builder_);
-  etdump_ETDump_ref_t root = etdump_ETDump_end(builder_);
-  flatbuffers_buffer_end(builder_, root);
+  // A second end corrupts memory; the trace stays until reset() or a new block.
+  if (state_ != State::Done) {
+    etdump_ETDump_run_data_push_end(builder_);
+    etdump_ETDump_run_data_end(builder_);
+    etdump_ETDump_ref_t root = etdump_ETDump_end(builder_);
+    flatbuffers_buffer_end(builder_, root);
+  }
   if (num_blocks_ == 0) {
     result = {nullptr, 0};
   } else {

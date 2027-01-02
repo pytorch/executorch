@@ -259,6 +259,18 @@ copy_to_host(const executorch::aten::Tensor& src, void* dst, size_t num_bytes) {
 // Muse Glimmer image special-token ids (from the tokenizer /
 // MuseGlimmerConfig).
 
+// The .pte's optional get_vision_pos_emb_ij constant; exports without it
+// (Muse Glimmer 1.0) use the legacy xy position grid.
+static bool vision_pos_emb_ij(Module& module) {
+  namespace gv = ::executorch::examples::muse_glimmer_vision;
+  const auto method_names = module.method_names();
+  if (!method_names.ok() || method_names->count(gv::kPosEmbIjMethod) == 0) {
+    return false;
+  }
+  auto value = module.get(gv::kPosEmbIjMethod);
+  return value.ok() && value->toScalar().to<bool>();
+}
+
 // Preprocess one image file, run the exported vision_encoder, and copy the
 // resulting soft-token embeddings ([num_soft_tokens, hidden] bf16) to host.
 // Used by the multimodal NLL path to score the image/perception reference.
@@ -266,6 +278,7 @@ static Error encode_image_nll(
     Module& module,
     const std::string& image_path,
     const std::vector<float>& pos_table,
+    bool pos_emb_ij,
     std::vector<uint16_t>& out_embeds,
     int64_t& out_num_soft_tokens,
     int64_t& out_hidden) {
@@ -279,7 +292,8 @@ static Error encode_image_nll(
   }
   gv::VisionInputs vis;
   try {
-    vis = gv::preprocess_image(img_data, img_w, img_h, pos_table);
+    vis = gv::preprocess_image(
+        img_data, img_w, img_h, pos_table, gv::kMaxImageTokens, pos_emb_ij);
   } catch (const std::exception& e) {
     ET_LOG(
         Error,
@@ -722,6 +736,10 @@ int main(int argc, char** argv) {
         FLAGS_tokenizer_path.c_str());
     return 1;
   }
+  if (!FLAGS_image_path.empty() &&
+      llm::validate_muse_glimmer_image_tokens(*tokenizer) != Error::Ok) {
+    return 1;
+  }
 
   // Get metadata
   auto metadata_result = llm::get_llm_metadata(tokenizer.get(), module.get());
@@ -1025,11 +1043,17 @@ int main(int argc, char** argv) {
       std::vector<int64_t> img_counts(image_paths.size(), 0);
       int64_t vision_hidden = 0;
       int64_t total_soft_tokens = 0;
+      const bool pos_emb_ij = vision_pos_emb_ij(*module);
       for (size_t k = 0; k < image_paths.size(); ++k) {
         int64_t n = 0, h = 0;
         if (encode_image_nll(
-                *module, image_paths[k], pos_table, img_embeds[k], n, h) !=
-            Error::Ok) {
+                *module,
+                image_paths[k],
+                pos_table,
+                pos_emb_ij,
+                img_embeds[k],
+                n,
+                h) != Error::Ok) {
           return 1;
         }
         if (vision_hidden == 0) {
@@ -1479,7 +1503,13 @@ int main(int argc, char** argv) {
     }
     gv::VisionInputs vis;
     try {
-      vis = gv::preprocess_image(img_data, img_w, img_h, pos_table);
+      vis = gv::preprocess_image(
+          img_data,
+          img_w,
+          img_h,
+          pos_table,
+          gv::kMaxImageTokens,
+          vision_pos_emb_ij(*module));
     } catch (const std::exception& e) {
       ET_LOG(Error, "preprocess_image failed: %s", e.what());
       stbi_image_free(img_data);

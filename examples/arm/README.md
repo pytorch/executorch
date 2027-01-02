@@ -125,6 +125,9 @@ For Cortex-M testing, use a Cortex-M target and bundled I/O:
   conditioning and pruning flow for Ethos-U85.
 - [quantizer_tutorial.ipynb](quantizer_tutorial.ipynb) - Quantizer tutorial
   for TOSA, Ethos-U, and VGF quantizers.
+- [mxfp_example.ipynb](mxfp_example.ipynb) - MXFP quantization and
+  lowering to TOSA 1.1. The Arm MXFP API is experimental and may change
+  in future releases.
 
 ### Application examples
 

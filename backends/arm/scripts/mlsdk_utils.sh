@@ -87,10 +87,13 @@ PY
 
 function setup_path_emulation_layer() {
     local pkg_dir=""
-    if pkg_dir=$(find_emulation_layer_pkg_dir); then
-        if [[ -n "${pkg_dir}" ]] && apply_emulation_layer_deploy_dir "${pkg_dir}/deploy"; then
-            return
-        fi
+    if pkg_dir=$(find_emulation_layer_pkg_dir) && [[ -n "${pkg_dir}" ]]; then
+        local layout
+        for layout in binaries deploy; do
+            if apply_emulation_layer_deploy_dir "${pkg_dir}/${layout}"; then
+                return
+            fi
+        done
     fi
 
     echo "[mlsdk_utils] Failed to query emulation_layer environment; skipping"

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -17,9 +18,24 @@
 
 namespace ptn {
 
-// The llm namespace version this reader implements. While a namespace's major
-// version is 0, a reader accepts only the exact versions it implements.
+// The newest version of each namespace this reader implements. A reader reads
+// a namespace at its major and any minor up to its own: a minor only adds, and
+// any other change takes a new major.
 inline constexpr std::string_view kLlmAnnotationsVersion = "0.1";
+inline constexpr std::string_view kVisionAnnotationsVersion = "0.1";
+
+// A namespace version, "MAJOR.MINOR".
+struct AnnotationsVersion {
+  uint32_t major = 0;
+  uint32_t minor = 0;
+
+  bool operator==(const AnnotationsVersion&) const = default;
+};
+
+// Parses "MAJOR.MINOR": two parts of ASCII digits, neither with a leading zero
+// unless it is "0", each within uint32_t. Throws std::runtime_error on
+// anything else, such as "0.1.0", "00.1", "1" or a sign or space.
+AnnotationsVersion parse_annotations_version(std::string_view text);
 
 // What an annotated name refers to in one method.
 struct AnnotatedValue {
@@ -34,11 +50,13 @@ struct AnnotatedValue {
 // treats std::runtime_error as "unavailable", leaving the package unaffected.
 class Annotations {
  public:
-  // Reads namespace `ns` and checks its shape. Throws UnsupportedVersionError
-  // when the namespace is not at exactly `version`, ResourceLimitError when
+  // Reads namespace `ns`, of which `version` is the newest version the caller
+  // implements, and checks its shape. Throws UnsupportedVersionError when the
+  // namespace has another major or a newer minor, ResourceLimitError when
   // annotations.json exceeds the JSON limits, and std::runtime_error, which
   // both derive from, when the package has no annotations.json, it is
-  // malformed or the namespace is absent.
+  // malformed, the namespace is absent or its version is not "MAJOR.MINOR".
+  // Throws std::invalid_argument when `version` is not "MAJOR.MINOR".
   Annotations(
       const Package& package,
       std::string_view ns,
@@ -51,6 +69,11 @@ class Annotations {
 
   // The name whose weight `name`'s weight is tied to, if any.
   std::optional<std::string> tied_to(std::string_view name) const;
+
+  // Whether the namespace's methods have an entry for `method`. An entry
+  // declares that the package provides the method, even when it names
+  // nothing.
+  bool has_method(std::string_view method) const;
 
  private:
   using Names = std::map<std::string, std::string, std::less<>>;

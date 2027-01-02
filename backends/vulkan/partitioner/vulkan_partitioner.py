@@ -23,6 +23,8 @@ import executorch.backends.vulkan.utils as utils
 
 import torch
 
+from executorch.backends.transforms.fuse_view_copy import FuseViewCopyTransform
+from executorch.backends.vulkan._passes import RemoveRedundantOpsTransform
 from executorch.backends.vulkan._passes.remove_asserts import RemoveAssertsTransform
 from executorch.backends.vulkan.op_registry import (
     get_op_features,
@@ -50,6 +52,7 @@ from executorch.exir.backend.partitioner import (
 from executorch.exir.backend.utils import tag_constant_data, tag_mutated_buffer
 from executorch.exir.dialects._ops import ops as exir_ops
 
+from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.export.exported_program import ExportedProgram
 
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
@@ -82,6 +85,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
         downcast_64_bit: bool = True,
         constant_nodes: Optional[Set[torch.fx.Node]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
+        unsupported_dtypes: Optional[Set[torch.dtype]] = None,
     ) -> None:
         super().__init__()
         # Backends that consume the Vulkan serialization but implement less of an
@@ -97,6 +101,10 @@ class VulkanSupportedOperators(OperatorSupportBase):
         self.constant_nodes: Set[torch.fx.Node] = (
             constant_nodes if constant_nodes is not None else set()
         )
+        # Backends that consume the Vulkan serialization but cannot take some
+        # dtypes at all supply them here; no node with such a tensor is
+        # partitioned.
+        self.unsupported_dtypes: Set[torch.dtype] = set(unsupported_dtypes or ())
         self.operator_blocklist: Set[OpKey] = (
             operator_blocklist if operator_blocklist is not None else set()
         )
@@ -119,6 +127,15 @@ class VulkanSupportedOperators(OperatorSupportBase):
             }
             self.fusable_nodes.update(nodes)
             inputs = {arg for node in nodes for arg in node.all_input_nodes}
+            if self.unsupported_dtypes and any(
+                isinstance(value, torch.Tensor)
+                and value.dtype in self.unsupported_dtypes
+                for node in nodes | inputs
+                for value in tree_leaves(node.meta.get("val"))
+            ):
+                # Keep the whole pattern outside Vulkan instead of splitting a fusion.
+                self.unsupported_fusable_nodes.update(nodes)
+                continue
             if not downcast_64_bit and any(
                 isinstance(value, torch.Tensor)
                 and value.dtype in (torch.int64, torch.float64)
@@ -245,6 +262,47 @@ class VulkanSupportedOperators(OperatorSupportBase):
         self.log_skip(node, reason)
         self._node_support[node] = False
 
+    def reject_runtime_limits(self, graph: torch.fx.Graph) -> None:
+        """Reject the nodes that the Vulkan runtime cannot run or return."""
+        is_supported = self._is_node_supported
+        redundant = RemoveRedundantOpsTransform()
+        fusion = FuseViewCopyTransform
+        fusable_ops = {fusion.VIEW_OP, *fusion.UNARY_ELEMENTWISE_OPS}
+        # The runtime holds at most 8 dims. A larger tensor must have 1 user, and the
+        # backend must drop or fuse the nodes around it, such as 2 views around a cast
+        large = [n for n in graph.nodes if (utils.ndim_of(n) or 0) > 8]
+        # Forward and back, because all nodes of a chain must be rejected if one is
+        for node in large + large[::-1]:
+            link = [node, *node.users]
+            if len(link) > 2 or not all(
+                is_supported(n)
+                and n not in self.fusable_nodes
+                and (n.target in fusable_ops or redundant._should_remove(n))
+                for n in link
+            ):
+                for n in filter(is_supported, link):
+                    self.reject(n, "tensor has too many dims")
+        conv = exir_ops.edge.aten.convolution.default
+        for node in graph.find_nodes(op="call_function", target=conv):
+            # The shaders for transposed and 1x1 float convolutions ignore groups
+            _, weight, *_, transposed, _, groups = node.args
+            if is_supported(node) and groups != 1 and not utils.is_dequant_node(weight):
+                size = weight.meta["val"].shape
+                if transposed or (size[2:].numel() == 1 and size != (groups, 1, 1, 1)):
+                    self.reject(node, "the shader ignores groups")
+        # Same-shape copies of constants that no Vulkan op reads go to the CPU: the
+        # backend cannot change the dim order, set a state, or return a padded constant
+        copies = {n: n.meta["val"] for n in self.constant_nodes if "val" in n.meta}
+        for node in graph.nodes:
+            if node.target in redundant.redundant_ops and is_supported(node):
+                val = copies.get(node.all_input_nodes[-1])  # copy(self, src)
+                if val is not None and val.dtype == node.meta["val"].dtype:
+                    copies[node] = val
+        for node, val in reversed(copies.items()):
+            is_read = any(map(is_supported, node.users))
+            if not is_read and (node in large or node.meta["val"].shape == val.shape):
+                self.reject(node, "copy of a constant")
+
     def is_node_supported(
         self, submodules: Mapping[str, torch.nn.Module], node: torch.fx.Node
     ) -> bool:
@@ -257,7 +315,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
 
     def _check_node_support(self, node: torch.fx.Node) -> bool:  # noqa: C901
         if node in self.unsupported_fusable_nodes:
-            self.log_skip(node, "fusable pattern requires 64-bit tensor downcasting")
+            self.log_skip(node, "fusable pattern has an unsupported tensor dtype")
             return False
 
         # Asserts and the symbolic comparisons feeding them are removed during
@@ -284,6 +342,14 @@ class VulkanSupportedOperators(OperatorSupportBase):
         # Check if tensor node dtype is supported by vulkan
         if utils.is_tensor_node(node) and not utils.io_dtypes_are_supported(node):
             self.log_skip(node, "dtype not supported")
+            return False
+
+        if self.unsupported_dtypes and any(
+            isinstance(value, torch.Tensor) and value.dtype in self.unsupported_dtypes
+            for arg in [node, *node.all_input_nodes]
+            for value in tree_leaves(arg.meta.get("val"))
+        ):
+            self.log_skip(node, "tensor dtype not supported by this backend")
             return False
 
         if node.op == "call_function":
@@ -482,8 +548,10 @@ class VulkanPartitioner(Partitioner):
         nn_module_blocklist: Optional[List[str]] = None,
         nn_module_allowlist: Optional[List[str]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
+        unsupported_dtypes: Optional[Set[torch.dtype]] = None,
     ) -> None:
         self.op_features_overrides = op_features_overrides
+        self.unsupported_dtypes = unsupported_dtypes
         self.options: Dict[str, Any] = {}
         if compile_options is not None:
             self.options = compile_options
@@ -571,6 +639,7 @@ class VulkanPartitioner(Partitioner):
                 else op_features_overrides
             ),
             constant_nodes=constant_nodes,
+            unsupported_dtypes=self.unsupported_dtypes,
         )
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
@@ -593,25 +662,38 @@ class VulkanPartitioner(Partitioner):
             operator_support,
             allows_single_node_partition=True,
         )
-        partition_list = capability_partitioner.propose_partitions()
         # Support is checked node by node, but an instance norm is only delegable
         # if the repeats of its affine args share its partition. Keep the norms
         # that ended up apart on the CPU and partition again until none do.
-        split_norms = instance_norms_split_from_affine_repeats(partition_list)
-        while split_norms:
+        while True:
+            # A backend with its own op features, such as WebGPU, has other limits
+            if not self.op_features_overrides:
+                operator_support.reject_runtime_limits(exported_program.graph)
+            partition_list = capability_partitioner.propose_partitions()
+            split_norms = instance_norms_split_from_affine_repeats(partition_list)
+            if not split_norms:
+                break
             for node in split_norms:
                 operator_support.reject(
                     node, "affine arg repeat is not in the same partition"
                 )
-            partition_list = capability_partitioner.propose_partitions()
-            split_norms = instance_norms_split_from_affine_repeats(partition_list)
         for partition in partition_list:
+            nodes = {*partition.nodes}
+            inputs = {arg for n in nodes for arg in n.all_input_nodes} - nodes
+            outputs = {user for n in nodes for user in n.users} - nodes
+            vals = [n.meta["val"] for n in inputs if utils.is_single_tensor_node(n)]
+            is_scalar = [maybe_get_fake_constant(v) is not None for v in vals]
+            # The export stops if one returns nothing or reads only scalars (see #22310)
+            if not outputs or (is_scalar and all(is_scalar)):
+                for node in partition.nodes:
+                    operator_support.log_skip(node, "no outputs or only scalar inputs")
+                continue
             for node in partition.nodes:
                 tag = f"tag{partition.id}"
                 node.meta["delegation_tag"] = tag
                 partition_tags[tag] = self.delegation_spec
 
-        pl = len(partition_list)
+        pl = len(partition_tags)
         if pl == 0:
             logger.warning("No Vulkan subgraphs can be partitioned!")
         else:

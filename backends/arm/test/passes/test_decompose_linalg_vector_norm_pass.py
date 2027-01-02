@@ -5,13 +5,21 @@
 
 from typing import cast, Dict, Protocol, Tuple
 
+import pytest
 import torch
 
 from executorch.backends.arm._passes.decompose_linalg_vector_norm_pass import (
     DecomposeLinalgVectorNormPass,
 )
 from executorch.backends.arm.test import common
-from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
+from executorch.backends.arm.test.tester.test_pipeline import (
+    PassPipeline,
+    TosaPipelineFP,
+)
+from executorch.backends.arm.tosa.specification import (
+    TosaLoweringContext,
+    TosaSpecification,
+)
 
 input_t = Tuple[torch.Tensor]
 
@@ -31,24 +39,26 @@ class VectorNormModel(torch.nn.Module):
     """
 
     def __init__(
-        self, ord: float | None = None, dim=None, keepdim: bool = False
+        self,
+        ord: float | None = None,
+        dim=None,
+        keepdim: bool = False,
+        dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         self.ord = ord
         self.dim = dim
         self.keepdim = keepdim
+        self.dtype = dtype
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.ord is None and self.dim is None:
-            return torch.linalg.vector_norm(x, keepdim=self.keepdim)
-        elif self.ord is None:
-            return torch.linalg.vector_norm(x, dim=self.dim, keepdim=self.keepdim)
-        elif self.dim is None:
-            return torch.linalg.vector_norm(x, ord=self.ord, keepdim=self.keepdim)
-        else:
-            return torch.linalg.vector_norm(
-                x, ord=self.ord, dim=self.dim, keepdim=self.keepdim
-            )
+        return torch.linalg.vector_norm(
+            x,
+            ord=2 if self.ord is None else self.ord,
+            dim=self.dim,
+            keepdim=self.keepdim,
+            dtype=self.dtype,
+        )
 
     def get_inputs(self) -> input_t:
         return (torch.rand(4, 4),)
@@ -107,3 +117,58 @@ def test_decompose_linalg_vector_norm_tosa_INT(module: ModuleWithInputs) -> None
         pass_list=[DecomposeLinalgVectorNormPass],
     )
     pipeline.run()
+
+
+@pytest.mark.parametrize(
+    "order, values",
+    [(2, [1, 2, 3]), (2, [100, 200, 300]), (1, [-40000, 40000])],
+    ids=["l2", "l2_square_overflow", "l1_sum_overflow"],
+)
+def test_decompose_linalg_vector_norm_dtype_tosa_FP(
+    order: int, values: list[int]
+) -> None:
+    model = VectorNormModel(ord=order, dtype=torch.float32)
+    inputs = (torch.tensor(values, dtype=torch.float16),)
+    pipeline = TosaPipelineFP[input_t](
+        model, inputs, "torch.ops.aten.linalg_vector_norm.default"
+    )
+    # Run the Arm decomposition before Edge legalization decomposes the norm.
+    pipeline.add_stage_after(
+        "check.aten", pipeline.tester.run_transform_for_annotation_pipeline
+    )
+    pipeline.add_stage_after(
+        "to_edge_transform_and_lower",
+        pipeline.tester.check_dtype_count,
+        {"CAST": {"FP32": 1}, "REDUCE_SUM": {"FP32": 1}},
+    )
+    pipeline.run()
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float16, torch.bfloat16])
+def test_vector_norm_preserves_input_dtype(dtype: torch.dtype | None) -> None:
+    model = VectorNormModel(dim=-1, keepdim=True, dtype=dtype)
+    x = torch.tensor([[3, 4]], dtype=dtype or torch.float16)
+    exported = torch.export.export(model, (x,))
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+FP+bf16")):
+        result = DecomposeLinalgVectorNormPass()(exported.graph_module)
+    assert result is not None
+    assert not result.graph_module.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.to.dtype
+    )
+    (actual,) = result.graph_module(x)
+    torch.testing.assert_close(actual, model(x))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, dtype",
+    [(torch.float16, torch.float64), (torch.bfloat16, torch.bfloat16)],
+)
+def test_vector_norm_rejects_unsupported_dtype(
+    input_dtype: torch.dtype, dtype: torch.dtype
+) -> None:
+    model = VectorNormModel(dtype=dtype)
+    x = torch.tensor([1, 2, 3], dtype=input_dtype)
+    exported = torch.export.export(model, (x,))
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+FP")):
+        with pytest.raises(ValueError, match=f"Unsupported dtype {dtype}"):
+            DecomposeLinalgVectorNormPass()(exported.graph_module)

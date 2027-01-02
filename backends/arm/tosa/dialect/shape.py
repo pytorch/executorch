@@ -5,7 +5,7 @@
 
 import torch
 
-from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.arm.tosa.dtypes import TosaSpecialDtype
 
 
 def is_shape_op_node(node: torch.fx.Node) -> bool:

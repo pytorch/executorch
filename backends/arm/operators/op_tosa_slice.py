@@ -33,7 +33,9 @@ class SliceVisitor(NodeVisitor):
         inputs: List[TosaArg],
         output: TosaArg,
     ) -> None:
-        supported_dtypes = supported_data_layout_dtypes(self.tosa_spec)
+        supported_dtypes = supported_data_layout_dtypes(
+            self.tosa_spec, include_mxfp=True
+        )
 
         validate_num_inputs(self.target, inputs, 3)
         validate_same_dtype(self.target, [inputs[0], output])

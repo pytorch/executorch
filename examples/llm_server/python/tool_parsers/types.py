@@ -32,3 +32,15 @@ class ParseResult:
     normal_text: str = ""
     calls: list[ToolCallItem] = field(default_factory=list)
     incomplete: bool = False
+
+
+@dataclass(frozen=True)
+class ToolTurnCutoff:
+    """Decision for the original turn, including any parser preamble.
+
+    `start` is the first hidden character, or None when the entire turn is
+    eligible. An ambiguous next call also withholds previously completed calls.
+    """
+
+    start: Optional[int] = None
+    withhold_calls: bool = False

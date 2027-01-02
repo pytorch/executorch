@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <unordered_map>
 
+#include <executorch/extension/data_loader/buffer_data_loader.h>
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/runner_util/inputs.h>
@@ -18,12 +19,15 @@
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/executor/test/managed_memory_manager.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <executorch/schema/program_generated.h>
 #include <executorch/test/utils/DeathTest.h>
 #include <gtest/gtest.h>
 
 using namespace ::testing;
+using executorch::extension::BufferDataLoader;
 using executorch::extension::FlatTensorDataMap;
 using executorch::extension::prepare_input_tensors;
+using executorch::runtime::DataLoader;
 using executorch::runtime::Error;
 using executorch::runtime::EValue;
 using executorch::runtime::Method;
@@ -369,6 +373,62 @@ TEST_F(MethodTest, SetInputRejectsOverflowingSizes) {
   auto input_err =
       method->set_input(EValue(executorch::aten::Tensor(&impl)), 0);
   EXPECT_NE(input_err, Error::Ok);
+}
+
+// Program verification leaves the overflow check of a dynamic input to
+// set_input(). A caller-owned input needs that check too: a planned tensor
+// computed from it can have the same bound, and without full verification,
+// load compares that tensor's slot with a byte count that has overflowed.
+TEST_F(MethodTest, SetInputRejectsOverflowingBound) {
+  auto file_loader = FileDataLoader::from(
+      std::getenv("ET_MODULE_DYNAMIC_CAT_UNALLOCATED_IO_PATH"));
+  ASSERT_EQ(file_loader.error(), Error::Ok);
+  auto file_data = file_loader->load(
+      /*offset=*/0,
+      file_loader->size().get(),
+      DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+  ASSERT_EQ(file_data.error(), Error::Ok);
+  const auto* file_bytes = static_cast<const uint8_t*>(file_data->data());
+  std::vector<uint8_t> bytes(file_bytes, file_bytes + file_data->size());
+
+  // Give the caller-owned input a bound whose element count fits in ssize_t.
+  // At 8 bytes per element, its byte count does not fit in size_t.
+  constexpr int32_t kBound = sizeof(size_t) == 8 ? INT32_MAX : 1 << 15;
+  auto* plan = executorch_flatbuffer::GetMutableProgram(bytes.data())
+                   ->mutable_execution_plan()
+                   ->GetMutableObject(0);
+  auto* input = static_cast<executorch_flatbuffer::Tensor*>(
+      plan->mutable_values()
+          ->GetMutableObject(plan->inputs()->Get(0))
+          ->mutable_val());
+  ASSERT_EQ(input->sizes()->size(), 2);
+  input->mutable_sizes()->Mutate(0, kBound);
+  input->mutable_sizes()->Mutate(1, kBound);
+  ASSERT_TRUE(
+      input->mutate_scalar_type(executorch_flatbuffer::ScalarType::DOUBLE));
+
+  BufferDataLoader loader(bytes.data(), bytes.size());
+  Result<Program> program =
+      Program::load(&loader, Program::Verification::InternalConsistency);
+  ASSERT_EQ(program.error(), Error::Ok);
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method = program->load_method("forward", &mmm.get());
+  ASSERT_EQ(method.error(), Error::Ok);
+
+  double data[4] = {};
+  int32_t sizes[2] = {2, 2};
+  uint8_t dim_order[2] = {0, 1};
+  int32_t strides[2] = {2, 1};
+  executorch::aten::TensorImpl impl(
+      executorch::aten::ScalarType::Double, 2, sizes, data, dim_order, strides);
+  EXPECT_EQ(
+      method->set_input(EValue(executorch::aten::Tensor(&impl)), 0),
+      Error::InvalidArgument);
+
+  // The refusal comes before any change to the input.
+  EValue method_input;
+  ASSERT_EQ(method->get_inputs(&method_input, 1), Error::Ok);
+  EXPECT_EQ(method_input.toTensor().size(0), kBound);
 }
 
 // The "cat" model (ModuleDynamicCatUnallocatedIO) is DYNAMIC_BOUND with a
@@ -755,6 +815,13 @@ TEST_F(MethodTest, ProgramDataSeparationTest) {
   // Can execute the method.
   Error err = method->execute();
   ASSERT_EQ(err, Error::Ok);
+}
+
+TEST_F(MethodTest, MissingExternalDataIsNotFound) {
+  ManagedMemoryManager mmm(kDefaultNonConstMemBytes, kDefaultRuntimeMemBytes);
+  Result<Method> method =
+      programs_["add_mul_program"]->load_method("forward", &mmm.get());
+  EXPECT_EQ(method.error(), Error::NotFound);
 }
 
 TEST_F(MethodTest, MethodGetAttributeTest) {

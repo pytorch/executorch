@@ -1,9 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
-# pyre-unsafe
 # LICENSE file in the root directory of this source tree.
+
+# pyre-unsafe
 
 """
 Gemma 4 configuration for ExecuTorch export.
@@ -113,13 +115,14 @@ class Gemma4Config:
     # KV cache settings
     use_kv_cache: bool = True
     max_seq_len: int = 2048
-    max_context_len: int = 2048
+    max_context_len: Optional[int] = None
     max_batch_size: int = 1
     enable_dynamic_shape: bool = False
     use_index_copy_for_kv_cache: bool = False
 
     # Optimization flags
     use_custom_sdpa: bool = True
+    generate_full_logits: bool = False
 
     @classmethod
     def from_json(cls, json_path: str) -> "Gemma4Config":
@@ -202,6 +205,12 @@ class Gemma4Config:
     def from_e2b_config(cls) -> "Gemma4Config":
         """Load the default E2B config."""
         return cls.from_config("e2b")
+
+    @property
+    def context_length(self) -> int:
+        return (
+            self.max_seq_len if self.max_context_len is None else self.max_context_len
+        )
 
     @property
     def num_self_decoder_layers(self) -> int:

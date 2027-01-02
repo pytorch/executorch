@@ -43,6 +43,10 @@ static constexpr int32_t kPatchDim =
 // Cell = patch_size * downsample (image resized to a whole number of cells).
 static constexpr int32_t kCell = kPatchSize * kDownsample; // 28
 static constexpr int64_t kMaxImageTokens = 4096;
+// Optional .pte constant method: true when the vision encoder samples its
+// positional grid with ij coordinates (Muse Glimmer 1.5). Exports without it
+// (Muse Glimmer 1.0) use the legacy xy grid.
+static constexpr const char* kPosEmbIjMethod = "get_vision_pos_emb_ij";
 
 struct VisionInputs {
   TensorPtr patches; // (1, P, 1176) float32
@@ -144,8 +148,9 @@ inline void compute_grid_size(
     int32_t img_h,
     int32_t& target_h,
     int32_t& target_w,
-    int64_t max_tokens = kMaxImageTokens) {
-  const double ph = static_cast<double>(kCell);
+    int64_t max_tokens = kMaxImageTokens,
+    int32_t cell = kCell) {
+  const double ph = static_cast<double>(cell);
   double i_nph = img_h / ph;
   double i_npw = img_w / ph;
   const double ratio = (i_nph > 0) ? (i_npw / i_nph) : 1.0;
@@ -190,8 +195,8 @@ inline void compute_grid_size(
     best_h = std::max(1, detail::round_half_even(i_nph));
     best_w = std::max(1, detail::round_half_even(i_npw));
   }
-  target_h = best_h * kCell;
-  target_w = best_w * kCell;
+  target_h = best_h * cell;
+  target_w = best_w * cell;
 }
 
 inline std::vector<uint8_t> resize_rgb(
@@ -379,32 +384,37 @@ inline std::vector<uint8_t> resize_rgb_lanczos(
 
 namespace detail {
 
-// Bilinear grid_sample of the 32x32 pos table, matching the eager reference's
-// meshgrid(ys, xs, indexing="xy") and align_corners=False semantics. The
-// resulting tokens are flattened over [grid_w, grid_h], with grid_h fastest.
-// ``table`` is [pos_tokens(=1024), latent] row-major (float).
+// Bilinear grid_sample of the 32x32 pos table with align_corners=False,
+// matching vision_precompute.interpolate_pos_emb. With ``pos_emb_ij`` (Muse
+// Glimmer 1.5) token r * grid_w + c samples row r at grid_h spacing and column
+// c at grid_w spacing. Otherwise it keeps the legacy meshgrid(ys, xs, "xy")
+// grid: tokens flattened over [grid_w, grid_h] with grid_h fastest, the two
+// axes' spacings swapped. ``table`` is [pos_tokens(=1024), latent] row-major
+// (float).
 inline void interpolate_pos_emb(
     const std::vector<float>& table,
     int32_t grid_h,
     int32_t grid_w,
-    std::vector<float>& out /* [grid_h*grid_w, latent] */) {
+    std::vector<float>& out /* [grid_h*grid_w, latent] */,
+    bool pos_emb_ij = false) {
   const int32_t gh = kPosGrid, gw = kPosGrid;
   out.assign(static_cast<size_t>(grid_h) * grid_w * kLatent, 0.0f);
-  const double inv_h = 1.0 / grid_h;
-  const double inv_w = 1.0 / grid_w;
-  for (int32_t oy = 0; oy < grid_w; ++oy) {
-    // meshgrid(ys, xs, indexing="xy") puts xs in grid_sample's y slot.
-    const double ny = (grid_w == 1)
+  // Sample-grid rows (grid_sample y) and columns (grid_sample x).
+  const int32_t n_rows = pos_emb_ij ? grid_h : grid_w;
+  const int32_t n_cols = pos_emb_ij ? grid_w : grid_h;
+  const double inv_rows = 1.0 / n_rows;
+  const double inv_cols = 1.0 / n_cols;
+  for (int32_t oy = 0; oy < n_rows; ++oy) {
+    const double ny = (n_rows == 1)
         ? 0.0
-        : (-1.0 + inv_w + oy * (2.0 - 2.0 * inv_w) / (grid_w - 1));
+        : (-1.0 + inv_rows + oy * (2.0 - 2.0 * inv_rows) / (n_rows - 1));
     const double sy = (ny + 1.0) * 0.5 * gh - 0.5;
     const int32_t y0 = static_cast<int32_t>(std::floor(sy));
     const double wy = sy - y0;
-    for (int32_t ox = 0; ox < grid_h; ++ox) {
-      // meshgrid puts ys in grid_sample's x slot.
-      const double nx = (grid_h == 1)
+    for (int32_t ox = 0; ox < n_cols; ++ox) {
+      const double nx = (n_cols == 1)
           ? 0.0
-          : (-1.0 + inv_h + ox * (2.0 - 2.0 * inv_h) / (grid_h - 1));
+          : (-1.0 + inv_cols + ox * (2.0 - 2.0 * inv_cols) / (n_cols - 1));
       const double sx = (nx + 1.0) * 0.5 * gw - 0.5;
       const int32_t x0 = static_cast<int32_t>(std::floor(sx));
       const double wx = sx - x0;
@@ -430,7 +440,7 @@ inline void interpolate_pos_emb(
           ? table.data() + (static_cast<size_t>(y1) * gw + x1) * kLatent
           : nullptr;
       float* dst =
-          out.data() + (static_cast<size_t>(oy) * grid_h + ox) * kLatent;
+          out.data() + (static_cast<size_t>(oy) * n_cols + ox) * kLatent;
       for (int32_t c = 0; c < kLatent; ++c) {
         const double top = (p00 == nullptr ? 0.0 : p00[c]) * (1.0 - wx) +
             (p01 == nullptr ? 0.0 : p01[c]) * wx;
@@ -533,18 +543,29 @@ pixel_shuffle_perm(int32_t grid_h, int32_t grid_w, std::vector<int64_t>& perm) {
 
 // Preprocess a decoded RGB image (HWC uint8) into the 9 vision_encoder inputs.
 // ``pos_table`` is the [pos_tokens(=1024), latent(=1536)] float positional
-// table loaded from pos_embed.bin (written by export.py).
+// table loaded from pos_embed.bin (written by export.py). ``pos_emb_ij`` is the
+// .pte's kPosEmbIjMethod constant (absent: false).
 inline VisionInputs preprocess_image(
     const uint8_t* rgb,
     int32_t width,
     int32_t height,
     const std::vector<float>& pos_table,
-    int64_t max_image_tokens = kMaxImageTokens) {
+    int64_t max_image_tokens = kMaxImageTokens,
+    bool pos_emb_ij = false,
+    bool shared_pooling = false,
+    const uint8_t* second_rgb = nullptr) {
   namespace ext = ::executorch::extension;
   using SizesType = ::executorch::aten::SizesType;
 
   int32_t target_h = 0, target_w = 0;
-  compute_grid_size(width, height, target_h, target_w, max_image_tokens);
+  const int32_t pool = second_rgb ? 2 : 1;
+  compute_grid_size(
+      width, height, target_h, target_w, max_image_tokens, kCell * pool);
+  if (second_rgb &&
+      (!shared_pooling || target_h != height || target_w != width)) {
+    throw std::invalid_argument(
+        "Video frames must use the shared encoder grid");
+  }
 
   std::vector<uint8_t> resized;
   const uint8_t* img = rgb;
@@ -558,7 +579,8 @@ inline VisionInputs preprocess_image(
   const int32_t grid_h = height / kPatchSize;
   const int32_t grid_w = width / kPatchSize;
   const int64_t P = static_cast<int64_t>(grid_h) * grid_w;
-  const int64_t n_out = (grid_h / kDownsample) * (grid_w / kDownsample);
+  const int32_t side = kDownsample * pool;
+  const int64_t n_out = (grid_h / side) * (grid_w / side);
   const int32_t half = kHeadDim / 2;
 
   // --- patches [1, P, 1176] float32 (normalize to [-1,1], replicate temporal).
@@ -581,21 +603,25 @@ inline VisionInputs preprocess_image(
             const int32_t ix = px * kPatchSize + dx;
             const int32_t src = (iy * width + ix) * 3 + c;
             const float val = (img[src] / 255.0f - 0.5f) / 0.5f;
-            prow[(c * hp) + dy * kPatchSize + dx] = val;
+            const int32_t dst = c * hp + dy * kPatchSize + dx;
+            if (second_rgb) {
+              using BF16 = ::executorch::aten::BFloat16;
+              prow[dst] = static_cast<float>(BF16(val));
+              const float second = (second_rgb[src] / 255.0f - 0.5f) / 0.5f;
+              prow[3 * hp + dst] = static_cast<float>(BF16(second));
+            } else {
+              prow[dst] = val;
+              prow[3 * hp + dst] = val;
+            }
           }
         }
-      }
-      // Temporal replicate: 2nd half == 1st half (3*ps*ps floats).
-      const int32_t block = 3 * hp;
-      for (int32_t i = 0; i < block; ++i) {
-        prow[block + i] = prow[i];
       }
     }
   }
 
   // --- positional embedding [1, P, 1536] bf16 (host grid_sample interp).
   std::vector<float> pos_f;
-  detail::interpolate_pos_emb(pos_table, grid_h, grid_w, pos_f);
+  detail::interpolate_pos_emb(pos_table, grid_h, grid_w, pos_f, pos_emb_ij);
   auto pos_emb = ext::zeros(
       {1, static_cast<SizesType>(P), kLatent},
       executorch::aten::ScalarType::BFloat16);
@@ -657,15 +683,31 @@ inline VisionInputs preprocess_image(
     offset += s;
   }
 
-  // --- pixel-shuffle perm [P] int64.
-  std::vector<int64_t> px_perm;
-  detail::pixel_shuffle_perm(grid_h, grid_w, px_perm);
-  auto pixel_t = ext::zeros(
-      {static_cast<SizesType>(P)}, executorch::aten::ScalarType::Long);
-  std::memcpy(
-      pixel_t->mutable_data_ptr<int64_t>(),
-      px_perm.data(),
-      P * sizeof(int64_t));
+  // The shared input groups indices by output token, shuffle position, and pool
+  // cell.
+  const std::vector<SizesType> plan_shape = shared_pooling
+      ? std::vector<SizesType>{static_cast<SizesType>(n_out), 4, pool * pool}
+      : std::vector<SizesType>{static_cast<SizesType>(P)};
+  auto pixel_t = ext::zeros(plan_shape, executorch::aten::ScalarType::Long);
+  auto* plan = pixel_t->mutable_data_ptr<int64_t>();
+  if (pool == 1) {
+    std::vector<int64_t> permutation;
+    detail::pixel_shuffle_perm(grid_h, grid_w, permutation);
+    std::memcpy(plan, permutation.data(), P * sizeof(int64_t));
+  } else {
+    for (int32_t y = 0; y < grid_h; y += side) {
+      for (int32_t x = 0; x < grid_w; x += side) {
+        for (int32_t position = 0; position < 4; ++position) {
+          const int32_t origin_y = y + position / 2 * pool;
+          const int32_t origin_x = x + position % 2 * pool;
+          for (int32_t cell = 0; cell < 4; ++cell) {
+            *plan++ = static_cast<int64_t>(origin_y + cell / 2) * grid_w +
+                origin_x + cell % 2;
+          }
+        }
+      }
+    }
+  }
 
   return VisionInputs{
       std::move(patches),

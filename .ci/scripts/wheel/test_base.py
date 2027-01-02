@@ -128,6 +128,23 @@ def test_cmsis_nn_install():
     assert buf_size == 576
 
 
+def test_esp_nn_scratch_install():
+    from executorch.backends.espressif.scratch import get_scratch_queries
+    from executorch.backends.espressif.target import EspKernelMode, EspTarget
+
+    for target in EspTarget:
+        for kernel_mode in EspKernelMode:
+            queries = get_scratch_queries(target, kernel_mode)
+            size = queries.conv2d_scratch_size(
+                input_dims=(8, 8, 16),
+                filter_dims=(3, 3, 16),
+                output_dims=(6, 6, 8),
+                stride=(1, 1),
+                padding=(0, 0),
+            )
+            assert isinstance(size, int) and size >= 0, (target, kernel_mode, size)
+
+
 def run_tests(model_tests: List[ModelTest]) -> None:
     # Test that we can import the _C module - verifies RPATH is correct
     print("Testing _C import...")

@@ -38,6 +38,9 @@ $if FUSE_SOFTMAX:
   // use_fused_qk_softmax() in SDPA.cpp); a longer context writes nothing.
   #define MAX_CONTEXT_TEXEL_LEN ${MAX_CONTEXT_TEXEL_LEN}
 
+$if HAS_BIAS:
+  #define HAS_BIAS
+
 ${define_required_extensions(IO_STORAGE, DTYPE)}
 
 layout(std430) buffer;
@@ -47,14 +50,22 @@ layout(std430) buffer;
 ${layout_declare_tensor(B, "w", "t_attn_weights", DTYPE, IO_STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_q", DTYPE, IO_STORAGE, is_scalar_array=False)}
 ${layout_declare_tensor(B, "r", "t_k", DTYPE, K_CACHE_STORAGE, is_scalar_array=False)}
+$if HAS_BIAS:
+  ${layout_declare_tensor(B, "r", "t_bias", DTYPE, IO_STORAGE, is_scalar_array=False)}
 
 ${layout_declare_ubo(B, "ivec4", "q_sizes")}
 ${layout_declare_ubo(B, "ivec4", "k_sizes")}
 ${layout_declare_ubo(B, "int", "input_pos")}
+$if HAS_BIAS:
+  ${layout_declare_ubo(B, "ivec4", "bias_sizes")}
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
 ${layout_declare_spec_const(C, "float", "inv_scale", "1.0")}
+$if FUSE_SOFTMAX:
+  const int is_causal = 1;
+$else:
+  ${layout_declare_spec_const(C, "int", "is_causal", "1")}
 
 #include "sdpa_fp_q_projected_tile_load.glslh"
 #include "sdpa_fp_k_cache_tile_load.glslh"
@@ -138,7 +149,8 @@ bool compute_attn_weight_tile(
   // If the tile is completely inside the mask region, then there is no need to
   // compute the output tile. All the elements in the output tile can be set to
   // negative infinity.
-  bool tile_in_mask_region = c > (input_pos + s + (TILE_M - 1));
+  bool tile_in_mask_region =
+      is_causal != 0 && c > (input_pos + s + (TILE_M - 1));
   if (tile_in_mask_region) {
     const VEC4_T negative_infinity_vec = VEC4_T(negative_infinity_val);
     set_out_tile_to_vec(out_tile, negative_infinity_vec);
@@ -230,7 +242,7 @@ void main() {
   }
 
   // current context length
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : k_sizes.z;
   const int context_texel_len = div_up_4(context_len);
 
 #ifdef FUSE_SOFTMAX
@@ -303,13 +315,19 @@ void main() {
     out_tile = partial_sums[0];
     // Apply scale and mask if the tile was not entirely in the mask region
     if (!tile_in_mask_region) {
-      VEC4_T inv_scale_vec = VEC4_T(inv_scale);
-      apply_scale_and_mask(
-        out_tile,
-        inv_scale_vec,
-        input_pos,
-        c,
-        s);
+      if (is_causal != 0) {
+        apply_scale_and_mask(
+          out_tile,
+          VEC4_T(inv_scale),
+          input_pos,
+          c,
+          s);
+      } else {
+        apply_scale(out_tile, inv_scale);
+      }
+#ifdef HAS_BIAS
+      apply_bias(out_tile, c4, s, 0, 1, context_texel_len, S);
+#endif
     }
 
     store_attn_weight_tile_with_checks(

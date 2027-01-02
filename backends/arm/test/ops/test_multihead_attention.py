@@ -51,6 +51,32 @@ def test_multihead_attention_tosa_FP(test_data: input_t1):
     "test_data",
     test_suite,
 )
+def test_multihead_attention_tosa_FP_shape(test_data: input_t1):
+    from torch.export import Dim
+
+    test_data, module = test_data()
+    pipeline = TosaPipelineFP(
+        module,
+        (*test_data, *test_data, *test_data),
+        [],
+        [],
+        tosa_version="1.1",
+        tosa_extensions=["shape", "int64"],
+        dynamic_shapes=(
+            (
+                {0: Dim("token_dim", max=127)},
+                {0: Dim("token_dim", max=127)},
+                {0: Dim("token_dim", max=127)},
+            ),
+        ),
+    )
+    pipeline.run()
+
+
+@common.parametrize(
+    "test_data",
+    test_suite,
+)
 def test_multihead_attention_tosa_INT(test_data):
     test_data, module = test_data()
     pipeline = TosaPipelineINT(

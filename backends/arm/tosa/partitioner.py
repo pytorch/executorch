@@ -36,6 +36,7 @@ from executorch.backends.arm._passes.prepare_gather_indices_pass import (
     is_safe_int32_to_int64_gather_boundary,
 )
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
+from executorch.backends.arm.common.debug import MULTIPLE_TOSA_OUTPUTS
 from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.constants import DQ_OPS, Q_OPS
 from executorch.backends.arm.operator_support.roll_support import (
@@ -55,7 +56,10 @@ from executorch.exir.backend.partitioner import (
 )
 from executorch.exir.backend.utils import tag_constant_data, WhyNoPartitionReporter
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.graph_module import get_cond_while_submodules
+from executorch.exir.graph_module import (
+    get_cond_while_submodules,
+    get_control_flow_submodules,
+)
 from torch._export.utils import _get_shape_env_from_gm
 from torch.export.exported_program import ExportedProgram
 from torch.fx import GraphModule
@@ -64,6 +68,27 @@ from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partit
 from torch.fx.passes.operator_support import OperatorSupportBase
 
 logger = logging.getLogger(__name__)
+
+
+def _mark_multiple_tosa_outputs(module: GraphModule, tags: set[str]) -> None:
+    """Tell preprocess calls when the flat debug.json is ambiguous."""
+    representatives: dict[str, torch.fx.Node] = {}
+
+    def visit(graph_module: GraphModule) -> None:
+        for node in graph_module.graph.nodes:
+            tag = node.meta.get("delegation_tag")
+            if tag is not None and tag in tags:
+                representatives.setdefault(tag, node)
+        # A delegated conditional emits its branches inside the parent TOSA file.
+        # Only a host control-flow node can introduce additional delegates.
+        for _, child, owner in get_control_flow_submodules(graph_module):
+            if owner.meta.get("delegation_tag") not in tags:
+                visit(child)
+
+    visit(module)
+    if len(representatives) > 1:
+        for node in representatives.values():
+            node.meta[MULTIPLE_TOSA_OUTPUTS] = True
 
 
 def _tag_delegate_owned_buffers(exported_program: ExportedProgram) -> None:
@@ -962,6 +987,8 @@ class TOSAPartitioner(Partitioner):
             tags = self._tag_module(
                 exported_program.graph_module, exported_program, reporter
             )
+        if self.compile_spec.tosa_debug_mode == ArmCompileSpec.DebugMode.JSON:
+            _mark_multiple_tosa_outputs(exported_program.graph_module, tags)
         partition_tags = {tag: self.delegation_spec for tag in tags}
 
         tag_constant_data(exported_program)

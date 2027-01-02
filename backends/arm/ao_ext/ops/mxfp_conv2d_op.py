@@ -192,15 +192,17 @@ def _mxfp_conv2d_cpu(
     if bias is not None:
         bias = bias.to(torch.float32)
 
-    return F.conv2d(
-        input,
-        weight,
-        bias,
-        tuple(stride),
-        tuple(padding),
-        tuple(dilation),
-        groups,
-    )
+    # Keep the eager result in FP32 to match the fake kernel and TOSA lowering.
+    with torch.autocast("cpu", enabled=False):
+        return F.conv2d(
+            input,
+            weight,
+            bias,
+            tuple(stride),
+            tuple(padding),
+            tuple(dilation),
+            groups,
+        )
 
 
 class MXFPConv2dOp(torch.nn.Module):

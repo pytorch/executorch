@@ -861,6 +861,8 @@ class StaticAttention(Attention):
         self.use_qk_norm = config.use_qk_norm
         self.qk_norm_before_rope = config.qk_norm_before_rope
         self.scale_query_by = getattr(config, "scale_query_by", 1.0)
+        self.use_attn_o_norm = getattr(config, "use_attn_o_norm", False)
+        self.use_attn_o_gate = getattr(config, "use_attn_o_gate", False)
         self.split_mha = split_mha
         self.is_kv_shared_layer = is_kv_shared_layer
         self.num_kv_shared_layers = config.num_kv_shared_layers
@@ -934,6 +936,10 @@ class StaticAttention(Attention):
                 self.v_caches = nn.ModuleList([StaticVCache(layer_id, 0)])
 
         self._init_wo(config)
+        if self.use_attn_o_norm:
+            self.o_norm = ScalelessRMSNorm(self.head_dim, eps=config.norm_eps)
+        if self.use_attn_o_gate:
+            self.og = nn.Linear(self.dim, self.n_heads * self.head_dim, bias=False)
         self.rope = _Rope(rope.params)
         self.layer_id = layer_id
         self._init_qk_norms(config, is_kv_shared_layer)
@@ -999,14 +1005,6 @@ class StaticAttention(Attention):
                 "contains LoRALinear modules. Use split_mha=False instead."
             )
 
-        if getattr(other, "use_attn_o_gate", False) or getattr(
-            other, "use_attn_o_norm", False
-        ):
-            raise ValueError(
-                "StaticAttention does not support use_attn_o_gate or use_attn_o_norm. "
-                "These features require AttentionMHA."
-            )
-
         qk_norm_affine = (
             hasattr(other.q_norm_fn, "weight") if other.use_qk_norm else True
         )
@@ -1026,7 +1024,11 @@ class StaticAttention(Attention):
             norm_eps=other.q_norm_fn.eps if other.use_qk_norm else 1e-5,
             num_kv_shared_layers=getattr(other, "num_kv_shared_layers", 0),
             scale_query_by=getattr(other, "scale_query_by", 1.0),
+            use_attn_o_norm=getattr(other, "use_attn_o_norm", False),
+            use_attn_o_gate=getattr(other, "use_attn_o_gate", False),
         )
+        if config.use_attn_o_norm and not other.use_qk_norm:
+            config.norm_eps = other.o_norm.eps
 
         instance = cls(
             config=config,
@@ -1089,6 +1091,7 @@ class StaticAttention(Attention):
             freqs_sin = freqs_sin_override  # pyre-ignore
 
         bsz, seq_len, dim = x.shape
+        x_in = x
         if self.use_conv2d:
             x = x.reshape(bsz, -1, 1, dim).transpose(1, 3)
 
@@ -1144,6 +1147,8 @@ class StaticAttention(Attention):
                 **kwargs,
             )
 
+        y = self._apply_output_transforms(y, x_in, bsz)
+
         if self.use_conv2d:
             y = (
                 lora_call(
@@ -1161,6 +1166,17 @@ class StaticAttention(Attention):
         if kv_to_share is not None:
             update["kv_to_share"] = kv_to_share
         return y, update
+
+    def _apply_output_transforms(self, y, x, bsz):
+        if not (self.use_attn_o_norm or self.use_attn_o_gate):
+            return y
+        y = y.reshape(bsz, -1, self.n_heads, self.head_dim)
+        if self.use_attn_o_norm:
+            y = self.o_norm(y)
+        if self.use_attn_o_gate:
+            gate = self.og(x).reshape(bsz, -1, self.n_heads, self.head_dim)
+            y = torch.sigmoid(gate) * y
+        return y.reshape(bsz, -1, self.n_heads * self.head_dim)
 
     def _apply_qk_norm(self, qs, ks=None, before_rope=False):
         """Apply QK normalization before or after RoPE.
@@ -1519,6 +1535,8 @@ class StaticAttention(Attention):
                 self.wvs[0].load_state_dict(other.wv.state_dict())
 
         self.wo.load_state_dict(other.wo.state_dict())
+        if self.use_attn_o_gate:
+            self.og.load_state_dict(other.og.state_dict())
 
         if other.use_qk_norm:
             self.use_qk_norm = True
@@ -1570,8 +1588,9 @@ class StaticAttention(Attention):
             )
 
         if self.use_qk_norm:
-            self.q_norm.weight.data.copy_(permute(self.q_norm.weight.data, 1))
-            self.k_norm.weight.data.copy_(permute(self.k_norm.weight.data, 1))
+            for norm in (self.q_norm, self.k_norm):
+                if hasattr(norm, "weight"):
+                    norm.weight.data.copy_(permute(norm.weight.data, 1))
 
         self.rope.use_hf_rope = True
 

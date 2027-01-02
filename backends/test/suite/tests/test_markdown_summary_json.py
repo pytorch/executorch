@@ -1,9 +1,16 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
-from ..generate_markdown_summary_json import aggregate_results
+from ..generate_markdown_summary_json import aggregate_results, generate_markdown
 
 
 def _test(name: str, outcome: str, results: list[str], longrepr: str = "") -> dict:
@@ -79,3 +86,40 @@ class AggregateResultsTest(unittest.TestCase):
         )
         self.assertEqual(summary.counts.passes, 3)
         self.assertEqual(summary.failed_tests, [])
+
+
+class GenerateMarkdownTest(unittest.TestCase):
+    def _render(self, tests: list[dict]) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "report.json")
+            with open(path, "w") as f:
+                json.dump({"tests": tests}, f)
+            output = StringIO()
+            with redirect_stdout(output):
+                generate_markdown(path)
+            return output.getvalue()
+
+    def test_all_skipped_parameter_group(self):
+        passed = _test("test_static", "passed", ["Pass"])
+        skipped = _test("test_dynamic", "skipped", ["Skip"])
+        skipped["metadata"]["subtests"][0]["Test ID"] = "test_dynamic[flow1-dynamic]"
+
+        output = self._render([passed, skipped])
+
+        self.assertIn("**Pass**: 1/1 (100.00%)", output)
+        self.assertIn("| flow1-dynamic | 0 | 0 | 0 | 1 | 0.00% |", output)
+        self.assertIn("# Failed Tests", output)
+
+    def test_all_skipped_report(self):
+        output = self._render([_test("test_dynamic", "skipped", ["Skip"])])
+
+        for result in ("Pass", "Fail", "Expected Fail"):
+            self.assertIn(f"**{result}**: 0/0 (0.00%)", output)
+        self.assertIn("**Skip**: 1", output)
+        self.assertIn("| flow1 | 0 | 0 | 0 | 1 | 0.00% |", output)
+
+    def test_empty_report(self):
+        output = self._render([])
+
+        self.assertIn("**Skip**: 0", output)
+        self.assertIn("No failed tests.", output)

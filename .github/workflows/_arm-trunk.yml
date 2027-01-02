@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 name: Arm trunk suite
 
 on:
@@ -103,6 +108,11 @@ jobs:
         sudo sysctl fs.inotify.max_user_watches=1048576 2>/dev/null || true
 
         ARM_TEST=${{ matrix.test_arm_backend }}
+        if [[ "${ARM_TEST}" == "test_smaller_stories_llama_tosa" ||
+              "${ARM_TEST}" == "test_ootb_tests_tosa" ]]; then
+          # Isolate the reference model from PyTorch's OpenMP runtime.
+          export EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS=1
+        fi
 
         # Output test report on pytest runs so that github can surface failing tests.
         if [[ -n "${RUNNER_TEST_RESULTS_DIR:-}" ]]; then

@@ -40,6 +40,8 @@ ${layout_declare_ubo(B, "BufferMetadata", "inp")}
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+#include "dispatch.glslh"
+
 // Shared memory for cooperative reduction
 shared Accum shared_values[NUM_OUTPUTS_PER_WG][NUM_WORKERS_PER_OUTPUT];
 
@@ -59,13 +61,17 @@ $if OUTPUT_IS_INDICES:
   #define OUTPUT_IS_INDICES
 
 void main() {
-  const uint out_idx = gl_GlobalInvocationID.y;
+  // The linear dispatch may launch idle workgroups past the last row.
+  const uint out_idx = linear_idx_from_gid();
+  if (out_idx >= numel(outp)) {
+    return;
+  }
   const TensorIndex out_tidx = contiguous_idx_to_tensor_idx(outp, out_idx);
   const uint out_bufi = tensor_idx_to_linear_idx(outp, out_tidx);
 
   // Local indices
-  const uint worker_id = gl_LocalInvocationID.x;
-  const uint output_id = gl_LocalInvocationID.y;
+  const uint worker_id = gl_LocalInvocationID.z;
+  const uint output_id = 0;
 
   const uint in_bufi_base = out_idx * stride_at(inp, 1);
 

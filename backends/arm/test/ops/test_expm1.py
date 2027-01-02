@@ -111,3 +111,29 @@ def test_expm1_vgf_quant(test_data: Tuple):
         quantize=True,
     )
     pipeline.run()
+
+
+@common.parametrize(
+    "values",
+    {
+        "near_zero": [-1e-7, -1e-12, -0.0, 0.0, 1e-12, 1e-7],
+        "polynomial_interval": [-0.35, -0.349999, -0.1, 0.1, 0.349999, 0.35],
+        "fallback_boundaries": [-0.350001, 0.350001],
+        "lower_boundary_neighbors": torch.nextafter(
+            torch.full((3,), -0.35), torch.tensor([-float("inf"), -0.35, float("inf")])
+        ).tolist(),
+        "upper_boundary_neighbors": torch.nextafter(
+            torch.full((3,), 0.35), torch.tensor([-float("inf"), 0.35, float("inf")])
+        ).tolist(),
+    },
+)
+def test_expm1_accuracy_tosa_FP(values):
+    pipeline = TosaPipelineFP[input_t1](
+        Expm1(),
+        (torch.tensor(values, dtype=torch.float32),),
+        aten_op,
+        exir_op,
+        atol=5e-5,
+        rtol=1.5e-4,
+    )
+    pipeline.run()

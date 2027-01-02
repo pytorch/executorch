@@ -13,6 +13,7 @@ from unittest import mock
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 from torch._inductor import config as inductor_config
 from torch._inductor.runtime import triton_heuristics
 
@@ -28,18 +29,31 @@ BATCHED_SEQUENCE_STEPS = (
 )
 
 
+ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON = (
+    "ROCm off-graph KV compile needs the Inductor autotune storage API in PyTorch 2.15"
+)
+
+
+def rocm_torch_before(hip: str | None, torch_version: str, minimum: str) -> bool:
+    return hip is not None and Version(torch_version) < Version(minimum)
+
+
 def batched_sequence_plan(seq_ids, position, width, max_segments, scratch):
     """The runtime's step buffers, sequence s in column s: each token's column
-    and one (q_start, q_len, col, kv_end) row per run of one sequence."""
+    and one (q_start, q_len, col, kv_end, physical_columns) row per run of one
+    sequence. The physical pitch is the scratch column plus one."""
     seq_cols = seq_ids + [scratch] * (width - len(seq_ids))
     segments, start, positions = [], 0, position.tolist()
+    pitch = scratch + 1
     while start < len(seq_ids):
         end = start
         while end < len(seq_ids) and seq_ids[end] == seq_ids[start]:
             end += 1
-        segments.append((start, end - start, seq_ids[start], positions[end - 1] + 1))
+        segments.append(
+            (start, end - start, seq_ids[start], positions[end - 1] + 1, pitch)
+        )
         start = end
-    info = segments + [(0, 0, 0, 0)] * (max_segments - len(segments))
+    info = segments + [(0, 0, 0, 0, pitch)] * (max_segments - len(segments))
     return (
         torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
         torch.tensor(info, dtype=torch.int32, device="cuda"),

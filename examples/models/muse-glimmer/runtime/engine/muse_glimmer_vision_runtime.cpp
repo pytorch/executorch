@@ -164,6 +164,22 @@ Result<std::vector<uint8_t>> read_file_signature_with_limit(
 
 } // namespace
 
+Result<bool> read_vision_pos_emb_ij(Module& module) {
+  const auto method_names = module.method_names();
+  ET_CHECK_OK_OR_RETURN_ERROR(method_names.error());
+  if (method_names->count(muse_glimmer_vision::kPosEmbIjMethod) == 0) {
+    return false;
+  }
+  auto value = module.get(muse_glimmer_vision::kPosEmbIjMethod);
+  ET_CHECK_OK_OR_RETURN_ERROR(value.error());
+  ET_CHECK_OR_RETURN_ERROR(
+      value->isScalar(),
+      InvalidProgram,
+      "%s must return a scalar",
+      muse_glimmer_vision::kPosEmbIjMethod);
+  return value->toScalar().to<bool>();
+}
+
 MuseGlimmerVisionRuntime::MuseGlimmerVisionRuntime(
     MuseGlimmerVisionRuntimeConfig config)
     : config_(std::move(config)) {
@@ -186,6 +202,32 @@ MuseGlimmerVisionRuntime::MuseGlimmerVisionRuntime(
     throw std::invalid_argument(
         "MuseGlimmerVisionRuntime limits must be positive");
   }
+#ifdef EXECUTORCH_BUILD_CUDA
+  // The exported method ABI determines which inputs the runner must stage.
+  auto meta = config_.module->method_meta("vision_encoder");
+  if (!meta.ok() || meta->num_inputs() != cuda_input_devices_.size()) {
+    throw std::invalid_argument(
+        "Muse Glimmer vision_encoder must declare nine tensor inputs");
+  }
+  for (size_t i = 0; i < cuda_input_devices_.size(); ++i) {
+    const auto input = meta->input_tensor_meta(i);
+    if (!input.ok()) {
+      throw std::invalid_argument(
+          "Muse Glimmer vision_encoder input " + std::to_string(i) +
+          " must be a tensor");
+    }
+    const auto device = input->device();
+    if (device.is_cpu()) {
+      continue;
+    }
+    if (device.type() != aten::DeviceType::CUDA || input->is_memory_planned()) {
+      throw std::invalid_argument(
+          "Muse Glimmer vision_encoder input " + std::to_string(i) +
+          " must be on CPU or use caller-owned CUDA storage");
+    }
+    cuda_input_devices_[i] = device;
+  }
+#endif
   pos_embed_table_ =
       muse_glimmer_vision::load_pos_embed_table(config_.pos_embed_path);
 }
@@ -308,16 +350,17 @@ Result<MuseGlimmerRGBImage> decode_muse_glimmer_image(
 Result<MuseGlimmerImageGrid> muse_glimmer_image_grid(
     int32_t width,
     int32_t height,
-    int64_t max_soft_tokens) {
+    int64_t max_soft_tokens,
+    bool video) {
   if (width <= 0 || height <= 0 || max_soft_tokens <= 0) {
     return Error::InvalidArgument;
   }
   MuseGlimmerImageGrid grid;
+  const auto cell = muse_glimmer_vision::kCell * (video ? 2 : 1);
   muse_glimmer_vision::compute_grid_size(
-      width, height, grid.height, grid.width, max_soft_tokens);
+      width, height, grid.height, grid.width, max_soft_tokens, cell);
   grid.soft_tokens =
-      static_cast<int64_t>(grid.height / muse_glimmer_vision::kCell) *
-      (grid.width / muse_glimmer_vision::kCell);
+      static_cast<int64_t>(grid.height / cell) * (grid.width / cell);
   // Extreme aspect ratios can take the grid helper's rounded fallback.
   if (grid.soft_tokens <= 0 || grid.soft_tokens > max_soft_tokens) {
     return Error::InvalidArgument;
@@ -329,14 +372,23 @@ Result<PreparedMuseGlimmerImage>
 MuseGlimmerVisionRuntime::prepare_decoded_image(
     const uint8_t* rgb,
     int32_t width,
-    int32_t height) const {
+    int32_t height,
+    const uint8_t* second_rgb) const {
   if (rgb == nullptr || !validate_image_dimensions(width, height, config_)) {
     return Error::InvalidArgument;
   }
   muse_glimmer_vision::VisionInputs inputs;
   try {
     inputs = muse_glimmer_vision::preprocess_image(
-        rgb, width, height, pos_embed_table_, config_.max_image_tokens);
+        rgb,
+        width,
+        height,
+        pos_embed_table_,
+        second_rgb ? std::min<int64_t>(256, config_.max_image_tokens / 4)
+                   : config_.max_image_tokens,
+        config_.pos_emb_ij,
+        config_.shared_pooling,
+        second_rgb);
   } catch (const std::exception& exception) {
     ET_LOG(
         Error,
@@ -345,38 +397,26 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
     return Error::InvalidExternalData;
   }
 
+  std::array tensors{
+      inputs.patches,
+      inputs.pos_emb,
+      inputs.cos_2d,
+      inputs.sin_2d,
+      inputs.sparse_perm,
+      inputs.inv_perm,
+      inputs.global_mask,
+      inputs.sparse_mask,
+      inputs.pixel_perm};
   std::vector<EValue> encoder_inputs;
-  encoder_inputs.reserve(9);
+  encoder_inputs.reserve(tensors.size());
+  for (size_t i = 0; i < tensors.size(); ++i) {
 #ifdef EXECUTORCH_BUILD_CUDA
-  std::vector<::executorch::extension::TensorPtr> device_inputs;
-  device_inputs.reserve(9);
-  const executorch::aten::Device cuda_device(
-      executorch::aten::DeviceType::CUDA, 0);
-  const auto stage_input = [&](const auto& input) {
-    device_inputs.push_back(
-        ::executorch::extension::clone_tensor_ptr_to(input, cuda_device));
-    encoder_inputs.emplace_back(device_inputs.back());
-  };
-  stage_input(inputs.patches);
-  stage_input(inputs.pos_emb);
-  stage_input(inputs.cos_2d);
-  stage_input(inputs.sin_2d);
-  stage_input(inputs.sparse_perm);
-  stage_input(inputs.inv_perm);
-  stage_input(inputs.global_mask);
-  stage_input(inputs.sparse_mask);
-  stage_input(inputs.pixel_perm);
-#else
-  encoder_inputs.emplace_back(inputs.patches);
-  encoder_inputs.emplace_back(inputs.pos_emb);
-  encoder_inputs.emplace_back(inputs.cos_2d);
-  encoder_inputs.emplace_back(inputs.sin_2d);
-  encoder_inputs.emplace_back(inputs.sparse_perm);
-  encoder_inputs.emplace_back(inputs.inv_perm);
-  encoder_inputs.emplace_back(inputs.global_mask);
-  encoder_inputs.emplace_back(inputs.sparse_mask);
-  encoder_inputs.emplace_back(inputs.pixel_perm);
+    if (cuda_input_devices_[i]) {
+      tensors[i] = clone_tensor_ptr_to(tensors[i], *cuda_input_devices_[i]);
+    }
 #endif
+    encoder_inputs.emplace_back(tensors[i]);
+  }
 
   std::lock_guard<std::mutex> guard(*config_.execution_mutex);
   const auto encoder_start = std::chrono::steady_clock::now();

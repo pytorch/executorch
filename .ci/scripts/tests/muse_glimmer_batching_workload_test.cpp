@@ -35,6 +35,12 @@ void rejected(F action) {
 class FakeExecutor final : public batching::Executor {
  public:
   bool succeeds = true;
+  int idle_calls = 0;
+  batching::IdleMaintenanceResult on_idle() override {
+    ++idle_calls;
+    return succeeds ? batching::IdleMaintenanceResult::Ok
+                    : batching::IdleMaintenanceResult::Failed;
+  }
   std::optional<batching::SessionId> open_session() override {
     return 1;
   }
@@ -96,10 +102,19 @@ void successful_batch_owners() {
   FakeExecutor inner;
   ci::EvidenceExecutor executor(inner);
   batching::BatchOutput out;
+  require(executor.on_idle() == batching::IdleMaintenanceResult::Ok);
+  require(inner.idle_calls == 1);
+  inner.succeeds = false;
+  require(executor.on_idle() == batching::IdleMaintenanceResult::Failed);
+  require(inner.idle_calls == 2);
+  // Virtual forwarding consumes this setting before it is reassigned.
+  // cppcheck-suppress redundantAssignment
+  inner.succeeds = true;
   require(executor.execute({{input(1), input(1)}}, out));
   require(executor.execute({{input(2)}}, out));
   require(executor.evidence().max_sessions == 1);
   rejected([&] { ci::check_batching(executor.evidence()); });
+  // cppcheck-suppress redundantAssignment
   inner.succeeds = false;
   require(!executor.execute({{input(1), input(2)}}, out));
   require(executor.evidence().multi_session_steps == 0);

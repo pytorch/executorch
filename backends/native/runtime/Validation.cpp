@@ -308,6 +308,7 @@ void validate_method_structure(const Method& method) {
         "' has an invalid output id");
   }
   std::unordered_set<std::string> keys;
+  std::unordered_map<ValueId, bool> buffer_targeted;
   for (const DataBinding& binding : method.data_bindings) {
     if (binding.key.empty()) {
       throw std::runtime_error(
@@ -325,7 +326,9 @@ void validate_method_structure(const Method& method) {
       throw std::runtime_error(
           "native program: zero-initialized state must be a mutable buffer");
     }
-    if (binding.mutated && binding.role != ValueRole::Buffer) {
+    if (binding.role == ValueRole::Buffer) {
+      buffer_targeted.emplace(binding.value_id, false);
+    } else if (binding.mutated) {
       throw std::runtime_error(
           "native program: only buffers may hold persistent mutations");
     }
@@ -353,6 +356,21 @@ void validate_method_structure(const Method& method) {
       throw std::runtime_error(
           "native program: mutation output target has the wrong role");
     }
+    if (spec.kind == OutputKind::BufferMutation) {
+      const auto it = buffer_targeted.find(spec.target_id);
+      const std::string& name = method.graph.value(spec.target_id).name;
+      if (it == buffer_targeted.end()) {
+        throw std::runtime_error(
+            "native program: mutation target '" + name +
+            "' has no buffer binding");
+      }
+      if (it->second) {
+        throw std::runtime_error(
+            "native program: multiple mutation outputs target buffer '" + name +
+            "'");
+      }
+      it->second = true;
+    }
   }
 }
 
@@ -371,6 +389,31 @@ struct StateRecord {
 } // namespace
 
 // cppcheck-suppress unusedFunction
+void validate_constant(
+    const TensorMeta& meta,
+    const Package& package,
+    const std::string& key) {
+  const std::optional<ConstantInfo> constant = package.constant_info(key);
+  if (!constant) {
+    if (const ConstantImport* import = package.find_import(key)) {
+      throw std::runtime_error(
+          "native package: constant '" + key + "' imported from base '" +
+          import->base_name + "', no base supplied");
+    }
+    throw std::runtime_error("native package: missing constant '" + key + "'");
+  }
+  if (meta.quant.has_value()) {
+    validate_quantized_constant(meta, *constant, package, key);
+  } else if (
+      constant->dtype != meta.dtype || *constant->sizes != meta.sizes ||
+      constant->nbytes != tensor_nbytes(meta, key)) {
+    throw std::runtime_error(
+        "native package: constant '" + key +
+        "' disagrees with its PTG binding");
+  }
+}
+
+// cppcheck-suppress unusedFunction
 void validate_method_constants(const Method& method, const Package& package) {
   validate_method_structure(method);
   for (const DataBinding& binding : method.data_bindings) {
@@ -384,21 +427,7 @@ void validate_method_constants(const Method& method, const Package& package) {
           "native program: serialized tensor '" + binding.key +
           "' is not contiguous");
     }
-    const std::optional<ConstantInfo> constant =
-        package.constant_info(binding.key);
-    if (!constant) {
-      throw std::runtime_error(
-          "native package: missing constant '" + binding.key + "'");
-    }
-    if (meta.quant.has_value()) {
-      validate_quantized_constant(meta, *constant, package, binding.key);
-    } else if (
-        constant->dtype != meta.dtype || *constant->sizes != meta.sizes ||
-        constant->nbytes != tensor_nbytes(meta, binding.key)) {
-      throw std::runtime_error(
-          "native package: constant '" + binding.key +
-          "' disagrees with its PTG binding");
-    }
+    validate_constant(meta, package, binding.key);
   }
 }
 

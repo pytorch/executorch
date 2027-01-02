@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -37,11 +38,14 @@ COREAI_TEST_FLOWS = [
         backend="coreai",
         tester_factory=CoreAITester,
         skip_patterns=COREAI_SKIP_PATTERNS,
+        # Dtype narrowing specializes Swin's symbolic spatial dimensions.
+        xfail_patterns=["test_swin_v2_t[coreai_fp32-dynamic_shapes-"],
     ),
     TestFlow(
         name="coreai_fp16",
         backend="coreai",
         tester_factory=partial(CoreAITester, fp16=True),
+        xfail_patterns=["test_swin_v2_t[coreai_fp16-dynamic_shapes-"],
         skip_patterns=[
             *COREAI_SKIP_PATTERNS,
             # PyTorch CPU avg_pool3d has no float16 reference implementation.
