@@ -58,7 +58,10 @@ _BODY_CONTROL_RE = re.compile(HEADER_RE.pattern + "|" + CONTROL_RE.pattern)
 class FenceTracker:
     """Recognize whole Markdown fence lines before interpreting their controls."""
 
-    def __init__(self):
+    def __init__(self, layout_controls=None):
+        # Text-only callers see spellings; selected projection can supply the
+        # positions of actual control IDs so ordinary byte spellings stay text.
+        self.layout_controls = layout_controls
         self.marker = None
         self.width = 3
         self.new_body()
@@ -109,17 +112,36 @@ class FenceTracker:
         return ""
 
     def scan(self, text, start, end):
-        for pos in range(start, end):
+        pos = start
+        while pos < end:
+            if not self.at_fence_indent:
+                # Only a new line can make a fence eligible again.
+                pos = text.find("\n", pos, end)
+                if pos < 0:
+                    return
             char = text[pos]
+            if (
+                char == "<"
+                and not self.in_fence
+                and (self.layout_controls is None or pos in self.layout_controls)
+            ):
+                # Do not reset the indent or splice fragments of a fence run.
+                if text.startswith(MESSAGE_CONTROL, pos, end):
+                    pos += len(MESSAGE_CONTROL)
+                    continue
+                if text.startswith(START_CONTROL, pos, end):
+                    pos += len(START_CONTROL)
+                    continue
             if char == "\n":
                 self.new_body()
-            elif char in " \t" and self.at_fence_indent:
+            elif char in " \t":
                 self.indent += 1 if char == " " else 4 - self.indent % 4
-            elif char in "`~" and self.at_fence_indent:
+            elif char in "`~":
                 self._line(text, pos)
                 self.indent = 4
             else:
                 self.indent = 4
+            pos += 1
 
     def _line(self, text, pos):
         end = text.find("\n", pos)
@@ -152,11 +174,11 @@ def _masked_text(text, spans, start=0, end=None):
     return "".join(pieces)
 
 
-def body_spans(text, start=0, end=None, protected_spans=()):
+def body_spans(text, start=0, end=None, protected_spans=(), *, layout_controls=None):
     """Source ranges retained in a body, preserving quoted controls and headers."""
     visible = _masked_text(text, protected_spans, start, end)
     cursor = scanned = 0
-    fences = FenceTracker()
+    fences = FenceTracker(layout_controls)
     for match in _BODY_CONTROL_RE.finditer(visible):
         fences.scan(visible, scanned, match.start())
         scanned = match.end()

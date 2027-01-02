@@ -10,6 +10,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 
 #include <cuda_runtime.h>
+#include <executorch/backends/cuda/batching/draft_mask.h>
 #include <executorch/backends/cuda/runtime/backend_options.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_cache.h>
 #include <executorch/extension/cuda/caller_stream.h>
@@ -21,9 +22,12 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <unordered_set>
@@ -103,6 +107,50 @@ class CallOrder {
 } // namespace
 
 namespace cuda_dflash_detail {
+// One persistent CPU thread per opted-in executor; no job may outlive verify.
+class MaskLane {
+ public:
+  MaskLane()
+      : thread_([this] {
+          for (;;) {
+            std::packaged_task<void()> job;
+            {
+              std::unique_lock<std::mutex> lock(mutex_);
+              work_.wait(lock, [&] { return task_.valid() || stopping_; });
+              if (stopping_ && !task_.valid())
+                return;
+              job = std::move(task_);
+            }
+            job();
+          }
+        }) {}
+  ~MaskLane() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    work_.notify_one();
+    thread_.join();
+  }
+  std::future<void> submit(std::packaged_task<void()> job) {
+    auto result = job.get_future();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ET_CHECK(!task_.valid());
+      task_ = std::move(job);
+    }
+    work_.notify_one();
+    return result;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable work_;
+  std::packaged_task<void()> task_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
 std::optional<Burst> make_burst(
     const std::vector<Token>& proposals,
     std::int64_t accepted,
@@ -1274,6 +1322,17 @@ void MuseGlimmerCudaDFlashExecutor::set_sampling(
 #endif
 }
 
+batching::Output MuseGlimmerCudaDFlashExecutor::reject_constraint(
+    SessionId owner) {
+  // Do not reuse this session (including its unreported anchor). Its cache IDs
+  // remain live until ordinary close_session removes them in stream order.
+  auto& state = sessions_.at(owner);
+  state.poisoned = true;
+  state.pending.reset();
+  state.hidden.truncate(0);
+  return batching::Output::constraint_error(owner);
+}
+
 bool MuseGlimmerCudaDFlashExecutor::rewind(State& state, int position) {
   const int draft_position = draft_ctl_->pos(state.draft_id);
   const auto kept =
@@ -1294,7 +1353,7 @@ bool MuseGlimmerCudaDFlashExecutor::rewind(State& state, int position) {
 bool MuseGlimmerCudaDFlashExecutor::run_target(
     const RawStep& step,
     const std::vector<SessionId>& token_owners,
-    std::vector<Token>& predictions) {
+    std::vector<std::optional<Token>>& predictions) {
   if (token_owners.size() != step.tokens.size()) {
     return false;
   }
@@ -1374,10 +1433,17 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
           }
         }
         std::vector<float> params;
-        for (const auto selected : output.selected_indices) {
-          const auto index = step.logit_indices[selected];
+        cb::TokenMaskRows masks(
+            output.selected_indices.size(), target_->vocab_size());
+        for (size_t row = 0; row < output.selected_indices.size(); ++row) {
+          const auto index = step.logit_indices[output.selected_indices[row]];
           const auto& state = sessions_.at(token_owners[index]);
           const auto& sampling = *state.sampling;
+          if (sampling.constraint &&
+              !masks.fill(row, sampling.constraint.get()) &&
+              !masks.row_failed(row)) {
+            return false;
+          }
           params.insert(
               params.end(),
               {sampling.temperature,
@@ -1406,16 +1472,21 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
           filtered = filtered ||
               (temperature == 0.0f && state.sampling->temperature > 0.0f);
         }
+        TensorPtr masked;
+        if (!masks.apply(output.logits, masked, /*tentative=*/true)) {
+          return false;
+        }
+        const auto& logits = masked ? *masked : output.logits;
         auto tokens = coupled
-            ? sample_gumbel(output.logits, temperatures, keys)
+            ? sample_gumbel(logits, temperatures, keys)
             : target_->sample_rows(
-                  output.logits, output.selected_indices.size(), params, keys);
+                  logits, output.selected_indices.size(), params, keys);
         if (!tokens) {
           return false;
         }
         if (coupled && filtered) {
           auto others = target_->sample_rows(
-              output.logits, output.selected_indices.size(), params, keys);
+              logits, output.selected_indices.size(), params, keys);
           if (!others) {
             return false;
           }
@@ -1426,7 +1497,12 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
           }
         }
         for (std::size_t row = 0; row < tokens->size(); ++row) {
-          predictions[output.selected_indices[row]] = (*tokens)[row];
+          if (!masks.row_failed(row)) {
+            if (!masks.allows(row, (*tokens)[row])) {
+              return false;
+            }
+            predictions[output.selected_indices[row]] = (*tokens)[row];
+          }
           ++predicted;
         }
         for (std::size_t i = 0; i < touched.size(); ++i) {
@@ -1520,14 +1596,69 @@ std::optional<std::vector<Token>> MuseGlimmerCudaDFlashExecutor::sample_gumbel(
 bool MuseGlimmerCudaDFlashExecutor::verify(
     const RawStep& step,
     const std::vector<SessionId>& owners,
-    const std::vector<std::int64_t>& candidates,
-    std::vector<std::int64_t>& results) {
+    const std::vector<std::vector<Token>>& proposals,
+    const Cursors& cursors,
+    std::vector<df::Burst>& bursts) {
   const int width = proposals_ + 1;
-  if (!verification_hidden_.begin(step.tokens.size(), row_bytes_) ||
-      candidates.size() != owners.size() * width) {
+  if (proposals.size() != owners.size() ||
+      (!cursors.empty() && cursors.size() != owners.size()) ||
+      std::any_of(
+          proposals.begin(),
+          proposals.end(),
+          [&](const auto& p) {
+            return p.size() != static_cast<size_t>(proposals_);
+          }) ||
+      step.tokens.size() != owners.size() * width ||
+      !verification_hidden_.begin(step.tokens.size(), row_bytes_)) {
     return false;
   }
-  results.assign(owners.size() * 2, -1);
+  bursts.resize(owners.size());
+  std::vector<int64_t> results(owners.size() * 2, -1);
+  using Prefix = cb::DraftMaskPrefix;
+  auto prepare = [&](cb::TokenMaskRows& masks, int i, int local) {
+    return cb::prepare_draft_masks(
+        masks, size_t(local) * width, *cursors[i], proposals[i]);
+  };
+  std::optional<cb::TokenMaskRows> early_masks;
+  std::vector<Prefix> early_prefixes;
+  // A packaged-task future doesn't join on destruction. Cover all raw target
+  // errors and exceptions before destroying its captures or returning to the
+  // caller that owns the private proposal cursors.
+  struct Pending {
+    std::future<void> job;
+    ~Pending() {
+      if (job.valid())
+        job.wait();
+    }
+  } pending;
+  // Overlap eligible sampled, single-slice steps. Multi-slice forwards prepare
+  // masks in each callback rather than retaining a table for the entire step.
+  const bool eligible = !cursors.empty() &&
+      step.tokens.size() <= target_->preferred_batch_tokens() &&
+      std::all_of(owners.begin(), owners.end(), [&, this](SessionId sid) {
+        const auto& s = *sessions_.at(sid).sampling;
+        return !s.constraint ||
+            (s.temperature > 0.0f &&
+             s.constraint->supports_background_preparation());
+      });
+  if (eligible) {
+    const char* overlap = std::getenv("ET_CUDA_DFLASH_OVERLAP_MASKS");
+    auto* lane = overlap && std::string_view(overlap) == "1"
+        ? df::try_start_mask_lane(
+              mask_lane_, [] { return std::make_unique<df::MaskLane>(); })
+        : nullptr;
+    if (lane) {
+      early_masks.emplace(step.tokens.size(), target_->vocab_size());
+      early_prefixes.resize(
+          owners.size(), {static_cast<size_t>(proposals_), false});
+      pending.job = lane->submit(std::packaged_task<void()>([&] {
+        for (size_t i = 0; i < cursors.size(); ++i) {
+          if (cursors[i])
+            early_prefixes[i] = prepare(*early_masks, i, i);
+        }
+      }));
+    }
+  }
   ++stats_.target_verify_calls;
   return target_->execute_raw(step, [&](const cb::RawTargetOutput& output) {
     ++stats_.target_verify_forwards;
@@ -1574,16 +1705,10 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
       return coupled_temperature(state) > 0.0f ? Policy::Gumbel
                                                : Policy::Rejection;
     };
-    for (int begin = first; begin < last;) {
-      Policy run = Policy::Greedy;
-      int end = begin;
-      for (; end < last; ++end) {
-        const auto next = policy(owners[end]);
-        if (next != Policy::Greedy && run != Policy::Greedy && next != run) {
-          break;
-        }
-        run = next == Policy::Greedy ? run : next;
-      }
+    auto run_verifier = [&](int begin,
+                            int end,
+                            Policy run,
+                            const aten::Tensor& target_logits) -> bool {
       const bool rejection = run == Policy::Rejection;
       const int count = end - begin;
       const bool argmax = run == Policy::Greedy;
@@ -1604,7 +1729,7 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
         }
       }
       std::vector<std::pair<const void*, std::size_t>> parts{
-          {candidates.data() + static_cast<std::size_t>(begin) * width,
+          {step.tokens.data() + static_cast<std::size_t>(begin) * width,
            static_cast<std::size_t>(count) * width * sizeof(std::int64_t)}};
       if (!keys.empty()) {
         parts.emplace_back(keys.data(), keys.size() * sizeof(std::int64_t));
@@ -1618,7 +1743,7 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
       }
       auto logits = make_tensor_ptr(
           {count, width, vocab},
-          static_cast<float*>(output.logits.mutable_data_ptr()) +
+          static_cast<float*>(target_logits.mutable_data_ptr()) +
               static_cast<std::size_t>(begin - first) * width * vocab,
           aten::ScalarType::Float,
           cuda);
@@ -1660,6 +1785,83 @@ bool MuseGlimmerCudaDFlashExecutor::verify(
               verdict,
               2 * static_cast<std::size_t>(count) * sizeof(std::int64_t))) {
         return false;
+      }
+      return true;
+    };
+    if (early_masks) {
+      if (first != 0 || last != static_cast<int>(owners.size()))
+        return false;
+      pending.job.get();
+    }
+    cb::TokenMaskRows masks(output.length, vocab);
+    // After a forbidden proposal no later row can be reached. Likewise, a
+    // terminal proposal has no bonus distribution. Replace unreachable logits
+    // with a finite dummy row, even if the target's rejected branch had NaNs.
+    std::vector<Prefix> prefixes;
+    if (early_masks) {
+      masks = std::move(*early_masks);
+      prefixes = std::move(early_prefixes);
+    } else if (!cursors.empty()) {
+      prefixes.resize(last - first, {static_cast<size_t>(proposals_), false});
+      for (int i = first; i < last; ++i) {
+        if (cursors[i]) {
+          prefixes[i - first] = prepare(masks, i, i - first);
+        }
+      }
+    }
+    TensorPtr masked;
+    if (!masks.apply(output.logits, masked, /*tentative=*/true)) {
+      return false;
+    }
+    const auto& target_logits = masked ? *masked : output.logits;
+    for (int begin = first; begin < last;) {
+      Policy run = Policy::Greedy;
+      int end = begin;
+      for (; end < last; ++end) {
+        const auto next = policy(owners[end]);
+        if (next != Policy::Greedy && run != Policy::Greedy && next != run) {
+          break;
+        }
+        run = next == Policy::Greedy ? run : next;
+      }
+      if (!run_verifier(begin, end, run, target_logits))
+        return false;
+      for (int i = begin; i < end; ++i) {
+        const auto accepted = results[2 * i];
+        const auto token = results[2 * i + 1];
+        if (accepted < 0 || accepted > proposals_) {
+          return false;
+        }
+        if (!prefixes.empty() && cursors[i]) {
+          const auto prefix = prefixes[i - first];
+          switch (cb::check_draft_masks(
+              masks,
+              size_t(i - first) * width,
+              prefix,
+              size_t(accepted),
+              static_cast<Token>(token))) {
+            case cb::DraftMaskResult::Unavailable:
+              bursts[i].constraint_failed = true;
+              continue;
+            case cb::DraftMaskResult::Invalid:
+              return false;
+            case cb::DraftMaskResult::Terminated: {
+              auto& burst = bursts[i];
+              burst.tokens.assign(
+                  proposals[i].begin(), proposals[i].begin() + prefix.legal);
+              burst.accepted = prefix.legal;
+              burst.bonus = false;
+              continue;
+            }
+            case cb::DraftMaskResult::Sampled:
+              break;
+          }
+        }
+        auto burst = df::make_burst(proposals[i], accepted, token, vocab);
+        if (!burst) {
+          return false;
+        }
+        bursts[i] = std::move(*burst);
       }
       begin = end;
     }
@@ -2023,6 +2225,7 @@ MuseGlimmerCudaDFlashExecutor::speculate(
   while (cursor < batch.inputs.size()) {
     std::vector<SessionId> owners;
     std::vector<Token> anchors;
+    Cursors cursors;
     std::vector<std::size_t> indices;
     int context = 0;
     while (cursor < batch.inputs.size()) {
@@ -2031,7 +2234,8 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       const auto end =
           static_cast<std::int64_t>(input.position) + input.offset + input.size;
       const int seed_rows = pending_decode ? 1 : 0;
-      if (!out.outputs[cursor] || end != state.frontier + seed_rows ||
+      if (!out.outputs[cursor] || out.outputs[cursor]->constraint_failed ||
+          end != state.frontier + seed_rows ||
           end - seed_rows > max_context_ - block_) {
         ++cursor;
         continue;
@@ -2047,12 +2251,28 @@ MuseGlimmerCudaDFlashExecutor::speculate(
           rows > static_cast<std::size_t>(fresh_context_ - context)) {
         break;
       }
+      const auto anchor = pending_decode
+          ? (*std::get<batching::TokenInputPtr>(input.payload))[input.offset]
+          : out.outputs[cursor]->tokens.front();
+      if (const auto& constraint = state.sampling->constraint) {
+        auto fork = constraint->fork();
+        // Runner already retained a pending-decode anchor. Only a token just
+        // predicted by run_target needs to advance this temporary cursor.
+        if (!fork || fork->terminated() ||
+            (!pending_decode && !fork->accept(anchor))) {
+          out.outputs[cursor++] = reject_constraint(input.sid);
+          continue;
+        }
+        if (fork->terminated()) {
+          ++cursor;
+          continue;
+        }
+        cursors.resize(owners.size() + 1);
+        cursors.back() = std::move(fork);
+      }
       context += static_cast<int>(rows);
       owners.push_back(input.sid);
-      anchors.push_back(
-          pending_decode ? (*std::get<batching::TokenInputPtr>(
-                               input.payload))[input.offset]
-                         : out.outputs[cursor]->tokens.front());
+      anchors.push_back(anchor);
       indices.push_back(cursor++);
     }
     if (owners.empty()) {
@@ -2073,7 +2293,9 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       sessions_.at(owner).hidden.truncate(0);
     }
     RawStep verification;
-    std::vector<std::int64_t> candidates;
+    if (!cursors.empty()) {
+      cursors.resize(owners.size());
+    }
     std::vector<int> starts;
     const int width = proposals_ + 1;
     for (std::size_t i = 0; i < owners.size(); ++i) {
@@ -2085,11 +2307,10 @@ MuseGlimmerCudaDFlashExecutor::speculate(
         verification.positions.push_back(state.frontier + j);
         verification.seq_ids.push_back(state.target_id);
         verification.logit_indices.push_back(verification.tokens.size() - 1);
-        candidates.push_back(verification.tokens.back());
       }
     }
-    std::vector<std::int64_t> verdicts;
-    if (!verify(verification, owners, candidates, verdicts)) {
+    std::vector<df::Burst> bursts;
+    if (!verify(verification, owners, proposals, cursors, bursts)) {
       return DraftStatus::Failed;
     }
     // The verdict readback synchronized the stream, so nothing still reads the
@@ -2103,21 +2324,20 @@ MuseGlimmerCudaDFlashExecutor::speculate(
         return DraftStatus::Failed;
       }
     }
-    std::vector<df::Burst> bursts;
     for (std::size_t i = 0; i < owners.size(); ++i) {
-      auto burst = df::make_burst(
-          proposals[i],
-          verdicts[2 * i],
-          verdicts[2 * i + 1],
-          target_->vocab_size());
-      if (!burst ||
-          !verification_hidden_.copy_rows(
-              sessions_.at(owners[i]).hidden, i * width, burst->accepted + 1)) {
+      // Never copy rejected hidden rows, including the anchor of a failed
+      // owner.
+      if (bursts[i].constraint_failed) {
+        continue;
+      }
+      // Consume the anchor and every emitted token except the pending last.
+      const auto consumed = bursts[i].tokens.size();
+      if (!verification_hidden_.copy_rows(
+              sessions_.at(owners[i]).hidden, i * width, consumed)) {
         (void)verification_hidden_.fence();
         return DraftStatus::Failed;
       }
-      count_rows(verification_hidden_.on_device(), true, burst->accepted + 1);
-      bursts.push_back(std::move(*burst));
+      count_rows(verification_hidden_.on_device(), true, consumed);
     }
     // The snapshot is reused by the next verification only after this fence.
     if (!verification_hidden_.fence()) {
@@ -2126,13 +2346,19 @@ MuseGlimmerCudaDFlashExecutor::speculate(
     for (std::size_t i = 0; i < owners.size(); ++i) {
       auto& state = sessions_.at(owners[i]);
       const auto& burst = bursts[i];
-      const int committed = starts[i] + static_cast<int>(burst.accepted) + 1;
+      const int committed = starts[i] + static_cast<int>(burst.tokens.size());
       // Rejected KV was written speculatively, but rejected hidden was never
       // appended. Do not use the ordinary rewind/hidden trimming path here.
       if (!target_->cache_control().rewind(state.target_id, committed)) {
         return DraftStatus::Failed;
       }
       state.frontier = committed;
+      if (burst.constraint_failed) {
+        // The rewind restored this owner's pre-verify target frontier. No
+        // hidden rows or predictions from the failed round can be published.
+        out.outputs[indices[i]] = reject_constraint(owners[i]);
+        continue;
+      }
       // Pending decode consumes Input's already-emitted token; preamble mode
       // consumes its new anchor. Both append only new predictions, leaving
       // correction/bonus pending: frontier = input.end + out.size() - 1.
@@ -2143,7 +2369,7 @@ MuseGlimmerCudaDFlashExecutor::speculate(
       stats_.proposed += proposals_;
       stats_.accepted += burst.accepted;
       stats_.bonuses += burst.bonus;
-      stats_.rejected += !burst.bonus;
+      stats_.rejected += !burst.bonus && burst.accepted < burst.tokens.size();
     }
   }
   return DraftStatus::Ok;
@@ -2304,15 +2530,16 @@ bool MuseGlimmerCudaDFlashExecutor::execute(
         out.outputs[i] = batching::Output{batch.inputs[i].sid, {}};
       }
     } else {
-      std::vector<Token> predictions;
+      std::vector<std::optional<Token>> predictions;
       if (!run_target(step, token_owners, predictions)) {
         return fail_batch(batch, out);
       }
       for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
         sessions_.at(batch.inputs[i].sid).pending.reset();
         if (batch.inputs[i].produce_output) {
-          out.outputs[i] =
-              batching::Output{batch.inputs[i].sid, {predictions[i]}};
+          out.outputs[i] = predictions[i]
+              ? batching::Output{batch.inputs[i].sid, {*predictions[i]}}
+              : reject_constraint(batch.inputs[i].sid);
         }
       }
     }
@@ -2321,7 +2548,7 @@ bool MuseGlimmerCudaDFlashExecutor::execute(
       return fail_batch(batch, out, status);
     }
     for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
-      if (out.outputs[i]) {
+      if (out.outputs[i] && !out.outputs[i]->constraint_failed) {
         const auto& tokens = out.outputs[i]->tokens;
         const auto& input = batch.inputs[i];
         auto& state = sessions_.at(input.sid);

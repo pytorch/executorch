@@ -20,6 +20,21 @@ namespace aten = executorch::aten;
 namespace df = executorch::extension::llm::cuda_dflash_detail;
 using executorch::extension::llm::batching::Token;
 
+#if ET_HAS_EXCEPTIONS
+TEST(CudaDFlash, MaskLaneResourceFailureKeepsSerialPreparation) {
+  std::optional<std::unique_ptr<int>> slot;
+  int attempts = 0;
+  auto unavailable = [&]() -> std::unique_ptr<int> {
+    ++attempts;
+    throw std::system_error(
+        std::make_error_code(std::errc::resource_unavailable_try_again));
+  };
+  EXPECT_EQ(df::try_start_mask_lane(slot, unavailable), nullptr);
+  EXPECT_EQ(df::try_start_mask_lane(slot, unavailable), nullptr);
+  EXPECT_EQ(attempts, 1);
+}
+#endif
+
 TEST(CudaDFlash, IdleCompactionKeepsPollingTheLaterCache) {
   using executorch::extension::llm::batching::IdleMaintenanceResult;
   for (const bool target_fails_first : {false, true}) {
@@ -414,8 +429,9 @@ TEST(CudaDFlashCuda, SnapshotSurvivesOverwritesSlicesAndFourUnequalPrefixes) {
 TEST(CudaDFlash, PackingRejectsDuplicateOwnersAndOversizedContext) {
   std::vector<std::uint8_t> hidden{1, 2};
   const auto* rows = hidden.data();
-  EXPECT_FALSE(df::pack_draft(
-      {{4, 0, 70, rows, 1, 1}, {4, 0, 80, rows, 1, 1}}, 4, 99, 2, 64));
+  EXPECT_FALSE(
+      df::pack_draft(
+          {{4, 0, 70, rows, 1, 1}, {4, 0, 80, rows, 1, 1}}, 4, 99, 2, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, rows, 1, 2}}, 4, 99, 2, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, rows, 1, 1}}, 4, 99, 0, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, nullptr, 1, 1}}, 4, 99, 1, 64));

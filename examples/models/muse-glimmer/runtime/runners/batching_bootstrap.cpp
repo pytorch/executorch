@@ -10,6 +10,9 @@
 #ifdef EXECUTORCH_BUILD_NATIVE
 #include <executorch/runtime/platform/runtime.h>
 #endif
+#ifdef EXECUTORCH_BUILD_LLGUIDANCE
+#include <executorch/examples/models/muse-glimmer/runtime/atem/atem_provider.h>
+#endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
 #include <chrono>
@@ -181,7 +184,13 @@ kv_column_compaction_delay_from_flags() {
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime(
     std::optional<int> offgraph_initial_capacity,
-    bool reject_truncated_completion) {
+    bool reject_truncated_completion,
+    bool enable_atem_grammar) {
+#ifndef EXECUTORCH_BUILD_LLGUIDANCE
+  if (enable_atem_grammar)
+    throw std::invalid_argument(
+        "--enable_atem_grammar requires EXECUTORCH_BUILD_LLGUIDANCE");
+#endif
 #ifdef EXECUTORCH_BUILD_NATIVE
   executorch::runtime::runtime_init();
 #endif
@@ -391,6 +400,19 @@ create_muse_glimmer_batching_runtime(
             (*eom)[0]),
         serving.default_stop_tokens.end());
   }
+  if (enable_atem_grammar &&
+      !result->backend.executor->supports_token_constraints()) {
+    throw std::invalid_argument(
+        "selected executor does not support token constraints");
+  }
+#ifdef EXECUTORCH_BUILD_LLGUIDANCE
+  if (enable_atem_grammar) {
+    result->constraint_provider = muse_glimmer::atem::make_provider(
+        FLAGS_tokenizer,
+        result->backend.preparation->vocab_size,
+        serving.default_stop_tokens);
+  }
+#endif
   result->runtime = std::make_unique<serving::ServingRuntime>(
       *result->backend.executor,
       std::move(scheduler),

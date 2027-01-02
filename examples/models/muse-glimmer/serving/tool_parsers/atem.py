@@ -32,14 +32,19 @@ from ..framing import (
 )
 from .schema import ToolOutputBudget, ToolOutputError, ToolSchema
 
-_FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+FUNCTION_CALLS_CLOSE = "</atem:function_calls>"
+PARAMETER_OPEN = "<atem:parameter"
+PARAMETER_CLOSE = "</atem:parameter>"
+INVOKE_CLOSE = "</atem:invoke>"
 _INVOKE_OPEN = "<atem:invoke"
 
 # Tag discovery never scans an invocation body with a backtracking regex.
 _TAG_RE = re.compile(r"</?atem:(?:function_calls|invoke|parameter)\b")
 _OPEN_RE = re.compile(r'<atem:(invoke|parameter)\s+name="([^"]*)"\s*>')
 _PARAMETER_END_RE = re.compile(
-    r"</atem:parameter>\s*(?=<atem:parameter|</atem:invoke>|\Z)"
+    rf"{re.escape(PARAMETER_CLOSE)}\s*"
+    rf"(?={re.escape(PARAMETER_OPEN)}|{re.escape(INVOKE_CLOSE)}|\Z)"
 )
 _TERMINATOR_RE = re.compile(r"\s*<\|eo[mt]\|>")
 _ORPHAN_BODY_RE = re.compile(
@@ -122,19 +127,19 @@ class _Syntax:
             )
             self.invocations[start] = self._active
             self._cursor = self._active.body
-        elif self.text.startswith("</atem:invoke>", start) and self._active is not None:
+        elif self.text.startswith(INVOKE_CLOSE, start) and self._active is not None:
             self._active.malformed |= bool(self.text[self._cursor : start].strip())
-            self._active.end = start + len("</atem:invoke>")
+            self._active.end = start + len(INVOKE_CLOSE)
             self._active = None
-        elif self.text.startswith("<atem:function_calls>", start):
+        elif self.text.startswith(FUNCTION_CALLS_OPEN, start):
             self.markers.append(start)
             if self._wrappers:
                 self.nested_wrappers.add(self._wrappers[0])
             self._wrappers.append(start)
-        elif self.text.startswith("</atem:function_calls>", start):
+        elif self.text.startswith(FUNCTION_CALLS_CLOSE, start):
             if self._wrappers:
                 self.wrapper_ends[self._wrappers.pop()] = start + len(
-                    "</atem:function_calls>"
+                    FUNCTION_CALLS_CLOSE
                 )
             self._active = None
 
@@ -151,7 +156,7 @@ class _Syntax:
         width = len(text) - start
         if any(
             width < len(opener) and text.endswith(opener[:width])
-            for opener in (_FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
+            for opener in (FUNCTION_CALLS_OPEN, _INVOKE_OPEN)
         ):
             self.markers.append(start)
 
@@ -241,7 +246,7 @@ def _eligible_blocks(text, syntax, visible, headers):
             # An ineligible wrapper owns its children, including bare invokes,
             # but only within its own message: an unclosed opener quoted in
             # reasoning must not hide a later message's call.
-            if text.startswith(_FUNCTION_CALLS_OPEN, start):
+            if text.startswith(FUNCTION_CALLS_OPEN, start):
                 excluded_until = syntax.block_end(start) or len(text)
                 if following is not None:
                     excluded_until = min(excluded_until, following.start())
@@ -279,7 +284,7 @@ class AtemToolCallDetector:
     # The block open is the unambiguous trigger. serving_chat only reads
     # ``bot_token`` for presence checks / leading-text cut points, so the ATEM
     # block opener is the right marker here.
-    bot_token = _FUNCTION_CALLS_OPEN
+    bot_token = FUNCTION_CALLS_OPEN
 
     def __init__(self):
         self._next_index = 0
@@ -365,13 +370,33 @@ class AtemToolCallDetector:
             incomplete=incomplete,
         )
 
+    def parse_committed_body(self, wire_name, raw, schemas, budget):
+        """Parse precisely one native-authorized body; never search outside it."""
+        text = raw.strip(" \t\r\n")
+        syntax = _Syntax(text)
+        invocations = list(syntax.invocations.values())
+        if (
+            not text.startswith(FUNCTION_CALLS_OPEN)
+            or syntax.block_end(0) != len(text)
+            or syntax.nested_wrappers
+            or len(invocations) != 1
+            or invocations[0].name != wire_name
+        ):
+            raise ToolOutputError("Invalid ATEM body for committed recipient")
+        try:
+            return self._parse_calls(
+                text, 0, len(text), invocations, schemas, budget=budget
+            )[0]
+        except (ValueError, RecursionError) as error:
+            raise ToolOutputError("Malformed ATEM body") from error
+
     def _parse_calls(self, text, start, end, invocations, tools, *, budget):
         if not invocations:
             raise ToolOutputError("Closed ATEM block has no complete invocation")
         calls = []
         cursor = start
         for invocation in invocations:
-            gap = text[cursor : invocation.start].replace(_FUNCTION_CALLS_OPEN, "")
+            gap = text[cursor : invocation.start].replace(FUNCTION_CALLS_OPEN, "")
             if "atem:" in gap or invocation.end is None or invocation.malformed:
                 raise ToolOutputError("Malformed invocation in closed ATEM block")
             cursor = invocation.end

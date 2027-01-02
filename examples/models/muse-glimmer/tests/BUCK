@@ -9,6 +9,60 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
+[
+    fbcode_target(
+        _kind = runtime.cxx_test,
+        name = "atem_provider_test",
+        srcs = ["atem_body_grammar_test.cpp", "atem_prose_test.cpp", "atem_provider_test.cpp"],
+        deps = [
+            "//executorch/examples/models/muse-glimmer/runtime:atem",
+            "//executorch/extension/llm/serving:text_output_test_support",
+            "//pytorch/tokenizers:hf_tokenizer",
+            "//pytorch/tokenizers:regex_lookahead",
+        ],
+        external_deps = ["nlohmann_json"],
+    )
+    for sdk in [read_config("executorch", "llguidance_v1_11_0_dep", "")]
+    if sdk
+]
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_binary,
+        name = "atem_reference_gate",
+        srcs = ["atem_reference_gate.cpp"],
+        deps = [
+            "//executorch/examples/models/muse-glimmer/runtime:atem",
+            "//executorch/extension/llm/serving:text_output_test_support",
+            "//pytorch/tokenizers:hf_tokenizer",
+            "//pytorch/tokenizers:regex_lookahead",
+        ],
+        external_deps = ["nlohmann_json"],
+    )
+    for sdk in [read_config("executorch", "llguidance_v1_11_0_dep", "")]
+    if sdk
+]
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_binary,
+        name = "atem_scripted_http_worker",
+        srcs = ["atem_scripted_http_worker.cpp"],
+        deps = [
+            "//executorch/examples/llm_server/cpp:multiplexed_worker",
+            "//executorch/examples/models/muse-glimmer/runtime:atem",
+            "//executorch/extension/llm/batching:batching",
+            "//executorch/extension/llm/batching/test:fake_executor",
+            "//executorch/extension/llm/serving:serving_runtime",
+            "//pytorch/tokenizers:hf_tokenizer",
+            "//pytorch/tokenizers:regex_lookahead",
+        ],
+        external_deps = ["nlohmann_json"],
+    )
+    for sdk in [read_config("executorch", "llguidance_v1_11_0_dep", "")]
+    if sdk
+]
+
 fbcode_target(
     _kind = python_pytest,
     name = "framing_test",

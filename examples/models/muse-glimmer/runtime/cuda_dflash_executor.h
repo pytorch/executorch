@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <memory>
+#include <new>
+#include <optional>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -34,6 +38,33 @@ make_cuda_preparation(
 // Exact packed-export metadata contract. Geometry tensors use the ordinary
 // get_n_caches/get_kv_heads/get_head_dims/get_windows names with get_draft_.
 namespace cuda_dflash_detail {
+class MaskLane;
+
+// Empty: not tried. Engaged with nullptr: use the existing serial path for
+// this executor's lifetime. Only construction is optional; a job that has
+// begun consuming a cursor must never be retried on that cursor.
+template <typename Lane, typename Launch>
+Lane* try_start_mask_lane(
+    std::optional<std::unique_ptr<Lane>>& slot,
+    Launch&& launch) {
+  if (!slot) {
+    slot.emplace();
+#if ET_HAS_EXCEPTIONS
+    try {
+      *slot = launch();
+    } catch (const std::system_error&) {
+      return nullptr;
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+#else
+    // std::thread reports construction failure by throwing. Without a
+    // recoverable launch, keep this optional optimization off.
+    (void)launch;
+#endif
+  }
+  return slot->get();
+}
 inline constexpr char kForward[] = "draft_forward";
 inline constexpr char kBlock[] = "get_block_size";
 inline constexpr char kMask[] = "get_mask_token_id";
@@ -70,6 +101,7 @@ struct Burst {
   std::vector<batching::Token> tokens;
   std::size_t accepted = 0;
   bool bonus = false;
+  bool constraint_failed = false;
 };
 // The new tokens of one verified block: the accepted proposals, then the
 // correction or bonus. Never the consumed anchor.
@@ -331,6 +363,9 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       delete;
   ~MuseGlimmerCudaDFlashExecutor() override;
   std::size_t preferred_batch_tokens() const override;
+  bool supports_token_constraints() const override {
+    return target_->supports_token_constraints();
+  }
   bool initialize() override;
   batching::IdleMaintenanceResult on_idle() override;
   std::optional<batching::SessionId> open_session() override;
@@ -384,6 +419,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int max_context,
       int hidden_width,
       int selector_top_k);
+  batching::Output reject_constraint(batching::SessionId owner);
   bool rewind(State& state, int position);
   // Admits a session's target owner through `admit` so that the draft can
   // match the target's width (admit_first_of_pair).
@@ -394,14 +430,15 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   bool run_target(
       const RawStep& step,
       const std::vector<batching::SessionId>& token_owners,
-      std::vector<batching::Token>& predictions);
-  // Runs the verification step and the on-device verifier; results holds
-  // [accepted, correction] per owner.
+      std::vector<std::optional<batching::Token>>& predictions);
+  // Cursors are private forks at the prefix including the anchor.
+  using Cursors = std::vector<std::unique_ptr<batching::TokenConstraint>>;
   bool verify(
       const RawStep& step,
       const std::vector<batching::SessionId>& owners,
-      const std::vector<std::int64_t>& candidates,
-      std::vector<std::int64_t>& results);
+      const std::vector<std::vector<batching::Token>>& proposals,
+      const Cursors& cursors,
+      std::vector<cuda_dflash_detail::Burst>& bursts);
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
   // Drafts the owner's committed rows, staged contiguously at rows, beyond one
@@ -456,6 +493,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   void* call_event_ = nullptr;
   std::optional<cuda_dflash_detail::StreamUse> last_call_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
+  std::optional<std::unique_ptr<cuda_dflash_detail::MaskLane>> mask_lane_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;
   // Each prefill slice's staged rows, with its owners' pending rows, which a
   // draft may read in place.

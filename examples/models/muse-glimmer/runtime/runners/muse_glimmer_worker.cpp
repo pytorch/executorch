@@ -9,6 +9,7 @@
 // Muse Glimmer worker for the shared LLM server. Image requests add one
 // attachment segment before normal generation.
 
+#include <executorch/examples/models/muse-glimmer/runtime/atem/legacy_request.h>
 #include <gflags/gflags.h>
 
 #include <executorch/examples/llm_server/cpp/worker_loop.h>
@@ -204,6 +205,7 @@ int run_muse_glimmer_worker_loop(llm::MuseGlimmerEngine& engine) {
         continue;
       }
 
+      llm::muse_glimmer::atem::validate_legacy_request(request);
       const auto cancel_request_id = llm::worker_cancel_request_id(
           request, cancellation_controller.supported());
       if (cancel_request_id.has_value()) {

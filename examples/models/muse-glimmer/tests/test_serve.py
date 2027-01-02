@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from executorch.examples.models.muse_glimmer.serving.worker_extension import AtemResult
+
 # The serving stack is built on pydantic, which ships with the llm_server
 # extras (examples/llm_server/python/requirements.txt) rather than core
 # ExecuTorch, so skip instead of failing collection when it is absent.
@@ -823,6 +825,9 @@ class _FakeRuntime:
             stats.generated_token_ids = (
                 list(out["gen_ids"]) if out.get("gen_ids") is not None else None
             )
+            if "atem_body_spans" in out or "atem_channel_headers" in out:
+                stats.model_result = AtemResult(out.get("atem_body_spans"), out.get("atem_channel_headers"))
+            stats.cancelled = out.get("cancelled", False)
             stats.session_reset_reason = out.get("reason")
             stats.reused_prompt_tokens = out.get("reused", 0)
             stats.prefilled_prompt_tokens = out.get("prefilled", 0)
