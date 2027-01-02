@@ -1363,6 +1363,22 @@ class TestConv2d(unittest.TestCase):
         )
         self._test_dq(model)
 
+    def test_dq_conv2d_relu(self) -> None:
+        class Conv2dRelu(Conv2d):
+            def forward(self, x):
+                return super().forward(x).relu()
+
+        for transpose, with_relu in itertools.product((False, True), repeat=2):
+            with self.subTest(transpose=transpose, with_relu=with_relu):
+                conv = Conv2dRelu if with_relu else Conv2d
+                model = conv(
+                    in_channels=3,
+                    out_channels=8,
+                    stride=(1, 1),
+                    transpose=transpose,
+                ).eval()
+                self._test_dq(model)
+
     def test_dq_conv2d_2bit_weights_not_delegated(self) -> None:
         model = Conv2d(
             in_channels=3,
