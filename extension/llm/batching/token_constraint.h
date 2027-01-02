@@ -46,7 +46,8 @@ class ET_EXPERIMENTAL TokenConstraint {
   // Not called on speculative forks or solely to report cancellation/failure.
   // A false result abandons the update and prevents reuse of the session.
   virtual bool on_retained(
-      const std::vector<Token>& /*ids*/, bool /*terminal*/) noexcept {
+      const std::vector<Token>& /*ids*/,
+      bool /*terminal*/) noexcept {
     return true;
   }
 };

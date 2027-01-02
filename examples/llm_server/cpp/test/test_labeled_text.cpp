@@ -36,6 +36,8 @@ TEST(LabeledTextTest, ScalarCanSpanPiecesAndLabelsCanChangeBetweenScalars) {
   EXPECT_EQ(q.records(), 4u);
 }
 
+// Cppcheck parses this file without the GoogleTest TEST macro definition.
+// cppcheck-suppress syntaxError
 TEST(LabeledTextTest, SplitLabelWithinScalarInvalidatesWholeFrame) {
   Queue q;
   ASSERT_TRUE(q.record(3, "prefix\xe2"));

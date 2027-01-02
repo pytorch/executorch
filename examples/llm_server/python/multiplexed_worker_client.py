@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from signal import Signals
 from typing import Callable, Optional, Sequence
 
-from .worker_extension import GenerationWireReader, WorkerWireExtension, validate_fields
 from .worker_client import (
     _decode_worker_json,
     _PROCESS_WAIT_TIMEOUT_SECONDS,
@@ -30,6 +29,8 @@ from .worker_client import (
     WorkerError,
     WorkerStats,
 )
+
+from .worker_extension import GenerationWireReader, validate_fields, WorkerWireExtension
 
 logger = logging.getLogger(__name__)
 _MAX_REQUEST_BYTES = 1024 * 1024
@@ -619,7 +620,7 @@ class MultiplexedWorkerClient:
             if self._terminal_error is None:
                 self._fail(WorkerError("worker writer interrupted"))
             raise
-        except BaseException as error:  # noqa: B036 - settle transport failures
+        except BaseException:  # noqa: B036 - settle transport failures
             self._fail(WorkerError("worker write failed"))
 
     @staticmethod
@@ -820,66 +821,72 @@ class MultiplexedWorkerClient:
             )
             return
         if kind == "token" and state.op == "generate":
-            if state.local_error is not None or state.consumed:
-                return
-            token = msg["token"]
-            try:
-                if state.extension is not None:
-                    token = state.extension.text(token, msg)
-                elif ext is not None and not ext.text_fields.isdisjoint(msg):
-                    raise WorkerError(
-                        "unexpected extension metadata on ordinary stream"
-                    )
-            except WorkerError as error:
-                self._extension_error(state, error, terminal=False)
-                return
-            if token and state.on_first_text is not None:
-                self._loop.call_soon(state.on_first_text, time.monotonic())
-                state.on_first_text = None
-            if self._mailbox_full(state, token):
-                state.tokens.clear()
-                state.token_chars = 0
-                state.local_error = WorkerError(
-                    "worker token mailbox overflow", code="slow_consumer"
-                )
-                self._cancel(state)
-            else:
-                state.tokens.append(token)
-                state.token_chars += len(token)
-            state.changed.set()
+            self._dispatch_token(state, msg)
         elif kind in (state.ack, "error"):
-            result = (
-                self._wire_error(msg, redact=state.extension is not None)
-                if kind == "error"
-                else WorkerStats.from_message(msg) if state.op == "generate" else msg
-            )
-            if state.bad_extension:
-                # This is the awaited settlement of the quarantined operation;
-                # the untrusted success/receipt cannot restore its result.
-                result = state.local_error
-            elif kind == "done" and state.op == "generate":
-                try:
-                    if (
-                        state.extension is not None
-                        and not result.cancelled
-                        and not state.consumed
-                        and state.local_error is None
-                    ):
-                        result.model_result = state.extension.finish(msg)
-                    elif (
-                        state.extension is None
-                        and ext is not None
-                        and not ext.terminal_fields.isdisjoint(msg)
-                    ):
-                        raise WorkerError(
-                            "unexpected terminal extension metadata on ordinary stream"
-                        )
-                except WorkerError as error:
-                    self._extension_error(state, error, terminal=True)
-                    return
-            self._complete(state, result)
+            self._dispatch_terminal(state, msg, kind)
         else:
             raise WorkerError(f"unexpected response for {state.op}: {kind}")
+
+    def _dispatch_token(self, state, msg):
+        if state.local_error is not None or state.consumed:
+            return
+        token = msg["token"]
+        ext = self.model_extension
+        try:
+            if state.extension is not None:
+                token = state.extension.text(token, msg)
+            elif ext is not None and not ext.text_fields.isdisjoint(msg):
+                raise WorkerError("unexpected extension metadata on ordinary stream")
+        except WorkerError as error:
+            self._extension_error(state, error, terminal=False)
+            return
+        if token and state.on_first_text is not None:
+            self._loop.call_soon(state.on_first_text, time.monotonic())
+            state.on_first_text = None
+        if self._mailbox_full(state, token):
+            state.tokens.clear()
+            state.token_chars = 0
+            state.local_error = WorkerError(
+                "worker token mailbox overflow", code="slow_consumer"
+            )
+            self._cancel(state)
+        else:
+            state.tokens.append(token)
+            state.token_chars += len(token)
+        state.changed.set()
+
+    def _dispatch_terminal(self, state, msg, kind):
+        ext = self.model_extension
+        result = (
+            self._wire_error(msg, redact=state.extension is not None)
+            if kind == "error"
+            else WorkerStats.from_message(msg) if state.op == "generate" else msg
+        )
+        if state.bad_extension:
+            # This is the awaited settlement of the quarantined operation;
+            # the untrusted success/receipt cannot restore its result.
+            result = state.local_error
+        elif kind == "done" and state.op == "generate":
+            try:
+                if (
+                    state.extension is not None
+                    and not result.cancelled
+                    and not state.consumed
+                    and state.local_error is None
+                ):
+                    result.model_result = state.extension.finish(msg)
+                elif (
+                    state.extension is None
+                    and ext is not None
+                    and not ext.terminal_fields.isdisjoint(msg)
+                ):
+                    raise WorkerError(
+                        "unexpected terminal extension metadata on ordinary stream"
+                    )
+            except WorkerError as error:
+                self._extension_error(state, error, terminal=True)
+                return
+        self._complete(state, result)
 
     async def _read_loop(self):
         try:

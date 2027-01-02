@@ -97,8 +97,7 @@ owns ordering, admission, frame limits and cancellation, not the meaning of a
 model's grammar or output fields.
 
 See the [LLGuidance adapter](../../../extension/llm/llguidance/README.md) for
-using a tokenizer and grammar directly, and the [model-owned integration](../../models/muse-glimmer/serving/SELECTIVE_ATEM.md)
-for an example that activates a grammar only in selected parts of a turn.
+using a tokenizer and grammar directly.
 
 ## Select the Worker Explicitly
 

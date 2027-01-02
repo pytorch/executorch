@@ -1379,7 +1379,8 @@ bool RunnerImpl::execute_one_batch_() {
     }
     if (session->second.poisoned) {
       complete_active_generation_(
-          input.sid, TerminalOutcome::failed("executor token constraint failed"));
+          input.sid,
+          TerminalOutcome::failed("executor token constraint failed"));
       continue;
     }
     auto& generation = *session->second.active_generation;
