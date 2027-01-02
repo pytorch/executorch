@@ -1258,6 +1258,13 @@ def _apply_pre_decomposition_transforms(
     return program
 
 
+def _decomposition_table_without(ops: List[torch._ops.OpOverload]):
+    table = _default_decomposition_table()
+    for op in ops:
+        table.pop(op, None)
+    return table
+
+
 def _gen_edge_manager_for_partitioners(
     partitioner: Dict[str, List[Partitioner]],
     aten_programs: Dict[str, ExportedProgram],
@@ -1288,13 +1295,11 @@ def _gen_edge_manager_for_partitioners(
         program = program.run_decompositions({})
 
         if partitioner is not None:
-            final_ops_to_preserve = set()
+            final_ops_to_preserve = set(config.preserve_ops)
 
             # Decompose by default if there are no partitioners for the method
             if not partitioners_for_program:
-                table = _default_decomposition_table()
-                for op in config.preserve_ops:
-                    table.pop(op, None)
+                table = _decomposition_table_without(config.preserve_ops)
                 program = program.run_decompositions(table)
 
             # Process each partitioner individually using their specific requirements
@@ -1308,7 +1313,7 @@ def _gen_edge_manager_for_partitioners(
 
                 if can_skip_using_edge_do_not_decomp:
                     # Preserve all ops in curr_ops_no_decomp from decomposition
-                    table = _default_decomposition_table()
+                    table = _decomposition_table_without(config.preserve_ops)
                     ops_needing_preservation = []
 
                     for op in curr_ops_no_decomp:
@@ -1338,7 +1343,7 @@ def _gen_edge_manager_for_partitioners(
                     )
 
                     # Apply decompositions with this partitioner's preserved ops
-                    table = _default_decomposition_table()
+                    table = _decomposition_table_without(config.preserve_ops)
                     for op in curr_ops_no_decomp:
                         table.pop(op, None)
 
@@ -1356,7 +1361,8 @@ def _gen_edge_manager_for_partitioners(
                     final_ops_to_preserve.update(preserved_ops)
 
                     # Second pass of decompositions with this partitioner's preserved ops after filtering
-                    program = program.run_decompositions(_default_decomposition_table())
+                    table = _decomposition_table_without(config.preserve_ops)
+                    program = program.run_decompositions(table)
 
                     # Restore ops from edge_no_decomp_namespace to aten ops
                     _restore_transformed_ops_to_aten_ops(program)

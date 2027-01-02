@@ -1256,6 +1256,29 @@ class TestProgramManagers(unittest.TestCase):
         )
         self.assertEqual(addmm_count, 0)
 
+    def test_to_edge_transform_and_lower_with_preserve_ops_and_partitioner(self):
+        class Stack(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.stack([x, y])
+
+        model = Stack()
+        inputs = (torch.randn(2, 3), torch.randn(2, 3))
+        ep = _export(model, inputs, pre_dispatch=True)
+
+        edge = to_edge_transform_and_lower(
+            ep,
+            compile_config=EdgeCompileConfig(
+                preserve_ops=[torch.ops.aten.stack.default]
+            ),
+            partitioner=[NonDecompTestPartitioner()],
+        )
+
+        stack_count = self._count_nodes(
+            edge.exported_program().graph_module,
+            [exir_ops.edge.aten.stack.default],
+        )
+        self.assertEqual(stack_count, 1)
+
     def test_to_edge_promotes_mixed_dtype_tensor_lists(self):
         class Cat(torch.nn.Module):
             def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
