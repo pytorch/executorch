@@ -62,7 +62,8 @@ class XNNPartitionerConfig(PartitionerConfig):
         self.enabled_precision_types = self.supported_precision_types()
         # Keep the parameters of unquantized fp16 and fp32 linear ops outside the delegate.
         self.force_non_static_weights_for_f32_linear = kwargs.get(
-            "force_non_static_weights_for_f32_linear", False
+            "force_non_static_weights_for_f32_linear",
+            kwargs.get("force_fp32_dynamic_linear", False),
         )
         # Delegate supported bf16 operators only when the caller opts in.
         self.enable_bf16 = kwargs.get("enable_bf16", False)

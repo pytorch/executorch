@@ -133,7 +133,7 @@ def export_model_lora_training(
     # 3. to_executorch: Convert the graph to an ExecuTorch program.
     print("Exporting to executorch")
     edge_program = edge_program.to_backend(
-        XnnpackPartitioner(force_fp32_dynamic_linear=True)
+        XnnpackPartitioner(force_non_static_weights_for_f32_linear=True)
     )
     executorch_program = edge_program.to_executorch()
 
