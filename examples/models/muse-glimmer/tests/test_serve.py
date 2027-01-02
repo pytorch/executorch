@@ -826,7 +826,9 @@ class _FakeRuntime:
                 list(out["gen_ids"]) if out.get("gen_ids") is not None else None
             )
             if "atem_body_spans" in out or "atem_channel_headers" in out:
-                stats.model_result = AtemResult(out.get("atem_body_spans"), out.get("atem_channel_headers"))
+                stats.model_result = AtemResult(
+                    out.get("atem_body_spans"), out.get("atem_channel_headers")
+                )
             stats.cancelled = out.get("cancelled", False)
             stats.session_reset_reason = out.get("reason")
             stats.reused_prompt_tokens = out.get("reused", 0)

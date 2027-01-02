@@ -63,12 +63,11 @@ class AtemProseTest : public ::testing::Test {
     return " to=" + role + "<" + char(124) + "message" + char(124) + ">";
   }
   static auto prepare(const std::string& role) {
-    return provider->compile(
-        Json{
-            {"type", "atem_selective_v1"},
-            {"names", {"calc"}},
-            {"preamble", preamble(role)}}
-            .dump());
+    return provider->compile(Json{
+        {"type", "atem_selective_v1"},
+        {"names", {"calc"}},
+        {"preamble",
+         preamble(role)}}.dump());
   }
   static Observed replay(
       std::string role,

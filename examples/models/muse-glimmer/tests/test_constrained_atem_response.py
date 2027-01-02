@@ -19,13 +19,15 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     EOT,
     MESSAGE_CONTROL,
 )
+
+from executorch.examples.models.muse_glimmer.tests import test_selective_atem
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (
     client_for,
     request,
     response_message,
 )
 
-from executorch.examples.models.muse_glimmer.tests.test_selective_atem import tmpl  # noqa: F401 - pytest fixture
+tmpl = test_selective_atem.tmpl
 
 _SELF = " to=self" + MESSAGE_CONTROL
 _USER = " to=user" + MESSAGE_CONTROL

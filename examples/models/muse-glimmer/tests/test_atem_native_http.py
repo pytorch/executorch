@@ -29,9 +29,9 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     START_CONTROL,
 )
 from executorch.examples.models.muse_glimmer.serving.serve import (
-    MuseGlimmerServingChat,
     _extract_muse_glimmer_reasoning,
     _MUSE_GLIMMER_HEADER_SPECIALS,
+    MuseGlimmerServingChat,
 )
 from executorch.examples.models.muse_glimmer.serving.stream_parser import (
     MuseGlimmerStreamParser,
@@ -44,6 +44,7 @@ from executorch.examples.models.muse_glimmer.serving.worker_extension import (
     GlimmerWireExtension,
 )
 
+ASGI_URL = "http://localhost"  # @lint-ignore: in-process ASGI test URL
 EXAMPLE = 'An example: <atem:invoke name="<tool>"> is a placeholder.'
 HTML = (
     '<!doctype html>\n<html lang="en"><body><p>Résumé &amp; tea — €5.</p></body></html>'
@@ -632,7 +633,7 @@ async def endpoints(tmp_path_factory, anyio_backend, stock_template):
             clients.append(
                 httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=serving_app(rt, tmpl, enabled)),
-                    base_url="http://localhost",
+                    base_url=ASGI_URL,
                 )
             )
         expected_activations = Counter()
@@ -666,16 +667,18 @@ async def ask(
 ):
     clients, ids, expected_activations = endpoints
     c = SCRIPTS[index]
-    body = dict(
-        model="test-model",
-        messages=history
+    body = {
+        "model": "test-model",
+        "messages": history
         or [{"role": "user", "content": "Please format this example."}],
-        seed=index + 1,
-        max_tokens=len(ids[index]) - 1 if (c.cutoff or cutoff) else len(ids[index]) + 3,
-        session_id=("selected" if enabled else "ordinary") if slot is None else slot,
-        stream=stream,
-        include_reasoning=reasoning,
-    )
+        "seed": index + 1,
+        "max_tokens": (
+            len(ids[index]) - 1 if (c.cutoff or cutoff) else len(ids[index]) + 3
+        ),
+        "session_id": ("selected" if enabled else "ordinary") if slot is None else slot,
+        "stream": stream,
+        "include_reasoning": reasoning,
+    }
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
     if slot == "":
@@ -708,17 +711,17 @@ def public_fields(response, stream):
         assert response.status_code == 200
     choices = [c for chunk in data for c in chunk.get("choices", [])]
     parts = [c.get("delta", c.get("message", {})) for c in choices]
-    return dict(
-        content="".join(m.get("content") or "" for m in parts),
-        reasoning="".join(m.get("reasoning_content") or "" for m in parts),
-        calls=[
+    return {
+        "content": "".join(m.get("content") or "" for m in parts),
+        "reasoning": "".join(m.get("reasoning_content") or "" for m in parts),
+        "calls": [
             (t["function"]["name"], json.loads(t["function"]["arguments"]))
             for m in parts
             for t in m.get("tool_calls") or []
         ],
-        finish=[c["finish_reason"] for c in choices if c.get("finish_reason")],
-        error=[d["error"].get("code") for d in data if "error" in d],
-    )
+        "finish": [c["finish_reason"] for c in choices if c.get("finish_reason")],
+        "error": [d["error"].get("code") for d in data if "error" in d],
+    }
 
 
 @pytest.mark.anyio
@@ -726,7 +729,7 @@ def public_fields(response, stream):
 @pytest.mark.parametrize("case", CASES[:-1], ids=lambda c: c.name)
 async def test_native_http_scripted_turn(endpoints, case, stream):
     i = CASES.index(case)
-    for show in ((False, True) if case.reasoning else (False,)):
+    for show in (False, True) if case.reasoning else (False,):
         ordinary = await ask(
             endpoints,
             i,
@@ -740,27 +743,29 @@ async def test_native_http_scripted_turn(endpoints, case, stream):
         if case.ambiguous:
             # Never authorize the apparent call in an open quotation. No text
             # from the private channel may become visible at cutoff or finish.
-            assert selected == dict(
-                content=case.content if stream else "",
-                reasoning="",
-                calls=[],
-                finish=[],
-                error=["invalid_tool_output"],
-            )
+            assert selected == {
+                "content": case.content if stream else "",
+                "reasoning": "",
+                "calls": [],
+                "finish": [],
+                "error": ["invalid_tool_output"],
+            }
             continue
-        expected = dict(
-            content=case.content,
-            reasoning=case.reasoning if show else "",
-            calls=[("echo", {"value": case.value})] if case.value is not None else [],
-            finish=[
+        expected = {
+            "content": case.content,
+            "reasoning": case.reasoning if show else "",
+            "calls": (
+                [("echo", {"value": case.value})] if case.value is not None else []
+            ),
+            "finish": [
                 (
                     "length"
                     if case.cutoff
                     else "tool_calls" if case.value is not None else "stop"
                 )
             ],
-            error=[],
-        )
+            "error": [],
+        }
         assert ordinary == expected
         assert selected == expected
 
@@ -777,13 +782,13 @@ async def test_documentation_answer_with_unresolved_private_fence(
     ordinary = await ask(endpoints, i, False, stream, False)
     selected = await ask(endpoints, i, True, stream, False)
     assert not ordinary["calls"] and not ordinary["reasoning"]
-    assert selected == dict(
-        content=case.content if stream else "",
-        reasoning="",
-        calls=[],
-        finish=[],
-        error=["invalid_tool_output"],
-    )
+    assert selected == {
+        "content": case.content if stream else "",
+        "reasoning": "",
+        "calls": [],
+        "finish": [],
+        "error": ["invalid_tool_output"],
+    }
 
 
 @pytest.mark.anyio
@@ -791,13 +796,21 @@ async def test_documentation_answer_with_unresolved_private_fence(
 async def test_earlier_stop_and_length_precede_unresolved_terminal(endpoints, stream):
     i = SCRIPTS.index(DOC_CASES[1])  # an authenticated commentary message came first
     stopped = await ask(endpoints, i, True, stream, False, stop=" the guide")
-    assert stopped == dict(
-        content="Preparing", reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    assert stopped == {
+        "content": "Preparing",
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     limited = await ask(endpoints, i, True, stream, False, cutoff=True)
-    assert limited == dict(
-        content=DOC_PREFIX, reasoning="", calls=[], finish=["length"], error=[]
-    )
+    assert limited == {
+        "content": DOC_PREFIX,
+        "reasoning": "",
+        "calls": [],
+        "finish": ["length"],
+        "error": [],
+    }
 
 
 @pytest.mark.anyio
@@ -806,14 +819,14 @@ async def test_earlier_stop_and_length_precede_unresolved_terminal(endpoints, st
 async def test_prose_fragment_then_real_user(endpoints, case, stream):
     i = SCRIPTS.index(case)
     comparisons = []
-    for visibility in ((None, False) if case.reasoning else (None,)):
-        expected = dict(
-            content=case.content,
-            reasoning=case.reasoning if visibility is not False else "",
-            calls=[],
-            finish=["stop"],
-            error=[],
-        )
+    for visibility in (None, False) if case.reasoning else (None,):
+        expected = {
+            "content": case.content,
+            "reasoning": case.reasoning if visibility is not False else "",
+            "calls": [],
+            "finish": ["stop"],
+            "error": [],
+        }
         # Both arms use the same declared tool, seed, prompt and generated IDs.
         for enabled in (False, True):
             actual = await ask(endpoints, i, enabled, stream, visibility)
@@ -836,23 +849,26 @@ async def test_marked_terminal_without_visible_result(stock_template, stream):
     ):
         app = serving_app(SessionRuntime(worker), stock_template, True)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+            transport=httpx.ASGITransport(app=app), base_url=ASGI_URL
         ) as client:
-            req = dict(
-                model="test-model",
-                messages=[{"role": "user", "content": "Check my example."}],
-                tools=[TOOL],
-                tool_choice="auto",
-                include_reasoning=False,
-                stream=stream,
-            )
+            req = {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Check my example."}],
+                "tools": [TOOL],
+                "tool_choice": "auto",
+                "include_reasoning": False,
+                "stream": stream,
+            }
             waiting = asyncio.create_task(client.post("/v1/chat/completions", json=req))
             wire = await asyncio.wait_for(pipe.stdin.frames.get(), 5)
             assert wire["op"] == "generate" and "atem_grammar" in wire
             rid = wire["request_id"]
             prefix = header("self")
             note = "An editing note."
-            encode = lambda t: stock_template._hf.encode(t, add_special_tokens=False)
+
+            def encode(text):
+                return stock_template._hf.encode(text, add_special_tokens=False)
+
             head = encode(prefix)
             ids = head + encode(note)
             pipe.send(
@@ -917,13 +933,13 @@ async def test_normal_followup_and_independent_generation(endpoints):
     assert (
         named
         == anonymous
-        == dict(
-            content=CASES[index].content,
-            reasoning="",
-            calls=[],
-            finish=["stop"],
-            error=[],
-        )
+        == {
+            "content": CASES[index].content,
+            "reasoning": "",
+            "calls": [],
+            "finish": ["stop"],
+            "error": [],
+        }
     )
 
 
@@ -942,9 +958,13 @@ async def test_actual_budget_inside_tool_argument(endpoints, stream, byte_count)
     budget = _emoji_start(ids) + byte_count
     assert budget < len(ids) - 1
     r = await ask(endpoints, index, True, stream, False, max_tokens=budget)
-    assert r == dict(
-        content=ARG_NOTE, reasoning="", calls=[], finish=["length"], error=[]
-    )
+    assert r == {
+        "content": ARG_NOTE,
+        "reasoning": "",
+        "calls": [],
+        "finish": ["length"],
+        "error": [],
+    }
 
 
 @pytest.mark.anyio
@@ -958,9 +978,13 @@ async def test_stock_bpe_cutoff_inside_tool_argument(endpoints, stock_template, 
     assert ids[start : start + 2] == [85275, 245]
     assert stock_template._hf.decode(ids[start : start + 2]) == " 🌗"
     assert stock_template._hf.decode(ids[start : start + 1]) == " \ufffd"
-    expected = dict(
-        content=ARG_NOTE, reasoning="", calls=[], finish=["length"], error=[]
-    )
+    expected = {
+        "content": ARG_NOTE,
+        "reasoning": "",
+        "calls": [],
+        "finish": ["length"],
+        "error": [],
+    }
     ordinary = await ask(endpoints, index, False, stream, False, max_tokens=start + 1)
     selected = await ask(endpoints, index, True, stream, False, max_tokens=start + 1)
     assert ordinary == expected
@@ -975,13 +999,13 @@ async def test_valid_unicode_argument_roundtrip(endpoints, stream, case):
     expected_calls = [("echo", {"value": FIRST_VALUE})] if case is ARG_EMOJI else []
     text = "🌗" if case is ARG_EMOJI else "\ufffd"
     expected_calls.append(("echo", {"value": f"README: {text} bullet."}))
-    expected = dict(
-        content=ARG_NOTE,
-        reasoning="",
-        calls=expected_calls,
-        finish=["tool_calls"],
-        error=[],
-    )
+    expected = {
+        "content": ARG_NOTE,
+        "reasoning": "",
+        "calls": expected_calls,
+        "finish": ["tool_calls"],
+        "error": [],
+    }
     for enabled in (False, True):
         assert await ask(endpoints, index, enabled, stream, False) == expected
 
@@ -1005,13 +1029,13 @@ async def test_malformed_tool_argument_is_an_output_error(
     else:
         budget = None
     r = await ask(endpoints, index, True, stream, False, max_tokens=budget)
-    assert r == dict(
-        content=ARG_NOTE if stream else "",
-        reasoning="",
-        calls=[],
-        finish=[],
-        error=["invalid_tool_output"],
-    )
+    assert r == {
+        "content": ARG_NOTE if stream else "",
+        "reasoning": "",
+        "calls": [],
+        "finish": [],
+        "error": ["invalid_tool_output"],
+    }
 
 
 @pytest.mark.anyio
@@ -1029,13 +1053,21 @@ async def test_damaged_tool_argument_not_spliced_into_followup(
     first = await ask(endpoints, i, True, False, False, slot=slot, max_tokens=budget)
     history = [{"role": "user", "content": "Please format this example."}]
     if malformed:
-        assert first == dict(
-            content="", reasoning="", calls=[], finish=[], error=["invalid_tool_output"]
-        )
+        assert first == {
+            "content": "",
+            "reasoning": "",
+            "calls": [],
+            "finish": [],
+            "error": ["invalid_tool_output"],
+        }
     else:
-        assert first == dict(
-            content=ARG_NOTE, reasoning="", calls=[], finish=["length"], error=[]
-        )
+        assert first == {
+            "content": ARG_NOTE,
+            "reasoning": "",
+            "calls": [],
+            "finish": ["length"],
+            "error": [],
+        }
         history.append({"role": "assistant", "content": ARG_NOTE})
     history.append({"role": "user", "content": "Leave the bullet for now. Continue."})
     # Observe the actual encoded request on this named session: the hidden,
@@ -1060,9 +1092,13 @@ async def test_damaged_tool_argument_not_spliced_into_followup(
     result = await ask(
         endpoints, CASES.index(CASES[-1]), True, True, False, history, slot
     )
-    assert result == dict(
-        content=CASES[-1].content, reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    assert result == {
+        "content": CASES[-1].content,
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     assert replayed == [[]]
 
 
@@ -1074,23 +1110,31 @@ async def test_recipe_stop_scope(endpoints, stream, case):
     ordinary = await ask(endpoints, i, False, stream, False, stop=RECIPE_STOP)
     selected = await ask(endpoints, i, True, stream, False, stop=RECIPE_STOP)
     if case.name == "stop_in_argument":
-        assert ordinary == dict(
-            content="", reasoning="", calls=[], finish=["stop"], error=[]
-        )
-        assert selected == dict(
-            content="",
-            reasoning="",
-            calls=[("echo", {"value": RECIPE_VALUE})],
-            finish=["tool_calls"],
-            error=[],
-        )
+        assert ordinary == {
+            "content": "",
+            "reasoning": "",
+            "calls": [],
+            "finish": ["stop"],
+            "error": [],
+        }
+        assert selected == {
+            "content": "",
+            "reasoning": "",
+            "calls": [("echo", {"value": RECIPE_VALUE})],
+            "finish": ["tool_calls"],
+            "error": [],
+        }
     else:
         assert (
             ordinary
             == selected
-            == dict(
-                content=RECIPE_NOTE, reasoning="", calls=[], finish=["stop"], error=[]
-            )
+            == {
+                "content": RECIPE_NOTE,
+                "reasoning": "",
+                "calls": [],
+                "finish": ["stop"],
+                "error": [],
+            }
         )
 
 
@@ -1102,19 +1146,31 @@ async def test_recipe_markdown_fence(endpoints, stream, case):
     ordinary = await ask(endpoints, i, False, stream, False)
     selected = await ask(endpoints, i, True, stream, False)
     if case.name.startswith("midline"):
-        assert ordinary == dict(
-            content="", reasoning="", calls=[], finish=["stop"], error=[]
-        )
-        assert selected == dict(
-            content="", reasoning="", calls=[], finish=[], error=["invalid_tool_output"]
-        )
+        assert ordinary == {
+            "content": "",
+            "reasoning": "",
+            "calls": [],
+            "finish": ["stop"],
+            "error": [],
+        }
+        assert selected == {
+            "content": "",
+            "reasoning": "",
+            "calls": [],
+            "finish": [],
+            "error": ["invalid_tool_output"],
+        }
     else:
         assert (
             ordinary
             == selected
-            == dict(
-                content="Add water.", reasoning="", calls=[], finish=["stop"], error=[]
-            )
+            == {
+                "content": "Add water.",
+                "reasoning": "",
+                "calls": [],
+                "finish": ["stop"],
+                "error": [],
+            }
         )
 
 
@@ -1126,13 +1182,13 @@ async def test_recipe_verified_calls_remain_available(endpoints, stream, case):
     values = ["Flour", "Water"] if case.name == "two_independent_calls" else ["Water"]
     for enabled in (False, True):
         r = await ask(endpoints, i, enabled, stream, False)
-        assert r == dict(
-            content="",
-            reasoning="",
-            calls=[("echo", {"value": v}) for v in values],
-            finish=["tool_calls"],
-            error=[],
-        )
+        assert r == {
+            "content": "",
+            "reasoning": "",
+            "calls": [("echo", {"value": v}) for v in values],
+            "finish": ["tool_calls"],
+            "error": [],
+        }
 
 
 @pytest.fixture(scope="module")
@@ -1154,13 +1210,13 @@ async def clean_recipe_frames(endpoints):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(MultiplexedWorkerClient, "_dispatch", observe)
         r = await ask(endpoints, SCRIPTS.index(RECIPE_RECEIPT), True, False, False)
-    assert r == dict(
-        content=EARLY_REMARK + "\n\n" + LATE_REMARK,
-        reasoning="",
-        calls=[("echo", {"value": "Flour"}), ("echo", {"value": "Water"})],
-        finish=["tool_calls"],
-        error=[],
-    )
+    assert r == {
+        "content": EARLY_REMARK + "\n\n" + LATE_REMARK,
+        "reasoning": "",
+        "calls": [("echo", {"value": "Flour"}), ("echo", {"value": "Water"})],
+        "finish": ["tool_calls"],
+        "error": [],
+    }
     done = frames[-1]
     assert (
         done["done"]
@@ -1197,17 +1253,17 @@ async def test_already_marked_recipe_terminal(
     ) as (worker, pipe):
         app = serving_app(SessionRuntime(worker), stock_template, True)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+            transport=httpx.ASGITransport(app=app), base_url=ASGI_URL
         ) as http:
-            req = dict(
-                model="test-model",
-                messages=[{"role": "user", "content": "Describe the recipe."}],
-                tools=[TOOL],
-                tool_choice="auto",
-                include_reasoning=False,
-                stream=stream,
-                session_id="marked",
-            )
+            req = {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Describe the recipe."}],
+                "tools": [TOOL],
+                "tool_choice": "auto",
+                "include_reasoning": False,
+                "stream": stream,
+                "session_id": "marked",
+            }
             if boundary == "earlier_stop":
                 req["stop"] = " Early boundary"
             if boundary == "later_stop":
@@ -1233,34 +1289,34 @@ async def test_already_marked_recipe_terminal(
         )
         if boundary == "earlier_stop":
             # Only the committed call and public text before the stop are observable.
-            assert r == dict(
-                content="Measure flour.",
-                reasoning="",
-                calls=[("echo", {"value": "Flour"})],
-                finish=["tool_calls"],
-                error=[],
-            )
+            assert r == {
+                "content": "Measure flour.",
+                "reasoning": "",
+                "calls": [("echo", {"value": "Flour"})],
+                "finish": ["tool_calls"],
+                "error": [],
+            }
         elif boundary == "length":
-            assert r == dict(
-                content=EARLY_REMARK + "\n\n" + LATE_REMARK,
-                reasoning="",
-                calls=[],
-                finish=["length"],
-                error=[],
-            )
+            assert r == {
+                "content": EARLY_REMARK + "\n\n" + LATE_REMARK,
+                "reasoning": "",
+                "calls": [],
+                "finish": ["length"],
+                "error": [],
+            }
         else:
             prefix = (
                 EARLY_REMARK
                 + "\n\n"
                 + ("Mix gently." if boundary == "later_stop" else LATE_REMARK)
             )
-            assert r == dict(
-                content=prefix if stream else "",
-                reasoning="",
-                calls=[],
-                finish=[],
-                error=["invalid_tool_output"],
-            )
+            assert r == {
+                "content": prefix if stream else "",
+                "reasoning": "",
+                "calls": [],
+                "finish": [],
+                "error": ["invalid_tool_output"],
+            }
 
 
 @pytest.mark.anyio
@@ -1276,13 +1332,13 @@ async def test_display_marker_identity(endpoints, case, stream):
     ordinary = await ask(endpoints, i, False, stream, False)
     selected = await ask(endpoints, i, True, stream, False)
     calls = [("echo", {"value": case.value})] if case.value is not None else []
-    expected = dict(
-        content=case.content,
-        reasoning="",
-        calls=calls,
-        finish=["tool_calls" if calls else "stop"],
-        error=[],
-    )
+    expected = {
+        "content": case.content,
+        "reasoning": "",
+        "calls": calls,
+        "finish": ["tool_calls" if calls else "stop"],
+        "error": [],
+    }
     # The old decoded-string parser cannot distinguish a byte-spelled marker.
     ordinary_content = (
         "Label:  shown." if case.name == "ordinary_spelling" else case.content
@@ -1297,13 +1353,13 @@ async def test_display_filter_does_not_change_private_reasoning(endpoints, strea
     i = SCRIPTS.index(SELF_MARKER)
     for show in (True, False):
         r = await ask(endpoints, i, True, stream, show)
-        assert r == dict(
-            content=SELF_MARKER.content,
-            reasoning=SELF_MARKER.reasoning if show else "",
-            calls=[],
-            finish=["stop"],
-            error=[],
-        )
+        assert r == {
+            "content": SELF_MARKER.content,
+            "reasoning": SELF_MARKER.reasoning if show else "",
+            "calls": [],
+            "finish": ["stop"],
+            "error": [],
+        }
 
 
 @pytest.mark.anyio
@@ -1311,30 +1367,34 @@ async def test_display_filter_does_not_change_private_reasoning(endpoints, strea
 async def test_stop_across_omitted_display_marker(endpoints, stream):
     i = SCRIPTS.index(CLEAN_STOP)
     ordinary = await ask(endpoints, i, False, stream, False, stop="ENDPOINT")
-    assert ordinary == dict(
-        content="Before. ENDPOINT after.",
-        reasoning="",
-        calls=[],
-        finish=["stop"],
-        error=[],
-    )
+    assert ordinary == {
+        "content": "Before. ENDPOINT after.",
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     selected = await ask(endpoints, i, True, stream, False, stop="ENDPOINT")
-    assert selected == dict(
-        content="Before.", reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    assert selected == {
+        "content": "Before.",
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
 async def test_display_marker_does_not_change_two_verified_calls(endpoints, stream):
     i = SCRIPTS.index(TOOLS_AROUND_CLEAN)
-    expected = dict(
-        content="Next step.",
-        reasoning="",
-        calls=[("echo", {"value": "Flour"}), ("echo", {"value": "Water"})],
-        finish=["tool_calls"],
-        error=[],
-    )
+    expected = {
+        "content": "Next step.",
+        "reasoning": "",
+        "calls": [("echo", {"value": "Flour"}), ("echo", {"value": "Water"})],
+        "finish": ["tool_calls"],
+        "error": [],
+    }
     for enabled in (False, True):
         assert await ask(endpoints, i, enabled, stream, False) == expected
 
@@ -1348,9 +1408,13 @@ async def test_cleaned_display_does_not_replay_omitted_control(endpoints, monkey
     i = SCRIPTS.index(DISPLAY_CASES[0])
     slot = "display-followup"
     first = await ask(endpoints, i, True, False, False, slot=slot)
-    assert first == dict(
-        content="Hello!", reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    assert first == {
+        "content": "Hello!",
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     original = MultiplexedWorkerClient._encode_request
     segments = []
 
@@ -1372,9 +1436,13 @@ async def test_cleaned_display_does_not_replay_omitted_control(endpoints, monkey
     follow = await ask(
         endpoints, CASES.index(CASES[-1]), True, True, False, history, slot
     )
-    assert follow == dict(
-        content=CASES[-1].content, reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    assert follow == {
+        "content": CASES[-1].content,
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     assert segments == [[]]
 
 
@@ -1384,7 +1452,7 @@ async def test_cleaned_display_does_not_replay_omitted_control(endpoints, monkey
 async def test_marker_before_fence_preserves_later_recipe_call(endpoints, case, stream):
     i = SCRIPTS.index(case)
     results = []
-    for show in ((False, True) if case.reasoning else (False,)):
+    for show in (False, True) if case.reasoning else (False,):
         for enabled in (False, True):
             response = await ask(endpoints, i, enabled, stream, show)
             # The selective public display filter never edits private prose.
@@ -1393,13 +1461,13 @@ async def test_marker_before_fence_preserves_later_recipe_call(endpoints, case, 
             )
             results.append((response, reason))
     for response, reason in results:
-        assert response == dict(
-            content=case.content,
-            reasoning=reason,
-            calls=[("echo", {"value": FENCE_VALUE})],
-            finish=["tool_calls"],
-            error=[],
-        )
+        assert response == {
+            "content": case.content,
+            "reasoning": reason,
+            "calls": [("echo", {"value": FENCE_VALUE})],
+            "finish": ["tool_calls"],
+            "error": [],
+        }
 
 
 @pytest.mark.anyio
@@ -1409,13 +1477,13 @@ async def test_marker_fence_literal_and_indentation_controls(endpoints, case, st
     i = SCRIPTS.index(case)
     ordinary = await ask(endpoints, i, False, stream, False)
     selected = await ask(endpoints, i, True, stream, False)
-    expected = dict(
-        content=case.content,
-        reasoning="",
-        calls=[("echo", {"value": case.value})] if case.value else [],
-        finish=["tool_calls" if case.value else "stop"],
-        error=[],
-    )
+    expected = {
+        "content": case.content,
+        "reasoning": "",
+        "calls": [("echo", {"value": case.value})] if case.value else [],
+        "finish": ["tool_calls" if case.value else "stop"],
+        "error": [],
+    }
     # The ordinary parser only has decoded text. It cannot distinguish a
     # byte-spelled marker, so it sees a fence and preserves the START inside.
     ordinary_content = (
@@ -1431,9 +1499,13 @@ async def test_marker_fence_literal_and_indentation_controls(endpoints, case, st
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
 async def test_visible_fenced_stop_precedes_recipe_call(endpoints, stream):
     i = SCRIPTS.index(MARKER_FENCE_CASES[0])
-    expected = dict(
-        content="```text", reasoning="", calls=[], finish=["stop"], error=[]
-    )
+    expected = {
+        "content": "```text",
+        "reasoning": "",
+        "calls": [],
+        "finish": ["stop"],
+        "error": [],
+    }
     for enabled in (False, True):
         assert (
             await ask(endpoints, i, enabled, stream, False, stop=FENCE_NOTE) == expected
@@ -1445,10 +1517,10 @@ async def test_complete_long_html_argument_at_http_boundary(endpoints):
     # One positive request with the constraint active; equality includes the
     # last station, all closing tags and the trailing newline.
     r = await ask(endpoints, len(SCRIPTS) - 1, True, False, False)
-    assert r == dict(
-        content="",
-        reasoning="",
-        calls=[("echo", {"value": CATALOG})],
-        finish=["tool_calls"],
-        error=[],
-    )
+    assert r == {
+        "content": "",
+        "reasoning": "",
+        "calls": [("echo", {"value": CATALOG})],
+        "finish": ["tool_calls"],
+        "error": [],
+    }

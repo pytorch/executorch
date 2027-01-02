@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from executorch.examples.models.muse_glimmer.serving.worker_extension import AtemResult
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
     MuseGlimmerChatTemplate,
 )
@@ -25,13 +24,14 @@ from executorch.examples.models.muse_glimmer.serving.selective_atem import (
     extract_selective,
     native_channels,
 )
-from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
-    ToolOutputError,
-)
 from executorch.examples.models.muse_glimmer.serving.stream_parser import (
     MuseGlimmerToolReasoningParser,
     SelectiveInitialParser,
 )
+from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
+    ToolOutputError,
+)
+from executorch.examples.models.muse_glimmer.serving.worker_extension import AtemResult
 from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (
     client_for,
     request,
@@ -83,14 +83,14 @@ class Trace:
         )
         client, serving = client_for(text, template=tmpl)
         serving._constrain_atem = True
-        opts = dict(
-            gen_ids=self.ids,
-            atem_channel_headers=self.headers,
-            atem_body_spans=self.spans,
-            completion_tokens=len(self.ids),
-            finish_reason=finish,
-            matched_stop="",
-        )
+        opts = {
+            "gen_ids": self.ids,
+            "atem_channel_headers": self.headers,
+            "atem_body_spans": self.spans,
+            "completion_tokens": len(self.ids),
+            "finish_reason": finish,
+            "matched_stop": "",
+        }
         opts.update(changes)
         serving._runtime._outputs[0].update(opts)
         req = request({"properties": {"q": {"type": "string"}}}, stream)
@@ -554,6 +554,7 @@ def test_ordinary_header_spelling_in_visible_prose(tmpl, stream):
 
 def test_preopened_bound_tool(tmpl):
     from types import SimpleNamespace
+
     from executorch.examples.models.muse_glimmer.serving.selective_atem import (
         native_channels,
     )
@@ -579,6 +580,7 @@ def test_preopened_bound_tool(tmpl):
 
 def test_real_stream_does_not_cross_uncommitted_channel(tmpl):
     import asyncio
+
     from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
     from executorch.examples.llm_server.python.serving_chat import ToolContext
     from executorch.examples.llm_server.python.session_runtime import GenStats

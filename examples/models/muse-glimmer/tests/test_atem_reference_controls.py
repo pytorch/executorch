@@ -28,7 +28,10 @@ def test_token_identity_inside_long_tool_value(gate):
     raw = f'quoted "</atem:parameter> literal"\nexample: {ref._EOT}'
     body = ref._atem(wire, [("content", raw)])
     left, right = body.split(ref._EOT)
-    encode = lambda text: gate.tokenizer.encode(text, add_special_tokens=False)
+
+    def encode(text):
+        return gate.tokenizer.encode(text, add_special_tokens=False)
+
     # Same decoded text, different token IDs: the worker stops on actual EOT,
     # but the ordinary ASCII spelling is data in the parameter.
     ordinary = sum((encode(ch) for ch in ref._EOT), [])

@@ -133,13 +133,13 @@ def name_template(hf_dir, request):
 def test_mixed_tool_names_fail_before_render_only_when_constrained(
     name_template, bad, stream, monkeypatch
 ):
+    from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (
+        _atem,
+    )
     from executorch.examples.models.muse_glimmer.tests.test_migration_contracts import (
         client_for,
         request,
         response_message,
-    )
-    from executorch.examples.models.muse_glimmer.tests.test_atem_tool_parser import (
-        _atem,
     )
 
     body = request({"properties": {"q": {"type": "string"}}}, stream)

@@ -429,9 +429,8 @@ TEST(CudaDFlashCuda, SnapshotSurvivesOverwritesSlicesAndFourUnequalPrefixes) {
 TEST(CudaDFlash, PackingRejectsDuplicateOwnersAndOversizedContext) {
   std::vector<std::uint8_t> hidden{1, 2};
   const auto* rows = hidden.data();
-  EXPECT_FALSE(
-      df::pack_draft(
-          {{4, 0, 70, rows, 1, 1}, {4, 0, 80, rows, 1, 1}}, 4, 99, 2, 64));
+  EXPECT_FALSE(df::pack_draft(
+      {{4, 0, 70, rows, 1, 1}, {4, 0, 80, rows, 1, 1}}, 4, 99, 2, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, rows, 1, 2}}, 4, 99, 2, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, rows, 1, 1}}, 4, 99, 0, 64));
   EXPECT_FALSE(df::pack_draft({{4, 0, 70, nullptr, 1, 1}}, 4, 99, 1, 64));

@@ -13,14 +13,14 @@ import pytest
 pytest.importorskip("regex")
 pytest.importorskip("jsonschema")
 
-from executorch.examples.models.muse_glimmer.serving.selective_atem import (
-    build_descriptor,
-)
 from executorch.examples.models.muse_glimmer.serving.framing import (
     ASSISTANT_HEADER,
     EOM,
     EOT,
     MESSAGE_CONTROL,
+)
+from executorch.examples.models.muse_glimmer.serving.selective_atem import (
+    build_descriptor,
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
     AtemToolCallDetector,
