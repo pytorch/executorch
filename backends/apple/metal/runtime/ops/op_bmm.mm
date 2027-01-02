@@ -104,7 +104,7 @@ AOTITorchError aoti_torch_mps_bmm_out(
                "Only dense row-major layout supported. "
                "Expected strides=[%lld,%lld,1] for shape=[%lld,%lld,%lld], got strides=[%lld,%lld,%lld].",
                (long long)(M * N), (long long)N, (long long)B, (long long)M, (long long)N,
-               out_strides[0], out_strides[1], out_strides[2]);
+               (long long)out_strides[0], (long long)out_strides[1], (long long)out_strides[2]);
         return Error::InvalidArgument;
       }
 

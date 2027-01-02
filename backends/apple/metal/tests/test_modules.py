@@ -304,15 +304,20 @@ MODULE_REGISTRY["bmm_singleton_dim"] = {
 
 # -------------------------------------------------------------------------
 class BmmTransposed(nn.Module):
-    """Operands of one shape, so that only their layout tells the calls apart."""
+    """Operands of one shape, so that only their layout tells the calls apart, and
+    some whose shape in memory is not their logical shape."""
 
     def __init__(self):
         super().__init__()
         self.a = nn.Parameter(torch.randn(4, 4, 4))
         self.b = nn.Parameter(torch.randn(4, 4, 4))
+        self.c = nn.Parameter(torch.randn(4, 3, 4))
+        self.d = nn.Parameter(torch.randn(3, 4, 4))
 
     def forward(self, x: torch.Tensor):
         a = x * self.a
+        c = x[:, :3] * self.c
+        d = x[:3] * self.d
         return torch.cat(
             [
                 a.bmm(self.b),
@@ -321,6 +326,8 @@ class BmmTransposed(nn.Module):
                 a.transpose(1, 2).bmm(self.b.transpose(1, 2)),
                 a.permute(1, 2, 0).bmm(self.b),
                 self.b.bmm(a.permute(1, 2, 0)),
+                c.transpose(1, 2).bmm(d.permute(1, 0, 2)),
+                d.permute(1, 2, 0).bmm(c),
             ]
         )
 
