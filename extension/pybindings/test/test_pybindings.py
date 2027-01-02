@@ -3768,6 +3768,65 @@ print("ran after its program was dropped")
         )
         self.assertIn("ran after its program was dropped", completed.stdout)
 
+    def test_etdump_can_be_saved_after_a_file_error(self) -> None:
+        """Both writers must report the failed open and preserve the trace for retry."""
+        from pathlib import Path
+
+        # A regression in repeated finalization can crash the process.
+        script = """
+import json
+import sys
+import unittest
+from importlib import import_module
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path[:] = json.loads(sys.argv[3])
+import torch
+
+runtime = import_module(sys.argv[2])
+data = sys.stdin.buffer.read()
+inputs = [torch.ones(2, 2), torch.ones(2, 2)]
+module = runtime._load_for_executorch_from_buffer(data, enable_etdump=True)
+program = runtime._load_program_from_buffer(data, enable_etdump=True)
+module.forward(inputs)
+program.load_method("forward")(inputs)
+
+case = unittest.TestCase()
+for name, owner in (("module", module), ("program", program)):
+    trace = root / name
+    owner.write_etdump_result_to_file(str(trace))
+    if trace.exists():
+        with case.assertRaisesRegex(RuntimeError, "Failed to open file"):
+            owner.write_etdump_result_to_file(str(root / "missing" / name))
+        owner.write_etdump_result_to_file(str(trace.with_suffix(".retry")))
+print("checked both writers")
+"""
+        exported, _ = create_program(ModuleAdd())
+        with tempfile.TemporaryDirectory() as directory:
+            args = [directory, self.runtime.__name__, json.dumps(sys.path)]
+            completed = subprocess.run(
+                [sys.executable, "-c", script, *args],
+                input=bytes(exported.buffer),
+                capture_output=True,
+                timeout=120,
+            )
+            self.assertEqual(
+                completed.returncode, 0, completed.stderr.decode(errors="replace")
+            )
+            self.assertIn(b"checked both writers", completed.stdout)
+            traces = [Path(directory) / name for name in ("module", "program")]
+            if not any(trace.exists() for trace in traces):
+                self.skipTest("this build does not record ETDump events")
+            for trace in traces:
+                with self.subTest(binding=trace.name):
+                    self.assertTrue(
+                        trace.is_file(), f"{trace.name} did not write a trace"
+                    )
+                    expected = trace.read_bytes()
+                    self.assertTrue(expected)
+                    self.assertEqual(trace.with_suffix(".retry").read_bytes(), expected)
+
     def test_writing_etdump_twice_writes_the_same_trace(self):
         # A broken second write corrupts memory, so it runs in a subprocess.
         if self.kernel_mode != "portable":
