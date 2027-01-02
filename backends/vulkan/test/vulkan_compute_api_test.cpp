@@ -2240,6 +2240,15 @@ TEST_F(VulkanComputeAPITest, test_external_io_registry_rejects_bad_sets) {
             etvk::ExternalIOTarget::Staging,
             etvk::ExternalAHardwareBuffer{nullptr}}}),
       Error::NotSupported);
+#else
+  EXPECT_EQ(
+      etvk::register_external_io(
+          "bad",
+          {{etvk::SlotType::Input,
+            0,
+            etvk::ExternalIOTarget::Staging,
+            etvk::ExternalAHardwareBuffer{nullptr}}}),
+      Error::InvalidArgument);
 #endif /* VK_ANDROID_external_memory_android_hardware_buffer */
 
   EXPECT_EQ(etvk::claim_external_io("bad", this).error(), Error::NotFound);

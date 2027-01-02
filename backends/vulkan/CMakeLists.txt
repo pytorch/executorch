@@ -106,6 +106,14 @@ target_compile_features(vulkan_compute_api PUBLIC cxx_std_17)
 target_compile_definitions(
   vulkan_compute_api PUBLIC USE_VULKAN_WRAPPER USE_VULKAN_VOLK
 )
+if(ANDROID)
+  target_compile_definitions(
+    vulkan_compute_api
+    PUBLIC
+      VK_USE_PLATFORM_ANDROID_KHR
+      VK_ANDROID_external_memory_android_hardware_buffer
+  )
+endif()
 target_compile_options(vulkan_compute_api PRIVATE ${VULKAN_CXX_FLAGS})
 target_link_libraries(
   vulkan_compute_api
