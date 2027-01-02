@@ -22,7 +22,7 @@ from executorch.exir.passes import (
 )
 from executorch.exir.passes.sym_shape_eval_pass import ConstraintBasedSymShapeEvalPass
 from executorch.exir.tests.models import Repeat, TensorItem
-from torch.export import export
+from torch.export import Dim, export
 
 
 class TestDynamicShapeProp(TestCase):
@@ -172,3 +172,100 @@ class TestSymIntViewArgs(TestCase):
         out_spec = speclist[0]
         self.assertTrue(out_spec.is_upper_bound_tensor)
         self.assertEqual(out_spec.shape, [1, 1, 98])
+
+
+class TestMaskedSelectUpperBound(TestCase):
+    class MaskedSelectAddModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            return torch.masked_select(x, mask) + 1.0
+
+    def test_masked_select_broadcast_and_small_upper_bound(self):
+        cases = (
+            (
+                torch.tensor([1.0, 2.0, 3.0]),
+                torch.tensor([[True, False, True], [False, True, False]]),
+                [6],
+            ),
+            (
+                torch.tensor([[1.0], [2.0]]),
+                torch.tensor([[True, False, True]]),
+                [6],
+            ),
+            (torch.tensor([1.0]), torch.tensor([True]), [1]),
+            (torch.tensor([1.0, 2.0]), torch.tensor([True, False]), [2]),
+        )
+        for pass_cls in (ConstraintBasedSymShapeEvalPass, HintBasedSymShapeEvalPass):
+            for x, mask, expected_shape in cases:
+                ep = export(self.MaskedSelectAddModel(), (x, mask), strict=True)
+                prog = to_edge(
+                    ep,
+                    compile_config=exir.EdgeCompileConfig(_check_ir_validity=False),
+                )
+                new_prog = prog.transform([SpecPropPass(), pass_cls()])
+                gm = new_prog.exported_program().graph_module
+                *_, return_node = gm.graph.nodes
+                speclist = return_node.meta["spec"]
+                self.assertEqual(len(speclist), 1)
+                self.assertEqual(speclist[0].shape, expected_shape)
+
+    def test_masked_select_dynamic_input_upper_bound(self):
+        x = torch.ones((2, 1))
+        mask = torch.ones((1, 3), dtype=torch.bool)
+        dyn_n = Dim("n", min=2, max=5)
+        ep = export(
+            self.MaskedSelectAddModel(),
+            (x, mask),
+            dynamic_shapes=({0: dyn_n}, None),
+            strict=True,
+        )
+        prog = to_edge(
+            ep, compile_config=exir.EdgeCompileConfig(_check_ir_validity=False)
+        )
+        new_prog = prog.transform([SpecPropPass(), ConstraintBasedSymShapeEvalPass()])
+        gm = new_prog.exported_program().graph_module
+        *_, return_node = gm.graph.nodes
+        speclist = return_node.meta["spec"]
+        self.assertEqual(len(speclist), 1)
+        self.assertEqual(speclist[0].shape, [15])
+
+    def test_masked_select_preserves_tighter_check_and_backed_symbol(self):
+        class ConstrainedModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                y = torch.masked_select(x, mask)
+                torch._check(y.shape[0] <= 2)
+                return y + 1.0
+
+        ep = export(
+            ConstrainedModel(),
+            (torch.tensor([1.0, 2.0, 3.0]), torch.ones((2, 3), dtype=torch.bool)),
+            strict=True,
+        )
+        prog = to_edge(
+            ep, compile_config=exir.EdgeCompileConfig(_check_ir_validity=False)
+        )
+        new_prog = prog.transform([SpecPropPass(), ConstraintBasedSymShapeEvalPass()])
+        gm = new_prog.exported_program().graph_module
+        *_, return_node = gm.graph.nodes
+        self.assertEqual(return_node.meta["spec"][0].shape, [2])
+
+        class BackedSymbolModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+                y = torch.masked_select(x, mask)
+                torch._check(y.shape[0] == x.shape[0])
+                return y + 1.0
+
+        ep_backed = export(
+            BackedSymbolModel(),
+            (torch.tensor([1.0, 2.0]), torch.ones((2, 2), dtype=torch.bool)),
+            dynamic_shapes=({0: Dim("n", min=1, max=4)}, None),
+            strict=True,
+        )
+        prog_backed = to_edge(
+            ep_backed, compile_config=exir.EdgeCompileConfig(_check_ir_validity=False)
+        )
+        new_prog_backed = prog_backed.transform(
+            [SpecPropPass(), ConstraintBasedSymShapeEvalPass()]
+        )
+        gm_backed = new_prog_backed.exported_program().graph_module
+        *_, ret_backed = gm_backed.graph.nodes
+        self.assertEqual(ret_backed.meta["spec"][0].shape, [4])

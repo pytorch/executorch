@@ -6,7 +6,8 @@
 
 # pyre-unsafe
 
-from typing import Callable, List, Optional
+import math
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.utils._pytree as pytree
@@ -21,7 +22,9 @@ from executorch.exir.sym_util import (
     eval_upper_bound,
 )
 from executorch.exir.tensor import TensorSpec
-from torch.fx import GraphModule
+from torch.fx import GraphModule, Node
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.utils._sympy.value_ranges import ValueRanges
 
 upper_bound_shape_inference_table = {}
 
@@ -210,6 +213,7 @@ class HintBasedSymShapeEvalPass(PassBase):
             if not isinstance(subgm, GraphModule):
                 continue
             for node in subgm.graph.nodes:
+                _tighten_masked_select_node_range(node)
                 for spec in pytree.tree_flatten(node.meta.get("spec", []))[0]:
                     # Node for function like aten.sym_size does not have spec
                     if isinstance(spec, TensorSpec):
@@ -259,6 +263,80 @@ class HintBasedSymShapeEvalPass(PassBase):
         return PassResult(graph_module, True)
 
 
+_MASKED_SELECT_OPS = (
+    exir_ops.edge.aten.masked_select.default,
+    torch.ops.aten.masked_select.default,
+)
+
+
+def _arg_shape(arg: Any) -> Optional[Tuple[Any, ...]]:
+    if not isinstance(arg, Node):
+        return None
+    spec_or_val = arg.meta.get("spec")
+    if not isinstance(spec_or_val, TensorSpec):
+        spec_or_val = arg.meta.get("val")
+    return tuple(spec_or_val.shape) if hasattr(spec_or_val, "shape") else None
+
+
+def _tighten_masked_select_node_range(
+    node: Node,
+    budget: Optional[EnumerationBudget] = None,
+) -> None:
+    """Tighten ShapeEnv upper bound for aten.masked_select to the broadcast numel."""
+    if node.op != "call_function" or node.target not in _MASKED_SELECT_OPS:
+        return
+    if len(node.args) < 2:
+        return
+    self_raw_shape = _arg_shape(node.args[0])
+    mask_raw_shape = _arg_shape(node.args[1])
+    if self_raw_shape is None or mask_raw_shape is None:
+        return
+    out_meta = node.meta.get("val")
+    if out_meta is None or not hasattr(out_meta, "shape") or len(out_meta.shape) != 1:
+        out_spec = node.meta.get("spec")
+        if not isinstance(out_spec, TensorSpec) or len(out_spec.shape) != 1:
+            return
+        out_sym = out_spec.shape[0]
+    else:
+        out_sym = out_meta.shape[0]
+    if not isinstance(out_sym, torch.SymInt):
+        return
+    expr = out_sym.node.expr
+    if not expr.is_Symbol or expr not in free_unbacked_symbols(out_sym):
+        return
+    self_shape = [eval_upper_bound(s, budget=budget) for s in self_raw_shape]
+    mask_shape = [eval_upper_bound(s, budget=budget) for s in mask_raw_shape]
+    self_numel = math.prod(self_shape)
+    out_bound = math.prod(torch.broadcast_shapes(self_shape, mask_shape))
+    shape_env = out_sym.node.shape_env
+    existing = shape_env.var_to_range.get(expr)
+    if existing is None:
+        shape_env.var_to_range[expr] = ValueRanges(0, out_bound)
+        return
+    # PyTorch's fake masked_select bounds by x.numel() (ignoring mask broadcast)
+    # and falls back to sys.maxsize - 1 when x.numel() <= 2; fix both while
+    # preserving any tighter user constraint from torch._check.
+    if existing.upper > out_bound:
+        new_upper = out_bound
+    elif out_bound > self_numel and existing.upper == self_numel:
+        new_upper = out_bound
+    else:
+        new_upper = existing.upper
+    shape_env.var_to_range[expr] = ValueRanges(existing.lower, new_upper)
+
+
+def tighten_masked_select_ranges(
+    graph_module: GraphModule,
+    budget: Optional[EnumerationBudget] = None,
+) -> None:
+    """Update ShapeEnv ranges for masked_select nodes so all consumers agree."""
+    for subgm in graph_module.modules():
+        if not isinstance(subgm, GraphModule):
+            continue
+        for node in subgm.graph.nodes:
+            _tighten_masked_select_node_range(node, budget=budget)
+
+
 class ConstraintBasedSymShapeEvalPass(PassBase):
     """
     If we enable dynamic shape tracing, a tensor's shape may become a symbolic
@@ -287,6 +365,7 @@ class ConstraintBasedSymShapeEvalPass(PassBase):
             if not isinstance(subgm, GraphModule):
                 continue
             for node in subgm.graph.nodes:
+                _tighten_masked_select_node_range(node, budget=budget)
                 for spec in pytree.tree_flatten(node.meta.get("spec", []))[0]:
                     # Node for function like aten.sym_size does not have spec
                     if isinstance(spec, TensorSpec):
