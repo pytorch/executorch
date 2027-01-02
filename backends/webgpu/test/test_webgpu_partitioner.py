@@ -486,8 +486,9 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 self.assertNotIn(exir_ops.edge.aten.hardsigmoid.default, targets)
 
     def test_preserved_op_on_tensor_data_stays_whole(self) -> None:
-        # The other direction of the test above: a buffer, or an input that
+        # The other direction of the tests above: a buffer, or an input that
         # arrives through an op with several outputs, is not a scalar constant.
+        # The torch.cond returns an int next to its tensor.
         class BufferModule(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -500,6 +501,13 @@ class TestWebGPUPartitioner(unittest.TestCase):
             "buffer": BufferModule(),
             "split": ElementwiseModule(
                 lambda x: torch.nn.functional.hardsigmoid(x.split(2, 1)[0])
+            ),
+            "cond": ElementwiseModule(
+                lambda x: torch.nn.functional.hardsigmoid(
+                    torch.cond(
+                        x.sum() > 0, lambda x: (x + 1, 3), lambda x: (x - 1, 4), (x,)
+                    )[0]
+                )
             ),
         }
         for name, module in modules.items():

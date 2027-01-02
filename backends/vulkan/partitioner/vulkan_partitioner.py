@@ -77,16 +77,24 @@ logger.setLevel(logging.INFO)
 
 
 def reads_tensor_data(node: torch.fx.Node) -> bool:
-    """Whether `node` is computed from a tensor other than a scalar constant.
+    """Whether the data of an input, parameter, buffer or constant tensor, other
+    than a scalar constant, reaches `node`.
 
-    partition() drops a partition whose tensor inputs are all scalar constants.
-    The walk follows tensor values only, because a partition can also start at a
-    symbolic int, which does not count as a tensor input.
+    Then its partition has a tensor input that is not a scalar constant, and
+    partition() does not drop it. Otherwise that depends on the other nodes of
+    the partition, which are not known yet, so an op on generated data, e.g.
+    torch.full or torch.randn, gives False even where it would be delegated. The
+    walk follows tensor values only, because a partition can also start at a
+    symbolic int, which is not a tensor input.
     """
     stack, seen = [node], {node}
     while stack:
         for arg in stack.pop().all_input_nodes:
-            if arg in seen or not utils.is_tensor_node(arg):
+            # A tuple can hold tensors next to other values, e.g. from torch.cond.
+            if arg in seen or not any(
+                isinstance(value, torch.Tensor)
+                for value in tree_leaves(arg.meta.get("val"))
+            ):
                 continue
             seen.add(arg)
             if arg.op == "call_function":
@@ -617,10 +625,10 @@ class VulkanPartitioner(Partitioner):
         # Keep an op whole only where this partitioner will take it. A node it
         # declines (operator or module filters, limits, dtypes) is decomposed
         # instead, so its pieces can run elsewhere; kept whole, it would reach
-        # no backend and fail the export. The same goes for an op computed from
-        # scalar constants only, whose partition may be dropped, and for
-        # control-flow submodules, e.g. a torch.cond branch: only the top-level
-        # graph is partitioned.
+        # no backend and fail the export. The same goes for an op on
+        # generated data, whose partition may be dropped (reads_tensor_data),
+        # and for control-flow submodules, e.g. a torch.cond branch: only the
+        # top-level graph is partitioned.
         preserved = {op: aten_to_edge(op) for op in ops_not_to_decompose}
         edge_ops = set(preserved.values())
         supported = self.make_supported_operators(

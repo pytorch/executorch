@@ -380,8 +380,7 @@ class WebGPUPartitioner(Partitioner):
         """Whether the partitioner will delegate `node` if it is kept whole. A
         kept op that is not delegated fails lowering, so keep it only in the
         top-level graph (control-flow submodules are not partitioned), where it
-        reads more than scalar constants (a partition that does not is dropped)
-        and where it passes the partitioner's support check, e.g. fp32 for a
+        reads tensor data (its partition may be dropped otherwise) and where it passes the partitioner's support check, e.g. fp32 for a
         kernel that reads fp32. Elsewhere it decomposes as usual."""
         return (
             node.graph is ep.graph_module.graph
