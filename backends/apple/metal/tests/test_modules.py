@@ -213,12 +213,14 @@ MODULE_REGISTRY["addmm"] = {
 # The example inputs are all ones, which hides a wrong operand layout, so the
 # modules below scale them by parameters.
 class MmTransposed(nn.Module):
-    """Square operands, so that only their layout tells the calls apart."""
+    """Square operands, so that only their layout tells the calls apart, and one
+    whose shape in memory is not its logical shape."""
 
     def __init__(self):
         super().__init__()
         self.a = nn.Parameter(torch.randn(4, 4))
         self.b = nn.Parameter(torch.randn(4, 4))
+        self.c = nn.Parameter(torch.randn(3, 4))
 
     def forward(self, x: torch.Tensor):
         a = x * self.a
@@ -229,6 +231,7 @@ class MmTransposed(nn.Module):
                 a.mm(self.b.t()),
                 a.t().mm(self.b.t()),
                 self.b.t().mm(a),
+                (x[:3] * self.c).t().mm(self.c),
             ]
         )
 
@@ -247,10 +250,12 @@ class AddmmTransposed(nn.Module):
         self.a = nn.Parameter(torch.randn(4, 4))
         self.b = nn.Parameter(torch.randn(4, 4))
         self.bias = nn.Parameter(torch.randn(4, 4))
+        self.c = nn.Parameter(torch.randn(3, 4))
 
     def forward(self, x: torch.Tensor):
         a = x * self.a
         bias = x * self.bias
+        c = x[:3] * self.c
         return torch.cat(
             [
                 torch.addmm(bias, a, self.b),
@@ -258,6 +263,9 @@ class AddmmTransposed(nn.Module):
                 torch.addmm(bias, a, self.b.t()),
                 torch.addmm(bias.t(), a, self.b),
                 torch.addmm(bias.t(), a.t(), self.b.t(), beta=0.5, alpha=2.0),
+                # Shapes in memory that are not the logical shapes
+                torch.addmm(c.t(), a, self.c.t()).t(),
+                torch.addmm(bias, c.t(), self.c),
             ]
         )
 
@@ -1044,6 +1052,9 @@ class TopKPermuted(nn.Module):
         for dims in [(0, 1, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0)]:
             values, indices = torch.topk(x.permute(dims), 2, dim=-1)
             results += [values, indices.to(values.dtype)]
+        # Its shape in memory is {3, 4, 4}, its logical shape {4, 4, 3}.
+        values, indices = torch.topk(x[:3].permute(1, 2, 0), 2, dim=-1)
+        results += [values, indices.to(values.dtype)]
         # With a dimension of size one among the permuted ones.
         values, indices = torch.topk(x[:, None].permute(3, 1, 2, 0), 2, dim=-1)
         results += [values[:, 0], indices[:, 0].to(values.dtype)]
