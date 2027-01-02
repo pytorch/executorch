@@ -9,7 +9,7 @@
 
 import PackageDescription
 
-let version = "__VERSION__"
+let version = "1.8.0.20270102"
 let url = "https://ossci-ios.s3.amazonaws.com/executorch/"
 let debug_suffix = "_debug"
 let dependencies_suffix = "_with_dependencies"
@@ -36,8 +36,8 @@ func deliverables(_ dict: [String: [String: Any]]) -> [String: [String: Any]] {
 
 let products = deliverables([
   "backend_coreml": [
-    "sha256": "__SHA256_backend_coreml__",
-    "sha256" + debug_suffix: "__SHA256_backend_coreml_debug__",
+    "sha256": "a5d00a32c4bbb1b3f947b2df7f7b02d5c6baf8ff0c8241ac1d414abf53ecf7fc",
+    "sha256" + debug_suffix: "9bde3cdd0243c11969d8bdffc581501cddb6b013fc1b2b9520a1c90d7176e4da",
     "frameworks": [
       "Accelerate",
       "CoreML",
@@ -47,8 +47,8 @@ let products = deliverables([
     ],
   ],
   "backend_mlx": [
-    "sha256": "__SHA256_backend_mlx__",
-    "sha256" + debug_suffix: "__SHA256_backend_mlx_debug__",
+    "sha256": "7b420ac8ba93f3c87402b0e63672ece0112d7d2981e7d1a6701ae31402b7e6ca",
+    "sha256" + debug_suffix: "fe94e490d155c7d93d9375b45c9575492ea45d22f1784ae089fca3d42cfb7d36",
     "frameworks": [
       "Metal",
       "Foundation",
@@ -56,16 +56,16 @@ let products = deliverables([
     ],
   ],
   "backend_xnnpack": [
-    "sha256": "__SHA256_backend_xnnpack__",
-    "sha256" + debug_suffix: "__SHA256_backend_xnnpack_debug__",
+    "sha256": "5d247df6e86c8a0439280830d6cd1dd9eb563722d27cfd4c8de6a607c6c0eca6",
+    "sha256" + debug_suffix: "1a5c799a07f2d66d8b9066c0588f496e6ef85d2af601860dda2f16f3f7eeb01e",
     "targets": [
       "kleidiai",
       "threadpool",
     ],
   ],
   "executorch": [
-    "sha256": "__SHA256_executorch__",
-    "sha256" + debug_suffix: "__SHA256_executorch_debug__",
+    "sha256": "4a4033c782a439ed7f6a646ab5c1225b196ae3c79de81a24485859b4cbb0036e",
+    "sha256" + debug_suffix: "66ea8f90b55fb15b62852bad5a2754fcc8fc7677b98a49e92a386db96fc1bd34",
     "frameworks": [
       "Accelerate",
       "CoreGraphics",
@@ -78,26 +78,26 @@ let products = deliverables([
     ],
   ],
   "executorch_dump": [
-    "sha256": "__SHA256_executorch_dump__",
-    "sha256" + debug_suffix: "__SHA256_executorch_dump_debug__",
+    "sha256": "928a98a7309bd656162cd165e8b3c1955a712d361c16e544d3044e8fd3135e21",
+    "sha256" + debug_suffix: "b923caf5890d162b16d12c018202652f47dfcdc3de877e6d4fae41c30e7a3f22",
     "targets": [
       "executorch",
     ],
   ],
   "executorch_llm": [
-    "sha256": "__SHA256_executorch_llm__",
-    "sha256" + debug_suffix: "__SHA256_executorch_llm_debug__",
+    "sha256": "5e271abce8b1e77e8010d172728af9f2377cc2bd9c833389f1ed676ca69cc2fa",
+    "sha256" + debug_suffix: "65677f5fe4bc5b08f668a7dd16f028a1c447f89c7c9becd9b8ff7970fdd2afb5",
     "targets": [
       "executorch",
     ],
   ],
   "kernels_llm": [
-    "sha256": "__SHA256_kernels_llm__",
-    "sha256" + debug_suffix: "__SHA256_kernels_llm_debug__",
+    "sha256": "012a760100c8eaf417aebd731c64ffbb18df172d01b1628d250931a5c20f4843",
+    "sha256" + debug_suffix: "4cd1a31b79ea0696527974d6c3c15b2308fc75ad74a42bc2b62691b4adc29722",
   ],
   "kernels_optimized": [
-    "sha256": "__SHA256_kernels_optimized__",
-    "sha256" + debug_suffix: "__SHA256_kernels_optimized_debug__",
+    "sha256": "baee643865db5c23a13f08fbb1bc555c2ebce374663d8f044964b2f5174a0e2c",
+    "sha256" + debug_suffix: "b8378e4d4ce6514b8c6d2b115b85a0243041306bcd86afe1847684304df6212a",
     "frameworks": [
       "Accelerate",
     ],
@@ -107,12 +107,12 @@ let products = deliverables([
     ],
   ],
   "kernels_quantized": [
-    "sha256": "__SHA256_kernels_quantized__",
-    "sha256" + debug_suffix: "__SHA256_kernels_quantized_debug__",
+    "sha256": "f7760d620579ba02bb06a3ad999427c6a36c203cdcb1a7bd42ce80c0ec2f4d31",
+    "sha256" + debug_suffix: "5bb3c45834f6c14d295b91f3159f374b3efa4fd1254dcdb44ee78b511b8b13aa",
   ],
   "kernels_torchao": [
-    "sha256": "__SHA256_kernels_torchao__",
-    "sha256" + debug_suffix: "__SHA256_kernels_torchao_debug__",
+    "sha256": "ec063e6a779e529afb61aaacd4876b14b74ecb2a3f3008dea9b67ab15e8646db",
+    "sha256" + debug_suffix: "0e1f892133c597b3466ce493472b02590f7b2831051cb078f8182308f55145de",
     "targets": [
       "kleidiai",
       "threadpool",
@@ -122,12 +122,12 @@ let products = deliverables([
 
 let targets = deliverables([
   "kleidiai": [
-    "sha256": "__SHA256_kleidiai__",
-    "sha256" + debug_suffix: "__SHA256_kleidiai_debug__",
+    "sha256": "f9ee3492e9196633727a580f464007be709ccfb2d41b90ec1af257ac2b3a1efa",
+    "sha256" + debug_suffix: "dc441f338049c4a243f21a40d1fc1c33227f7a99423ab5d8c1f7d39df5191227",
   ],
   "threadpool": [
-    "sha256": "__SHA256_threadpool__",
-    "sha256" + debug_suffix: "__SHA256_threadpool_debug__",
+    "sha256": "7dcbb1330bb866552703342d8ad2e4e1bb9afff23d48b6149ff15782397d9d7c",
+    "sha256" + debug_suffix: "fad89583d7884f1fa66a7b4cc5064a84ebf4f4d821c6dd4e50cc27c80df2f5fd",
   ],
 ])
 
