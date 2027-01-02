@@ -255,18 +255,6 @@ def inference(
                 {modality: encoder_pte_path},
             )
 
-    multi_modal_mgr = MultiModalManager(control_args=args, config=decoder_model_config)
-    encoders = multi_modal_mgr.encoders
-    calibration_decoder = multi_modal_mgr.text_decoder.calibration_prefill
-    tok_embedding = calibration_decoder.tok_embedding
-    source_model = calibration_decoder.decoder
-    modality_token_ids = calibration_decoder.modality_token_ids
-    dataset_builder = DatasetBuilder(
-        DataConfig.from_args(args),
-        decoder_model_config,
-        tokenizer_wrapper,
-        attn_mask=source_model.get_example_inputs()[1],
-    )
     if PROMPT_EVAL in args.eval_methods:
         prompt_evaluator = DefaultEval(
             args=args,
@@ -274,7 +262,6 @@ def inference(
             pte_paths=pte_paths,
             runtime_tokenizer_path=runtime_tokenizer_path,
             is_multimodal=is_multimodal,
-            dataset_builder=dataset_builder,
         )
         output_prompt = prompt_evaluator.run(
             prompt=args.prompt, audio_paths=args.audio_path, image_paths=args.image_path
@@ -290,6 +277,21 @@ def inference(
 
     if SQNR_EVAL in args.eval_methods:
         assert not is_multimodal, "Modality Model does not support SQNR_EVAL."
+
+        multi_modal_mgr = MultiModalManager(
+            control_args=args, config=decoder_model_config
+        )
+        encoders = multi_modal_mgr.encoders
+        calibration_decoder = multi_modal_mgr.text_decoder.calibration_prefill
+        tok_embedding = calibration_decoder.tok_embedding
+        source_model = calibration_decoder.decoder
+        modality_token_ids = calibration_decoder.modality_token_ids
+        dataset_builder = DatasetBuilder(
+            DataConfig.from_args(args),
+            decoder_model_config,
+            tokenizer_wrapper,
+            attn_mask=source_model.get_example_inputs()[1],
+        )
         runtime_message = tokenizer_wrapper.prepare_messages(args.prompt)[0]
         message = MessageSample(
             files=runtime_message["files_path"],
