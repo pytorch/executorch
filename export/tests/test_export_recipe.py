@@ -290,6 +290,46 @@ class TestExportRecipeCombine(unittest.TestCase):
         )
         self.assertIsNone(combined.lowering_recipe)
 
+    def test_combine_keeps_unspecified_edge_compile_config(self) -> None:
+        from executorch.exir.backend.partitioner import Partitioner
+
+        recipes = [
+            ExportRecipe(
+                name=name,
+                lowering_recipe=self._lowering(partitioners=[Mock(spec=Partitioner)]),
+            )
+            for name in ("a", "b")
+        ]
+        combined = ExportRecipe.combine(recipes)
+        assert combined.lowering_recipe is not None
+        self.assertIsNone(combined.lowering_recipe.edge_compile_config)
+
+    def test_nested_combine_accepts_explicit_edge_compile_config(self) -> None:
+        from executorch.exir import EdgeCompileConfig
+        from executorch.exir.backend.partitioner import Partitioner
+
+        recipes = [
+            ExportRecipe(
+                name=name,
+                lowering_recipe=self._lowering(partitioners=[Mock(spec=Partitioner)]),
+            )
+            for name in ("a", "b")
+        ]
+        config = EdgeCompileConfig(preserve_ops=[torch.ops.aten.linear.default])
+        configured = ExportRecipe(
+            name="configured",
+            lowering_recipe=self._lowering(edge_compile_config=config),
+        )
+        flat = ExportRecipe.combine([*recipes, configured])
+        nested = ExportRecipe.combine([ExportRecipe.combine(recipes), configured])
+        assert flat.lowering_recipe is not None
+        assert nested.lowering_recipe is not None
+        self.assertEqual(
+            nested.lowering_recipe.edge_compile_config,
+            flat.lowering_recipe.edge_compile_config,
+        )
+        self.assertEqual(nested.lowering_recipe.edge_compile_config, config)
+
     def test_combine_keeps_partitioners(self) -> None:
         from executorch.exir.backend.partitioner import Partitioner
 

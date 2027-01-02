@@ -618,7 +618,7 @@ class ExportRecipe:
             partitioners=combined_partitioners or None,
             edge_transform_passes=all_edge_transform_passes or None,
             edge_manager_transform_passes=all_edge_manager_transform_passes or None,
-            edge_compile_config=edge_compile_config or EdgeCompileConfig(),
+            edge_compile_config=edge_compile_config,
             pre_partitioning_callback=combined_pre_partitioning_callback,
         )
 
