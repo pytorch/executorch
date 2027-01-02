@@ -112,6 +112,7 @@ if(ANDROID)
     PUBLIC
       VK_USE_PLATFORM_ANDROID_KHR
       VK_ANDROID_external_memory_android_hardware_buffer
+      VK_NO_PROTOTYPES
   )
 endif()
 target_compile_options(vulkan_compute_api PRIVATE ${VULKAN_CXX_FLAGS})
