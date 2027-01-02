@@ -45,8 +45,8 @@ id<MTLBuffer> allocate_mtl_buffer(void** data_ptr, size_t size_bytes) {
 
 std::vector<int64_t> get_memory_order(const Tensor& tensor) {
   if (is_row_major_dense(tensor)) {
-    // Dimensions of size one keep their place, whatever their stride, so that
-    // equal layouts share a cached graph.
+    // A dimension of size one can have any place in the dim order. Row-major
+    // tensors get one order whatever it is, and so one cached graph.
     std::vector<int64_t> order(tensor.dim());
     std::iota(order.begin(), order.end(), 0);
     return order;

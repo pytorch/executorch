@@ -1044,6 +1044,9 @@ class TopKPermuted(nn.Module):
         for dims in [(0, 1, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0)]:
             values, indices = torch.topk(x.permute(dims), 2, dim=-1)
             results += [values, indices.to(values.dtype)]
+        # With a dimension of size one among the permuted ones.
+        values, indices = torch.topk(x[:, None].permute(3, 1, 2, 0), 2, dim=-1)
+        results += [values[:, 0], indices[:, 0].to(values.dtype)]
         values, indices = torch.topk(x.permute(1, 2, 0), 2, dim=0)
         results += [
             values.permute(1, 2, 0),

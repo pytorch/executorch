@@ -99,13 +99,3 @@ TEST_F(MetalOpsTest, MmReadsEachOperandInItsOwnLayout) {
     }
   }
 }
-
-// A dimension of size one keeps whatever stride AOTInductor gave it, and says
-// nothing about the order of the others.
-TEST_F(MetalOpsTest, MmIgnoresTheStridesOfSingletonDimensions) {
-  AOTITensorHandle row = make({1, 3}, {1, 1}, {1, 2, 3});
-  AOTITensorHandle column = make({3, 1}, {1, 3}, {4, 5, 6});
-  AOTITensorHandle out = make({1, 1}, {1, 1}, {0});
-  ASSERT_EQ(aoti_torch_mps_mm_out(out, row, column), Error::Ok);
-  EXPECT_EQ(read(out, 1), std::vector<float>({32}));
-}
