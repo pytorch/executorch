@@ -84,11 +84,15 @@ class ConvertToLinearPass(ExportPass):
             return None
 
         add_node = mm_users[0]
-        if add_node.target != exir_ops.edge.aten.add.Tensor:
+        if (
+            add_node not in src_partition.nodes
+            or add_node.target != exir_ops.edge.aten.add.Tensor
+        ):
             return None
 
+        bias_candidates = src_partition.input_nodes + src_partition.params
         for arg in add_node.all_input_nodes:
-            if arg != mm_node and arg in src_partition.input_nodes:
+            if arg != mm_node and arg in bias_candidates:
                 return arg
 
         return None
