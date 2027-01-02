@@ -26,6 +26,16 @@
 #include <string>
 #include <vector>
 
+namespace executorch::extension::llm {
+struct MLXExecutorTestPeer {
+  static size_t pending_hidden_bytes(
+      const MuseGlimmerMLXExecutor& executor,
+      batching::SessionId owner) {
+    return executor.sessions_.at(owner).hidden.size();
+  }
+};
+} // namespace executorch::extension::llm
+
 namespace llm = executorch::extension::llm;
 namespace b = llm::batching;
 using Tokens = std::vector<b::Token>;
@@ -155,11 +165,16 @@ void check_packed_replay(const std::string& path) {
 class FixtureCursor final : public b::TokenConstraint {
  public:
   static constexpr b::Token kFree = std::numeric_limits<b::Token>::max();
-  explicit FixtureCursor(std::vector<Tokens> rows)
+  enum class Refusal { None, Fork, Accept };
+  explicit FixtureCursor(
+      std::vector<Tokens> rows,
+      Refusal refusal = Refusal::None)
       : rows_(std::move(rows)),
+        refusal_(refusal),
         fills(std::make_shared<std::vector<size_t>>(rows_.size())) {}
   std::unique_ptr<b::TokenConstraint> fork() const override {
-    return std::make_unique<FixtureCursor>(*this);
+    return refusal_ == Refusal::Fork ? nullptr
+                                     : std::make_unique<FixtureCursor>(*this);
   }
   bool terminated() const override {
     return position == rows_.size();
@@ -169,7 +184,7 @@ class FixtureCursor final : public b::TokenConstraint {
         rows_[position][0] == kFree;
   }
   bool accept(b::Token id) override {
-    if (terminated())
+    if (refusal_ == Refusal::Accept || terminated())
       return false;
     const auto& row = rows_[position];
     if (!unrestricted_next() &&
@@ -199,6 +214,7 @@ class FixtureCursor final : public b::TokenConstraint {
 
  private:
   std::vector<Tokens> rows_;
+  Refusal refusal_;
 
  public:
   std::shared_ptr<std::vector<size_t>> fills;
@@ -432,6 +448,90 @@ void check_masked_sampling(
             << " counts[8,9]=" << counts[0] << ',' << counts[1] << '\n';
 }
 
+// Use the target callback's production sampler and result adapter. Invalid raw
+// logits leave one missing prediction, with or without a free cursor; a valid
+// row with an unavailable constraint is a distinct, typed error instead.
+void check_target_slots() {
+  llm::MLXRowSampler sampler;
+  FixtureCursor free(std::vector<Tokens>{{FixtureCursor::kFree}}),
+      unavailable(std::vector<Tokens>{{}});
+  FixtureCursor peer(std::vector<Tokens>{{1}});
+  const float healthy[] = {4.f, 1.f};
+  for (const b::TokenConstraint* cursor :
+       std::array<const b::TokenConstraint*, 2>{nullptr, &free}) {
+    const float bad[] = {std::numeric_limits<float>::quiet_NaN(), 1.f};
+    const auto sampled = sampler.sample(bad, 2, {}, 42, 2, cursor);
+    require(
+        sampled == llm::MLXSample{llm::MLXSampleError::InvalidLogits},
+        "bad model logits mislabeled as a constraint refusal");
+    const auto missing = llm::mlx_target_output(10, sampled);
+    const auto next = llm::mlx_target_output(
+        11, sampler.sample(healthy, 2, {}, 42, 2, &peer));
+    require(
+        !missing && next && next->sid == 11 && !next->constraint_failed &&
+            next->tokens == Tokens{1},
+        "unavailable raw target row affected its peer or returned an error token");
+  }
+  const auto failed = llm::mlx_target_output(
+      10, sampler.sample(healthy, 2, {}, 42, 2, &unavailable));
+  require(
+      failed && failed->sid == 10 && failed->constraint_failed &&
+          failed->tokens.empty(),
+      "valid target row lost its provider refusal");
+}
+
+void check_preamble_anchor_disposition(llm::MuseGlimmerMLXExecutor& executor) {
+  using Peer = llm::MLXExecutorTestPeer;
+  using Refusal = FixtureCursor::Refusal;
+  const Tokens prompt{1, 2};
+  // The reference consumes only the target prefill. A terminal prediction or
+  // an unavailable fork must leave the same hidden context pending for that
+  // owner.
+  const auto ref = executor.open_session();
+  require(ref.has_value(), "reference allocation failed");
+  b::BatchOutput out;
+  auto prefill = input(*ref, 0, prompt);
+  prefill.produce_output = false;
+  require(executor.execute({{prefill}}, out), "reference prefill failed");
+  auto hidden = Peer::pending_hidden_bytes(executor, *ref);
+  require(hidden != 0, "reference produced no hidden context");
+  executor.close_session(*ref);
+  for (auto refusal : {Refusal::None, Refusal::Fork, Refusal::Accept}) {
+    const auto owner = executor.open_session(), good = executor.open_session();
+    require(owner && good, "anchor owners unavailable");
+    auto cursor =
+        std::make_shared<FixtureCursor>(std::vector<Tokens>{{8}}, refusal);
+    b::SamplingParams p;
+    p.constraint = cursor;
+    executor.set_sampling(*owner, p, 42);
+    executor.set_sampling(*good, {}, 42);
+    require(
+        executor.execute(
+            {{input(*owner, 0, prompt), input(*good, 0, prompt)}}, out),
+        "terminal or refused anchor aborted its batch");
+    const auto& result = out.outputs.at(0);
+    const auto& other = out.outputs.at(1);
+    require(
+        result && result->sid == *owner && other && other->sid == *good &&
+            !other->constraint_failed && other->tokens == Tokens(5, 7),
+        "anchor disposition lost the healthy owner's verified burst");
+    if (refusal == Refusal::None)
+      require(
+          !result->constraint_failed && result->tokens == Tokens{8},
+          "terminal anchor emitted a draft/bonus");
+    else
+      require(
+          result->constraint_failed && result->tokens.empty(),
+          "refused fork/anchor published a prediction");
+    require(
+        cursor->position == 0 &&
+            Peer::pending_hidden_bytes(executor, *owner) == hidden,
+        "terminal or refused anchor consumed the owner's pending context");
+    executor.close_session(*owner);
+    executor.close_session(*good);
+  }
+}
+
 void check_constraints(const std::string& root) {
   const auto path = root + "/reject_-1/model.pte";
   auto target = create(path, 0, false);
@@ -440,6 +540,9 @@ void check_constraints(const std::string& root) {
       target->supports_token_constraints() &&
           spec->supports_token_constraints(),
       "MLX executor does not support constraints");
+  check_target_slots();
+  check_preamble_anchor_disposition(
+      static_cast<llm::MuseGlimmerMLXExecutor&>(*spec));
   check_constrained_prefixes(*spec);
   check_constraint_isolation(*target, false);
   check_constraint_isolation(*spec, true);
