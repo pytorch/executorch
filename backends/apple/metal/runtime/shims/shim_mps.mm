@@ -473,12 +473,14 @@ AOTITorchError aoti_torch_mps_memcpy(
             // memory: a tensor's handles are bound through its own buffer, and
             // Metal does not order the two. Constants' own handles are fine:
             // AOTInductor wraps each constant in a tensor before it copies the
-            // next one. The constant must fit in the buffer.
+            // next one. Nor may it be one constant's own buffer, which does not
+            // own its memory. The constant must fit in the buffer.
             auto whole = ptr_to_mtl_buffer.find(buffer);
             auto tensor = memory_to_n_tensor.find(buffer);
             if (whole == ptr_to_mtl_buffer.end() ||
                 (tensor != memory_to_n_tensor.end() && tensor->second > 0) ||
                 metal_is_view(buffer) ||
+                metal_is_constant_buffer(buffer) ||
                 data_size > [whole->second length] ||
                 constant_offset > [whole->second length] - data_size) {
                 ET_LOG(Error, "aoti_torch_mps_memcpy: %p is not a constants buffer that fits %zu bytes at offset %zu",
