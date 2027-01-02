@@ -79,6 +79,9 @@ AOTITorchError aoti_torch_mps_topk(
         return Error::InvalidArgument;
       }
 
+      // The input can be a transposed or permuted view
+      const std::vector<int64_t> self_order = get_memory_order(*self_tensor);
+
       // Build output shape: same as input but with dim replaced by k
       std::vector<int64_t> out_sizes;
       for (int64_t i = 0; i < ndim; i++) {
@@ -103,11 +106,8 @@ AOTITorchError aoti_torch_mps_topk(
       allocate_mtl_buffer(&values_ptr, values_bytes);
       allocate_mtl_buffer(&indices_ptr, indices_bytes);
 
-      // Convert input shape to NSArray<NSNumber*>
-      NSMutableArray<NSNumber*>* input_shape = [NSMutableArray arrayWithCapacity:ndim];
-      for (int64_t i = 0; i < ndim; i++) {
-        [input_shape addObject:@(self_tensor->sizes()[i])];
-      }
+      // Shape the input has in memory
+      NSArray<NSNumber*>* input_shape = get_memory_shape(*self_tensor, self_order);
 
       NSMutableArray<NSNumber*>* out_ns_shape = [NSMutableArray arrayWithCapacity:ndim];
       for (int64_t i = 0; i < ndim; i++) {
@@ -122,6 +122,7 @@ AOTITorchError aoti_torch_mps_topk(
       cache_key.shape_params.push_back(largest);
       for (int64_t i = 0; i < ndim; i++) {
         cache_key.shape_params.push_back(self_tensor->sizes()[i]);
+        cache_key.shape_params.push_back(self_order[i]);
       }
       cache_key.dtype = dtype;
       cache_key.transpose_flag = false;
@@ -172,7 +173,7 @@ AOTITorchError aoti_torch_mps_topk(
                                                      dataType:mps_dtype
                                                          name:@"self"];
 
-          MPSGraphTensor* work = input;
+          MPSGraphTensor* work = permute_to_logical_shape(graph, input, self_order);
           bool need_transpose = (dim != ndim - 1);
 
           if (need_transpose) {

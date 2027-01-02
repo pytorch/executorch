@@ -16,11 +16,13 @@
 typedef id<MTLBuffer> MTLBuffer_t;
 typedef MPSGraph* MPSGraph_t;
 typedef MPSGraphTensor* MPSGraphTensor_t;
+typedef NSArray<NSNumber*>* MPSShape_t;
 typedef void (^dispatch_block_t)();
 #else
 typedef void* MTLBuffer_t;
 typedef void* MPSGraph_t;
 typedef void* MPSGraphTensor_t;
+typedef void* MPSShape_t;
 typedef void* dispatch_block_t;
 #endif
 
@@ -103,6 +105,27 @@ extern CacheStats cache_stats;
 MTLBuffer_t
 get_mtl_buffer(Tensor* tensor, const char* op_name, const char* tensor_name);
 MTLBuffer_t allocate_mtl_buffer(void** data_ptr, size_t size_bytes);
+
+// MPSGraph reads a buffer as dense and row-major, but AOTInductor passes the
+// result of a transpose or permute as the same memory with other strides. Such
+// an input is fed to the graph with the shape it has in memory and permuted
+// back to its logical shape there.
+
+// The dimensions of `tensor` in the order they have in memory, outermost first:
+// {0, 1} for a row-major matrix, {1, 0} for a transposed one. The shims only
+// create tensors that are dense in this order.
+std::vector<int64_t> get_memory_order(const Tensor& tensor);
+
+// The sizes of `tensor` in that order.
+MPSShape_t get_memory_shape(
+    const Tensor& tensor,
+    const std::vector<int64_t>& memory_order);
+
+// `input`, a graph input with the memory shape, in its logical shape.
+MPSGraphTensor_t permute_to_logical_shape(
+    MPSGraph_t graph,
+    MPSGraphTensor_t input,
+    std::vector<int64_t> memory_order);
 
 } // namespace metal
 } // namespace backends
