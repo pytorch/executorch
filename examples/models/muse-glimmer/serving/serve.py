@@ -520,9 +520,10 @@ class MuseGlimmerServingChat(ServingChat):
 
     @staticmethod
     def _finish_live_projection(projection, response, tool_context, visible, reasoning):
-        if projection.deferred:
-            # A public marker spelling can require terminal token IDs. Do not
-            # re-emit its already-streamed prefix (or any prior private deltas).
+        if projection.deferred or projection.quoted:
+            # A public marker spelling or an open quotation in reasoning can
+            # require terminal token IDs. Do not re-emit an already-streamed
+            # prefix (or any prior private deltas).
             def remainder(value, emitted):
                 prefix = "".join(emitted)
                 value = value or ""

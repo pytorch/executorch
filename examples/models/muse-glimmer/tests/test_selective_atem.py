@@ -139,6 +139,85 @@ def test_unresolved_suffix_is_never_replayed(tmpl, finish, stops, expected_visib
     assert ctx.skip_replay
 
 
+def _open_quotation(tmpl, *tail, finish="stop", stops=()):
+    """Extract a turn whose last authenticated message left a fence open."""
+    from executorch.examples.llm_server.python.serving_chat import ToolContext
+
+    t = Trace(tmpl)
+    t.header("commentary")
+    t.add("Preparing.")
+    t.header("self")
+    t.add("Notes:\n```text\nOutline STOP.")
+    for text in tail:
+        t.add(text)
+    raw = t.hf.decode(
+        t.ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+    )
+    stats = SimpleNamespace(
+        cancelled=False,
+        finish_reason=finish,
+        generated_token_ids=t.ids,
+        completion_tokens=len(t.ids),
+        model_result=AtemResult([], t.headers, unresolved_self_transition=True),
+    )
+    ctx = ToolContext(schemas={})
+    result = extract_selective(t.hf, {"edit.edit"}, "", raw, stats, ctx, list(stops))
+    assert ctx.skip_replay
+    return result
+
+
+_REPLY = EOM + ASSISTANT_HEADER + " to=user" + MESSAGE_CONTROL
+
+
+@pytest.mark.parametrize("recipient", ["user", "commentary"])
+@pytest.mark.parametrize(
+    "stops,visible",
+    [((), "Preparing.\n\nAnswer. STOP"), ((" STOP",), "Preparing.\n\nAnswer.")],
+)
+def test_reply_behind_an_open_quotation(tmpl, recipient, stops, visible):
+    # Ordinary tokens that spell a terminator are part of the answer.
+    spelled = tuple(EOM) if not stops else ()
+    calls, reasoning, content = _open_quotation(
+        tmpl,
+        _REPLY.replace("user", recipient) + "Answer. STOP",
+        *spelled,
+        stops=stops,
+    )
+    assert calls == [] and reasoning == "Notes:\n```text\nOutline STOP."
+    assert content == visible + "".join(spelled)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        (_REPLY.removesuffix(MESSAGE_CONTROL), *MESSAGE_CONTROL, "Answer."),
+        (*EOM, _REPLY.removeprefix(EOM) + "Answer."),
+        (EOM + " to=user" + MESSAGE_CONTROL + "Answer.",),
+        (_REPLY + "Answer." + EOM,),
+        (_REPLY + "One." + _REPLY + "Two.",),
+        (_REPLY.replace("user", "self") + "More notes.",),
+        (_REPLY.replace("user", "edit.edit") + "Answer.",),
+    ],
+    ids=[
+        "spelled_message",
+        "spelled_terminator",
+        "bare_header",
+        "ends_in_eom",
+        "two_messages",
+        "self",
+        "tool",
+    ],
+)
+def test_other_open_quotations_stay_unresolved(tmpl, tail):
+    with pytest.raises(ToolOutputError, match="Unresolved quoted transition"):
+        _open_quotation(tmpl, *tail)
+
+
+def test_length_cutoff_keeps_an_open_quotation_private(tmpl):
+    calls, _, content = _open_quotation(tmpl, _REPLY + "Answer.", finish="length")
+    assert calls == [] and content == "Preparing."
+
+
 @pytest.mark.parametrize(
     "origin, later_tool",
     [(0, True), (2, True), (99, True), (True, True), (1, False)],

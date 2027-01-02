@@ -296,6 +296,28 @@ def test_partial_stop_flushes_at_channel_end():
     assert "".join(out) == "x ST\n\nOP" and not live.stopped
 
 
+@pytest.mark.parametrize("split", [1, 5, 1000])
+def test_reasoning_is_held_from_a_literal_eom_until_the_next_message(split):
+    live = LiveProjection([], True)
+    receipt = AtemLiveReceipt()
+
+    def feed(role, text):
+        out = []
+        for i in range(0, len(text), split):
+            piece = text[i : i + split]
+            frame = receipt.accept(piece, spec(receipt.frames, (role, piece)))
+            out.extend(live.feed(frame))
+        return out
+
+    notes = "Notes: 1 <| 2\n```text\n"
+    quoted = EOM + ASSISTANT_HEADER + " to=user" + MESSAGE_CONTROL + "Quoted."
+    shown = feed("self", notes + quoted)
+    assert "".join(d.reasoning_content for d in shown) == notes and live.quoted
+    later = feed("hidden", EOM) + feed("user", "Done.")
+    assert "".join(d.reasoning_content or "" for d in later) == quoted
+    assert "".join(d.content or "" for d in later) == "Done." and not live.quoted
+
+
 class Turn:
     def __init__(self, template):
         self.t = test_selective_atem.Trace(template)
@@ -618,5 +640,71 @@ def test_worker_pipe_to_http_reconciles_exactly(tmpl, stopped, reason):
                             not d.get("content") and not d.get("reasoning_content")
                             for d in deltas[tool:]
                         )
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+@pytest.mark.parametrize("include", [False, True])
+@pytest.mark.parametrize("stop", [None, "STOP"])
+def test_reply_behind_an_open_quotation_reaches_the_client(tmpl, include, stop):
+    notes = "Notes STOP:\n```text\nOutline."
+
+    async def run():
+        async with _fake_client(
+            model_extension=GlimmerWireExtension(True, True),
+            max_named_sessions=4,
+        ) as (native, proc):
+            srv = MuseGlimmerServingChat(
+                SessionRuntime(native),
+                tmpl,
+                "test-model",
+                constrain_atem=True,
+                tool_detector_cls=AtemToolCallDetector,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=build_app(srv, "test-model")),
+                base_url=ASGI_URL,
+            ) as http:
+                for stream in (False, True):
+                    t = Turn(tmpl)
+                    t.header("commentary")
+                    t.part("commentary", "Preparing.")
+                    t.header("self")
+                    # The worker labels everything in the quotation private.
+                    for text in (
+                        notes,
+                        EOM + ASSISTANT_HEADER,
+                        " to=user" + MESSAGE_CONTROL,
+                        "Done.",
+                        " STOP",
+                    ):
+                        t.part("self", text)
+                    response = asyncio.create_task(
+                        http.post(
+                            "/v1/chat/completions",
+                            json=dict(
+                                request({}, stream),
+                                include_reasoning=include,
+                                stop=stop,
+                            ),
+                        )
+                    )
+                    rid = (await proc.stdin.frames.get())["request_id"]
+                    for i, part in enumerate(t.pieces):
+                        proc.send(rid, token=part[1], atem_stream=spec(i, part))
+                    proc.send(
+                        rid,
+                        atem_stream_frames=len(t.pieces),
+                        atem_unresolved_self_transition=True,
+                        **t.terminal(),
+                    )
+                    message, finish = response_message(await response, stream)
+                    assert finish == "stop" and not message.get("tool_calls")
+                    assert message["content"] == "Preparing.\n\nDone." + (
+                        "" if stop else " STOP"
+                    )
+                    assert (message.get("reasoning_content") or "") == (
+                        notes if include else ""
+                    )
 
     asyncio.run(asyncio.wait_for(run(), 15))
