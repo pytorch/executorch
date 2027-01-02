@@ -72,6 +72,7 @@ class ET_EXPERIMENTAL PrefixCache {
   using EntryView = PrefixCacheEntryView;
   using Entries = PrefixCacheEntries;
   using RetentionPolicy = PrefixCacheRetentionPolicy;
+  using ReplacementPolicy = PrefixCacheReplacementPolicy;
   enum class MatchDecision { Use, Skip, Stop };
   struct FindResult {
     std::optional<PrefixMatch> match;
@@ -250,11 +251,13 @@ class ET_EXPERIMENTAL PrefixCache {
 
   explicit PrefixCache(
       std::size_t max_entries,
-      RetentionPolicy retention_policy = {})
+      RetentionPolicy retention_policy = {},
+      ReplacementPolicy replacement_policy = {})
       : max_entries_(max_entries),
         retention_policy_(
             retention_policy ? std::move(retention_policy)
-                             : RetentionPolicy{lru_prefix_cache_retention}) {}
+                             : RetentionPolicy{lru_prefix_cache_retention}),
+        replacement_policy_(std::move(replacement_policy)) {}
 
   PrefixCache(const PrefixCache&) = delete;
   PrefixCache& operator=(const PrefixCache&) = delete;
@@ -300,7 +303,11 @@ class ET_EXPERIMENTAL PrefixCache {
   }
 
   // Takes an idle clone at exactly tokens.size(); refusal releases it.
-  // Duplicate keys refresh recency and metadata, keeping the existing snapshot.
+  // Duplicate keys refresh recency and keep the existing snapshot. Without a
+  // replacement_policy they refresh metadata (releasing previous hints); with
+  // a replacement_policy they skip the policy and keep the existing owner's
+  // metadata so shared prompts retain their original owner (matching admission
+  // hits).
   bool insert(
       const std::vector<Token>& tokens,
       Session snapshot,
@@ -320,33 +327,58 @@ class ET_EXPERIMENTAL PrefixCache {
       return false;
     }
     if (touch_identity(tokens)) {
-      entries_.front().metadata = std::move(metadata);
+      if (!replacement_policy_) {
+        entries_.front().metadata = std::move(metadata);
+      }
       return true;
     }
 #if ET_HAS_EXCEPTIONS
     try {
 #endif
       auto victim = entries_.end();
-      if (entries_.size() == max_entries_) {
+      const bool check_replacement =
+          replacement_policy_ && !entries_.empty();
+      if (check_replacement || entries_.size() == max_entries_) {
         Entries entries;
         entries.reserve(entries_.size());
         for (const auto& entry : entries_) {
           entries.push_back(EntryView{entry.tokens, entry.metadata});
         }
         std::optional<std::size_t> index;
+        if (check_replacement) {
 #if ET_HAS_EXCEPTIONS
-        try {
+          try {
 #endif
-          index = retention_policy_(EntryView{tokens, metadata}, entries);
+            index =
+                replacement_policy_(EntryView{tokens, metadata}, entries)
+                    .replace_index;
 #if ET_HAS_EXCEPTIONS
-        } catch (...) {
-          return false;
-        }
+          } catch (...) {
+            return false;
+          }
 #endif
-        if (!index || *index >= entries_.size()) {
-          return false;
+          if (index) {
+            if (*index >= entries_.size()) {
+              return false;
+            }
+            victim = std::prev(entries_.end(), entries_.size() - *index);
+          }
         }
-        victim = std::prev(entries_.end(), entries_.size() - *index);
+        if (victim == entries_.end() && entries_.size() == max_entries_) {
+#if ET_HAS_EXCEPTIONS
+          try {
+#endif
+            index = retention_policy_(EntryView{tokens, metadata}, entries);
+#if ET_HAS_EXCEPTIONS
+          } catch (...) {
+            return false;
+          }
+#endif
+          if (!index || *index >= entries_.size()) {
+            return false;
+          }
+          victim = std::prev(entries_.end(), entries_.size() - *index);
+        }
       }
       entries_.push_front(Entry{
           tokens, std::move(snapshot), std::move(metadata), next_entry_id_++});
@@ -503,6 +535,7 @@ class ET_EXPERIMENTAL PrefixCache {
 
   const std::size_t max_entries_;
   RetentionPolicy retention_policy_;
+  ReplacementPolicy replacement_policy_;
   std::list<Entry> entries_; // most recently used first
   std::uint64_t next_entry_id_ = 1;
 };

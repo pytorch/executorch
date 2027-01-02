@@ -83,6 +83,17 @@ checkpoint collection is serialized, but one replacement can overlap. Explicit
 values above two add unused row capacity in that mode.
 `--prefix-checkpoint-prompt-end every` cannot be combined with a nonzero
 `--prefix-checkpoint-interval`; the launcher and native worker reject that combination.
+`--prefix-prompt-end-retention` controls prompt-end retention per named-session
+lifecycle (it does not bound anonymous requests, and close/reset starts a new
+lifecycle whose previous entries fall back to global LRU): `all` (the default,
+global LRU), `newest` (at most one prompt end per lifecycle), or
+`initial-and-newest` (at most the initial and newest prompt ends per lifecycle).
+Bounded modes require `--prefix-checkpoint-prompt-end every` and
+`--prefix-cache-entries > 0`, and cannot be combined with
+`--prefix-checkpoint-interval`. They eagerly replace older entries within the
+same lifecycle even before cache capacity is reached (bounding snapshot memory
+on backends such as MLX), preventing one long named session from evicting other
+sessions' prompt ends, at the tradeoff of reduced reuse for branched older turns.
 Logical sessions, packed decode width, and in-flight request capacity are independent
 limits. Python concurrency follows advertised request capacity, not the single
 native delivery thread. Python reads native async streams directly through bounded
