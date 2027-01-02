@@ -751,6 +751,37 @@ def _is_min_max_of_bool(node: torch.fx.Node) -> bool:
     return isinstance(val, torch.Tensor) and val.dtype == torch.bool
 
 
+# Export emits ``aten.__and__``, ``__or__`` and ``__xor__`` for ``&``, ``|`` and
+# ``^``, which the partitioner keeps whole, and lowering turns them into the
+# edge ops.
+_BITWISE_TARGETS = (
+    torch.ops.aten.__and__.Tensor,
+    torch.ops.aten.__and__.Scalar,
+    torch.ops.aten.__or__.Tensor,
+    torch.ops.aten.__or__.Scalar,
+    torch.ops.aten.__xor__.Tensor,
+    torch.ops.aten.__xor__.Scalar,
+    exir_ops.edge.aten.bitwise_and.Tensor,
+    exir_ops.edge.aten.bitwise_and.Scalar,
+    exir_ops.edge.aten.bitwise_or.Tensor,
+    exir_ops.edge.aten.bitwise_or.Scalar,
+    exir_ops.edge.aten.bitwise_xor.Tensor,
+    exir_ops.edge.aten.bitwise_xor.Scalar,
+)
+
+
+def _is_bitwise_op_of_integers(node: torch.fx.Node) -> bool:
+    """Core ML has no bitwise op on integers, so coremltools converts ``&``,
+    ``|`` and ``^`` only for bool tensors and raises ``NotImplementedError``
+    for an integer one, such as ``x & 3``, instead of reporting the op as
+    unsupported.
+    """
+    if node.target not in _BITWISE_TARGETS:
+        return False
+    val = node.meta.get("val")
+    return isinstance(val, torch.Tensor) and val.dtype != torch.bool
+
+
 _INDEX_PUT_TARGETS = (
     torch.ops.aten.index_put.default,
     exir_ops.edge.aten.index_put.default,
@@ -914,6 +945,9 @@ class _OperatorsSupportedForCoreMLBackend(OperatorSupportBase):
 
         if _is_min_max_of_bool(node):
             return f"{name} on bool tensors is not supported by CoreML."
+
+        if _is_bitwise_op_of_integers(node):
+            return f"{name} on integer tensors is not supported by CoreML."
 
         refusal = _index_put_refusal(node, self.minimum_deployment_target)
         if refusal is not None:
