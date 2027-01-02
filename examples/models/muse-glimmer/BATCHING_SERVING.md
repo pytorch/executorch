@@ -768,7 +768,25 @@ prints one schema-1 JSON line and exits nonzero if no CPU device loaded.
 `devices` lists the ggml devices. Each reports its `gpu_index` (`-1` if not
 selectable as a GPU), its selector `id` (for example `cpu` or `cuda:0`), and
 its backend-reported `device_id` (empty if unavailable). Pass a selector
-`id`, not `device_id`, to the worker's `--native_device`.
+`id`, not `device_id`, to `serve_batching --native-device` or the worker's
+`--native_device`. For AMD, build the native ggml engine with `GGML_HIP=ON` and
+`GPU_TARGETS` set to your device architecture (for example `gfx942` for MI300X).
+Use the ROCm selector from the device report. A missing device is an error, not
+permission to fall back to CPU.
+
+For selective ATEM decoding, build the worker with the [pinned LLGuidance
+SDK](../../../extension/llm/llguidance/README.md) and add these flags to the
+native serving command above:
+
+```sh
+--native-device rocm:0 --tool-parser atem --constrain-atem
+```
+
+This uses the existing target PTN and stock tokenizer. The ggml HIP backend
+runs the model; sampling and masking of its selected logits happen on the host.
+To speculate, also pass `--dflash --dflash-draft /path/to/dflash2.ptn` with
+the target's matching draft. Neither an AOTI `.pte` nor an external CUDA data
+file is used.
 
 `--dflash` speculates with a DFlash or DFlash2 draft, which the native
 backend loads from its own package, exported for this `.ptn`:

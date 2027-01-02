@@ -1018,6 +1018,8 @@ TEST(SpeculativeExecutorTest, ConstraintsMaskCorrectionsBonusAndTerminalDraft) {
     natural.back() = (natural.back() + 1) % kVocab;
     scripts.push_back(concat({anchor}, natural));
     cursors.push_back(std::make_shared<ScriptConstraint>(scripts.back()));
+    // Alternate certified-free draft hits with masked rows on each fork.
+    cursors.back()->free_positions = {1, 3};
     auto& stream = streams.emplace_back(open(*spec.executor));
     batching::SamplingParams params;
     params.temperature = hits == 1 ? 0.0f : 0.75f;
@@ -1057,6 +1059,7 @@ TEST(SpeculativeExecutorTest, ConstraintsMaskCorrectionsBonusAndTerminalDraft) {
       concat(spec.target->sequences.at(stream.sid).history, {pending}));
   auto fresh = std::make_shared<ScriptConstraint>(
       std::vector<batching::Token>{terminal});
+  fresh->free_positions = {0};
   batching::SamplingParams params;
   params.constraint = fresh;
   spec.executor->set_sampling(stream.sid, params, 17);
@@ -1099,14 +1102,19 @@ TEST(
 // The live cursor is never advanced by this executor.
 class UnavailableCursor final : public batching::TokenConstraint {
  public:
-  enum class At { PrefillMask, VerifyMask, Fork, Accept };
+  enum class At { PrefillMask, VerifyMask, Fork, Accept, Terminal };
   explicit UnavailableCursor(At at) : at_(at) {}
   std::unique_ptr<TokenConstraint> fork() const override {
     return at_ == At::Fork ? nullptr
                            : std::make_unique<UnavailableCursor>(*this);
   }
   bool terminated() const override {
-    return false;
+    return at_ == At::Terminal;
+  }
+  bool unrestricted_next() const noexcept override {
+    // Terminal must take precedence; otherwise fail after a successful free
+    // hit.
+    return at_ == At::Terminal || (at_ == At::VerifyMask && position == 0);
   }
   bool accept(batching::Token) override {
     if (at_ == At::Accept && position == 1)
@@ -1131,7 +1139,8 @@ TEST(SpeculativeExecutorTest, ConstraintUnavailableSettlesOnlyItsOwner) {
   const auto prompt = tokens(4);
   const auto natural = greedy(prompt, 12);
   using At = UnavailableCursor::At;
-  for (auto at : {At::PrefillMask, At::VerifyMask, At::Fork, At::Accept}) {
+  for (auto at :
+       {At::PrefillMask, At::VerifyMask, At::Fork, At::Accept, At::Terminal}) {
     const bool verify = at != At::PrefillMask;
     for (bool bad_first : {false, true}) {
       SCOPED_TRACE(
@@ -1225,6 +1234,24 @@ TEST(SpeculativeExecutorTest, FailedConstraintRollbackRemainsABatchFailure) {
   EXPECT_FALSE(out.outputs.at(0));
   EXPECT_FALSE(out.outputs.at(1));
   EXPECT_TRUE(spec.target->sequences.at(healthy.sid).verified.empty());
+}
+
+TEST(SpeculativeExecutorTest, MalformedRestrictedVerifyFailsTheSharedStep) {
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.shape.assign(kVocab, 0.f); });
+  auto stream = open(*spec.executor);
+  ASSERT_TRUE(turn(*spec.executor, {&stream}, {tokens(4)}, 1));
+  spec.target->shape[1] = std::numeric_limits<float>::quiet_NaN();
+  batching::SamplingParams params;
+  params.constraint =
+      std::make_shared<ScriptConstraint>(std::vector<batching::Token>{0});
+  spec.executor->set_sampling(stream.sid, params, 17);
+  batching::BatchOutput out;
+  EXPECT_FALSE(
+      spec.executor->execute({{input_for(stream, {*stream.pending})}}, out));
+  EXPECT_FALSE(out.refused);
+  EXPECT_FALSE(out.outputs.at(0));
+  EXPECT_EQ(spec.target->frontier(stream.sid), stream.position);
+  EXPECT_TRUE(spec.target->sequences.at(stream.sid).verified.empty());
 }
 
 TEST(SpeculativeExecutorTest, MaskClassificationRequiresValidRawLogits) {
@@ -2290,6 +2317,41 @@ bool chunked_turn(
   }
   batching::BatchOutput out;
   return executor.execute(first, out) && turn(executor, streams, rest, n);
+}
+
+TEST(SpeculativeSamplingTest, CertifiedFreeDrawsMatchTheSeededPlainTarget) {
+  const auto prompt = tokens(4);
+  for (const std::uint64_t seed : {1u, 2u, 3u, 99u}) {
+    SCOPED_TRACE(seed);
+    ToyTarget plain;
+    plain.shape = toy_shape();
+    Spec spec(
+        [](ToyTarget& target, ToyDrafter&) { target.shape = toy_shape(); });
+    auto reference = open(plain.executor()), stream = open(*spec.executor);
+    auto params = policy(0.8f, 0, 0.8f);
+    plain.executor().set_sampling(reference.sid, params, seed);
+    spec.executor->set_sampling(stream.sid, params, seed);
+    ASSERT_TRUE(turn(plain.executor(), {&reference}, {prompt}, 6));
+    ASSERT_TRUE(turn(*spec.executor, {&stream}, {prompt}, 1));
+    ASSERT_EQ(stream.pending, reference.out[0]);
+
+    auto cursor =
+        std::make_shared<ScriptConstraint>(std::vector<batching::Token>(5));
+    cursor->free_positions = {0, 1, 2, 3, 4};
+    params.constraint = cursor;
+    spec.executor->set_sampling(stream.sid, params, seed);
+    batching::BatchOutput out;
+    ASSERT_TRUE(
+        spec.executor->execute({{input_for(stream, {*stream.pending})}}, out));
+    ASSERT_TRUE(out.outputs.at(0));
+    const auto& burst = out.outputs[0]->tokens;
+    ASSERT_FALSE(burst.empty());
+    ASSERT_LE(burst.size(), 5u);
+    EXPECT_TRUE(
+        std::equal(burst.begin(), burst.end(), reference.out.begin() + 1));
+    EXPECT_EQ(spec.target->verifies[stream.sid], 1);
+    EXPECT_EQ(cursor->position, 0u);
+  }
 }
 
 // Speculating, every session emits exactly the target-only tokens for its

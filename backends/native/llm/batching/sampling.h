@@ -26,7 +26,11 @@ std::optional<batching::Output> sample_output(
     float* logits,
     size_t vocab,
     Draw&& draw) {
-  if (constraint) {
+  if (constraint && (vocab == 0 || constraint->terminated())) {
+    return batching::Output::constraint_error(sid);
+  }
+  const bool restricted = constraint && !constraint->unrestricted_next();
+  if (restricted) {
     if (!mask.fill(*constraint, vocab)) {
       return batching::Output::constraint_error(sid);
     }
@@ -40,7 +44,7 @@ std::optional<batching::Output> sample_output(
     }
   }
   const auto token = draw();
-  if (!token || *token >= vocab || (constraint && !mask.allows(*token))) {
+  if (!token || *token >= vocab || (restricted && !mask.allows(*token))) {
     return std::nullopt;
   }
   return batching::Output{sid, {*token}};

@@ -92,6 +92,12 @@ case "${component}" in
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_GGML=ON
       -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      # Build the native speculative executor for the constrained PTN tests.
+      -DEXECUTORCH_BUILD_EXTENSION_LLM=ON
+      -DEXECUTORCH_BUILD_EXTENSION_LLM_RUNNER=ON
+      -DEXECUTORCH_BUILD_EXTENSION_MODULE=ON
+      -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON
+      -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
       -DGGML_NATIVE=OFF
       -DGGML_HIP=ON
       -DGPU_TARGETS="${NATIVE_HIP_ARCHITECTURES:-gfx950}"
@@ -102,7 +108,7 @@ case "${component}" in
     if [[ -n "${NATIVE_HIP_FLAGS:-}" ]]; then
       cmake_args+=(-DCMAKE_HIP_FLAGS="${NATIVE_HIP_FLAGS}")
     fi
-    targets+=(run_hf_llm_ggml run_dflash_ggml native_ggml_engine_gpu_test)
+    targets+=(run_hf_llm_ggml run_dflash_ggml native_ggml_engine_gpu_test native_dflash_test)
     test_regex='^native_ggml_engine_gpu_test$'
     ;;
   ggml-metal)
@@ -380,6 +386,13 @@ EOF
       export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
       python backends/native/test/llm/dflash/export_dflash_fixtures.py \
         "${ET_NATIVE_DFLASH_FIXTURES}"
+      if [[ "${component}" == "ggml-rocm" ]]; then
+        # Exercise the paired PTNs on HIP, not the default CPU test device.
+        constrained_cases='NativeDFlashExecutorTest.VerifiesConstrainedCountingDraftsAtTemperature:NativeDFlashExecutorTest.UnavailableOwnerDoesNotLoseNeighborsDrafts'
+        ET_NATIVE_DFLASH_DEVICE=gpu "${build_dir}/backends/native/test/native_dflash_test" \
+          --gtest_filter="${constrained_cases}" | tee "${build_dir}/constrained_dflash.log"
+        grep -Fq '[  PASSED  ] 2 tests.' "${build_dir}/constrained_dflash.log"
+      fi
       export ET_NATIVE_VISION_FIXTURE="${PWD}/${build_dir}/vision_fixture.ptn"
       python backends/native/test/export_muse_glimmer_vision_fixture.py \
         "${ET_NATIVE_VISION_FIXTURE}"

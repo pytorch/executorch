@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -15,7 +16,8 @@
 
 namespace executorch::extension::llm::batching::testing {
 
-// A language with exactly one sentence. Forks have independent positions.
+// One scripted token per position, except at designated wildcard positions.
+// Forks have independent positions.
 class ScriptConstraint final : public TokenConstraint {
  public:
   explicit ScriptConstraint(std::vector<Token> script)
@@ -25,7 +27,7 @@ class ScriptConstraint final : public TokenConstraint {
     return std::make_unique<ScriptConstraint>(*this);
   }
   bool accept(Token token) override {
-    if (terminated() || token != script_[position]) {
+    if (terminated() || (!unrestricted_next() && token != script_[position])) {
       return false;
     }
     ++position;
@@ -34,8 +36,11 @@ class ScriptConstraint final : public TokenConstraint {
   bool terminated() const override {
     return position == script_.size();
   }
+  bool unrestricted_next() const noexcept override {
+    return free_positions.count(position) != 0;
+  }
   bool fill_mask(std::int32_t* words, std::size_t n) const override {
-    if (terminated() || fail_fill) {
+    if (terminated() || fail_fill || unrestricted_next()) {
       return false;
     }
     std::fill_n(words, n, 0);
@@ -47,6 +52,8 @@ class ScriptConstraint final : public TokenConstraint {
   }
 
   std::size_t position = 0;
+  // A selected prefix has no materializable mask, so accidental fills fail.
+  std::set<std::size_t> free_positions;
   bool fail_fill = false;
 
  private:

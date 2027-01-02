@@ -59,6 +59,44 @@ TEST(NativeSamplingTest, RefusesOnlyTheUnavailableOwnerWithoutDrawing) {
   }
 }
 
+TEST(NativeSamplingTest, SelectsTheMaskForThisPrefixOnly) {
+  ScriptConstraint cursor({1, 2, 1});
+  // Also advertise free at the end: termination must win before drawing.
+  cursor.free_positions = {1, 3};
+  b::TokenMask scratch;
+  for (const b::Token expected : {1, 2, 1}) {
+    const auto pos = cursor.position;
+    std::array<float, 3> row = {1.f, 2.f, 3.f};
+    const auto output = sample_output(
+        4,
+        &cursor,
+        scratch,
+        row.data(),
+        row.size(),
+        [&]() -> std::optional<b::Token> {
+          return std::max_element(row.begin(), row.end()) - row.begin();
+        });
+    ASSERT_TRUE(output);
+    ASSERT_EQ(output->tokens, (std::vector<b::Token>{expected}));
+    EXPECT_EQ(pos, cursor.position);
+    ASSERT_TRUE(cursor.accept(expected));
+  }
+  std::array<float, 3> row = {1.f, 2.f, 3.f};
+  const auto terminal = sample_output(
+      4,
+      &cursor,
+      scratch,
+      row.data(),
+      row.size(),
+      []() -> std::optional<b::Token> {
+        ADD_FAILURE() << "terminal cursor reached the sampler";
+        return 0;
+      });
+  ASSERT_TRUE(terminal);
+  EXPECT_TRUE(terminal->constraint_failed);
+  EXPECT_TRUE(terminal->tokens.empty());
+}
+
 TEST(NativeSamplingTest, MalformedSourceRowIsNotAConstraintRefusal) {
   ScriptConstraint only_second({1});
   b::TokenMask scratch;
