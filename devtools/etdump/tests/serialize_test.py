@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -9,6 +10,7 @@
 import difflib
 import json
 import math
+import struct
 import unittest
 from pprint import pformat
 from typing import List
@@ -161,3 +163,34 @@ class TestSerializeFlatCC(unittest.TestCase):
         self.assertTrue(
             math.isnan(deserialized_entry.debug_entry.double_value.double_val)
         )
+
+    def test_size_prefixed_metadata(self) -> None:
+        program = get_sample_etdump_flatcc()
+        events = program.run_data[0].events
+        assert events is not None
+        present = events[0].profile_event
+        absent = events[1].profile_event
+        assert present is not None and absent is not None
+        present.delegate_debug_metadata = bytes(range(256)) * 4
+        present.name = "délegate"
+        absent.delegate_debug_metadata = None
+        absent.delegate_debug_id_str = None
+        program.run_data.append(
+            flatcc.RunData(
+                name="empty_run", bundled_input_index=-1, allocators=None, events=[]
+            )
+        )
+        data = serialize_to_etdump_flatcc(program)
+        prefixed_data = struct.pack("<I", len(data)) + data
+        self.assertEqual(deserialize_from_etdump_flatcc(prefixed_data), program)
+
+    def test_invalid_buffer_header(self) -> None:
+        data = serialize_to_etdump_flatcc(get_sample_etdump_flatcc())
+        with self.assertRaisesRegex(ValueError, "identifier"):
+            deserialize_from_etdump_flatcc(
+                data[:4] + b"WRNG" + data[8:], size_prefixed=False
+            )
+        with self.assertRaisesRegex(ValueError, "size prefix"):
+            deserialize_from_etdump_flatcc(struct.pack("<I", len(data) + 1) + data)
+        with self.assertRaisesRegex(ValueError, "root offset"):
+            deserialize_from_etdump_flatcc(bytes(4) + data[4:], size_prefixed=False)
