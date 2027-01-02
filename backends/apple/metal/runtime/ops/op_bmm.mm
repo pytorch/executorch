@@ -252,25 +252,26 @@ AOTITorchError aoti_torch_mps_bmm_out(
 
       // Create MPSGraphTensorData objects for input tensors
       // These wrap the MTLBuffers with the shape information
-      // Initialize to nil for safe cleanup in exception path
+      // Autoreleased, as they keep their buffers alive: an error must not leave
+      // them behind.
       MPSGraphTensorData* selfData = nil;
       MPSGraphTensorData* mat2Data = nil;
       MPSGraphTensorData* outputData = nil;
 
-      selfData = [[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer
+      selfData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer
                                                           shape:selfShape
-                                                       dataType:mps_dtype];
-      mat2Data = [[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
+                                                       dataType:mps_dtype] autorelease];
+      mat2Data = [[[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
                                                           shape:mat2Shape
-                                                       dataType:mps_dtype];
+                                                       dataType:mps_dtype] autorelease];
 
       feeds[selfPlaceholder] = selfData;
       feeds[mat2Placeholder] = mat2Data;
 
       // Create output tensor data
-      outputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:out_buffer
+      outputData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:out_buffer
                                                            shape:outShape
-                                                        dataType:mps_dtype];
+                                                        dataType:mps_dtype] autorelease];
 
       // Build results dictionary
       NSDictionary<MPSGraphTensor*, MPSGraphTensorData*>* results = @{
@@ -283,17 +284,8 @@ AOTITorchError aoti_torch_mps_bmm_out(
       } @catch (NSException *exception) {
         ET_LOG(Error, "aoti_torch_mps_bmm_out: NSException caught during executeMPSGraph: %s - %s",
               [[exception name] UTF8String], [[exception reason] UTF8String]);
-        // Guard releases against nil
-        if (selfData) [selfData release];
-        if (mat2Data) [mat2Data release];
-        if (outputData) [outputData release];
         return Error::Internal;
       }
-
-      // Release MPSGraphTensorData objects
-      [selfData release];
-      [mat2Data release];
-      [outputData release];
 
       return Error::Ok;
 

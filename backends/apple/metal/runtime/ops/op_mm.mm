@@ -238,12 +238,14 @@ AOTITorchError aoti_torch_mps_mm_out(
 
       // Create MPSGraphTensorData objects for input tensors
       // Use physical shapes to match how data is actually laid out in memory
-      MPSGraphTensorData* selfData = [[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer
+      // Autoreleased, as they keep their buffers alive: an error must not leave
+      // them behind.
+      MPSGraphTensorData* selfData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer
                                                                               shape:selfShape
-                                                                           dataType:mps_dtype];
-      MPSGraphTensorData* mat2Data = [[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
+                                                                           dataType:mps_dtype] autorelease];
+      MPSGraphTensorData* mat2Data = [[[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
                                                                               shape:mat2PhysicalShape
-                                                                           dataType:mps_dtype];
+                                                                           dataType:mps_dtype] autorelease];
 
       feeds[selfPlaceholder] = selfData;
       feeds[mat2Placeholder] = mat2Data;
@@ -251,9 +253,9 @@ AOTITorchError aoti_torch_mps_mm_out(
       ET_LOG(Debug, "aoti_torch_mps_mm_out: Created feeds dictionary with physical shapes");
 
       // Create results dictionary
-      MPSGraphTensorData* outputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:out_buffer
+      MPSGraphTensorData* outputData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:out_buffer
                                                                                shape:outShape
-                                                                            dataType:mps_dtype];
+                                                                            dataType:mps_dtype] autorelease];
 
       NSDictionary* results = @{mmOutput: outputData};
       ET_LOG(Debug, "aoti_torch_mps_mm_out: Created results dictionary");
@@ -271,10 +273,6 @@ AOTITorchError aoti_torch_mps_mm_out(
       }
 
       ET_LOG(Debug, "aoti_torch_mps_mm_out: MPSGraph execution completed successfully");
-
-      [selfData release];
-      [mat2Data release];
-      [outputData release];
 
       ET_LOG(Debug, "aoti_torch_mps_mm_out: Executed successfully");
       return Error::Ok;

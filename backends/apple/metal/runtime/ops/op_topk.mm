@@ -48,8 +48,9 @@ AOTITorchError aoti_torch_mps_topk(
   // frees the memory, rather than freeing the memory under it.
   AOTITensorHandle values_handle = nullptr;
 
-  try {
-    @autoreleasepool {
+  // The pool is outside the try, or an exception would leave it undrained.
+  @autoreleasepool {
+    try {
       auto* self_tensor = reinterpret_cast<Tensor*>(self);
 
       int64_t ndim = self_tensor->dim();
@@ -164,9 +165,11 @@ AOTITorchError aoti_torch_mps_topk(
         cache_stats.logStats();
         auto& cached = cache_it->second;
 
-        MPSGraphTensorData* selfData = [[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer shape:input_shape dataType:mps_dtype];
-        MPSGraphTensorData* valuesData = [[MPSGraphTensorData alloc] initWithMTLBuffer:values_buffer shape:out_ns_shape dataType:mps_dtype];
-        MPSGraphTensorData* indicesData = [[MPSGraphTensorData alloc] initWithMTLBuffer:indices_buffer shape:out_ns_shape dataType:MPSDataTypeInt32];
+        // Autoreleased, as they keep their buffers alive: an error must not leave
+        // them behind.
+        MPSGraphTensorData* selfData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer shape:input_shape dataType:mps_dtype] autorelease];
+        MPSGraphTensorData* valuesData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:values_buffer shape:out_ns_shape dataType:mps_dtype] autorelease];
+        MPSGraphTensorData* indicesData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:indices_buffer shape:out_ns_shape dataType:MPSDataTypeInt32] autorelease];
 
         NSDictionary<MPSGraphTensor*, MPSGraphTensorData*>* feeds = @{
           cached.input1: selfData,
@@ -183,10 +186,6 @@ AOTITorchError aoti_torch_mps_topk(
                   e.name.UTF8String, e.reason.UTF8String);
           throw std::runtime_error(std::string("MPSGraph topk failed: ") + e.reason.UTF8String);
         }
-
-        [selfData release];
-        [valuesData release];
-        [indicesData release];
       } else {
         cache_stats.misses++;
         cache_stats.logStats();
@@ -232,9 +231,11 @@ AOTITorchError aoti_torch_mps_topk(
           cached_graph.output = values_out;
           graph_cache[cache_key] = cached_graph;
 
-          MPSGraphTensorData* selfData = [[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer shape:input_shape dataType:mps_dtype];
-          MPSGraphTensorData* valuesData = [[MPSGraphTensorData alloc] initWithMTLBuffer:values_buffer shape:out_ns_shape dataType:mps_dtype];
-          MPSGraphTensorData* indicesData = [[MPSGraphTensorData alloc] initWithMTLBuffer:indices_buffer shape:out_ns_shape dataType:MPSDataTypeInt32];
+          // Autoreleased, as they keep their buffers alive: an error must not leave
+          // them behind.
+          MPSGraphTensorData* selfData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:self_buffer shape:input_shape dataType:mps_dtype] autorelease];
+          MPSGraphTensorData* valuesData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:values_buffer shape:out_ns_shape dataType:mps_dtype] autorelease];
+          MPSGraphTensorData* indicesData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:indices_buffer shape:out_ns_shape dataType:MPSDataTypeInt32] autorelease];
 
           NSDictionary<MPSGraphTensor*, MPSGraphTensorData*>* feeds = @{
             input: selfData,
@@ -245,10 +246,6 @@ AOTITorchError aoti_torch_mps_topk(
           };
 
           stream->executeMPSGraph(graph, feeds, results, SyncType::COMMIT, settle_aliases);
-
-          [selfData release];
-          [valuesData release];
-          [indicesData release];
         } @catch (NSException* e) {
           ET_LOG(Error, "aoti_torch_mps_topk: ObjC exception: %s - %s",
                   e.name.UTF8String, e.reason.UTF8String);
@@ -313,25 +310,24 @@ AOTITorchError aoti_torch_mps_topk(
       *ret0 = values_handle;
       *ret1 = indices_handle;
 
-    } // @autoreleasepool
+      return Error::Ok;
 
-    return Error::Ok;
-
-  } catch (const std::exception& e) {
-    ET_LOG(Error, "aoti_torch_mps_topk exception: %s", e.what());
-    if (values_handle) aoti_torch_delete_tensor_object(values_handle);
-    if (values_ptr) aoti_torch_mps_free(values_ptr);
-    if (indices_ptr) aoti_torch_mps_free(indices_ptr);
-    if (indices_i64_ptr) aoti_torch_mps_free(indices_i64_ptr);
-    return Error::Internal;
-  } catch (...) {
-    ET_LOG(Error, "aoti_torch_mps_topk: unknown exception");
-    if (values_handle) aoti_torch_delete_tensor_object(values_handle);
-    if (values_ptr) aoti_torch_mps_free(values_ptr);
-    if (indices_ptr) aoti_torch_mps_free(indices_ptr);
-    if (indices_i64_ptr) aoti_torch_mps_free(indices_i64_ptr);
-    return Error::Internal;
-  }
+    } catch (const std::exception& e) {
+      ET_LOG(Error, "aoti_torch_mps_topk exception: %s", e.what());
+      if (values_handle) aoti_torch_delete_tensor_object(values_handle);
+      if (values_ptr) aoti_torch_mps_free(values_ptr);
+      if (indices_ptr) aoti_torch_mps_free(indices_ptr);
+      if (indices_i64_ptr) aoti_torch_mps_free(indices_i64_ptr);
+      return Error::Internal;
+    } catch (...) {
+      ET_LOG(Error, "aoti_torch_mps_topk: unknown exception");
+      if (values_handle) aoti_torch_delete_tensor_object(values_handle);
+      if (values_ptr) aoti_torch_mps_free(values_ptr);
+      if (indices_ptr) aoti_torch_mps_free(indices_ptr);
+      if (indices_i64_ptr) aoti_torch_mps_free(indices_i64_ptr);
+      return Error::Internal;
+    }
+  } // @autoreleasepool
 }
 
 } // extern "C"

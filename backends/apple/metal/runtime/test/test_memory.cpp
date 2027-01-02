@@ -8,11 +8,23 @@
 
 #include <gtest/gtest.h>
 
+#include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <new>
 #include <numeric>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <executorch/backends/apple/metal/runtime/shims/et_metal.h>
@@ -20,12 +32,16 @@
 #include <executorch/backends/apple/metal/runtime/shims/shim_mps.h>
 #include <executorch/backends/apple/metal/runtime/shims/utils.h>
 #include <executorch/extension/tensor/tensor_ptr.h>
+#include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/exec_aten/util/tensor_util.h>
+#include <executorch/runtime/core/named_data_map.h>
 #include <executorch/runtime/platform/platform.h>
 
 using namespace executorch::backends::metal;
 using executorch::runtime::Error;
+using executorch::runtime::FreeableBuffer;
+using executorch::runtime::Result;
 
 namespace {
 
@@ -35,6 +51,13 @@ constexpr int32_t kFloat32 = 6;
 constexpr int32_t kDeviceMps = 13;
 // DeviceType::CPU.
 constexpr int32_t kDeviceCpu = 0;
+
+// The bytes of every live Metal buffer, whoever holds it.
+size_t allocated_bytes() {
+  return reinterpret_cast<size_t (*)(id, SEL)>(objc_msgSend)(
+      (id)getCurrentMetalStream()->device(),
+      sel_registerName("currentAllocatedSize"));
+}
 
 } // namespace
 
@@ -48,6 +71,27 @@ extern "C" AOTITorchError aoti_torch_mps_topk(
     AOTITensorHandle* ret1);
 
 extern "C" AOTITorchError aoti_torch_mps_mm_out(
+    AOTITensorHandle out,
+    AOTITensorHandle self,
+    AOTITensorHandle mat2);
+
+extern "C" AOTITorchError aoti_torch_mps_convolution(
+    AOTITensorHandle input,
+    AOTITensorHandle weight,
+    AOTITensorHandle* bias,
+    const int64_t* stride,
+    int64_t stride_len_,
+    const int64_t* padding,
+    int64_t padding_len_,
+    const int64_t* dilation,
+    int64_t dilation_len_,
+    int32_t transposed,
+    const int64_t* output_padding,
+    int64_t output_padding_len_,
+    int64_t groups,
+    AOTITensorHandle* ret0);
+
+extern "C" AOTITorchError aoti_torch_mps_bmm_out(
     AOTITensorHandle out,
     AOTITensorHandle self,
     AOTITensorHandle mat2);
@@ -288,6 +332,86 @@ TEST_F(MetalMemoryTest, CopiedViewHandleKeepsParentAlive) {
   ASSERT_EQ(aoti_torch_delete_tensor_object(alias), Error::Ok);
   EXPECT_FALSE(metal_is_device_pointer(base_ptr));
   EXPECT_EQ(memory_to_n_tensor.count(base_ptr), 0u);
+}
+
+// A model's named data: the library and the weights MetalBackend::init reads.
+class ModelData : public executorch::runtime::NamedDataMap {
+ public:
+  explicit ModelData(std::string library) : library_(std::move(library)) {}
+
+  Result<FreeableBuffer> get_data(std::string_view key) const override {
+    const std::string& data = key == "init_test_so" ? library_ : weights_;
+    return FreeableBuffer(data.data(), data.size(), /*free_fn=*/nullptr);
+  }
+  Result<const executorch::ET_RUNTIME_NAMESPACE::TensorLayout>
+  get_tensor_layout(std::string_view) const override {
+    return Error::NotImplemented;
+  }
+  Error load_data_into(std::string_view, void*, size_t) const override {
+    return Error::NotImplemented;
+  }
+  Result<uint32_t> get_num_keys() const override {
+    return Error::NotImplemented;
+  }
+  Result<const char*> get_key(uint32_t) const override {
+    return Error::NotImplemented;
+  }
+
+ private:
+  std::string library_;
+  std::string weights_ = "weights";
+};
+
+// destroy() is not called for a delegate whose init failed, so init itself
+// gives back what it made: the delegate's handles and constants, its library
+// and its temporary file. Another delegate's memory stays.
+TEST_F(MetalMemoryTest, FailedInitLeavesNothingBehind) {
+  int other = 0;
+  metal_begin_delegate(&other);
+  void* other_constants = nullptr;
+  AOTITensorHandle other_constant = nullptr;
+  {
+    MetalDelegateScope scope(&other, /*loading=*/true);
+    ASSERT_EQ(
+        aoti_torch_mps_malloc(&other_constants, 4 * sizeof(float)), Error::Ok);
+    ASSERT_EQ(createFromBlob(other_constants, &other_constant), Error::Ok);
+  }
+  const size_t allocated = allocated_bytes();
+  const auto path = std::filesystem::temp_directory_path() /
+      ("init_test_so" + std::to_string(getpid()) + ".so");
+
+  std::ifstream file(METAL_FAILING_MODEL, std::ios::binary);
+  const std::string library(
+      (std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  ASSERT_FALSE(library.empty());
+  const auto* backend = executorch::runtime::get_backend_class("MetalBackend");
+  ASSERT_NE(backend, nullptr);
+  // A library that loads and then fails, and one that cannot be loaded.
+  for (const std::string& so : {library, std::string("not a library")}) {
+    SCOPED_TRACE(so.size());
+    ModelData data(so);
+    executorch::runtime::BackendInitContext context(
+        /*runtime_allocator=*/nullptr,
+        /*event_tracer=*/nullptr,
+        /*method_name=*/nullptr,
+        &data);
+    const std::string keys = "init_test_so\ninit_test_weights";
+    FreeableBuffer processed(keys.data(), keys.size(), /*free_fn=*/nullptr);
+    EXPECT_FALSE(backend->init(context, &processed, {}).ok());
+
+    EXPECT_EQ(tensors.size(), 1u);
+    EXPECT_EQ(tensors.count(other_constant), 1u);
+    // The model's constants are 4 MB.
+    EXPECT_LT(allocated_bytes(), allocated + (1 << 20));
+    EXPECT_TRUE(metal_is_device_pointer(other_constants));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+      EXPECT_EQ(
+          std::string(_dyld_get_image_name(i)).find(path.filename().string()),
+          std::string::npos);
+    }
+  }
+  EXPECT_TRUE(metal_release_delegate(&other));
 }
 
 class MetalGraphViewTest : public MetalMemoryTest {
@@ -2240,6 +2364,94 @@ TEST_F(MetalGraphViewTest, ReleasingADelegateKeepsTheOthersMemory) {
   EXPECT_FALSE(metal_is_device_pointer(b_constants));
   EXPECT_FALSE(metal_is_device_pointer(b_memory + 4));
   EXPECT_EQ(tensors.count(out), 1u);
+}
+
+// A graph op whose graph cannot be encoded leaves no Metal memory behind: not
+// an output buffer no tensor owns yet, which no delegate has on record, nor its
+// tensors' buffers, held by what it passed to the graph.
+TEST_F(MetalGraphViewTest, FailedGraphOpsLeaveNoMemoryBehind) {
+  // Each tensor below is 4 MB, apart from the convolution's 1x1 weight.
+  const int64_t sizes[4] = {1, 1, 1024, 1024};
+  const int64_t ones[4] = {1, 1, 1, 1};
+  const int64_t zeros[2] = {0, 0};
+  auto make = [&](int64_t ndim, const int64_t* tensor_sizes) {
+    AOTITensorHandle tensor = nullptr;
+    EXPECT_EQ(
+        aoti_torch_empty_strided(
+            ndim, tensor_sizes, nullptr, kFloat32, kDeviceMps, 0, &tensor),
+        Error::Ok);
+    return tensor;
+  };
+  const std::pair<const char*, std::function<Error()>> ops[] = {
+      {"convolution",
+       [&]() {
+         AOTITensorHandle out = nullptr;
+         return aoti_torch_mps_convolution(
+             make(4, sizes),
+             make(4, ones),
+             /*bias=*/nullptr,
+             /*stride=*/ones,
+             2,
+             /*padding=*/zeros,
+             2,
+             /*dilation=*/ones,
+             2,
+             /*transposed=*/0,
+             /*output_padding=*/zeros,
+             2,
+             /*groups=*/1,
+             &out);
+       }},
+      {"topk",
+       [&]() {
+         AOTITensorHandle values = nullptr;
+         AOTITensorHandle indices = nullptr;
+         return aoti_torch_mps_topk(
+             make(2, sizes + 2),
+             /*k=*/1024,
+             /*dim=*/1,
+             1,
+             1,
+             &values,
+             &indices);
+       }},
+      {"mm",
+       [&]() {
+         const int64_t* matrix = sizes + 2;
+         return aoti_torch_mps_mm_out(
+             make(2, matrix), make(2, matrix), make(2, matrix));
+       }},
+      {"bmm",
+       [&]() {
+         const int64_t* batch = sizes + 1;
+         return aoti_torch_mps_bmm_out(
+             make(3, batch), make(3, batch), make(3, batch));
+       }},
+  };
+  Method encode = class_getInstanceMethod(
+      objc_getClass("MPSGraph"),
+      sel_registerName("encodeToCommandBuffer:feeds:targetOperations:"
+                       "resultsDictionary:executionDescriptor:"));
+  ASSERT_NE(encode, nullptr);
+  for (const auto& [name, op] : ops) {
+    SCOPED_TRACE(name);
+    cleanup_memory();
+    const size_t allocated = allocated_bytes();
+    // Make the encoding fail.
+    IMP original = method_setImplementation(
+        encode, reinterpret_cast<IMP>(+[](id, SEL, id, id, id, id, id) {
+          throw std::runtime_error("encoding failed");
+        }));
+    const Error error = op();
+    method_setImplementation(encode, original);
+    EXPECT_NE(error, Error::Ok);
+    EXPECT_GE(allocated_bytes(), allocated + (1 << 22));
+    // Deletes the tensors and empties the buffer pool.
+    cleanup_memory();
+    EXPECT_LT(allocated_bytes(), allocated + (1 << 20));
+    // The op itself is fine.
+    EXPECT_EQ(op(), Error::Ok);
+  }
 }
 
 // Work still queued on a delegate's memory, as after a failed run, finishes

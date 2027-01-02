@@ -317,6 +317,21 @@ class ET_EXPERIMENTAL MetalBackend final
     filesystem::path so_path =
         temp_dir / (so_blob_key + to_string(getpid()) + ".so");
 
+    AOTIDelegateHandle* handle = new AOTIDelegateHandle();
+    handle->so_path = so_path.string();
+
+    // The shims record what this delegate creates while it loads, so that
+    // destroy() frees only this delegate's memory. The runtime does not call
+    // destroy() if init fails, so it is called here.
+    metal_begin_delegate(handle);
+    MetalDelegateScope delegate_scope(handle, /*loading=*/true);
+    bool initialized = false;
+    executorch::backends::aoti::ScopeGuard destroy_on_failure([&]() noexcept {
+      if (!initialized) {
+        destroy(handle);
+      }
+    });
+
     // Create a temporary file
     ET_LOG(
         Info, "MetalBackend::init - Creating temp file: %s", so_path.c_str());
@@ -350,6 +365,7 @@ class ET_EXPERIMENTAL MetalBackend final
         AccessFailed,
         "Failed to load shared library: %s",
         dlerror());
+    handle->so_handle = so_handle;
 
     ET_LOG(
         Info,
@@ -357,23 +373,6 @@ class ET_EXPERIMENTAL MetalBackend final
         so_path.c_str());
 
     processed->Free();
-
-    // Create handle and load function pointers into it
-    AOTIDelegateHandle* handle = new AOTIDelegateHandle();
-    handle->so_handle = so_handle;
-    handle->so_path = so_path.string();
-
-    // The shims record what this delegate creates while it loads, so that
-    // destroy() frees only this delegate's memory. If loading fails, what it
-    // made so far is freed here, since destroy() will not be called.
-    metal_begin_delegate(handle);
-    MetalDelegateScope delegate_scope(handle, /*loading=*/true);
-    bool initialized = false;
-    executorch::backends::aoti::ScopeGuard release_on_failure([&]() noexcept {
-      if (!initialized) {
-        metal_release_delegate(handle);
-      }
-    });
 
     // Load function pointers specific to this handle's shared library
     ET_CHECK_OK_OR_RETURN_ERROR(

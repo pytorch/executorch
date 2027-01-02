@@ -511,12 +511,14 @@ AOTITorchError aoti_torch_mps_convolution(
               input_buffer, weight_buffer);
 
       // Create MPSGraphTensorData objects for input tensors
-      MPSGraphTensorData* inputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:input_buffer
+      // Autoreleased, as they keep their buffers alive: an error below must not
+      // leave them behind.
+      MPSGraphTensorData* inputData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:input_buffer
                                                                                 shape:inputShape
-                                                                            dataType:mps_dtype];
-      MPSGraphTensorData* weightData = [[MPSGraphTensorData alloc] initWithMTLBuffer:weight_buffer
+                                                                            dataType:mps_dtype] autorelease];
+      MPSGraphTensorData* weightData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:weight_buffer
                                                                                 shape:weightShape
-                                                                            dataType:mps_dtype];
+                                                                            dataType:mps_dtype] autorelease];
 
       feeds[inputPlaceholder] = inputData;
       feeds[weightPlaceholder] = weightData;
@@ -528,9 +530,9 @@ AOTITorchError aoti_torch_mps_convolution(
         id<MTLBuffer> bias_buffer = get_mtl_buffer(bias_tensor, "aoti_torch_mps_convolution", "bias", &settle_aliases);
 
         NSArray<NSNumber*>* biasShape = @[@(C_out)];
-        biasData = [[MPSGraphTensorData alloc] initWithMTLBuffer:bias_buffer
+        biasData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:bias_buffer
                                                            shape:biasShape
-                                                        dataType:mps_dtype];
+                                                        dataType:mps_dtype] autorelease];
 
         feeds[biasPlaceholder] = biasData;
         ET_LOG(Debug, "aoti_torch_mps_convolution: Added bias tensor to feeds");
@@ -542,14 +544,21 @@ AOTITorchError aoti_torch_mps_convolution(
       size_t output_size_bytes = N * C_out * H_out * W_out * element_size;
       void* output_contents_ptr = nullptr;
       id<MTLBuffer> output_buffer = allocate_mtl_buffer(&output_contents_ptr, output_size_bytes);
+      // Nothing else frees the output until a tensor owns it.
+      bool output_owned = false;
+      executorch::backends::aoti::ScopeGuard free_output([&]() noexcept {
+        if (!output_owned) {
+          aoti_torch_mps_free(output_contents_ptr);
+        }
+      });
 
       // Create results dictionary (MPSGraph output is 4D)
       NSArray<NSNumber*>* outputShape = output_channels_last
           ? @[@(N), @(H_out), @(W_out), @(C_out)]
           : @[@(N), @(C_out), @(H_out), @(W_out)];
-      MPSGraphTensorData* outputData = [[MPSGraphTensorData alloc] initWithMTLBuffer:output_buffer
+      MPSGraphTensorData* outputData = [[[MPSGraphTensorData alloc] initWithMTLBuffer:output_buffer
                                                                                 shape:outputShape
-                                                                              dataType:mps_dtype];
+                                                                              dataType:mps_dtype] autorelease];
 
       NSDictionary* results = @{finalOutput: outputData};
       ET_LOG(Debug, "aoti_torch_mps_convolution: Created results dictionary");
@@ -640,7 +649,6 @@ AOTITorchError aoti_torch_mps_convolution(
 
       if (create_result != Error::Ok || !output_tensor_handle) {
         ET_LOG(Error, "aoti_torch_mps_convolution: Failed to create output tensor, error code: %d", static_cast<int>(create_result));
-        aoti_torch_mps_free(tensor_data);  // Free the allocated GPU memory on failure
         throw std::runtime_error("Failed to create output tensor");
       }
 
@@ -653,7 +661,6 @@ AOTITorchError aoti_torch_mps_convolution(
         ET_LOG(Error, "aoti_torch_mps_convolution: Tensor size mismatch. Expected %zu, got %zu", expected_numel, actual_numel);
         // The handle goes first: it does not own the memory yet.
         aoti_torch_delete_tensor_object(output_tensor_handle);
-        aoti_torch_mps_free(tensor_data);  // Free the allocated GPU memory on failure
         throw std::runtime_error("Tensor size mismatch");
       }
 
@@ -664,11 +671,7 @@ AOTITorchError aoti_torch_mps_convolution(
       // The function sets it to NOT_OWN, but we need to change it to 1 since we allocated it
       extern std::unordered_map<void*, int32_t> memory_to_n_tensor;
       memory_to_n_tensor[tensor_data] = 1;
-
-      [inputData release];
-      [weightData release];
-      if (biasData) [biasData release];
-      [outputData release];
+      output_owned = true;
 
       ET_LOG(Debug, "aoti_torch_mps_convolution: Created output tensor with %zu elements using MPSGraph", actual_numel);
 

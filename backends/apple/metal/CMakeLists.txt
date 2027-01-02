@@ -162,4 +162,14 @@ if(BUILD_TESTING)
     test_metal_memory SOURCES runtime/test/test_memory.cpp EXTRA_LIBS
     metal_backend
   )
+
+  # Stands in for a compiled model whose weights fail to load. The shims it
+  # calls are those of the test that loads it.
+  add_library(metal_failing_model MODULE runtime/test/failing_model.cpp)
+  target_link_options(metal_failing_model PRIVATE -Wl,-undefined,dynamic_lookup)
+  add_dependencies(test_metal_memory metal_failing_model)
+  target_compile_definitions(
+    test_metal_memory
+    PRIVATE METAL_FAILING_MODEL="$<TARGET_FILE:metal_failing_model>"
+  )
 endif()
