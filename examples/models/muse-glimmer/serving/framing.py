@@ -13,6 +13,7 @@ import regex
 from executorch.examples.llm_server.python.tool_parsers.types import ToolTurnCutoff
 
 RESERVED_RECIPIENTS = frozenset({"self", "user", "commentary"})
+REPLY_RECIPIENTS = RESERVED_RECIPIENTS - {"self"}
 IDENT = r"[a-zA-Z0-9_-]+"
 # Match str.isspace() in both re and the incremental regex matcher. The
 # Unicode White_Space property omits Python's four ASCII information separators.
@@ -224,7 +225,39 @@ def pending_recipient_header(text, protected_spans) -> ToolTurnCutoff | None:
     return None
 
 
-def recipient_headers(text, protected_spans=(), *, trailing=None):
+def _after_terminator(text, start, pos):
+    while pos > start and text[pos - 1].isspace():
+        pos -= 1
+    return text.endswith(TERMINATORS, start, pos)
+
+
+def ends_turn(text, start=0):
+    """Whether the message at `start` is the last: EOM promises another one."""
+    body, _, rest = text[start:].partition(EOT)
+    return EOM not in body and not rest.strip()
+
+
+def starts_fenced_reply(headers):
+    """Whether `headers`, left in a fence that reasoning opened, start the reply.
+
+    The model can stop reasoning and answer without closing a code block. If
+    that answer is the only other message, and it ends the turn, the block ended
+    with the reasoning. A tool message is never inferred this way.
+    """
+    return (
+        len(headers) == 1
+        and headers[0].group(1) in REPLY_RECIPIENTS
+        and headers[0].group().startswith(START_CONTROL)
+    )
+
+
+def recipient_headers(text, protected_spans=(), *, trailing=None, fenced=None):
+    """Yield the headers that change channels.
+
+    `fenced` collects the others that follow a finished message, but sit in a
+    code fence that the last `self` message left open.
+    """
+    fenced = [] if fenced is None else fenced
     visible = _masked_text(text, protected_spans)
     previous = None
     scanned = 0
@@ -235,19 +268,25 @@ def recipient_headers(text, protected_spans=(), *, trailing=None):
     for header in headers:
         fences.scan(visible, scanned, header.start())
         scanned = header.end()
-        if fences.in_fence:
+        follows = previous is None or _after_terminator(
+            text, previous.end(), header.start()
+        )
+        if fences.in_fence or not follows:
+            if (
+                follows
+                and previous is not None
+                and previous.group(1) == "self"
+                and header is not trailing
+            ):
+                fenced.append(header)
             fences.scan(visible, header.start(), header.end())
             continue
-        if previous is not None:
-            end = header.start()
-            while end > previous.end() and text[end - 1].isspace():
-                end -= 1
-            if not text.endswith(TERMINATORS, previous.end(), end):
-                fences.scan(visible, header.start(), header.end())
-                continue
         fences.new_body()
+        fenced.clear()
         yield header
         previous = header
+    if starts_fenced_reply(fenced) and ends_turn(text, fenced[0].end()):
+        yield fenced.pop()
 
 
 def recipient_bodies(text, protected_spans=()):

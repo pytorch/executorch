@@ -13,6 +13,7 @@ No model stop is inferred.
 
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 
 import regex
 from executorch.examples.llm_server.python.protocol import DeltaMessage
@@ -23,12 +24,14 @@ from .framing import (
     CONTROL_RE,
     CONTROLS,
     END_RE,
+    ends_turn,
     FenceTracker,
     HEADER_RE,
     IDENT,
     MESSAGE_CONTROL,
     RECIPIENT,
     recipient_headers,
+    starts_fenced_reply,
     TERMINATORS,
     WHITESPACE,
 )
@@ -223,6 +226,21 @@ class _ParameterMask:
         return "".join(pieces)[emitted:]
 
 
+@dataclass
+class _FencedReply:
+    """A possible reply behind a fence that reasoning has not closed yet.
+
+    Keep the reading as a quotation, and the source for the reading as a reply,
+    until a later message or the end of the turn decides between them.
+    """
+
+    start: int
+    header: str
+    in_invocation: bool
+    source: list[str]
+    quoted: list[DeltaMessage] = field(default_factory=list)
+
+
 class MuseGlimmerStreamParser:
     """One framing cursor with delta and raw-source output modes."""
 
@@ -251,6 +269,9 @@ class MuseGlimmerStreamParser:
         self._has_header = False
         self._header_allowed = True
         self._fences = FenceTracker()
+        self._fenced_eom: int | None = None
+        self._fenced_headers: list[re.Match] = []
+        self._reply: _FencedReply | None = None
         self._in_invocation = False
         self._wait_for = None
         self._held = []
@@ -271,6 +292,8 @@ class MuseGlimmerStreamParser:
                 spans.append((start, end))
 
     def _source_frontier(self, fed, mask, value_end):
+        if self._reply is not None:
+            return self._reply.start
         end = self._consumed
         if self._has_header and self._header_allowed:
             end = self._last_control_end  # Whitespace may be removed at a boundary.
@@ -343,6 +366,38 @@ class MuseGlimmerStreamParser:
         self._in_block = False
         return result
 
+    def _pause(self, text, pos, base) -> int:
+        """Keep an EOM back while a header may still follow it."""
+        if self._fenced_eom is not None and text.startswith("<", pos):
+            return self._fenced_eom - base
+        return pos
+
+    def _hold_reply(self, text, body_start, header, base, result) -> int:
+        """Divert output from an EOM whose header may start the reply."""
+        if self._fenced_eom is None:
+            return body_start
+        eom, self._fenced_eom = self._fenced_eom - base, None
+        self._fenced_headers.append(header)
+        if self._reply is not None or not starts_fenced_reply(self._fenced_headers):
+            return body_start
+        result.extend(self._body_range(text, body_start, eom, base))
+        if self._space:
+            result.append(DeltaMessage(reasoning_content="".join(self._space)))
+            self._space.clear()
+        self._reply = _FencedReply(
+            base + eom,
+            header.group(),
+            self._in_invocation,
+            [text[header.end() :]],
+        )
+        return eom
+
+    def _release_reply(self, result) -> None:
+        """Another message followed the possible reply, so it was a quotation."""
+        if self._reply is not None:
+            result.extend(self._reply.quoted)
+            self._reply = None
+
     def _ready(self, text):
         if self._wait_for == "header":
             prefix = _header_prefix(self._wait_tail + text, 0)
@@ -377,6 +432,8 @@ class MuseGlimmerStreamParser:
     def feed(self, text: str) -> Iterable[DeltaMessage]:
         if not text:
             return []
+        if self._reply is not None:
+            self._reply.source.append(text)
         if self._wait_for is not None:
             self._held.append(text)
             if not self._ready(text):
@@ -400,7 +457,18 @@ class MuseGlimmerStreamParser:
             self._pending = "".join(self._held)
             self._held = []
             self._wait_for = None
-        return self._drain(final=True) + self._close_block()
+        result = self._drain(final=True)
+        source = "".join(self._reply.source) if self._reply is not None else ""
+        if not ends_turn(source):
+            self._release_reply(result)
+        if self._reply is None:
+            return result + self._close_block()
+        reply = MuseGlimmerStreamParser()
+        reply._seen = self._seen
+        reply._in_invocation = self._reply.in_invocation
+        result.extend(reply.feed(self._reply.header + source))
+        result.extend(reply.finish())
+        return result
 
     def _atem(self, text, pos, final):
         if text[pos] != "<" or self._ranges is not None:  # Source input is pre-masked.
@@ -504,6 +572,7 @@ class MuseGlimmerStreamParser:
         pos = body_start = len(self._previous)
         base = self._consumed - pos
         result = []
+        out = result if self._reply is None else self._reply.quoted
         preamble_end = 0
         while pos < len(text):
             if self._hold_fence(text, pos, final):
@@ -514,8 +583,9 @@ class MuseGlimmerStreamParser:
             if atem is None:
                 break
             if atem > pos:
-                result.extend(self._body_range(text, body_start, atem, base))
+                out.extend(self._body_range(text, body_start, atem, base))
                 self._header_allowed = False
+                self._fenced_eom = None
                 pos = body_start = atem
                 continue
             header = HEADER_RE.match(text, pos)
@@ -523,11 +593,16 @@ class MuseGlimmerStreamParser:
                 if self._fences.in_fence or (
                     self._has_header and not self._header_allowed
                 ):
+                    body_start = self._hold_reply(text, body_start, header, base, out)
+                    out = result if self._reply is None else self._reply.quoted
                     self._fences.scan(text, pos, header.end())
                     pos = header.end()
                     continue
-                result.extend(self._body_range(text, body_start, pos, base))
-                result.extend(self._close_block())
+                self._release_reply(result)
+                self._fenced_headers.clear()
+                out = result
+                out.extend(self._body_range(text, body_start, pos, base))
+                out.extend(self._close_block())
                 self._field = (
                     "reasoning_content" if header.group(1) == "self" else "content"
                 )
@@ -540,20 +615,22 @@ class MuseGlimmerStreamParser:
             hold = self._hold_header(text, pos, control, final)
             if hold:
                 if hold == "discard":
-                    result.extend(self._body_range(text, body_start, pos, base))
+                    out.extend(self._body_range(text, body_start, pos, base))
                     pos = body_start = len(text)
                 break
             if control and pos >= preamble_end:
                 body_start, deltas = self._control(text, pos, body_start, control, base)
-                result.extend(deltas)
+                out.extend(deltas)
                 pos = control.end()
                 self._last_control_end = base + pos
             else:
                 self._fences.scan(text, pos, pos + 1)
                 if not text[pos].isspace():
                     self._header_allowed = False
+                    self._fenced_eom = None
                 pos += 1
-        result.extend(self._body_range(text, body_start, pos, base))
+        pos = self._pause(text, pos, base)
+        out.extend(self._body_range(text, body_start, pos, base))
         self._pending = text[pos:]
         self._consumed = base + pos
         self._previous = text[pos - 1 : pos] if pos else ""
@@ -562,7 +639,11 @@ class MuseGlimmerStreamParser:
     def _control(self, text, pos, body_start, control, base):
         quoted = self._fences.in_fence
         self._fences.scan(text, pos, control.end())
+        self._fenced_eom = None
         if quoted:
+            if self._has_header and self._field == "reasoning_content":
+                if control.group() in TERMINATORS:
+                    self._fenced_eom = base + pos
             return body_start, []
         result = self._body_range(text, body_start, pos, base)
         # This control proves that whitespace after any previous terminator

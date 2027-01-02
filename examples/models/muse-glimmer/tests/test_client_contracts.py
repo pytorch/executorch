@@ -578,7 +578,7 @@ def test_tool_stream_uses_earliest_overlapping_special(parts):
     "prefix,ending",
     [
         ("    ```\n to=user<|message|>answer", "TAIL"),
-        ("    ```\n```\n to=self<|message|>PRIVATE\n```\n", "```\n```"),
+        ("    ```\n```\n to=self<|message|>PRIVATE\n```\n", "```\n```\n\nTAIL"),
     ],
 )
 def test_tool_stream_matches_buffered_after_indented_fence(prefix, ending, split):
@@ -604,6 +604,84 @@ def test_tool_stream_matches_buffered_after_indented_fence(prefix, ending, split
         assert message["content"].endswith(ending)
         contents.append(message["content"])
     assert contents[0] == contents[1]
+
+
+_OPEN_FENCE = " to=self<|message|>Draft notes:\n```text\nOutline STOP."
+_NEXT = "<|eom|><|start|>assistant to="
+_EDIT = _NEXT + "edit.edit<|message|>" + _atem("edit.edit", [("q", "real")])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [1, 7, 10000])
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("include", [False, True])
+@pytest.mark.parametrize("stop,expected", [(None, "Done.STOP"), ("STOP", "Done.")])
+def test_reply_after_an_open_reasoning_fence(
+    stream, split, tools, include, stop, expected
+):
+    client, serving = client_for(
+        _OPEN_FENCE + _NEXT + "user<|message|>Done.STOP", split
+    )
+    serving._streaming_parser_factory = MuseGlimmerStreamParser
+    body = request({}, stream)
+    if not tools:
+        body.pop("tools")
+    body.update(include_reasoning=include, stop=stop)
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "stop"
+    assert message["content"] == expected
+    assert (message.get("reasoning_content") or "") == (
+        "Draft notes:\n```text\nOutline STOP." if include else ""
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [1, 7, 10000])
+def test_quoted_reply_before_a_real_call_stays_private(stream, split):
+    # Removing the call must not make the quotation look like the last message.
+    quoted = _NEXT + "user<|message|>An example.\n```\n"
+    client, _ = client_for(_OPEN_FENCE + quoted + _EDIT, split)
+    response = client.post("/v1/chat/completions", json=request({}, stream))
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "tool_calls"
+    assert [json.loads(c["function"]["arguments"]) for c in message["tool_calls"]] == [
+        {"q": "real"}
+    ]
+    assert not message["content"]
+    assert message["reasoning_content"] == (
+        _OPEN_FENCE.removeprefix(" to=self<|message|>") + quoted
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+@pytest.mark.parametrize("earlier", ["", "call", "commentary"])
+def test_tool_message_in_an_open_reasoning_fence_is_not_dropped_silently(
+    stream, finish_reason, earlier
+):
+    raw = _OPEN_FENCE + _EDIT
+    if earlier == "call":
+        raw = _EDIT.removeprefix("<|eom|>") + _NEXT + raw.removeprefix(" to=")
+    elif earlier == "commentary":
+        raw = _OPEN_FENCE + _NEXT + "commentary<|message|>Saving." + _EDIT
+    client, serving = client_for(raw)
+    serving._runtime._outputs[0].update(finish_reason=finish_reason, matched_stop="")
+    response = client.post("/v1/chat/completions", json=request({}, stream))
+    assert '"tool_calls":[' not in response.text
+    if finish_reason == "length":
+        message, finish = response_message(response, stream)
+        assert finish == "length" and not message["content"]
+    elif stream:
+        *_, error, done = response.text.split("\n\n")[:-1]
+        assert done == "data: [DONE]"
+        assert json.loads(error[6:])["error"]["code"] == "invalid_tool_output"
+        assert '"finish_reason"' not in response.text
+    else:
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "invalid_tool_output"
 
 
 @pytest.mark.parametrize("return_reasoning", [True, False])

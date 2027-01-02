@@ -161,6 +161,20 @@ CASES = [
         ambiguous=True,
     ),
     Case(
+        "unclosed_fence_with_two_messages",
+        (
+            header("self")
+            + "A quoted example:\n```text\n"
+            + NEXT
+            + header("commentary")
+            + "One."
+            + NEXT
+            + header("user")
+            + "Two.",
+        ),
+        ambiguous=True,
+    ),
+    Case(
         "unclosed_parameter_then_complete_candidate",
         (
             header("self")
@@ -250,7 +264,7 @@ PROSE_CASES = [
 ]
 
 # A documentation answer has a legitimate code block of its own. Its local
-# fence cannot settle an unresolved channel in the preceding private notes.
+# fence says nothing about the one left open in the preceding private notes.
 DOC_PREFIX = "Preparing the guide."
 DOC_CASES = [
     Case(
@@ -263,7 +277,9 @@ DOC_CASES = [
             + header("user")
             + f"Try this example:\n{fence}python\nprint('hello')\n{fence}",
         ),
-        content=DOC_PREFIX if prefix else "",
+        content=(DOC_PREFIX + "\n\n" if prefix else "")
+        + f"Try this example:\n{fence}python\nprint('hello')\n{fence}",
+        reasoning=f"Draft notes:\n{fence}text\nOutline.",
     )
     for name, fence in (("backticks", "```"), ("tildes", "~~~"))
     for prefix in (False, True)
@@ -750,6 +766,8 @@ async def test_native_http_scripted_turn(endpoints, case, stream):
                 "finish": [],
                 "error": ["invalid_tool_output"],
             }
+            if case.name == "unclosed_fence":
+                assert ordinary == selected
             continue
         expected = {
             "content": case.content,
@@ -773,22 +791,20 @@ async def test_native_http_scripted_turn(endpoints, case, stream):
 @pytest.mark.anyio
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "sse"])
 @pytest.mark.parametrize("case", DOC_CASES, ids=lambda c: c.name)
-async def test_documentation_answer_with_unresolved_private_fence(
+async def test_documentation_answer_after_an_open_private_fence(
     endpoints, case, stream
 ):
     i = SCRIPTS.index(case)
-    # The ordinary parser is a comparison, not authority to move bytes into a
-    # public channel on the constrained path. Neither arm needs a tool here.
-    ordinary = await ask(endpoints, i, False, stream, False)
-    selected = await ask(endpoints, i, True, stream, False)
-    assert not ordinary["calls"] and not ordinary["reasoning"]
-    assert selected == {
-        "content": case.content if stream else "",
-        "reasoning": "",
-        "calls": [],
-        "finish": [],
-        "error": ["invalid_tool_output"],
-    }
+    for enabled in (False, True):
+        for show, stop in ((False, None), (True, None), (False, " example")):
+            actual = await ask(endpoints, i, enabled, stream, show, stop=stop)
+            assert actual == {
+                "content": case.content.partition(stop)[0] if stop else case.content,
+                "reasoning": case.reasoning if show else "",
+                "calls": [],
+                "finish": ["stop"],
+                "error": [],
+            }, (enabled, show, stop)
 
 
 @pytest.mark.anyio
@@ -1143,35 +1159,14 @@ async def test_recipe_stop_scope(endpoints, stream, case):
 @pytest.mark.parametrize("case", RECIPE_FENCE_CASES, ids=lambda c: c.name)
 async def test_recipe_markdown_fence(endpoints, stream, case):
     i = SCRIPTS.index(case)
-    ordinary = await ask(endpoints, i, False, stream, False)
-    selected = await ask(endpoints, i, True, stream, False)
-    if case.name.startswith("midline"):
-        assert ordinary == {
-            "content": "",
+    for enabled in (False, True):
+        assert await ask(endpoints, i, enabled, stream, False) == {
+            "content": "Add water.",
             "reasoning": "",
             "calls": [],
             "finish": ["stop"],
             "error": [],
         }
-        assert selected == {
-            "content": "",
-            "reasoning": "",
-            "calls": [],
-            "finish": [],
-            "error": ["invalid_tool_output"],
-        }
-    else:
-        assert (
-            ordinary
-            == selected
-            == {
-                "content": "Add water.",
-                "reasoning": "",
-                "calls": [],
-                "finish": ["stop"],
-                "error": [],
-            }
-        )
 
 
 @pytest.mark.anyio

@@ -18,10 +18,12 @@ from .framing import (
     body_spans,
     EOM,
     EOT,
+    HEADER_RE,
     MESSAGE_CONTROL,
     RECIPIENT,
     RESERVED_RECIPIENTS,
     START_CONTROL,
+    starts_fenced_reply,
 )
 from .tool_parsers.atem import AtemToolCallDetector, parameter_value_spans
 from .tool_parsers.schema import ToolOutputBudget, ToolOutputError
@@ -417,6 +419,38 @@ def _project_channels(
     return records, pending
 
 
+def _quoted_reply(turn, start, context):
+    """Split the reply off a final private message whose quotation never closed.
+
+    The worker keeps headers inside an open quotation private, because it could
+    still close. At a natural end it did not, and no authenticated message came
+    after it. If the last EOM precedes the only header made of dedicated tokens,
+    that header starts the reply.
+    """
+    headers = []
+    after = None
+    for pos, marker in turn.typed.items():
+        if pos < start or marker != EOM:
+            continue
+        after = pos + len(EOM)
+        header = HEADER_RE.match(turn.text, after)
+        if (
+            header
+            and after in turn.typed
+            and header.end() - len(MESSAGE_CONTROL) in turn.typed
+        ):
+            headers.append(header)
+    if not starts_fenced_reply(headers) or headers[0].start() != after:
+        return None
+    [header] = headers
+    name = header.group(1)
+    body = turn.reserved_body(name, header.end(), len(turn.text), context)
+    return [
+        ("self", turn.text[start : header.start() - len(EOM)], False),
+        (name, body, False),
+    ]
+
+
 def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
     """Return ordered (recipient, body text, committed tool body?) records.
 
@@ -434,7 +468,7 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
     channels = _channel_headers(
         preamble, receipt, ids, markers, names | RESERVED_RECIPIENTS, turn
     )
-    return _project_channels(
+    records, pending = _project_channels(
         turn,
         channels,
         bodies,
@@ -443,6 +477,13 @@ def native_channels(tokenizer, names, preamble, output, stats, *, context=None):
         length_limited,
         context,
     )
+    if receipt.unresolved_self_transition and receipt.tool_set_from_self is None:
+        if not channels or channels[-1][2] != "self":
+            invalid()
+        start = turn.offsets[channels[-1][1]]
+        if not length_limited and (reply := _quoted_reply(turn, start, context)):
+            records[-1:] = reply
+    return records, pending
 
 
 def _self_origin(result, channels, names, context):
@@ -450,8 +491,8 @@ def _self_origin(result, channels, names, context):
     if result.unresolved_self_transition or origin is not None:
         context.skip_replay = True
         if origin is None:
-            if not channels or channels[-1][0] != "self":
-                invalid()
+            if channels[-1][0] != "self":
+                return None  # native_channels found the reply it was hiding.
             origin = len(channels) - 1
         elif (
             not result.unresolved_self_transition

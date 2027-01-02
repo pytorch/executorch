@@ -9,7 +9,7 @@ from executorch.examples.llm_server.python.protocol import DeltaMessage
 from executorch.examples.llm_server.python.stop_matcher import StopMatcher
 
 from .atem_stream import AtemText
-from .framing import MESSAGE_CONTROL, START_CONTROL
+from .framing import EOM, MESSAGE_CONTROL, START_CONTROL
 
 from .tool_parsers.schema import ToolOutputError
 
@@ -26,6 +26,7 @@ class LiveProjection:
         self.seq = 0
         self.role = "hidden"
         self.marker_tail = ""
+        self.quoted = []  # reasoning from a literal <|eom|> on: a reply may start there
         self.seen_visible = self.seen_reasoning = self.started = self.stopped = False
         self.space = []  # undecidable strip whitespace; fragments, not quadratic joins
 
@@ -87,10 +88,32 @@ class LiveProjection:
             self.space.clear()
         return delta
 
+    def _private(self, text):
+        # The reply can start inside a quotation that reasoning left open. Hold
+        # the text from there until another message or the terminal receipt.
+        if self.quoted:
+            self.quoted.append(text)
+            return None
+        text = self.marker_tail + text
+        self.marker_tail = ""
+        cut = text.find(EOM)
+        if cut >= 0:
+            self.quoted.append(text[cut:])
+            return self._normalized(text[:cut])
+        i = text.rfind("<", max(0, len(text) - len(EOM) + 1))
+        if i >= 0 and EOM.startswith(text[i:]):
+            self.marker_tail = text[i:]
+            text = text[:i]
+        return self._normalized(text)
+
     def _end(self):
         delta = None
         if not self.stopped and self.role in ("user", "commentary"):
             delta = self._visible("", True)
+        elif self.role == "self":
+            delta = self._normalized(self.marker_tail + "".join(self.quoted))
+            self.marker_tail = ""
+            self.quoted.clear()
         self.space.clear()
         if self.matcher is not None:
             self.matcher.reset()
@@ -117,7 +140,7 @@ class LiveProjection:
             if role != "hidden":
                 text = frame[start:end]
                 delta = (
-                    self._normalized(text)
+                    self._private(text)
                     if role == "self"
                     else self._visible(text, False)
                 )

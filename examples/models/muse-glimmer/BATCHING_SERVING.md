@@ -614,10 +614,15 @@ Once a recipient is established, a subsequent header changes the recipient only
 after `<|eom|>` or `<|eot|>` and optional whitespace. A quoted header inside an
 ongoing message remains literal content, including when a real tool call follows
 the terminated message. Fenced examples retain their controls, including end
-markers. An unclosed fence keeps subsequent headers literal; a tool call after
-such a fence is deliberately not executed. Unexpected text between an end marker
-and the next header also keeps the existing recipient, so text after a malformed
-self-to-user transition may remain hidden reasoning. Conversely, a rejected
+markers. An unclosed fence keeps subsequent headers literal, with one exception:
+if private reasoning leaves a fence open and a single complete
+`<|start|>assistant to=user` or `to=commentary` message follows and ends the
+turn, that message is the reply. A tool call after an unclosed fence is
+deliberately not executed; if private reasoning opened the fence, the response
+fails with `invalid_tool_output` rather than losing the call silently.
+Unexpected text between an end marker and the next header also keeps the
+existing recipient, so text after a malformed self-to-user transition may remain
+hidden reasoning. Conversely, a rejected
 `to=self` header inside a visible message stays literal visible text, even when
 reasoning is hidden: visibility controls filter accepted reasoning channels,
 not header-like strings quoted in ordinary content. The rule applies to buffered
