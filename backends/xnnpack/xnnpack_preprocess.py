@@ -294,6 +294,8 @@ class XnnpackBackend(BackendDetails):
         for spec in compile_specs:
             if spec.key == "dqlinear_partitioner":
                 passes.append(ConvertToLinearPass)
+            else:
+                raise ValueError(f"Unknown XNNPACK compile spec: {spec.key!r}")
 
         # The partitioner accepts computed GEMM weights only because this pass folds them.
         passes = [FoldComputedParamsPass, *passes] if len(passes) > 0 else None
