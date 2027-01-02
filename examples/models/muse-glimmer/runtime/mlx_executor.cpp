@@ -65,10 +65,9 @@ MuseGlimmerMLXExecutor::MuseGlimmerMLXExecutor(
       module_(std::move(module)),
       ctl_(cache->as<cache::BatchControl>()),
       spec_(std::move(spec)),
-      embeddings_(
-          std::make_unique<MuseGlimmerModelEmbeddings>(
-              spec_,
-              std::move(pos_embed_path))),
+      embeddings_(std::make_unique<MuseGlimmerModelEmbeddings>(
+          spec_,
+          std::move(pos_embed_path))),
       max_sessions_(max_sessions) {}
 
 MuseGlimmerMLXExecutor::~MuseGlimmerMLXExecutor() = default;
