@@ -93,13 +93,10 @@ AOTITorchError aoti_torch_mps_addmm_out(
         return Error::InvalidArgument;
       }
 
-      // Detect transposed mat2 (column-major), same as aoti_torch_mps_mm_out.
-      bool mat2_is_transposed = false;
-      int64_t mat2_stride_0 = mat2_tensor->strides()[0];
-      int64_t mat2_stride_1 = mat2_tensor->strides()[1];
-      if (mat2_stride_0 == 1 && mat2_stride_1 != 1) {
-        mat2_is_transposed = true;
-      }
+      // Any operand can be transposed: the same memory, with the strides swapped.
+      const std::vector<int64_t> bias_order = get_memory_order(*bias_tensor);
+      const std::vector<int64_t> mat1_order = get_memory_order(*mat1_tensor);
+      const std::vector<int64_t> mat2_order = get_memory_order(*mat2_tensor);
 
       ETMetalStream* stream = getCurrentMetalStream();
       if (!stream) {
@@ -134,19 +131,14 @@ AOTITorchError aoti_torch_mps_addmm_out(
         throw std::runtime_error("Unsupported data type for addmm");
       }
 
-      NSArray<NSNumber*>* mat1Shape = @[ @(M), @(K) ];
-      NSArray<NSNumber*>* mat2PhysicalShape =
-          mat2_is_transposed ? @[ @(N), @(K) ] : @[ @(K), @(N) ];
-
-      // Bias may be 1-D [N] or 2-D [M, N]; feed its physical shape and rely on
-      // MPSGraph broadcasting in the addition.
-      NSMutableArray<NSNumber*>* biasShape = [NSMutableArray array];
-      for (size_t i = 0; i < static_cast<size_t>(bias_tensor->dim()); ++i) {
-        [biasShape addObject:@(bias_tensor->sizes()[i])];
-      }
+      // The shapes the operands have in memory. Bias may be 1-D [N] or 2-D [M, N];
+      // rely on MPSGraph broadcasting in the addition.
+      NSArray<NSNumber*>* mat1Shape = get_memory_shape(*mat1_tensor, mat1_order);
+      NSArray<NSNumber*>* mat2Shape = get_memory_shape(*mat2_tensor, mat2_order);
+      NSArray<NSNumber*>* biasShape = get_memory_shape(*bias_tensor, bias_order);
       if ([biasShape count] == 0) {
         // 0-D scalar bias.
-        [biasShape addObject:@(1)];
+        biasShape = @[ @(1) ];
       }
 
       // beta/alpha are baked into the cached MPSGraph as constants, so the
@@ -167,8 +159,12 @@ AOTITorchError aoti_torch_mps_addmm_out(
       for (size_t i = 0; i < static_cast<size_t>(bias_tensor->dim()); ++i) {
         cache_key.shape_params.push_back(bias_tensor->sizes()[i]);
       }
+      for (const auto* order : {&bias_order, &mat1_order, &mat2_order}) {
+        cache_key.shape_params.insert(
+            cache_key.shape_params.end(), order->begin(), order->end());
+      }
       cache_key.dtype = dtype;
-      cache_key.transpose_flag = mat2_is_transposed;
+      cache_key.transpose_flag = false;
 
       MPSGraph* mpsGraph = nullptr;
       MPSGraphTensor* addmmOutput = nil;
@@ -192,23 +188,22 @@ AOTITorchError aoti_torch_mps_addmm_out(
         mat1Placeholder = [mpsGraph placeholderWithShape:mat1Shape
                                                 dataType:mps_dtype
                                                     name:@"mat1"];
-        mat2Placeholder = [mpsGraph placeholderWithShape:mat2PhysicalShape
+        mat2Placeholder = [mpsGraph placeholderWithShape:mat2Shape
                                                 dataType:mps_dtype
-                                                    name:@"mat2_physical"];
+                                                    name:@"mat2"];
         biasPlaceholder = [mpsGraph placeholderWithShape:biasShape
                                                 dataType:mps_dtype
                                                     name:@"bias"];
 
-        MPSGraphTensor* mat2Logical = mat2Placeholder;
-        if (mat2_is_transposed) {
-          mat2Logical = [mpsGraph transposeTensor:mat2Placeholder
-                                        dimension:-2
-                                    withDimension:-1
-                                             name:@"mat2_transposed"];
-        }
+        MPSGraphTensor* mat1Logical =
+            permute_to_logical_shape(mpsGraph, mat1Placeholder, mat1_order);
+        MPSGraphTensor* mat2Logical =
+            permute_to_logical_shape(mpsGraph, mat2Placeholder, mat2_order);
+        MPSGraphTensor* biasLogical =
+            permute_to_logical_shape(mpsGraph, biasPlaceholder, bias_order);
 
         MPSGraphTensor* mmOutput =
-            [mpsGraph matrixMultiplicationWithPrimaryTensor:mat1Placeholder
+            [mpsGraph matrixMultiplicationWithPrimaryTensor:mat1Logical
                                             secondaryTensor:mat2Logical
                                                        name:@"matmul"];
 
@@ -223,11 +218,11 @@ AOTITorchError aoti_torch_mps_addmm_out(
         }
 
         // beta * self(bias)
-        MPSGraphTensor* scaledBias = biasPlaceholder;
+        MPSGraphTensor* scaledBias = biasLogical;
         if (beta != 1.0) {
           MPSGraphTensor* betaConst =
               [mpsGraph constantWithScalar:beta dataType:mps_dtype];
-          scaledBias = [mpsGraph multiplicationWithPrimaryTensor:biasPlaceholder
+          scaledBias = [mpsGraph multiplicationWithPrimaryTensor:biasLogical
                                                  secondaryTensor:betaConst
                                                             name:@"beta_scale"];
         }
@@ -253,7 +248,7 @@ AOTITorchError aoti_torch_mps_addmm_out(
                                                dataType:mps_dtype];
       MPSGraphTensorData* mat2Data =
           [[MPSGraphTensorData alloc] initWithMTLBuffer:mat2_buffer
-                                                  shape:mat2PhysicalShape
+                                                  shape:mat2Shape
                                                dataType:mps_dtype];
       MPSGraphTensorData* biasData =
           [[MPSGraphTensorData alloc] initWithMTLBuffer:bias_buffer

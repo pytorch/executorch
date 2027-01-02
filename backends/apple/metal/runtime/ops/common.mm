@@ -8,6 +8,9 @@
 
 #include <executorch/backends/apple/metal/runtime/ops/common.h>
 
+#include <algorithm>
+#include <numeric>
+
 namespace executorch {
 namespace backends {
 namespace metal {
@@ -38,6 +41,44 @@ id<MTLBuffer> allocate_mtl_buffer(void** data_ptr, size_t size_bytes) {
     throw std::runtime_error("Failed to look up allocated Metal buffer");
   }
   return it->second;
+}
+
+std::vector<int64_t> get_memory_order(const Tensor& tensor) {
+  if (is_row_major_dense(tensor)) {
+    // Dimensions of size one keep their place, whatever their stride, so that
+    // equal layouts share a cached graph.
+    std::vector<int64_t> order(tensor.dim());
+    std::iota(order.begin(), order.end(), 0);
+    return order;
+  }
+  const auto dim_order = tensor.dim_order();
+  return std::vector<int64_t>(dim_order.begin(), dim_order.end());
+}
+
+NSArray<NSNumber*>* get_memory_shape(
+    const Tensor& tensor,
+    const std::vector<int64_t>& memory_order) {
+  NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:memory_order.size()];
+  for (int64_t d : memory_order) {
+    [shape addObject:@(tensor.sizes()[d])];
+  }
+  return shape;
+}
+
+MPSGraphTensor* permute_to_logical_shape(
+    MPSGraph* graph,
+    MPSGraphTensor* input,
+    std::vector<int64_t> memory_order) {
+  // Swaps pairs of dimensions: transposeTensor:permutation: needs macOS 13.
+  for (size_t i = 0; i < memory_order.size(); ++i) {
+    const size_t from = std::find(memory_order.begin(), memory_order.end(), (int64_t)i) -
+        memory_order.begin();
+    if (from != i) {
+      input = [graph transposeTensor:input dimension:i withDimension:from name:nil];
+      std::swap(memory_order[i], memory_order[from]);
+    }
+  }
+  return input;
 }
 
 } // namespace metal
