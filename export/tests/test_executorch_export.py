@@ -32,3 +32,36 @@ class TestExecutorchExport(unittest.TestCase):
         )
 
         self.assertTrue(len(export_session.get_pte_buffer()) != 0)
+
+    def test_default_export_recipe(self) -> None:
+        class SimpleModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.linear: torch.nn.Module = torch.nn.Linear(10, 10)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.linear(x)
+
+        model = SimpleModel()
+        example_inputs = [(torch.rand(1, 10),)]
+        control_session = export(
+            model=model,
+            example_inputs=example_inputs,
+            export_recipe=ExportRecipe(),
+        )
+
+        cases = {
+            "omitted": export(model=model, example_inputs=example_inputs),
+            "none": export(
+                model=model, example_inputs=example_inputs, export_recipe=None
+            ),
+        }
+
+        for label, session in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(session._export_recipe, ExportRecipe())
+                self.assertEqual(
+                    list(session.get_stage_artifacts().keys()),
+                    list(control_session.get_stage_artifacts().keys()),
+                )
+                self.assertGreater(len(session.get_pte_buffer()), 0)

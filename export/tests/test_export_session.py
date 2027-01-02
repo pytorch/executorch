@@ -317,6 +317,50 @@ class TestExportSessionCoreFlow(unittest.TestCase):
         )
         self.assertFalse(session._run_context["generate_etrecord"])
 
+    def test_default_export_recipe_when_omitted_or_none(self) -> None:
+        control = ExportSession(
+            model=self.model,
+            example_inputs=self.example_inputs,
+            export_recipe=ExportRecipe(),
+        )
+
+        sessions = {
+            "omitted": ExportSession(
+                model=self.model,
+                example_inputs=self.example_inputs,
+            ),
+            "none": ExportSession(
+                model=self.model,
+                example_inputs=self.example_inputs,
+                export_recipe=None,
+            ),
+        }
+
+        for label, session in sessions.items():
+            with self.subTest(case=label):
+                self.assertEqual(session._export_recipe, ExportRecipe())
+                self.assertIs(
+                    session._run_context["export_recipe"], session._export_recipe
+                )
+                self.assertEqual(session._pipeline_stages, control._pipeline_stages)
+                self.assertListEqual(
+                    list(session.get_all_registered_stages().keys()),
+                    list(control.get_all_registered_stages().keys()),
+                )
+                self.assertFalse(session._run_context["generate_etrecord"])
+
+        self.assertIsNot(
+            sessions["omitted"]._export_recipe, sessions["none"]._export_recipe
+        )
+
+        etrecord_session = ExportSession(
+            model=self.model,
+            example_inputs=self.example_inputs,
+            export_recipe=None,
+            generate_etrecord=True,
+        )
+        self.assertTrue(etrecord_session._run_context["generate_etrecord"])
+
     def test_stage_registry_unknown_stage_type(self) -> None:
         # Test error handling for unknown stage types in pipeline
         unknown_stage_type = Mock()
