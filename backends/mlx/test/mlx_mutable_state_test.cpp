@@ -121,6 +121,8 @@ int main() {
 
   owner.destroy_session(tokA.get());
   owner.destroy_session(tokB.get());
+  // Ending a session returns its buffers from MLX's buffer cache.
+  CHECK(::mlx::core::get_cache_memory() == 0);
   mutable_state_forget_handle(handle);
 
   if (g_failures == 0) {

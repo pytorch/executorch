@@ -802,6 +802,32 @@ TEST(MLXSequenceControlFactoryTest, RejectsUnequalPersistentGrowth) {
   }
 }
 
+// A runner can drop the KV cache after every delegate using it was destroyed,
+// so deleting a factory-built cache must empty MLX's buffer cache.
+TEST(MLXSequenceControlFactoryTest, DeletingCacheEmptiesBufferCache) {
+  using namespace ::mlx::core;
+  auto args = flat_config(512, 2, 4, 64, static_cast<int>(ScalarType::Float));
+  args.config.max_write = 128;
+  auto built = cache::CacheFactory::global().build(
+      kMLXBackendId, cache::kind::kSingle, args.geometry, args.config);
+  ASSERT_TRUE(built.ok());
+  std::shared_ptr<cache::Cache> owner = std::move(*built);
+  {
+    auto* attention = owner->as<MLXCache>();
+    ASSERT_NE(attention, nullptr);
+    std::vector<int32_t> positions(128);
+    std::iota(positions.begin(), positions.end(), 0);
+    const auto x = ones({1, 4, 128, 64}, float32);
+    for (int layer = 0; layer < 2; ++layer) {
+      eval(attention->attend(layer, positions, x, x, x, 1.0f, {}));
+    }
+  }
+  synchronize();
+  ASSERT_GT(get_cache_memory(), 0u);
+  owner.reset();
+  EXPECT_EQ(get_cache_memory(), 0u);
+}
+
 class MLXSequenceStorageCloneTest : public ::testing::Test {
  protected:
   void SetUp() override {

@@ -13,6 +13,8 @@
 
 #include <executorch/runtime/platform/log.h>
 
+#include <mlx/memory.h>
+
 #include <mutex>
 #include <unordered_map>
 
@@ -84,15 +86,23 @@ MutableStateContext mutable_state_create_context() {
 }
 
 void mutable_state_destroy_context(MutableStateContext ctx) {
-  std::lock_guard<std::mutex> g(registry_mutex());
-  auto it = contexts().find(ctx);
-  if (it == contexts().end()) {
-    return;
+  bool freed_buffers = false;
+  {
+    std::lock_guard<std::mutex> g(registry_mutex());
+    auto it = contexts().find(ctx);
+    if (it == contexts().end()) {
+      return;
+    }
+    for (const auto& kv : it->second.handles) {
+      handle_ctx().erase(kv.first);
+    }
+    freed_buffers = !it->second.sessions.empty();
+    contexts().erase(it);
   }
-  for (const auto& kv : it->second.handles) {
-    handle_ctx().erase(kv.first);
+  if (freed_buffers) {
+    // Return the sessions' buffers from MLX's buffer cache to the system.
+    ::mlx::core::clear_cache();
   }
-  contexts().erase(it);
 }
 
 void mutable_state_begin_load(MutableStateContext ctx) {
@@ -223,12 +233,24 @@ Result<int> mutable_state_create_session(MutableStateContext ctx) {
 }
 
 void mutable_state_destroy_session(MutableStateContext ctx, int token) {
-  std::lock_guard<std::mutex> g(registry_mutex());
-  auto it = contexts().find(ctx);
-  if (it == contexts().end()) {
-    return;
+  bool freed_buffers = false;
+  {
+    std::lock_guard<std::mutex> g(registry_mutex());
+    auto it = contexts().find(ctx);
+    if (it == contexts().end()) {
+      return;
+    }
+    auto session = it->second.sessions.find(token);
+    if (session == it->second.sessions.end()) {
+      return;
+    }
+    freed_buffers = !session->second.empty();
+    it->second.sessions.erase(session);
   }
-  it->second.sessions.erase(token);
+  if (freed_buffers) {
+    // Return the session's buffers from MLX's buffer cache to the system.
+    ::mlx::core::clear_cache();
+  }
 }
 
 void mutable_state_set_active(MutableStateContext ctx, int token) {
