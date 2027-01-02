@@ -9,6 +9,7 @@
 #include <executorch/backends/mlx/runtime/backend_options.h>
 #include <executorch/examples/models/muse-glimmer/runtime/mlx_executor.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
+#include <executorch/extension/llm/batching/token_constraint.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <nlohmann/json.hpp>
@@ -18,11 +19,22 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace executorch::extension::llm {
+struct MLXExecutorTestPeer {
+  static size_t pending_hidden_bytes(
+      const MuseGlimmerMLXExecutor& executor,
+      batching::SessionId owner) {
+    return executor.sessions_.at(owner).hidden.size();
+  }
+};
+} // namespace executorch::extension::llm
 
 namespace llm = executorch::extension::llm;
 namespace b = llm::batching;
@@ -145,6 +157,406 @@ void check_packed_replay(const std::string& path) {
   require(
       forward(*executor, *b, 7, {7}).size() == 4,
       "closing another owner changed state");
+}
+
+// An empty row is a routine provider refusal; kFree certifies the whole row.
+// Forks keep their own prefix index but share fill counts, so a test can also
+// detect work on an unreachable suffix or an unnecessarily materialized mask.
+class FixtureCursor final : public b::TokenConstraint {
+ public:
+  static constexpr b::Token kFree = std::numeric_limits<b::Token>::max();
+  enum class Refusal { None, Fork, Accept };
+  explicit FixtureCursor(
+      std::vector<Tokens> rows,
+      Refusal refusal = Refusal::None)
+      : rows_(std::move(rows)),
+        refusal_(refusal),
+        fills(std::make_shared<std::vector<size_t>>(rows_.size())) {}
+  std::unique_ptr<b::TokenConstraint> fork() const override {
+    return refusal_ == Refusal::Fork ? nullptr
+                                     : std::make_unique<FixtureCursor>(*this);
+  }
+  bool terminated() const override {
+    return position == rows_.size();
+  }
+  bool unrestricted_next() const noexcept override {
+    return !terminated() && rows_[position].size() == 1 &&
+        rows_[position][0] == kFree;
+  }
+  bool accept(b::Token id) override {
+    if (refusal_ == Refusal::Accept || terminated())
+      return false;
+    const auto& row = rows_[position];
+    if (!unrestricted_next() &&
+        std::find(row.begin(), row.end(), id) == row.end())
+      return false;
+    ++position;
+    return true;
+  }
+  bool fill_mask(int32_t* bits, size_t count) const override {
+    if (terminated())
+      return false;
+    ++fills->at(position);
+    if (unrestricted_next()) {
+      std::fill_n(bits, count, -1);
+      return true;
+    }
+    if (rows_[position].empty())
+      return false;
+    std::fill_n(bits, count, 0);
+    for (auto id : rows_[position]) {
+      if (id / 32 >= count)
+        return false;
+      bits[id / 32] |= uint32_t{1} << (id % 32);
+    }
+    return true;
+  }
+
+ private:
+  std::vector<Tokens> rows_;
+  Refusal refusal_;
+
+ public:
+  std::shared_ptr<std::vector<size_t>> fills;
+  size_t position = 0;
+};
+
+void check_constrained_prefixes(b::Executor& executor) {
+  const auto sid = executor.open_session();
+  require(sid.has_value(), "prefix owner unavailable");
+  auto cursor = std::make_shared<FixtureCursor>(
+      std::vector<Tokens>{{8}, {7}, {9}, {7}, {7}, {7}, {8}, {7}, {7}});
+  b::SamplingParams params;
+  params.constraint = cursor;
+  executor.set_sampling(*sid, params, 42);
+  int pos = 0;
+  Tokens pending{1, 2};
+  for (const Tokens& expected :
+       std::vector<Tokens>{{8, 7, 9}, {7, 7, 7, 8}, {7, 7}}) {
+    const auto before = cursor->position;
+    b::BatchOutput out;
+    require(
+        executor.execute({{input(*sid, pos, pending)}}, out),
+        "constrained greedy round failed");
+    require(
+        out.outputs.size() == 1 && out.outputs[0] &&
+            !out.outputs[0]->constraint_failed &&
+            out.outputs[0]->tokens == expected,
+        "wrong masked correction/bonus/terminal");
+    require(
+        cursor->position == before,
+        "executor advanced the generation owner's cursor");
+    for (auto id : expected)
+      require(cursor->accept(id), "Runner could not retain the output");
+    pos += static_cast<int>(pending.size() + expected.size() - 1);
+    pending = {expected.back()};
+  }
+  require(cursor->terminated(), "terminal proposal was not retained");
+  executor.close_session(*sid);
+}
+
+void check_constraint_isolation(b::Executor& executor, bool speculative) {
+  for (const bool late : {false, true}) {
+    const auto bad = executor.open_session(), good = executor.open_session();
+    require(bad && good, "isolation owners unavailable");
+    // Proposals are 7. Force 8 then correction 9: the failing third row is
+    // unreachable until that correction comes back as the next input anchor.
+    auto cursor = std::make_shared<FixtureCursor>(
+        late ? std::vector<Tokens>{{8}, {9}, {}} : std::vector<Tokens>{{}});
+    b::SamplingParams law;
+    law.constraint = cursor;
+    executor.set_sampling(*bad, law, 42);
+    executor.set_sampling(*good, {}, 42);
+    b::BatchOutput out;
+    b::BatchInput batch{{input(*bad, 0, {1, 2}), input(*good, 0, {3, 4})}};
+    int good_pos = 0, bad_pos = 0;
+    Tokens bad_input{1, 2};
+    for (int cycle = 0;; ++cycle) {
+      const int bad_row = cycle % 2, peer = 1 - bad_row;
+      require(
+          executor.execute(batch, out),
+          "one unavailable mask failed the shared MLX batch");
+      require(
+          out.outputs.size() == 2 && out.outputs[bad_row] && out.outputs[peer],
+          "missing owner result");
+      const auto& failed = *out.outputs[bad_row];
+      const auto& healthy = *out.outputs[peer];
+      require(
+          failed.sid == *bad && healthy.sid == *good,
+          "result associated with wrong owner");
+      require(
+          !healthy.constraint_failed &&
+              healthy.tokens == Tokens(speculative ? (cycle ? 4 : 5) : 1, 7),
+          "healthy owner changed beside failed mask");
+      good_pos += static_cast<int>((cycle ? 1 : 2) + healthy.tokens.size() - 1);
+      if (!late || cursor->position == 2) {
+        require(
+            failed.constraint_failed && failed.tokens.empty(),
+            "failed owner leaked a provisional token");
+        require(!executor.clone(*bad, 1), "failed owner still cloneable");
+        break;
+      }
+      const Tokens expected =
+          speculative ? Tokens{8, 9} : Tokens{cursor->position == 0 ? 8u : 9u};
+      require(
+          !failed.constraint_failed && failed.tokens == expected,
+          "unreached provider refusal broke correction");
+      require(
+          cursor->fills->at(2) == 0,
+          "executor filled a mask on a rejected suffix");
+      for (auto id : expected)
+        require(
+            cursor->accept(id), "unexpected correction when retaining output");
+      bad_pos += static_cast<int>(bad_input.size() + expected.size() - 1);
+      bad_input = {expected.back()};
+      batch.inputs = {
+          input(*bad, bad_pos, bad_input), input(*good, good_pos, {7})};
+      if (!bad_row)
+        std::reverse(batch.inputs.begin(), batch.inputs.end());
+    }
+    executor.close_session(*bad);
+    require(
+        executor.execute({{input(*good, good_pos, {7})}}, out),
+        "peer could not continue after close");
+    require(
+        out.outputs.at(0) &&
+            out.outputs[0]->tokens == Tokens(speculative ? 4 : 1, 7),
+        "peer cache frontier changed after failed owner closed");
+    executor.close_session(*good);
+  }
+}
+
+void check_free_passthrough(
+    b::Executor& executor,
+    const b::SamplingParams& params) {
+  const auto free = executor.open_session(), plain = executor.open_session();
+  require(free && plain, "free-row owners unavailable");
+  auto cursor = std::make_shared<FixtureCursor>(
+      std::vector<Tokens>(12, Tokens{FixtureCursor::kFree}));
+  auto law = params;
+  law.constraint = cursor;
+  executor.set_sampling(*free, law, 42);
+  executor.set_sampling(*plain, params, 42);
+  int pos = 0;
+  Tokens pending{1, 2};
+  for (int round = 0; round < 2; ++round) {
+    b::BatchOutput out;
+    require(
+        executor.execute(
+            {{input(*free, pos, pending), input(*plain, pos, pending)}}, out),
+        "free row queried an unavailable mask");
+    require(
+        out.outputs.size() == 2 && out.outputs[0] && out.outputs[1] &&
+            !out.outputs[0]->constraint_failed &&
+            !out.outputs[1]->constraint_failed &&
+            !out.outputs[0]->tokens.empty() &&
+            out.outputs[0]->tokens == out.outputs[1]->tokens,
+        "all-free draw differs from plain draw with identical key");
+    for (auto id : out.outputs[0]->tokens)
+      require(cursor->accept(id), "invalid free output");
+    pos += static_cast<int>(pending.size() + out.outputs[0]->tokens.size() - 1);
+    pending = {out.outputs[0]->tokens.back()};
+  }
+  require(
+      std::all_of(
+          cursor->fills->begin(),
+          cursor->fills->end(),
+          [](auto n) { return n == 0; }),
+      "unrestricted row was materialized");
+  executor.close_session(*free);
+  executor.close_session(*plain);
+}
+
+void check_masked_sampling(
+    b::Executor& target,
+    b::Executor& spec,
+    const b::SamplingParams& params) {
+  // 7 is the unmasked winner. Renormalizing the controlled target over 8,9
+  // must happen before either filter, and applies to corrections and bonuses.
+  constexpr int kSeeds = 64;
+  std::array<int, 2> counts{};
+  for (int first = 0; first < kSeeds; first += 4) {
+    std::array<std::vector<Tokens>, 2> predictions;
+    for (int mode = 0; mode < 2; ++mode) {
+      auto& e = mode ? spec : target;
+      std::array<b::SessionId, 4> owners;
+      std::array<std::shared_ptr<FixtureCursor>, 4> cursors;
+      b::BatchInput batch;
+      for (size_t j = 0; j < 4; ++j) {
+        const auto sid = e.open_session();
+        require(sid.has_value(), "sample owner unavailable");
+        owners[j] = *sid;
+        cursors[j] = std::make_shared<FixtureCursor>(
+            std::vector<Tokens>(8, Tokens{8, 9}));
+        auto law = params;
+        law.constraint = cursors[j];
+        e.set_sampling(*sid, law, first + j);
+        batch.inputs.push_back(input(*sid, 0, {1, 2}));
+        predictions[mode].emplace_back();
+      }
+      const int rounds = mode ? 1 : 5;
+      for (int round = 0; round < rounds; ++round) {
+        b::BatchOutput out;
+        require(e.execute(batch, out), "MLX masked sampling failed");
+        require(out.outputs.size() == 4, "missing masked sample owners");
+        batch.inputs.clear();
+        for (size_t j = 0; j < 4; ++j) {
+          const auto& r = out.outputs[j];
+          require(
+              r && !r->constraint_failed && r->sid == owners[j] &&
+                  !r->tokens.empty(),
+              "missing masked sample");
+          for (auto id : r->tokens) {
+            require(id == 8 || id == 9, "sample outside allowed support");
+            require(
+                cursors[j]->accept(id),
+                "executor mutated canonical sample cursor");
+            predictions[mode][j].push_back(id);
+          }
+          batch.inputs.push_back(
+              input(owners[j], 2 + round, {r->tokens.back()}));
+        }
+      }
+      for (auto sid : owners)
+        e.close_session(sid);
+    }
+    for (size_t j = 0; j < 4; ++j) {
+      const auto& reference = predictions[0][j];
+      const auto& burst = predictions[1][j];
+      require(
+          reference.size() == 5 && burst.size() >= 2 && burst.size() <= 5 &&
+              std::equal(burst.begin(), burst.end(), reference.begin()),
+          "constrained DFlash does not equal same-key target-only draws");
+      for (auto t : reference)
+        ++counts[t - 8];
+    }
+  }
+  const double diff = 64 * (std::tanh(31.5 / 64) - std::tanh(31.0 / 64));
+  const double p8 = 1 / (1 + std::exp(-diff / params.temperature));
+  const int draws = counts[0] + counts[1];
+  if (params.top_p > 0 && params.top_p < p8) {
+    require(counts[1] == 0, "nucleus filter returned excluded token");
+  } else {
+    require(counts[0] && counts[1], "masked policy collapsed to a singleton");
+    require(
+        std::abs(counts[0] / double(draws) - p8) <
+            5 * std::sqrt(p8 * (1 - p8) / draws) + 0.01,
+        "masked distribution does not renormalize over allowed tokens");
+  }
+  std::cout << "masked MLX sampling: T=" << params.temperature
+            << " top_k=" << params.top_k << " top_p=" << params.top_p
+            << " counts[8,9]=" << counts[0] << ',' << counts[1] << '\n';
+}
+
+// Use the target callback's production sampler and result adapter. Invalid raw
+// logits leave one missing prediction, with or without a free cursor; a valid
+// row with an unavailable constraint is a distinct, typed error instead.
+void check_target_slots() {
+  llm::MLXRowSampler sampler;
+  FixtureCursor free(std::vector<Tokens>{{FixtureCursor::kFree}}),
+      unavailable(std::vector<Tokens>{{}});
+  FixtureCursor peer(std::vector<Tokens>{{1}});
+  const float healthy[] = {4.f, 1.f};
+  for (const b::TokenConstraint* cursor :
+       std::array<const b::TokenConstraint*, 2>{nullptr, &free}) {
+    const float bad[] = {std::numeric_limits<float>::quiet_NaN(), 1.f};
+    const auto sampled = sampler.sample(bad, 2, {}, 42, 2, cursor);
+    require(
+        sampled == llm::MLXSample{llm::MLXSampleError::InvalidLogits},
+        "bad model logits mislabeled as a constraint refusal");
+    const auto missing = llm::mlx_target_output(10, sampled);
+    const auto next = llm::mlx_target_output(
+        11, sampler.sample(healthy, 2, {}, 42, 2, &peer));
+    require(
+        !missing && next && next->sid == 11 && !next->constraint_failed &&
+            next->tokens == Tokens{1},
+        "unavailable raw target row affected its peer or returned an error token");
+  }
+  const auto failed = llm::mlx_target_output(
+      10, sampler.sample(healthy, 2, {}, 42, 2, &unavailable));
+  require(
+      failed && failed->sid == 10 && failed->constraint_failed &&
+          failed->tokens.empty(),
+      "valid target row lost its provider refusal");
+}
+
+void check_preamble_anchor_disposition(llm::MuseGlimmerMLXExecutor& executor) {
+  using Peer = llm::MLXExecutorTestPeer;
+  using Refusal = FixtureCursor::Refusal;
+  const Tokens prompt{1, 2};
+  // The reference consumes only the target prefill. A terminal prediction or
+  // an unavailable fork must leave the same hidden context pending for that
+  // owner.
+  const auto ref = executor.open_session();
+  require(ref.has_value(), "reference allocation failed");
+  b::BatchOutput out;
+  auto prefill = input(*ref, 0, prompt);
+  prefill.produce_output = false;
+  require(executor.execute({{prefill}}, out), "reference prefill failed");
+  auto hidden = Peer::pending_hidden_bytes(executor, *ref);
+  require(hidden != 0, "reference produced no hidden context");
+  executor.close_session(*ref);
+  for (auto refusal : {Refusal::None, Refusal::Fork, Refusal::Accept}) {
+    const auto owner = executor.open_session(), good = executor.open_session();
+    require(owner && good, "anchor owners unavailable");
+    auto cursor =
+        std::make_shared<FixtureCursor>(std::vector<Tokens>{{8}}, refusal);
+    b::SamplingParams p;
+    p.constraint = cursor;
+    executor.set_sampling(*owner, p, 42);
+    executor.set_sampling(*good, {}, 42);
+    require(
+        executor.execute(
+            {{input(*owner, 0, prompt), input(*good, 0, prompt)}}, out),
+        "terminal or refused anchor aborted its batch");
+    const auto& result = out.outputs.at(0);
+    const auto& other = out.outputs.at(1);
+    require(
+        result && result->sid == *owner && other && other->sid == *good &&
+            !other->constraint_failed && other->tokens == Tokens(5, 7),
+        "anchor disposition lost the healthy owner's verified burst");
+    if (refusal == Refusal::None)
+      require(
+          !result->constraint_failed && result->tokens == Tokens{8},
+          "terminal anchor emitted a draft/bonus");
+    else
+      require(
+          result->constraint_failed && result->tokens.empty(),
+          "refused fork/anchor published a prediction");
+    require(
+        cursor->position == 0 &&
+            Peer::pending_hidden_bytes(executor, *owner) == hidden,
+        "terminal or refused anchor consumed the owner's pending context");
+    executor.close_session(*owner);
+    executor.close_session(*good);
+  }
+}
+
+void check_constraints(const std::string& root) {
+  const auto path = root + "/reject_-1/model.pte";
+  auto target = create(path, 0, false);
+  auto spec = create(path, 3);
+  require(
+      target->supports_token_constraints() &&
+          spec->supports_token_constraints(),
+      "MLX executor does not support constraints");
+  check_target_slots();
+  check_preamble_anchor_disposition(
+      static_cast<llm::MuseGlimmerMLXExecutor&>(*spec));
+  check_constrained_prefixes(*spec);
+  check_constraint_isolation(*target, false);
+  check_constraint_isolation(*spec, true);
+  for (auto policy :
+       {b::SamplingParams{},
+        b::SamplingParams{0.8f, 1.0f, 0},
+        b::SamplingParams{0.8f, 0.95f, 2},
+        b::SamplingParams{0.8f, 0.55f, 0}}) {
+    check_free_passthrough(*target, policy);
+    check_free_passthrough(*spec, policy);
+    if (policy.temperature > 0)
+      check_masked_sampling(*target, *spec, policy);
+  }
+  std::cout << "Native MLX constrained target and DFlash checks passed\n";
 }
 
 void check_input_anchors(const std::string& path) {
@@ -885,8 +1297,15 @@ void check_draft_numerics(const std::string& directory, int proposals) {
 int main(int argc, char** argv) {
   executorch::runtime::runtime_init();
   try {
-    require(argc == 2, "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY");
+    const bool only_constraints =
+        argc == 3 && std::string(argv[2]) == "--constraints-only";
+    require(
+        argc == 2 || only_constraints,
+        "usage: muse_glimmer_mlx_dflash_test FIXTURE_DIRECTORY [--constraints-only]");
     const std::string root = argv[1];
+    check_constraints(root);
+    if (only_constraints)
+      return 0;
     check_selector_metadata(root + "/nonconstant_selector.pte");
     {
       auto executor = create(root + "/single_proposal/model.pte", 1);
