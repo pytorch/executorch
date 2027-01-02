@@ -81,14 +81,50 @@ The native smoke test opens the PTE through the production factory and checks
 two sessions' tokens and cache positions across two decode rounds. A skipped
 case fails the target. The full Python suites are available with `--extended-tests`.
 
+The runtime-column probe exports one model per KV format. For each export, it
+compares dynamic column growth and compaction with fixed-width storage using
+identical queries and checks logits, sparse history retention, and CUDA graph
+reuse. The packed q4 export uses BF16 on its sliding-window layer. The native
+CUDA test can reuse both exports from `ET_KV_COLUMNS_TINY_DIR`.
+
+The probe binary is off by default (`MUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE`), and
+`make muse-glimmer-batching-cuda` does not build it. Configure the same build
+tree with the option on and build the probe target first:
+
+```sh
+make muse-glimmer-batching-cuda
+cmake -S examples/models/muse-glimmer \
+  -B cmake-out/examples/models/muse-glimmer-batching \
+  -DMUSE_GLIMMER_BUILD_BATCHING=ON \
+  -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
+cmake --build cmake-out/examples/models/muse-glimmer-batching \
+  --target muse_glimmer_runtime_kv_probe --parallel
+```
+
+Then run the probe for each KV format:
+
+```sh
+export ET_KV_COLUMNS_TINY_DIR=$(mktemp -d)
+for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
+  python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+    --probe cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_runtime_kv_probe \
+    --output-dir "$ET_KV_COLUMNS_TINY_DIR" --kv-cache-dtype "$kv_dtype"
+done
+```
+
 The CUDA CI job exports the original tiny fixture and a DFlash2 fixture with
-the same synthetic Q4_K/Q6_K GGUF used by the MLX tests. From the checkout:
+the same synthetic Q4_K/Q6_K GGUF used by the MLX tests, each in the default
+cell layout and with `--kv-layout sequence`. From the checkout:
 
 ```sh
 export ET_MUSE_DFLASH_TINY_DIR=/tmp/muse-glimmer-dflash
 export ET_MUSE_DFLASH2_TINY_DIR=/tmp/muse-glimmer-dflash2
+export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash-sequence
+export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-sequence
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --output-dir "$ET_MUSE_DFLASH_TINY_DIR"
 python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --output-dir "$ET_MUSE_DFLASH2_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --kv-layout sequence --output-dir "$ET_MUSE_DFLASH_SEQUENCE_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --dflash2 --kv-layout sequence --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
 ctest --test-dir cmake-out/examples/models/muse-glimmer-batching -R '^muse_glimmer_cuda_dflash$' --output-on-failure --no-tests=error
 ```
 
@@ -98,5 +134,37 @@ a sliding-window boundary. A second fixture in `controlled/` forces one session
 to accept all three proposals and the other to accept one. Only the selected
 predecessor's row favors the expected next proposal. The native test checks the
 emitted tokens and cache positions, then reverses the packed order for the next
-round. A CUDA numerical test compares the lowered draft's tiled top-k IDs and
-all conditional scores with eager execution across one to four sessions.
+round. The sequence-layout DFlash2 fixture repeats these cases. With both the
+original DFlash and DFlash2 sequence fixtures, sessions are admitted while
+speculation runs, so the target's and the draft's KV columns grow, then all but
+one close and idle compaction moves the survivor's columns in both caches. At
+3, 7 and 15 proposals, each session must still match target-only greedy
+decoding, and proposal counts and accepted prefixes must match a run whose
+caches never resize; for the original DFlash every target and draft logit
+must match that run bit for bit. A CUDA numerical test compares the
+lowered draft's tiled top-k IDs and all conditional scores with eager execution
+across one to four sessions.
+
+`export_cuda_dflash_tiny.py --nvfp4-target` exports the DFlash2 fixture with
+an NVFP4 target (BF16 activations on attention and the LM head, NVFP4 on the
+FFN) in the sequence layout, marked with an `nvfp4_target` file, and
+`--kv-cache-dtype` sets its target KV cache. Buck's `run_cuda_dflash_native.py`
+exports it and runs the sequence greedy and grow-and-compact cases on it. By
+hand:
+
+```sh
+export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-nvfp4
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --nvfp4-target --kv-cache-dtype nvfp4 --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
+ET_MUSE_DFLASH_NEAR_TIE_GAP=0.1 cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_cuda_dflash_test \
+  --gtest_filter='CudaDFlash2Native.SequencePackedGreedyMatchesTargetOnly:CudaDFlash2Native.SequenceColumnsGrowAndCompactDuringSpeculation'
+```
+
+`ET_MUSE_DFLASH_NEAR_TIE_GAP=<g>`, with `0 < g <= 0.1`, applies only to a
+fixture with that marker: decode-shaped and multi-row target steps run
+different kernels, which accumulate in different orders on every GPU. A
+sequence may leave target-only greedy decoding once, where the target-only
+run's own logit row ranks the DFlash token second, less than `g` standard
+deviations below the greedy token; the rest of the sequence must then match
+target-only decoding teacher-forced on the DFlash tokens. Otherwise the tokens
+must match exactly. `run_cuda_dflash_native.py` sets `g = 0.1` for the
+NVFP4-target cases and clears an inherited value for the others.

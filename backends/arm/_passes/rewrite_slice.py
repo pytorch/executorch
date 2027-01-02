@@ -11,6 +11,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, ProxyValue
 
 from torch import SymInt
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 
 class RewriteSlicePass(ArmOpTargetedPass):
@@ -21,12 +22,19 @@ class RewriteSlicePass(ArmOpTargetedPass):
 
     def _normalize_slice_bound(
         self,
-        bound: int | None,
+        bound: int | SymInt | ProxyValue | None,
         dim_size: int | SymInt | ProxyValue,
         *,
         is_start: bool,
         meta,
     ) -> int | SymInt | ProxyValue:
+        if isinstance(bound, (SymInt, ProxyValue)):
+            value = bound.data if isinstance(bound, ProxyValue) else bound
+            if statically_known_true(value < 0):
+                bound = super().call_sym(operator.add, (dim_size, bound), meta)
+            return super().call_sym(
+                max, (super().call_sym(min, (bound, dim_size), meta), 0), meta
+            )
         if isinstance(dim_size, int):
             return (
                 slice(bound, None).indices(dim_size)[0]
@@ -48,16 +56,24 @@ class RewriteSlicePass(ArmOpTargetedPass):
             return super().call_operator(op, args, kwargs, meta, updated)
 
         if len(args) == 5 and args[4] != 1:
-            raise ValueError(
-                f"Only slice with 4 arguments and step of 1 is supported, got {len(args)} arguments and step {args[4]}"
-            )
-        input, dim, start, end = args[:4]
-        if isinstance(start, (SymInt, ProxyValue)) or isinstance(
-            end, (SymInt, ProxyValue)
-        ):
-            return super().call_operator(op, args, kwargs, meta, updated)
+            raise ValueError(f"Only slice step 1 is supported, got step {args[4]}")
+        input_tensor = args[0]
+        dim = args[1] if len(args) > 1 else 0
+        start = args[2] if len(args) > 2 else None
+        end = args[3] if len(args) > 3 else None
 
-        input_shape = input.data.shape
+        for bound in (start, end):
+            if isinstance(bound, (SymInt, ProxyValue)):
+                value = bound.data if isinstance(bound, ProxyValue) else bound
+                if not (
+                    statically_known_true(value < 0)
+                    or statically_known_true(value >= 0)
+                ):
+                    # Negative bounds are relative to the end of the dimension.
+                    # A range spanning both signs needs a runtime sign test.
+                    return super().call_operator(op, args, kwargs, meta, updated)
+
+        input_shape = input_tensor.data.shape
         size_list = list(meta.data["val"].shape)
         # TOSA SLICE rejects statically known non-positive sizes, including
         # dimensions that are not being sliced.
@@ -66,7 +82,7 @@ class RewriteSlicePass(ArmOpTargetedPass):
 
         dim_size = input_shape[dim]
         if isinstance(dim_size, SymInt):
-            dim_size = super().call_size_operator(input, dim, meta)
+            dim_size = super().call_size_operator(input_tensor, dim, meta)
         start_index = self._normalize_slice_bound(
             start, dim_size, is_start=True, meta=meta
         )
@@ -89,7 +105,7 @@ class RewriteSlicePass(ArmOpTargetedPass):
             )
         if any(isinstance(d, SymInt) for d in size_list):
             # Express sizes as ProxyValues to allow for symbolic shapes
-            input_shape_proxy = super().call_size_operator_all(input, meta)
+            input_shape_proxy = super().call_size_operator_all(input_tensor, meta)
             sizes = input_shape_proxy
             if isinstance(size_list[dim], SymInt):
                 size = super().call_sym(operator.sub, (end_index, start_index), meta)
@@ -107,7 +123,7 @@ class RewriteSlicePass(ArmOpTargetedPass):
 
         return super().call_operator(
             exir_ops.backend.tosa.SLICE.default,
-            (input, starts, sizes),
+            (input_tensor, starts, sizes),
             kwargs,
             meta,
             updated=True,

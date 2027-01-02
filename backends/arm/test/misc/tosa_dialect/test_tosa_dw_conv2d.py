@@ -237,7 +237,7 @@ def test_depthwise_conv2d_invalid_tosa_FP():
                 [1, 1],
             ),
             TosaValueError,
-            f"requires bias {torch.float16} to be of the same type as input {torch.float32}",
+            "FP32 accumulation and torch.float16 output",
         ),
     ]
     with TosaLoweringContext(tosa_spec), FakeTensorMode() as mode:

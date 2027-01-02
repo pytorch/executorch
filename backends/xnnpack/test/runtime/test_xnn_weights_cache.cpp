@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <executorch/backends/xnnpack/runtime/XNNPACKBackend.h>
 #include <executorch/backends/xnnpack/runtime/XNNWeightsCache.h>
 
 #include <executorch/runtime/executor/pte_data_map.h>
@@ -20,12 +21,22 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <cerrno>
+#include <csignal>
+#endif
 #include <xnnpack.h>
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <thread>
 
+using executorch::backends::xnnpack::PackedCacheFailure;
+using executorch::backends::xnnpack::PackedCacheState;
+using executorch::backends::xnnpack::delegate::PackedCacheHeapReason;
 using executorch::backends::xnnpack::delegate::XNNWeightsCache;
 using executorch::extension::FileDataLoader;
 using executorch::extension::testing::TempFile;
@@ -253,8 +264,279 @@ class XNNWeightsCacheTest : public ::testing::Test {
     ASSERT_EQ(cache.save_packed_index(), Error::Ok);
   }
 
+  // Two fully connected layers read the same input and "weight"; only the
+  // first adds "bias", so XNNPACK packs two entries and reserves space for
+  // each in turn.
+  void BuildAndRunTwoPackedWeightsGraph(
+      XNNWeightsCache& weight_cache,
+      float* input_data,
+      float* biased_output_data,
+      float* unbiased_output_data) {
+    xnn_subgraph_t subgraph_ptr = nullptr;
+    ASSERT_EQ(
+        xnn_create_subgraph(
+            /*external_value_ids=*/3, /*flags=*/0, &subgraph_ptr),
+        xnn_status_success);
+    std::unique_ptr<xnn_subgraph, decltype(&xnn_delete_subgraph)> subgraph(
+        subgraph_ptr, &xnn_delete_subgraph);
+
+    const std::vector<size_t> input_dims{1, 2, 3, kLaunchInputChannels};
+    uint32_t input_id = XNN_INVALID_VALUE_ID;
+    ASSERT_EQ(
+        xnn_define_tensor_value(
+            subgraph_ptr,
+            xnn_datatype_fp32,
+            input_dims.size(),
+            input_dims.data(),
+            nullptr,
+            0,
+            XNN_VALUE_FLAG_EXTERNAL_INPUT,
+            &input_id),
+        xnn_status_success);
+
+    Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+    ASSERT_TRUE(weight.ok());
+    const std::vector<size_t> weight_dims{
+        kLaunchOutputChannels, kLaunchInputChannels};
+    uint32_t weight_id = XNN_INVALID_VALUE_ID;
+    ASSERT_EQ(
+        xnn_define_tensor_value(
+            subgraph_ptr,
+            xnn_datatype_fp32,
+            weight_dims.size(),
+            weight_dims.data(),
+            weight.get(),
+            XNN_INVALID_VALUE_ID,
+            0,
+            &weight_id),
+        xnn_status_success);
+
+    Result<const uint8_t*> bias = weight_cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    const std::vector<size_t> bias_dims{kLaunchOutputChannels};
+    uint32_t bias_id = XNN_INVALID_VALUE_ID;
+    ASSERT_EQ(
+        xnn_define_tensor_value(
+            subgraph_ptr,
+            xnn_datatype_fp32,
+            bias_dims.size(),
+            bias_dims.data(),
+            bias.get(),
+            XNN_INVALID_VALUE_ID,
+            0,
+            &bias_id),
+        xnn_status_success);
+
+    const std::vector<size_t> output_dims{1, 2, 3, kLaunchOutputChannels};
+    std::array<uint32_t, 2> output_ids{};
+    for (uint32_t i = 0; i < output_ids.size(); ++i) {
+      ASSERT_EQ(
+          xnn_define_tensor_value(
+              subgraph_ptr,
+              xnn_datatype_fp32,
+              output_dims.size(),
+              output_dims.data(),
+              nullptr,
+              /*external_id=*/i + 1,
+              XNN_VALUE_FLAG_EXTERNAL_OUTPUT,
+              &output_ids[i]),
+          xnn_status_success);
+    }
+
+    const float inf = std::numeric_limits<float>::infinity();
+    ASSERT_EQ(
+        xnn_define_fully_connected(
+            subgraph_ptr,
+            -inf,
+            inf,
+            input_id,
+            weight_id,
+            bias_id,
+            output_ids[0],
+            0),
+        xnn_status_success);
+    ASSERT_EQ(
+        xnn_define_fully_connected(
+            subgraph_ptr,
+            -inf,
+            inf,
+            input_id,
+            weight_id,
+            XNN_INVALID_VALUE_ID,
+            output_ids[1],
+            0),
+        xnn_status_success);
+
+    xnn_runtime_t runtime_ptr = nullptr;
+    ASSERT_EQ(
+        xnn_create_runtime_v3(
+            subgraph_ptr, weight_cache.get(), nullptr, 0, &runtime_ptr),
+        xnn_status_success);
+    std::unique_ptr<xnn_runtime, decltype(&xnn_delete_runtime)> runtime(
+        runtime_ptr, xnn_delete_runtime);
+    Result<std::vector<std::string>> packed_weights_added =
+        weight_cache.finalize_for_runtime();
+    ASSERT_TRUE(packed_weights_added.ok());
+    ASSERT_EQ(packed_weights_added.get().size(), 2);
+
+    const std::array<xnn_external_value, 3> external = {
+        xnn_external_value{0, input_data},
+        xnn_external_value{1, biased_output_data},
+        xnn_external_value{2, unbiased_output_data},
+    };
+    ASSERT_EQ(xnn_reshape_runtime(runtime.get()), xnn_status_success);
+    ASSERT_EQ(
+        xnn_setup_runtime_v2(runtime.get(), external.size(), external.data()),
+        xnn_status_success);
+    ASSERT_EQ(xnn_invoke_runtime(runtime.get()), xnn_status_success);
+  }
+
   static constexpr size_t kLaunchInputChannels = 3;
   static constexpr size_t kLaunchOutputChannels = 4;
+
+  static constexpr size_t kQc8InputChannels = 8;
+  static constexpr size_t kQc8OutputChannels = 4;
+  static constexpr size_t kQc8Batch = 2;
+  using Qc8Output = std::array<int8_t, kQc8Batch * kQc8OutputChannels>;
+
+  // Runs qint8 input -> qc8 fully connected -> qint8 output on the "weight"
+  // segment, one node per entry of `nodes`, all sharing the kernel value.
+  // `cache == nullptr` runs without a weights cache.
+  struct Qc8Node {
+    const char* qualifier;
+    float output_scale;
+    Qc8Output* output;
+  };
+  void RunQc8FullyConnected(
+      XNNWeightsCache* cache,
+      const std::vector<Qc8Node>& nodes) {
+    // "weight" is all 1s and large enough for a [4, 8] int8 kernel.
+    static_assert(kQc8OutputChannels * kQc8InputChannels <= kSegmentSizes[0]);
+    const std::array<float, kQc8OutputChannels> kernel_scales{
+        0.5f, 0.25f, 0.125f, 0.0625f};
+    std::array<int8_t, kQc8Batch * kQc8InputChannels> input;
+    for (size_t i = 0; i < input.size(); i++) {
+      input[i] = static_cast<int8_t>(i * 7 - 40);
+    }
+
+    xnn_subgraph_t subgraph_ptr = nullptr;
+    ASSERT_EQ(
+        xnn_create_subgraph(1 + nodes.size(), 0, &subgraph_ptr),
+        xnn_status_success);
+    std::unique_ptr<xnn_subgraph, decltype(&xnn_delete_subgraph)> subgraph(
+        subgraph_ptr, &xnn_delete_subgraph);
+
+    const uint8_t* kernel = nullptr;
+    // The buffer has to outlive the runtime.
+    Result<executorch::runtime::FreeableBuffer> direct = cache != nullptr
+        ? Result<executorch::runtime::FreeableBuffer>(Error::InvalidArgument)
+        : data_map_->get_data("weight");
+    if (cache != nullptr) {
+      Result<const uint8_t*> loaded = cache->load_unpacked_data("weight");
+      ASSERT_TRUE(loaded.ok());
+      kernel = loaded.get();
+    } else {
+      ASSERT_TRUE(direct.ok());
+      kernel = static_cast<const uint8_t*>(direct.get().data());
+    }
+
+    uint32_t input_id = XNN_INVALID_VALUE_ID;
+    std::array<size_t, 2> input_dims{kQc8Batch, kQc8InputChannels};
+    ASSERT_EQ(
+        xnn_define_quantized_tensor_value(
+            subgraph_ptr,
+            xnn_datatype_qint8,
+            /*zero_point=*/0,
+            /*scale=*/1.0f / 64.0f,
+            input_dims.size(),
+            input_dims.data(),
+            nullptr,
+            0,
+            XNN_VALUE_FLAG_EXTERNAL_INPUT,
+            &input_id),
+        xnn_status_success);
+
+    uint32_t kernel_id = XNN_INVALID_VALUE_ID;
+    std::array<size_t, 2> kernel_dims{kQc8OutputChannels, kQc8InputChannels};
+    ASSERT_EQ(
+        xnn_define_channelwise_quantized_tensor_value_v2(
+            subgraph_ptr,
+            xnn_datatype_qcint8,
+            /*zero_point=*/0,
+            kernel_scales.data(),
+            kernel_dims.size(),
+            /*channel_dim=*/0,
+            kernel_dims.data(),
+            kernel,
+            XNN_INVALID_VALUE_ID,
+            0,
+            &kernel_id),
+        xnn_status_success);
+
+    std::vector<xnn_external_value> external = {
+        xnn_external_value{0, input.data()}};
+    std::array<size_t, 2> output_dims{kQc8Batch, kQc8OutputChannels};
+    for (const Qc8Node& node : nodes) {
+      if (cache != nullptr) {
+        cache->qualify_unpacked_name(kernel, node.qualifier);
+      }
+      uint32_t output_id = XNN_INVALID_VALUE_ID;
+      ASSERT_EQ(
+          xnn_define_quantized_tensor_value(
+              subgraph_ptr,
+              xnn_datatype_qint8,
+              /*zero_point=*/0,
+              node.output_scale,
+              output_dims.size(),
+              output_dims.data(),
+              nullptr,
+              external.size(),
+              XNN_VALUE_FLAG_EXTERNAL_OUTPUT,
+              &output_id),
+          xnn_status_success);
+      ASSERT_EQ(
+          xnn_define_fully_connected(
+              subgraph_ptr,
+              -std::numeric_limits<float>::infinity(),
+              std::numeric_limits<float>::infinity(),
+              input_id,
+              kernel_id,
+              XNN_INVALID_VALUE_ID,
+              output_id,
+              0),
+          xnn_status_success);
+      external.push_back(xnn_external_value{
+          static_cast<uint32_t>(external.size()), node.output->data()});
+    }
+
+    xnn_runtime_t runtime_ptr = nullptr;
+    ASSERT_EQ(
+        xnn_create_runtime_v3(
+            subgraph_ptr,
+            cache != nullptr ? cache->get() : nullptr,
+            nullptr,
+            0,
+            &runtime_ptr),
+        xnn_status_success);
+    std::unique_ptr<xnn_runtime, decltype(&xnn_delete_runtime)> runtime(
+        runtime_ptr, xnn_delete_runtime);
+    if (cache != nullptr) {
+      ASSERT_TRUE(cache->finalize_for_runtime().ok());
+    }
+
+    ASSERT_EQ(xnn_reshape_runtime(runtime.get()), xnn_status_success);
+    ASSERT_EQ(
+        xnn_setup_runtime_v2(runtime.get(), external.size(), external.data()),
+        xnn_status_success);
+    ASSERT_EQ(xnn_invoke_runtime(runtime.get()), xnn_status_success);
+  }
+
+  // The two output scales must give different results.
+  void Qc8References(Qc8Output& coarse, Qc8Output& fine) {
+    RunQc8FullyConnected(nullptr, {{"", 0.5f, &coarse}});
+    RunQc8FullyConnected(nullptr, {{"", 0.0625f, &fine}});
+    ASSERT_NE(coarse, fine);
+  }
 
   // Program builder constants.
   static constexpr int kSegmentAlignment = 16;
@@ -320,6 +602,282 @@ TEST_F(XNNWeightsCacheTest, ReusePackedWeights) {
   ASSERT_EQ(packed_data_names.size(), 0);
 }
 
+// Same kernel bytes and scales, different output scale: the qualifier keeps
+// the two packings apart.
+TEST_F(XNNWeightsCacheTest, SameKernelBytesDifferentRequantizationPackApart) {
+  Qc8Output ref_coarse, ref_fine, out;
+  Qc8References(ref_coarse, ref_fine);
+
+  XNNWeightsCache cache;
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(&cache, {{"|io:coarse", 0.5f, &out}});
+  ASSERT_EQ(out, ref_coarse);
+
+  // Different output scale: packs its own weights.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(&cache, {{"|io:fine", 0.0625f, &out}});
+  ASSERT_EQ(out, ref_fine);
+  ASSERT_EQ(cache.get_packed_data_names().size(), 2u);
+
+  // A duplicate of the first node shares its entry.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(&cache, {{"|io:coarse", 0.5f, &out}});
+  ASSERT_EQ(out, ref_coarse);
+  ASSERT_EQ(cache.get_packed_data_names().size(), 2u);
+
+  // Without the qualifier the second node runs on the first one's packing.
+  XNNWeightsCache unqualified;
+  unqualified.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(&unqualified, {{"", 0.5f, &out}});
+  ASSERT_EQ(out, ref_coarse);
+  unqualified.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(&unqualified, {{"", 0.0625f, &out}});
+  ASSERT_NE(out, ref_fine);
+  ASSERT_EQ(unqualified.get_packed_data_names().size(), 1u);
+}
+
+// Two nodes share one kernel pointer and disagree on the qualifier: the name
+// is dropped and each node gets its own unnamed packing.
+TEST_F(XNNWeightsCacheTest, SharedKernelConflictingRequantizationPacksUnnamed) {
+  Qc8Output ref_coarse, ref_fine, out_coarse, out_fine;
+  Qc8References(ref_coarse, ref_fine);
+
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(
+      &cache,
+      {{"|io:coarse", 0.5f, &out_coarse}, {"|io:fine", 0.0625f, &out_fine}});
+  ASSERT_EQ(out_coarse, ref_coarse);
+  ASSERT_EQ(out_fine, ref_fine);
+  ASSERT_EQ(cache.get_packed_data_names().size(), 2u);
+  ASSERT_EQ(cache.delete_packed_data(cache.get_packed_data_names()), Error::Ok);
+  ASSERT_TRUE(cache.get_packed_data_names().empty());
+
+  // Consumers that agree share one packing.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(
+      &cache,
+      {{"|io:coarse", 0.5f, &out_coarse}, {"|io:coarse", 0.5f, &out_fine}});
+  ASSERT_EQ(out_coarse, ref_coarse);
+  ASSERT_EQ(out_fine, ref_coarse);
+  ASSERT_EQ(cache.get_packed_data_names().size(), 1u);
+
+  // Qualified alike, the second node runs on the first one's packing.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  RunQc8FullyConnected(
+      &cache,
+      {{"|io:coarse", 0.5f, &out_coarse}, {"|io:coarse", 0.0625f, &out_fine}});
+  ASSERT_EQ(out_coarse, ref_coarse);
+  ASSERT_NE(out_fine, ref_fine);
+}
+
+// A conflicting qualifier drops the name for the current compile only.
+TEST_F(XNNWeightsCacheTest, ConflictingQualifierDropsNameForCurrentCompile) {
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(kernel.ok());
+  cache.qualify_unpacked_name(kernel.get(), "|a");
+  cache.qualify_unpacked_name(kernel.get(), "|a");
+  ASSERT_EQ(
+      cache.get_unpacked_data_names(), std::vector<std::string>{"weight|a"});
+
+  cache.qualify_unpacked_name(kernel.get(), "|b");
+  ASSERT_TRUE(cache.get_unpacked_data_names().empty());
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> fresh = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(fresh.ok());
+  ASSERT_EQ(
+      cache.get_unpacked_data_names(), std::vector<std::string>{"weight"});
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
+namespace {
+xnn_weights_cache_look_up_key keyFor(const uint8_t* kernel) {
+  xnn_weights_cache_look_up_key key{};
+  key.seed = 7;
+  key.kernel = kernel;
+  return key;
+}
+
+size_t packUnder(
+    xnn_weights_cache_provider* provider,
+    const uint8_t* kernel,
+    uint8_t fill,
+    size_t size = 64) {
+  xnn_weights_cache_look_up_key key = keyFor(kernel);
+  void* space = provider->reserve_space(provider->context, size);
+  memset(space, fill, size);
+  return provider->look_up_or_insert(provider->context, &key, space, size);
+}
+} // namespace
+
+// Different bytes under an already packed name are stored apart, and the
+// name misses from then on.
+TEST_F(XNNWeightsCacheTest, LookUpOrInsertStoresMismatchedPackingApart) {
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  xnn_weights_cache_provider* provider = cache.get();
+  Result<const uint8_t*> first = cache.load_unpacked_data("weight");
+  Result<const uint8_t*> second = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(first.ok());
+  ASSERT_TRUE(second.ok());
+
+  const size_t first_offset = packUnder(provider, first.get(), 1);
+  xnn_weights_cache_look_up_key first_key = keyFor(first.get());
+  ASSERT_EQ(provider->look_up(provider->context, &first_key), first_offset);
+
+  const size_t second_offset = packUnder(provider, second.get(), 2);
+  ASSERT_NE(first_offset, SIZE_MAX);
+  ASSERT_NE(second_offset, SIZE_MAX);
+  ASSERT_NE(first_offset, second_offset);
+  ASSERT_EQ(
+      *static_cast<uint8_t*>(
+          provider->offset_to_addr(provider->context, first_offset)),
+      1);
+  ASSERT_EQ(
+      *static_cast<uint8_t*>(
+          provider->offset_to_addr(provider->context, second_offset)),
+      2);
+
+  ASSERT_EQ(provider->look_up(provider->context, &first_key), SIZE_MAX);
+  const size_t third_offset = packUnder(provider, first.get(), 3);
+  ASSERT_NE(third_offset, first_offset);
+  ASSERT_NE(third_offset, second_offset);
+  ASSERT_EQ(provider->look_up(provider->context, &first_key), SIZE_MAX);
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
+// A runtime that only found the conflict holds no reference on the retired
+// entry; one that also uses the entry keeps it.
+TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
+  XNNWeightsCache cache;
+  xnn_weights_cache_provider* provider = cache.get();
+  auto pack_weight = [&](uint8_t fill) {
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    ASSERT_NE(packUnder(provider, kernel.get(), fill), SIZE_MAX);
+  };
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(1);
+  Result<std::vector<std::string>> holder = cache.finalize_for_runtime();
+  ASSERT_TRUE(holder.ok());
+  ASSERT_EQ(holder.get(), std::vector<std::string>{"weight"});
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(2);
+  Result<std::vector<std::string>> finder = cache.finalize_for_runtime();
+  ASSERT_TRUE(finder.ok());
+  ASSERT_EQ(finder.get().size(), 1u);
+  ASSERT_NE(finder.get()[0], "weight");
+
+  ASSERT_EQ(cache.delete_packed_data(holder.get()), Error::Ok);
+  ASSERT_EQ(cache.get_packed_data_names(), finder.get());
+
+  // The same runtime packs the name and then conflicts with it.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(3);
+  pack_weight(4);
+  Result<std::vector<std::string>> both = cache.finalize_for_runtime();
+  ASSERT_TRUE(both.ok());
+  ASSERT_EQ(both.get().size(), 2u);
+  ASSERT_NE(
+      std::find(both.get().begin(), both.get().end(), "weight"),
+      both.get().end());
+}
+
+// An unnamed packing is freed with the last reference of its runtime.
+TEST_F(XNNWeightsCacheTest, UnnamedPackingIsOwnedByItsRuntime) {
+  XNNWeightsCache cache;
+  xnn_weights_cache_provider* provider = cache.get();
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> first = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(first.ok());
+  const size_t named_offset = packUnder(provider, first.get(), 1);
+  Result<std::vector<std::string>> named_runtime = cache.finalize_for_runtime();
+  ASSERT_TRUE(named_runtime.ok());
+  ASSERT_EQ(named_runtime.get().size(), 1u);
+
+  // Same name, different bytes: this runtime's packing is stored unnamed.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> second = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(second.ok());
+  const size_t unnamed_offset = packUnder(provider, second.get(), 2);
+  ASSERT_NE(unnamed_offset, named_offset);
+  Result<std::vector<std::string>> unnamed_runtime =
+      cache.finalize_for_runtime();
+  ASSERT_TRUE(unnamed_runtime.ok());
+  ASSERT_FALSE(unnamed_runtime.get().empty());
+
+  ASSERT_EQ(cache.delete_packed_data(named_runtime.get()), Error::Ok);
+  ASSERT_FALSE(cache.get_packed_data_names().empty());
+  ASSERT_EQ(
+      *static_cast<uint8_t*>(
+          provider->offset_to_addr(provider->context, unnamed_offset)),
+      2);
+
+  ASSERT_EQ(cache.delete_packed_data(unnamed_runtime.get()), Error::Ok);
+  ASSERT_TRUE(cache.get_packed_data_names().empty());
+}
+
+// A bias without a name must not leave the kernel's name alone as the key:
+// that is the key of the kernel packed without a bias.
+TEST_F(XNNWeightsCacheTest, BiasWithoutNamePacksUnnamed) {
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  xnn_weights_cache_provider* provider = cache.get();
+  Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+  Result<const uint8_t*> shared = cache.load_unpacked_data("bias");
+  ASSERT_TRUE(kernel.ok());
+  ASSERT_TRUE(shared.ok());
+  cache.qualify_unpacked_name(shared.get(), "|a");
+  cache.qualify_unpacked_name(shared.get(), "|b");
+
+  const size_t without_bias = packUnder(provider, kernel.get(), 1);
+  xnn_weights_cache_look_up_key without_bias_key = keyFor(kernel.get());
+
+  const uint8_t unregistered[4] = {};
+  for (const uint8_t* bias : {shared.get(), unregistered}) {
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    key.bias = bias;
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    void* space = provider->reserve_space(provider->context, 64);
+    memset(space, 2, 64);
+    const size_t with_bias =
+        provider->look_up_or_insert(provider->context, &key, space, 64);
+    ASSERT_NE(with_bias, SIZE_MAX);
+    ASSERT_NE(with_bias, without_bias);
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_EQ(
+        provider->look_up(provider->context, &without_bias_key), without_bias);
+  }
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
+// A packing of another length under a hit name is a mismatch too.
+TEST_F(XNNWeightsCacheTest, LookUpOrInsertTreatsSizeDifferenceAsMismatch) {
+  XNNWeightsCache cache;
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  xnn_weights_cache_provider* provider = cache.get();
+  Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+  ASSERT_TRUE(kernel.ok());
+
+  const size_t short_offset = packUnder(provider, kernel.get(), 1, 32);
+  xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+  ASSERT_EQ(provider->look_up(provider->context, &key), short_offset);
+
+  const size_t long_offset = packUnder(provider, kernel.get(), 1, 64);
+  ASSERT_NE(long_offset, SIZE_MAX);
+  ASSERT_NE(long_offset, short_offset);
+  ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+  ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
 TEST_F(XNNWeightsCacheTest, ConvertedCopyIsPackedUnderItsOwnName) {
   // XNNPACK converts a weight it has no kernel for (a bf16 weight on a CPU
   // without bf16 instructions, for example), reports the copy through
@@ -362,12 +920,12 @@ TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
         provider->look_up_or_insert(provider->context, &key, packed, 64);
     return std::make_pair(packed, offset);
   };
-  auto pack_named_weight = [&]() {
+  auto pack_named_weight = [&](size_t* offset) {
     weight_cache.initialize_for_runtime(
         memory_allocator_.get(), data_map_.get());
     Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
     ASSERT_EQ(weight.error(), Error::Ok);
-    pack(weight.get());
+    *offset = pack(weight.get()).second;
   };
 
   // A runtime that packs a constant the cache has no name for.
@@ -377,17 +935,44 @@ TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
   ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
 
   // Another runtime packs a named weight and is destroyed.
-  pack_named_weight();
+  size_t named_offset = 0;
+  pack_named_weight(&named_offset);
   Result<std::vector<std::string>> names = weight_cache.finalize_for_runtime();
   ASSERT_EQ(names.error(), Error::Ok);
   ASSERT_EQ(weight_cache.delete_packed_data(names.get()), Error::Ok);
 
   // A third runtime must not take the slot the first one still reads.
-  pack_named_weight();
+  pack_named_weight(&named_offset);
   ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+  EXPECT_GT(named_offset, unnamed_offset);
   EXPECT_EQ(
       provider->offset_to_addr(provider->context, unnamed_offset), unnamed);
 }
+
+#ifndef _WIN32
+// full_unload does nothing on Windows, so slots are never reused there.
+TEST_F(XNNWeightsCacheTest, SlotsAreReusedOnceTheCacheIsEmpty) {
+  XNNWeightsCache weight_cache;
+  xnn_weights_cache_t provider = weight_cache.get();
+  std::vector<size_t> offsets;
+  for (int runtime = 0; runtime < 2; runtime++) {
+    weight_cache.initialize_for_runtime(
+        memory_allocator_.get(), data_map_.get());
+    Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+    ASSERT_EQ(weight.error(), Error::Ok);
+    xnn_weights_cache_look_up_key key{};
+    key.kernel = weight.get();
+    void* packed = provider->reserve_space(provider->context, 64);
+    offsets.push_back(
+        provider->look_up_or_insert(provider->context, &key, packed, 64));
+    Result<std::vector<std::string>> names =
+        weight_cache.finalize_for_runtime();
+    ASSERT_EQ(names.error(), Error::Ok);
+    ASSERT_EQ(weight_cache.delete_packed_data(names.get()), Error::Ok);
+  }
+  EXPECT_EQ(offsets[1], offsets[0]);
+}
+#endif
 
 TEST_F(XNNWeightsCacheTest, TakenUnpackedDataSurvivesFinalize) {
   // XNNPACK does not pack every constant it is given: PReLU slopes, for one,
@@ -438,6 +1023,110 @@ TEST_F(XNNWeightsCacheTest, InitializeForRuntimeClearsLeftoverUnpackedData) {
 }
 
 #ifndef _WIN32
+// Unnamed packings never reach the cache file.
+TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
+  std::string cache_path = std::string("/tmp/xnn_weights_cache_unnamed_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+  std::vector<std::string> names;
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    ASSERT_NE(packUnder(provider, bias.get(), 1), SIZE_MAX);
+    std::array<uint8_t, 64> inline_kernel{};
+    xnn_weights_cache_look_up_key inline_key = keyFor(inline_kernel.data());
+    ASSERT_EQ(provider->look_up(provider->context, &inline_key), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, inline_kernel.data(), 2), SIZE_MAX);
+    Result<std::vector<std::string>> finalized = cache.finalize_for_runtime();
+    ASSERT_TRUE(finalized.ok());
+    ASSERT_EQ(finalized.get().size(), 2u);
+    names = finalized.get();
+  }
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    std::vector<std::string> loaded = cache.get_packed_data_names();
+    ASSERT_EQ(loaded.size(), 1u);
+    ASSERT_EQ(loaded[0], "bias");
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    xnn_weights_cache_look_up_key key = keyFor(bias.get());
+    ASSERT_NE(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  ::unlink(cache_path.c_str());
+}
+
+// A retired name stays out of the cache file. The second, clean entry keeps
+// the index from being empty.
+TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
+  std::string cache_path = std::string("/tmp/xnn_weights_cache_conflict_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    ASSERT_NE(packUnder(provider, bias.get(), 4), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 1), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 2), SIZE_MAX);
+    // A miss on the retired name is booked as ConflictedName.
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 3), SIZE_MAX);
+    const auto stats = cache.stats();
+    EXPECT_EQ(
+        stats.heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::ConflictedName)],
+        64);
+    EXPECT_EQ(
+        stats.heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::UnnamedConstant)],
+        0);
+    // A packing without a look_up of its own is not booked under it.
+    std::array<uint8_t, 64> other_kernel{};
+    ASSERT_NE(packUnder(provider, other_kernel.data(), 5), SIZE_MAX);
+    EXPECT_EQ(
+        cache.stats().heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::ConflictedName)],
+        64);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    ASSERT_EQ(cache.get_packed_data_names(), std::vector<std::string>{"bias"});
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    xnn_weights_cache_look_up_key bias_key = keyFor(bias.get());
+    const size_t bias_offset = provider->look_up(provider->context, &bias_key);
+    ASSERT_NE(bias_offset, SIZE_MAX);
+    ASSERT_EQ(
+        *static_cast<uint8_t*>(
+            provider->offset_to_addr(provider->context, bias_offset)),
+        4);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  ::unlink(cache_path.c_str());
+}
+
 // Verify pack-and-run works when packed weight allocations go to a
 // MAP_SHARED file instead of heap. The cache path is unique per test so
 // flock won't collide.
@@ -934,6 +1623,37 @@ off_t file_size_of(const std::string& path) {
   return ::stat(path.c_str(), &st) == 0 ? st.st_size : -1;
 }
 
+// Caps the size any file this process writes can grow to, as a full disk
+// would. SIGXFSZ is ignored so a write past the cap fails with EFBIG instead
+// of ending the process.
+class ScopedFileSizeLimit {
+ public:
+  explicit ScopedFileSizeLimit(rlim_t limit) {
+    previous_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+    if (::getrlimit(RLIMIT_FSIZE, &previous_) == 0) {
+      const rlimit capped{limit, previous_.rlim_max};
+      applied_ = ::setrlimit(RLIMIT_FSIZE, &capped) == 0;
+    }
+  }
+  ~ScopedFileSizeLimit() {
+    if (applied_) {
+      ::setrlimit(RLIMIT_FSIZE, &previous_);
+    }
+    std::signal(SIGXFSZ, previous_handler_);
+  }
+  ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
+  ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
+
+  bool applied() const {
+    return applied_;
+  }
+
+ private:
+  rlimit previous_{};
+  void (*previous_handler_)(int){};
+  bool applied_{false};
+};
+
 } // namespace
 
 // A cache file written by older code (kCacheVersion=1) carries no per-entry
@@ -967,8 +1687,8 @@ TEST_F(XNNWeightsCacheTest, LoadPackedCache_RejectsV1Format) {
   ::unlink(cache_path.c_str());
 }
 
-// Verify save_packed_index writes the schema version 2 footer and embeds a
-// 4-byte seed field in each entry record. Guards against future refactors
+// Verify save_packed_index writes the current schema version footer and embeds
+// a 4-byte seed field in each entry record. Guards against future refactors
 // silently dropping the seed write.
 TEST_F(XNNWeightsCacheTest, SavePackedIndex_EntryFormatIncludesSeed) {
   std::string cache_path = std::string("/tmp/xnn_weights_cache_format_") +
@@ -1010,7 +1730,7 @@ TEST_F(XNNWeightsCacheTest, SavePackedIndex_EntryFormatIncludesSeed) {
   uint32_t magic = read_le_u32(footer + 12);
   uint32_t version = read_le_u32(footer + 16);
   EXPECT_EQ(magic, 0x58505743u);
-  EXPECT_EQ(version, 2u);
+  EXPECT_EQ(version, 3u);
 
   // Walk first entry:
   // [name_len:u32][name][file_offset:u64][data_size:u64][seed:u32]
@@ -1306,5 +2026,187 @@ TEST_F(XNNWeightsCacheTest, ConcurrentOptionsAndSave_NoCrash_FileStable) {
 
   ::unlink(cache_path.c_str());
 }
+
+// A cache file that cannot grow, as on a full disk, must leave the packed
+// weights on heap: XNNPACK writes them through the mapping, and a page past
+// the end of the file raises SIGBUS. The model still loads and computes the
+// same output, and no index is written that a later load could trust.
+TEST_F(XNNWeightsCacheTest, PackedWeightsFileThatCannotGrow_FallsBackToHeap) {
+  const std::string cache_path = std::string("/tmp/xnn_weights_cache_nogrow_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  const std::vector<size_t> batches{1, 2, 3};
+  const size_t num_batches = 1 * 2 * 3;
+  const size_t padding = 32;
+  std::vector<float> input(num_batches * kLaunchInputChannels + padding, 1.0f);
+  std::vector<float> expected(num_batches * kLaunchOutputChannels, 0.0f);
+  {
+    XNNWeightsCache heap_cache;
+    ASSERT_EQ(
+        heap_cache.initialize_for_runtime(
+            memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    BuildAndRunGraphWithWeightsCache(
+        heap_cache,
+        batches,
+        kLaunchInputChannels,
+        kLaunchOutputChannels,
+        input.data(),
+        expected.data());
+  }
+
+  XNNWeightsCache cache;
+  cache.set_packed_cache_path(cache_path);
+  ASSERT_EQ(
+      cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+      Error::Ok);
+  std::vector<float> output(expected.size(), 0.0f);
+  {
+    ScopedFileSizeLimit limit(1);
+    ASSERT_TRUE(limit.applied());
+    BuildAndRunGraphWithWeightsCache(
+        cache,
+        batches,
+        kLaunchInputChannels,
+        kLaunchOutputChannels,
+        input.data(),
+        output.data());
+  }
+
+  EXPECT_EQ(output, expected);
+  const auto stats = cache.stats();
+  EXPECT_EQ(stats.state, PackedCacheState::HeapFallback);
+  EXPECT_EQ(stats.failure, PackedCacheFailure::GrowFailed);
+  EXPECT_EQ(stats.last_errno, EFBIG);
+  EXPECT_EQ(stats.mapped_bytes, 0);
+  EXPECT_GT(stats.heap_bytes, 0);
+  EXPECT_EQ(file_size_of(cache_path), 0);
+
+  ::unlink(cache_path.c_str());
+}
+
+// A cache file that runs out of room after the first weight reached it holds
+// that weight but no index. The model still loads, and the next launch with
+// room must not trust the partial file: it packs every entry into it again
+// and saves an index that a later launch loads.
+TEST_F(XNNWeightsCacheTest, PartiallyWrittenPackedWeightsFile_IsRebuilt) {
+  const std::string cache_path =
+      std::string("/tmp/xnn_weights_cache_partial_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  const size_t num_batches = 1 * 2 * 3;
+  const size_t padding = 32;
+  std::vector<float> input(num_batches * kLaunchInputChannels + padding, 1.0f);
+  const size_t output_size = num_batches * kLaunchOutputChannels;
+  std::vector<float> expected_biased(output_size, 0.0f);
+  std::vector<float> expected_unbiased(output_size, 0.0f);
+  {
+    XNNWeightsCache heap_cache;
+    ASSERT_EQ(
+        heap_cache.initialize_for_runtime(
+            memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    BuildAndRunTwoPackedWeightsGraph(
+        heap_cache,
+        input.data(),
+        expected_biased.data(),
+        expected_unbiased.data());
+  }
+
+  // Room for the first reservation's page only.
+  const size_t page_size = sysconf(_SC_PAGESIZE);
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    ASSERT_EQ(
+        cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    std::vector<float> biased(output_size, 0.0f);
+    std::vector<float> unbiased(output_size, 0.0f);
+    {
+      ScopedFileSizeLimit limit(page_size);
+      ASSERT_TRUE(limit.applied());
+      BuildAndRunTwoPackedWeightsGraph(
+          cache, input.data(), biased.data(), unbiased.data());
+    }
+    EXPECT_EQ(biased, expected_biased);
+    EXPECT_EQ(unbiased, expected_unbiased);
+    const auto stats = cache.stats();
+    EXPECT_EQ(stats.state, PackedCacheState::HeapFallback);
+    EXPECT_EQ(stats.failure, PackedCacheFailure::GrowFailed);
+    EXPECT_EQ(stats.last_errno, EFBIG);
+    ASSERT_GT(stats.mapped_bytes, 0) << "the first weight must reach the file";
+    EXPECT_GT(stats.heap_bytes, 0);
+    EXPECT_EQ(file_size_of(cache_path), static_cast<off_t>(page_size));
+  }
+
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    ASSERT_EQ(
+        cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    EXPECT_TRUE(cache.get_packed_data_names().empty());
+    std::vector<float> biased(output_size, 0.0f);
+    std::vector<float> unbiased(output_size, 0.0f);
+    BuildAndRunTwoPackedWeightsGraph(
+        cache, input.data(), biased.data(), unbiased.data());
+    EXPECT_EQ(biased, expected_biased);
+    EXPECT_EQ(unbiased, expected_unbiased);
+    const auto stats = cache.stats();
+    EXPECT_EQ(stats.state, PackedCacheState::FileBacked);
+    EXPECT_EQ(stats.heap_bytes, 0);
+  }
+
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    ASSERT_EQ(
+        cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    EXPECT_EQ(cache.get_packed_data_names().size(), 2u);
+    std::vector<float> biased(output_size, 0.0f);
+    std::vector<float> unbiased(output_size, 0.0f);
+    BuildAndRunTwoPackedWeightsGraph(
+        cache, input.data(), biased.data(), unbiased.data());
+    EXPECT_EQ(biased, expected_biased);
+    EXPECT_EQ(unbiased, expected_unbiased);
+    EXPECT_EQ(cache.stats().heap_bytes, 0);
+  }
+
+  ::unlink(cache_path.c_str());
+}
+
+#if defined(__linux__)
+// Each reserved range has disk blocks behind it before XNNPACK writes to it,
+// so running out of space fails the reservation instead of the write.
+TEST_F(XNNWeightsCacheTest, ReserveSpace_AllocatesFileBlocksBeforeWrites) {
+  const std::string cache_path = std::string("/tmp/xnn_weights_cache_blocks_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  XNNWeightsCache cache;
+  cache.set_packed_cache_path(cache_path);
+  ASSERT_EQ(
+      cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+      Error::Ok);
+
+  constexpr size_t kReserveBytes = 64 * 1024;
+  const xnn_weights_cache_t provider = cache.get();
+  ASSERT_NE(provider->reserve_space(provider->context, kReserveBytes), nullptr);
+  ASSERT_NE(provider->reserve_space(provider->context, kReserveBytes), nullptr);
+
+  struct stat st {};
+  ASSERT_EQ(::stat(cache_path.c_str(), &st), 0);
+  EXPECT_EQ(static_cast<size_t>(st.st_size), 2 * kReserveBytes);
+  EXPECT_GE(static_cast<size_t>(st.st_blocks) * 512, 2 * kReserveBytes);
+  EXPECT_EQ(
+      cache.stats().mapped_bytes, static_cast<int64_t>(2 * kReserveBytes));
+
+  ::unlink(cache_path.c_str());
+}
+#endif
 
 #endif

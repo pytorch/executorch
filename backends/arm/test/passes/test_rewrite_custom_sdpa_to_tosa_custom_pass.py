@@ -4,10 +4,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import base64
+import os
 import shutil
+from importlib import import_module
 
 import executorch.backends.arm.tosa.dialect  # noqa: F401
-import executorch.extension.llm.custom_ops.op_fallback  # noqa: F401
 import pytest
 import torch
 from executorch.backends.arm.tosa.specification import (
@@ -27,6 +28,12 @@ from executorch.backends.arm.vgf.tosa_custom_sdpa import (
 from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import export
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _register_native_custom_sdpa() -> None:
+    if os.environ.get("TEST_CUSTOM_SDPA_NATIVE_PRELOADED") == "1":
+        import_module("executorch.extension.llm.custom_ops.custom_ops")
 
 
 class _CustomSDPAModule(torch.nn.Module):

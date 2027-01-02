@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -282,6 +283,10 @@ class CudaExecutorTest : public ::testing::TestWithParam<const char*> {
   std::vector<Case> cases_;
 };
 
+// The budgets of a shared pool of cells, which only the toy programs in the
+// cell layout have.
+class CudaExecutorCellTest : public CudaExecutorTest {};
+
 } // namespace
 
 TEST_P(CudaExecutorTest, ConcurrentGenerationsMatchEagerGreedy) {
@@ -408,16 +413,15 @@ TEST_P(
     CudaExecutorDeviceSamplingTest,
     DeviceSamplerDrawsWhatTheHostSamplerDraws) {
   // dense/ has the same forwards and samples on the host. With one seed per
-  // session, both must draw every token alike, under every policy and mixed
-  // greedy/stochastic rows.
+  // session, both must draw every token alike under top-k and top-p, with
+  // mixed greedy/stochastic rows.
   const std::string host_dir = dir_.substr(0, dir_.rfind('/')) + "/dense";
   const std::vector<Step> schedule = {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}};
-  std::vector<batching::SamplingParams> policies(3);
-  policies[0].temperature = 1.0f;
-  policies[1].temperature = 1.3f;
-  policies[1].top_k = 3;
-  policies[2].temperature = 0.8f;
-  policies[2].top_p = 0.9f;
+  std::vector<batching::SamplingParams> policies(2);
+  policies[0].temperature = 1.3f;
+  policies[0].top_k = 3;
+  policies[1].temperature = 0.8f;
+  policies[1].top_p = 0.9f;
   for (const auto& policy : policies) {
     auto device = executor();
     auto host = executor_for(module_at(host_dir));
@@ -439,6 +443,30 @@ TEST_P(
     }
     EXPECT_TRUE(diverged);
   }
+}
+
+TEST_P(CudaExecutorDeviceSamplingTest, KeyedSamplesDoNotDependOnBatching) {
+  // Without top-k or top-p, each token is the Gumbel-max sample under noise
+  // keyed by the session's seed and the token's position, so a different
+  // schedule draws the same generations.
+  batching::SamplingParams policy;
+  policy.temperature = 1.0f;
+  auto together = executor();
+  auto apart = executor();
+  ASSERT_NE(together, nullptr);
+  ASSERT_NE(apart, nullptr);
+  ASSERT_TRUE(together->initialize());
+  ASSERT_TRUE(apart->initialize());
+  const auto batched =
+      run_schedule(*together, {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}}, policy);
+  const auto alone =
+      run_schedule(*apart, {{{0, 1}}, {{1, 3}}, {{2, 7}}, {{3, 20}}}, policy);
+  EXPECT_EQ(batched, alone);
+  bool diverged = false;
+  for (size_t i = 0; i < cases_.size(); ++i) {
+    diverged |= batched[i] != cases_[i].expected;
+  }
+  EXPECT_TRUE(diverged);
 }
 
 TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {
@@ -490,7 +518,7 @@ TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {
   EXPECT_EQ(runner.metrics().steps_failed, 0u);
 }
 
-TEST_P(CudaExecutorTest, RefusesLimitsThePoolCannotHold) {
+TEST_P(CudaExecutorCellTest, RefusesLimitsThePoolCannotHold) {
   // 8 sessions of the full 64-token context need 512 cells; the program has
   // 256.
   EXPECT_EQ(
@@ -502,6 +530,59 @@ TEST_P(CudaExecutorTest, RefusesLimitsThePoolCannotHold) {
       cb::CudaExecutor::create(module(), 1, kMaxContext + 1, kBFloat16, 16, {})
           .error(),
       Error::InvalidArgument);
+}
+
+TEST(
+    CudaExecutorHelionAttentionTest,
+    PrefillRunsTheHelionMethodWhereItsKernelsRun) {
+  const std::string_view helion = cb::kHelionAttentionDynamicMethod;
+  const std::string_view plain = cb::kDynamicMethod;
+  EXPECT_EQ(cb::dynamic_method(true, true, true), helion);
+  EXPECT_EQ(cb::dynamic_method(true, false, true), plain);
+  // A device its kernels are not built for keeps forward_others.
+  EXPECT_EQ(cb::dynamic_method(true, true, false), plain);
+  EXPECT_EQ(cb::dynamic_method(false, true, true), plain);
+}
+
+TEST(CudaExecutorHelionAttentionTest, RunsOnlyOnTheCapabilityItWasExportedFor) {
+  // A program that records its capability runs the method only there: a
+  // .pte exported on one GPU and served on another keeps forward_others.
+  EXPECT_TRUE(cb::helion_attention_capability_matches(120, 12, 0));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(120, 8, 9));
+  EXPECT_TRUE(cb::helion_attention_capability_matches(89, 8, 9));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(89, 12, 0));
+  // One exported before the record: SM120, the only plan device then. An
+  // untagged program's Helion method may hold SM120 kernels only, so an SM89
+  // device keeps forward_others.
+  EXPECT_TRUE(cb::helion_attention_capability_matches(std::nullopt, 12, 0));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 8, 9));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 10, 0));
+}
+
+TEST(CudaExecutorHelionAttentionTest, ChecksTheDeviceItIsGiven) {
+  // The check reads the device it is given (initialize() passes the worker's),
+  // not the calling thread's current one: a device past the last runs nothing.
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess) {
+    count = 0;
+  }
+  EXPECT_FALSE(cb::helion_attention_device(std::nullopt, count));
+  EXPECT_FALSE(cb::helion_attention_device(120, count));
+}
+
+TEST(CudaExecutorHelionAttentionTest, TheEnvironmentTurnsItOffInAnyCase) {
+  const std::optional<bool> on = true;
+  const std::optional<bool> off = false;
+  for (const char* value : {"0", "false", "FALSE", "Off", "no", "NO"}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), off) << value;
+  }
+  for (const char* value : {"1", "true", "True", "ON", "yes", ""}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), on) << value;
+  }
+  EXPECT_EQ(cb::helion_attention_enabled(nullptr), on);
+  for (const char* value : {"2", "disable", "of"}) {
+    EXPECT_EQ(cb::helion_attention_enabled(value), std::nullopt) << value;
+  }
 }
 
 TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
@@ -519,7 +600,137 @@ TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
 }
 
-TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
+TEST(CudaExecutorConfigTest, SequenceBudgetAboveExportIsRejectedBeforeInit) {
+  const char* dir = std::getenv("ET_CUDA_BATCHING_TOY_DIR");
+  if (dir == nullptr || *dir == '\0') {
+    GTEST_SKIP() << "ET_CUDA_BATCHING_TOY_DIR is not set";
+  }
+  cb::CudaExecutorConfig config;
+  config.model_path = std::string(dir) + "/sequence/model.pte";
+  config.load_mode = Module::LoadMode::File;
+  config.max_session_tokens = kMaxContext + 1;
+  // No CUDA device or external weights are needed to reject a metadata limit.
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+}
+
+namespace {
+class CudaExecutorSequenceTest : public CudaExecutorTest {};
+} // namespace
+
+TEST_P(CudaExecutorSequenceTest, SequenceBudgetCapsBackingRows) {
+  // K and V each use two 16-wide BF16 heads, per physical column.
+  constexpr int kRowBytes = 2 * 2 * 16 * sizeof(uint16_t);
+  constexpr int kRingRows = 4 + kMaxStep - 1;
+  constexpr int kRuntimeCap = 47;
+  ASSERT_GE(cases_.size(), 2u);
+  const Case& short_case = cases_[1];
+  ASSERT_EQ(short_case.prompt.size(), 3u);
+  ASSERT_FALSE(short_case.expected.empty());
+  std::vector<std::vector<float>> reference_logits;
+  for (const int token_budget : {0, kMaxContext, kRuntimeCap, 3}) {
+    SCOPED_TRACE(token_budget);
+    cb::CudaExecutorConfig config;
+    config.model_path = dir_ + "/model.pte";
+    config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
+    config.load_mode = Module::LoadMode::File;
+    config.max_session_tokens = token_budget;
+    // Keep the uncapped reference fully allocated: if both runs grew, a copy
+    // bug common to both could lose the same history and still compare equal.
+    config.initial_capacity = token_budget == 0 ? kMaxContext
+        : token_budget == 3                     ? -1
+                                                : 16;
+    config.options.cuda_graph_for_static_methods = false;
+    auto created = cb::CudaExecutor::create(config);
+    ASSERT_EQ(created.error(), Error::Ok);
+    auto& exec = *created.get();
+    ASSERT_TRUE(exec.initialize());
+    const auto seq = exec.cache_control().seq_new();
+    ASSERT_TRUE(seq.has_value());
+    EXPECT_EQ(
+        exec.max_session_tokens(),
+        token_budget == 0 ? kMaxContext : token_budget);
+    EXPECT_EQ(exec.preferred_batch_tokens(), static_cast<size_t>(kMaxStep));
+    size_t logits_index = 0;
+    auto compare_logits = [&](const cb::RawTargetOutput& out,
+                              const std::vector<size_t>& selected) {
+      EXPECT_EQ(out.selected_indices, selected);
+      if (out.selected_indices != selected ||
+          out.logits.scalar_type() != executorch::aten::ScalarType::Float ||
+          out.logits.device_type() != executorch::aten::DeviceType::CPU ||
+          out.logits.numel() <
+              static_cast<int64_t>(selected.size()) * exec.vocab_size()) {
+        return false;
+      }
+      const auto* logits = out.logits.const_data_ptr<float>();
+      for (const size_t index : selected) {
+        const auto* start = logits + index * exec.vocab_size();
+        std::vector<float> row(start, start + exec.vocab_size());
+        if (token_budget == 0) {
+          reference_logits.push_back(std::move(row));
+        } else {
+          EXPECT_EQ(row, reference_logits.at(logits_index));
+        }
+        ++logits_index;
+      }
+      if (selected.size() == 2 && token_budget == 0) {
+        // Catch an export that returns the same row for both selectors.
+        EXPECT_NE(
+            reference_logits[logits_index - 2],
+            reference_logits[logits_index - 1]);
+      }
+      return true;
+    };
+
+    // The three-token prompt must run in forward_4 with padding, even when
+    // one session has room for only three positions.
+    cb::RawTargetStep step;
+    step.tokens.assign(short_case.prompt.begin(), short_case.prompt.end());
+    step.positions = {0, 1, 2};
+    step.seq_ids = {*seq, *seq, *seq};
+    step.logit_indices = {2};
+    ASSERT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+      const auto tokens = exec.argmax_rows(out.logits, 1);
+      return tokens && tokens->front() == short_case.expected.front() &&
+          compare_logits(out, {0});
+    }));
+    int position = 3;
+    if (token_budget != 3) {
+      // The equal budget grows 16 -> 32 -> 64, while the smaller one stops
+      // at 47. The last step crosses the windowed layer's ring boundary.
+      for (const int width : {13, 16, 15}) {
+        step.tokens.assign(width, 1);
+        step.positions.resize(width);
+        std::iota(step.positions.begin(), step.positions.end(), position);
+        step.seq_ids.assign(width, *seq);
+        // The last token sees only this forward's writes (window 4, width
+        // at least 13). The first also depends on history kept across growth.
+        step.logit_indices = {0, width - 1};
+        ASSERT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+          return compare_logits(out, {0, 1});
+        }));
+        position += width;
+      }
+    }
+    const auto kv = exec.kv_metrics();
+    const int allocated = token_budget == 0 ? kMaxContext : token_budget;
+    EXPECT_EQ(kv.logical_length, position);
+    EXPECT_EQ(kv.flat_capacity, allocated);
+    EXPECT_EQ(kv.physical_columns, 2); // One owner and scratch.
+    EXPECT_EQ(
+        kv.allocated_bytes,
+        kv.physical_columns * kRowBytes *
+            (allocated + std::min(allocated, kRingRows)));
+    EXPECT_EQ(logits_index, token_budget == 3 ? 1u : 7u);
+    EXPECT_EQ(kv.growth_count, token_budget == 0 || token_budget == 3 ? 0 : 2);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorSequenceTest,
+    ::testing::Values("sequence"));
+
+TEST_P(CudaExecutorCellTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   const std::vector<std::pair<int, int>> limits = {
       {1, kMaxContext}, {4, 63}, {8, 31}};
   for (const auto& [sessions, expected_budget] : limits) {
@@ -542,7 +753,7 @@ TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
+TEST_P(CudaExecutorCellTest, ConfiguredBudgetsMatchEagerGreedy) {
   ASSERT_EQ(cases_.size(), 4u);
   for (const int token_budget : {0, 32}) {
     SCOPED_TRACE(token_budget);
@@ -573,7 +784,7 @@ TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
+TEST_P(CudaExecutorCellTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
   cb::CudaExecutorConfig config;
   config.model_path = dir_ + "/model.pte";
   config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
@@ -603,17 +814,25 @@ TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
   config.max_sessions = 4;
   config.initial_capacity = 16;
   config.options.cuda_graph_for_static_methods = false;
-  // The toy stores floating K/V on its full-history and its windowed layer.
+  // The toy stores floating K/V on its windowed layer, and on its
+  // full-history one unless that stores NVFP4.
+  const bool nvfp4 = std::string(GetParam()) == "nvfp4";
+  const KVStorage held = nvfp4 ? KVStorage::NVFP4 : KVStorage::FP32;
+  const std::string held_name = nvfp4 ? "nvfp4" : "fp32";
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
-  config.kv_storage = KVStorage::FP32;
+  config.kv_storage = held;
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
-  const std::pair<KVStorage, const char*> refused[] = {
-      {KVStorage::Q4_GS32_ZPF16,
-       "asks layer 0 for q4_gs32_zpf16 storage, but the program stores fp32"},
-      {KVStorage::Q4_1,
-       "asks layer 0 for q4_1 storage, but the program stores fp32"},
-  };
-  for (const auto& [storage, message] : refused) {
+  for (const auto& [storage, name] :
+       std::initializer_list<std::pair<KVStorage, const char*>>{
+           {KVStorage::FP32, "fp32"},
+           {KVStorage::Q4_GS32_ZPF16, "q4_gs32_zpf16"},
+           {KVStorage::Q4_1, "q4_1"},
+           {KVStorage::NVFP4, "nvfp4"}}) {
+    if (storage == held) {
+      continue;
+    }
+    const std::string message = std::string("asks layer 0 for ") + name +
+        " storage, but the program stores " + held_name;
     SCOPED_TRACE(message);
     config.kv_storage = storage;
     ::testing::internal::CaptureStderr();
@@ -624,15 +843,25 @@ TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
     EXPECT_NE(log.find(message), std::string::npos) << log;
 #endif
   }
-  // FP32 layers ignore kv_quant_impl.
+  // FP32 layers ignore kv_quant_impl; the CUDA cache stores quantized layers
+  // packed and refuses to emulate them.
   config.kv_storage.reset();
   config.kv_quant_impl = KVQuantImpl::Emulated;
+  if (nvfp4) {
+    EXPECT_NE(cb::CudaExecutor::create(config).error(), Error::Ok);
+    return;
+  }
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,
+    ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorCellTest,
     ::testing::Values("dense", "sparse", "device_sampling"));
 
 INSTANTIATE_TEST_SUITE_P(

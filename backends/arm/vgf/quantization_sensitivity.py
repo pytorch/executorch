@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -45,6 +45,7 @@ from torch.fx import GraphModule, Node
 
 MixedQuantizedModelBuilder = Callable[[str], GraphInput]
 OutputSelector = Callable[[Any], Any]
+TaskMetricFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], Mapping[str, float]]
 
 
 def _json_safe_float(value: float | None) -> float | None:
@@ -117,6 +118,7 @@ class VgfQuantizationSensitivityIntervention:
     mixed_qdq_input_edges: int
     output_results: tuple[VgfQuantizationSensitivityOutputResult, ...]
     primary_output_name: str
+    task_metrics: Mapping[str, float] = field(default_factory=dict)
 
     def output_result(self, name: str) -> VgfQuantizationSensitivityOutputResult:
         """Return rescue metrics for the named output view."""
@@ -181,6 +183,12 @@ class VgfQuantizationSensitivityIntervention:
             },
         }
 
+        if self.task_metrics:
+            result["task_metrics"] = {
+                name: _json_safe_float(value)
+                for name, value in self.task_metrics.items()
+            }
+
         # Preserve the v1 primary-output keys for existing consumers.
         result.update(
             {
@@ -202,6 +210,7 @@ class VgfQuantizationSensitivityReport:
     baseline_output_metrics: Mapping[str, VgfQuantizationMetrics]
     interventions: tuple[VgfQuantizationSensitivityIntervention, ...]
     primary_output_name: str
+    baseline_task_metrics: Mapping[str, float] = field(default_factory=dict)
 
     @property
     def baseline_final_metrics(self) -> VgfQuantizationMetrics:
@@ -220,7 +229,7 @@ class VgfQuantizationSensitivityReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation of this report."""
-        return {
+        result: dict[str, Any] = {
             "primary_output": self.primary_output_name,
             "baseline_outputs": {
                 name: _metrics_to_dict(metrics)
@@ -232,6 +241,12 @@ class VgfQuantizationSensitivityReport:
                 intervention.to_dict() for intervention in self.ranked_by_rescue()
             ],
         }
+        if self.baseline_task_metrics:
+            result["baseline_task_metrics"] = {
+                name: _json_safe_float(value)
+                for name, value in self.baseline_task_metrics.items()
+            }
+        return result
 
 
 def _metrics_to_dict(
@@ -698,6 +713,8 @@ def analyze_vgf_quantization_sensitivity(
     output_selector: OutputSelector | None = None,
     output_selectors: Mapping[str, OutputSelector] | None = None,
     primary_output_name: str | None = None,
+    graph_assessment_inputs: Sequence[tuple[Any, ...] | torch.Tensor] | None = None,
+    task_metric_fn: TaskMetricFn | None = None,
 ) -> VgfQuantizationSensitivityReport:
     """Run independent floating-point rescue experiments.
 
@@ -708,11 +725,24 @@ def analyze_vgf_quantization_sensitivity(
     ``output_selectors`` should select stable, index-aligned outputs. Detection
     models should prefer raw head tensors over post-top-k/NMS detections.
 
+    Optional ``graph_assessment_inputs`` bounds mixed-graph intermediate capture.
+    Final outputs always use ``representative_inputs``. By default both use the
+    same samples. Supply the same graph subset used in ``baseline_assessment``.
+
+    ``task_metric_fn`` receives the flattened primary reference, baseline and
+    measured output tensors in sample order. For the baseline the last two
+    tensors are the same. The callback must treat these tensors as read-only.
+
     Explicit ``candidate_module_fqns`` are validated against ``source_model``
     before any parent expansion is applied.
 
     """
     samples = _normalize_inputs(representative_inputs)
+    graph_samples = (
+        samples
+        if graph_assessment_inputs is None
+        else _normalize_inputs(graph_assessment_inputs)
+    )
     selectors = _normalize_output_selectors(output_selector, output_selectors)
     if primary_output_name is None:
         primary_output_name = next(iter(selectors))
@@ -734,6 +764,16 @@ def analyze_vgf_quantization_sensitivity(
         )
         for name in selectors
     }
+
+    primary_reference = baseline_reference[primary_output_name]
+    primary_baseline = baseline_candidate[primary_output_name]
+
+    def task_metrics(measured: torch.Tensor) -> dict[str, float]:
+        if task_metric_fn is None:
+            return {}
+        return dict(task_metric_fn(primary_reference, primary_baseline, measured))
+
+    baseline_task_metrics = task_metrics(primary_baseline)
 
     if candidate_module_fqns is None:
         base_candidates = select_vgf_quantization_sensitivity_candidates(
@@ -791,7 +831,7 @@ def analyze_vgf_quantization_sensitivity(
         mixed_assessment = assess_vgf_quantization_across_graph(
             fp32_model,
             mixed_model,
-            samples,
+            graph_samples,
             strict=False,
         )
         mixed_local = _find_mixed_local_metrics(
@@ -837,11 +877,13 @@ def analyze_vgf_quantization_sensitivity(
                 mixed_qdq_input_edges=mixed_qdq,
                 output_results=tuple(output_results),
                 primary_output_name=primary_output_name,
+                task_metrics=task_metrics(mixed_outputs[primary_output_name]),
             )
         )
 
     return VgfQuantizationSensitivityReport(
         baseline_output_metrics=baseline_outputs,
         interventions=tuple(interventions),
+        baseline_task_metrics=baseline_task_metrics,
         primary_output_name=primary_output_name,
     )

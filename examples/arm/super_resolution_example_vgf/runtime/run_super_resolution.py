@@ -63,7 +63,7 @@ def load_tensor_bytes(
     if np_dtype is None:
         raise ValueError(f"Unsupported tensor dtype in metadata: {dtype_name}")
 
-    array = np.fromfile(path, dtype=np_dtype)
+    array: np.ndarray = np.fromfile(path, dtype=np_dtype)
     expected_numel = math.prod(shape)
     if array.size != expected_numel:
         raise ValueError(

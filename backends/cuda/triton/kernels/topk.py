@@ -11,7 +11,7 @@ Replaces aten.topk with a Triton implementation so the op is compiled
 directly into the AOTInductor .so (no C++ fallback shim needed).
 
 One program loads each row into a single thread block. Sorted output uses
-iterative argmax/argmin. Unsorted float32 output uses the CUDA radix cutoff
+K searches or a sort. Unsorted float32 output uses the CUDA radix cutoff
 and preserves ATen's gather order.
 """
 
@@ -53,59 +53,57 @@ def _topk_kernel(
     BLOCK: tl.constexpr,
     LARGEST: tl.constexpr,
 ):
-    """Single-block topk: one program per row, iterative max/min with masking."""
-    pid = tl.program_id(0)
+    """Single-block topk: one program per row."""
+    pid = tl.program_id(0).to(tl.int64)
     row_ptr = X + pid * stride_xn
-    offs = tl.arange(0, BLOCK)
-    mask = offs < N
+    lanes = tl.arange(0, BLOCK)
+    valid = lanes < N
+    vals = tl.load(row_ptr + lanes, mask=valid, other=0)
 
-    if LARGEST:
-        FILL: tl.constexpr = float("-inf")
+    WIDE: tl.constexpr = X.dtype.element_ty.primitive_bitwidth == 64
+    INT: tl.constexpr = tl.int64 if WIDE else tl.int32
+    LAST: tl.constexpr = 2**63 - 1 if WIDE else 2**31 - 1
+    order = vals
+    if X.dtype.element_ty != INT:
+        vals = vals.to(tl.float64 if WIDE else tl.float32)
+        # Integers in the order of the values: minus the magnitude below 0, so -0 is
+        # equal to 0, and NaN above infinity, whatever its sign, as on the CPU.
+        bits = vals.to(INT, bitcast=True)
+        sign = bits >> (63 if WIDE else 31)
+        order = (bits ^ (sign & LAST)) - sign
+        order = tl.where(vals != vals, LAST, order)
+    order = ~order if LARGEST else order
+
+    TOP_BLOCK: tl.constexpr = triton.next_power_of_2(K)
+    slots = tl.arange(0, TOP_BLOCK)
+    if WIDE:
+        # No room for the index in a key: find each value, then its first free lane.
+        index = tl.zeros([TOP_BLOCK], dtype=tl.int64)
+        free = tl.where(valid, lanes, BLOCK)
+        for slot in range(0, K):
+            best = tl.min(tl.where(free < BLOCK, order, LAST), axis=0)
+            lane = tl.min(tl.where(order == best, free, BLOCK), axis=0)
+            index = tl.where(slots == slot, lane, index)
+            free = tl.where(free == lane, BLOCK, free)
     else:
-        FILL: tl.constexpr = float("inf")
-
-    raw_vals = tl.load(row_ptr + offs, mask=mask, other=FILL).to(tl.float32)
-    idxs = offs.to(tl.int64)
-
-    # NaN handling: torch.topk treats NaN as larger than all finite values
-    # regardless of the `largest` flag. Replace NaN with +inf so NaN sorts
-    # to the front for largest=True and to the back for largest=False.
-    # Use a consumed mask (not FILL overwrite) to avoid collision between
-    # FILL and the NaN replacement value.
-    is_nan = raw_vals != raw_vals  # NaN != NaN is true
-    vals = tl.where(is_nan, float("inf"), raw_vals)
-    consumed = offs >= N  # start with out-of-range positions masked
-
-    out_v_ptr = OUT_V + pid * stride_ovn
-    out_i_ptr = OUT_I + pid * stride_oin
-
-    for j in tl.static_range(0, K):
-        effective = tl.where(consumed, FILL, vals)
-
-        if LARGEST:
-            vsel = tl.max(effective, axis=0)
+        padding: tl.constexpr = 2**63 - 1
+        # The valid keys differ, and the smallest is the best.
+        keys = tl.where(valid, (order.to(tl.int64) << 32) | lanes, padding)
+        # With many rows, K searches are faster than a sort when K is small for the row
+        # width (measured on an A100). Triton 3.8 cannot compile tl.topk for K = 1.
+        if K == 1 or 2 * K * K < BLOCK:
+            key = tl.min(keys, axis=0)
+            best = tl.full([TOP_BLOCK], key, tl.int64)
+            for slot in range(1, K):
+                key = tl.min(tl.where(keys > key, keys, padding), axis=0)
+                best = tl.where(slots == slot, key, best)
         else:
-            vsel = tl.min(effective, axis=0)
-
-        eq = (effective == vsel) & ~consumed
-        # For ties, pick the smallest index: add BLOCK to non-equal positions
-        big = tl.where(eq, tl.zeros_like(idxs), tl.zeros_like(idxs) + BLOCK)
-        arg = tl.min(idxs + big, axis=0)
-
-        # Restore NaN if the selected element was originally NaN
-        was_nan = (
-            tl.sum(
-                tl.where(idxs == arg, is_nan.to(tl.float32), tl.zeros_like(vals)),
-                axis=0,
-            )
-            > 0
-        )
-        out_val = tl.where(was_nan, float("nan"), vsel)
-
-        tl.store(out_v_ptr + j, out_val)
-        tl.store(out_i_ptr + j, arg)
-
-        consumed = consumed | (idxs == arg)
+            best = tl.topk(keys, TOP_BLOCK, descending=False)
+        index = best & 0xFFFFFFFF
+    # A key has the order of a value, not its bits (-0, NaN).
+    top = tl.load(row_ptr + index, mask=slots < K)
+    tl.store(OUT_V + pid * stride_ovn + slots, top, mask=slots < K)
+    tl.store(OUT_I + pid * stride_oin + slots, index, mask=slots < K)
 
 
 @triton.jit
@@ -121,7 +119,7 @@ def _unsorted_f32_topk_kernel(
 ):
     # ATen's CUDA radix top-k gathers strict winners in input order, then
     # fills the remaining slots with the first elements equal to the cutoff.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK)
     valid = lanes < N
     values = tl.load(X + row * N + lanes, mask=valid, other=0.0)
@@ -168,6 +166,8 @@ def topk(
         dim: Dimension to operate on (default -1).
         largest: If True return largest, else smallest.
         sorted: If True, order by value. Unsorted float32 follows CUDA's gather order.
+            NaN is the largest. Sorted: -0 equals 0, and equal values keep their order.
+            Unsorted float32: -0 is below 0.
 
     Returns:
         (values, indices) tensors with the topk dimension replaced by k.

@@ -6,6 +6,7 @@
 
 import contextlib
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -30,6 +31,7 @@ from executorch.examples.models.toy_model import SdpaModule
 from executorch.exir import EdgeCompileConfig, schema, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.passes import replace_complex_with_real_pass
+from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
 from torch.export import export
 from torch.nn.attention.varlen import varlen_attn
 
@@ -83,6 +85,65 @@ def _execute(program, method_name, inputs):
 
 
 class TestCudaBackendCompileOptions(unittest.TestCase):
+    def test_collector_scopes_overlap_per_thread(self) -> None:
+        original = CppWrapperCpu.generate_c_shim_extern_kernel_call
+
+        def stub_extern(self, kernel, *args, **kwargs):
+            return None
+
+        both_entered = threading.Barrier(2)
+        a_exited = threading.Event()
+        results = {}
+
+        def collect(name: str, exit_first: bool) -> None:
+            missing: set[str] = set()
+            with CudaBackend.collect_unsupported_fallback_kernels(missing):
+                both_entered.wait(timeout=60)
+                if exit_first:
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+                else:
+                    # Record only after the other scope has exited: with
+                    # per-compile wrapping its exit removed the hooks.
+                    a_exited.wait(timeout=60)
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+            if exit_first:
+                a_exited.set()
+            results[name] = missing
+
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            threads = [
+                threading.Thread(target=collect, args=("kernel_from_a", True)),
+                threading.Thread(target=collect, args=("kernel_from_b", False)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+            self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, stub_extern)
+        self.assertEqual(results["kernel_from_a"], {"kernel_from_a"})
+        self.assertEqual(results["kernel_from_b"], {"kernel_from_b"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
+        # Nested scopes on one thread record into the innermost one.
+        outer: set[str] = set()
+        inner: set[str] = set()
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            with CudaBackend.collect_unsupported_fallback_kernels(outer):
+                with CudaBackend.collect_unsupported_fallback_kernels(inner):
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                        object(), "kernel_inner"
+                    )
+                CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                    object(), "kernel_outer"
+                )
+        self.assertEqual(inner, {"kernel_inner"})
+        self.assertEqual(outer, {"kernel_outer"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
     def test_low_memory_triton_reduction_loads_stay_loop_scoped(self):
         from executorch.backends.cuda.cuda_backend import (
             _keep_triton_reduction_loads_loop_scoped,
@@ -154,6 +215,22 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         # The offload is the only compile option low-memory mode changes.
         expected = dict(default, **{key: 0.0}) if _TORCH_CAN_OFFLOAD else default
         self.assertEqual(low_memory, expected)
+
+    def test_linux_x86_host_code_targets_a_portable_cpu(self):
+        march = torch._inductor.config.cpp
+        with mock.patch("os.uname") as uname, mock.patch.object(march, "march", None):
+            uname.return_value.machine = "x86_64"
+            options = CudaBackend.get_aoti_compile_options([])
+            self.assertEqual(options["cpp.march"], "x86-64-v3")
+            with mock.patch.object(march, "march", "znver4"):
+                self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+            uname.return_value.machine = "aarch64"
+            self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+
+    def test_slice_scatter_chunking_stays_off(self):
+        with torch._inductor.config.patch(disabled_passes="PASS1"):
+            options = CudaBackend.get_aoti_compile_options([])
+        self.assertEqual(options["disabled_passes"], "PASS1,slice_scatter_chunking")
 
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
@@ -637,6 +714,21 @@ class TestCudaExport(unittest.TestCase):
         edge_program_manager = self._export_to_cuda_with_lower(module, inputs)
         self.assertIsNotNone(edge_program_manager, "Simple add operation export failed")
 
+    def test_tensor_filled_in_slices_feeding_another(self):
+        """With Inductor's slice_scatter_chunking pass on, torch 2.16 fails to
+        compile it (https://github.com/pytorch/pytorch/pull/210173)."""
+
+        class FillInSlices(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for _ in range(2):
+                    filled = torch.empty(6, 6, device=x.device)
+                    filled[:, :3] = x @ x[:, :3]
+                    filled[:, 3:] = x @ x[:, 3:]
+                    x = filled
+                return x
+
+        self._export_to_cuda_with_lower(FillInSlices(), (torch.randn(6, 6),))
+
     def test_grouped_mm_export(self):
         """A grouped GEMM lowers below sm_90, where Inductor offers its
         Triton template only from sm_90 and this backend allows no ATen
@@ -914,6 +1006,21 @@ class TestCudaExport(unittest.TestCase):
         self.assertIn("(N % BLOCK_N == 0 and K > 1)", code)
         self.assertNotIn("(N >= BLOCK_N and K > 1)", code)
         self.assertIn(hint, compiled_code(4, 8))
+
+    def test_program_needs_no_executable_stack(self):
+        """glibc 2.41 and newer refuse to load a library that asks for one."""
+        edge_program_manager = self._export_to_cuda_with_lower(
+            torch.nn.Linear(128, 64), (torch.randn(8, 128),)
+        )
+        program = edge_program_manager.to_executorch().buffer
+        elf = program[program.index(b"\x7fELF") :]
+        (table,) = struct.unpack_from("<Q", elf, 32)
+        size, count = struct.unpack_from("<HH", elf, 54)
+        segments = dict(
+            struct.unpack_from("<II", elf, table + i * size) for i in range(count)
+        )
+        pt_gnu_stack, pf_x = 0x6474E551, 1
+        self.assertFalse(segments[pt_gnu_stack] & pf_x)
 
     def test_linear(self):
         """Test CUDA export for linear layer."""
@@ -1359,8 +1466,9 @@ class TestCudaExport(unittest.TestCase):
 
     def test_measured_routing_is_on_by_default(self):
         """Without the compile spec, the passes that measure the calls several
-        implementations can run follow the replacement pass; OFF leaves them
-        out."""
+        implementations can run follow the replacement pass, before the Helion
+        lowering that always runs last; OFF leaves them out."""
+        from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
         from executorch.backends.cuda.triton.measured_routing import (
             ApplyChoicesPass,
             MeasureChoicesPass,
@@ -1374,10 +1482,15 @@ class TestCudaExport(unittest.TestCase):
             )
         ]
         self.assertEqual(
-            default[-3:],
-            [ReplaceEdgeOpWithTritonOpPass, MeasureChoicesPass, ApplyChoicesPass],
+            default[-4:],
+            [
+                ReplaceEdgeOpWithTritonOpPass,
+                MeasureChoicesPass,
+                ApplyChoicesPass,
+                LowerHelionPass,
+            ],
         )
-        self.assertEqual(off, default[:-2])
+        self.assertEqual(off, default[:-3] + default[-1:])
 
     def test_missing_scatter_kernel_fails_at_export(self):
         """The scatter fallback writes its kernel call itself, and the check for

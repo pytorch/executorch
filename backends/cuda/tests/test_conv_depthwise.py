@@ -430,6 +430,7 @@ class DepthwiseScheduleTest(unittest.TestCase):
 
         # 2^31 + 2^17 elements: offsets past the int32 range.
         shape = (1, 2, 32769, 32768)
+        torch.cuda.empty_cache()
         if torch.cuda.mem_get_info()[0] < 12 * 2**30:
             self.skipTest("needs 12 GiB of free device memory")
         w = torch.randn(2, 1, 3, 3, device="cuda", dtype=torch.float16)

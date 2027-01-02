@@ -13,6 +13,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/nightly-espressif-idf.yml
+      - .ci/scripts/install_executorch_espressif.sh
       - .ci/scripts/test_espressif_idf_nightly.sh
       - .ci/scripts/test_espressif_idf_configure.py
       - examples/espressif/idf_component_consumer/**
@@ -47,8 +48,7 @@ jobs:
         set -euo pipefail
         CONDA_ENV=$(conda env list --json | jq -r '.envs | .[-1]')
         conda activate "${CONDA_ENV}"
-        source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
         bash .ci/scripts/test_espressif_idf_nightly.sh prepare "${RUNNER_ARTIFACT_DIR}"
         bash .ci/scripts/test_espressif_idf_nightly.sh torch "${RUNNER_ARTIFACT_DIR}"
         # Runs the release stamp's checks at a throwaway local tag, so they do

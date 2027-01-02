@@ -22,6 +22,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -183,7 +184,55 @@ int execute_model(
   return 0;
 }
 
-int run(const std::string& directory) {
+// Single-threaded exercise. All previous consumers have gone out of scope.
+// Keep the real owner alive while publishing an incomplete, borrowed record.
+void check_registration(
+    const std::string& directory,
+    const Registration& registration,
+    const executorch::runtime::LoadBackendOptionsMap& backend_options) {
+  auto& registry = vulkan_shared::SharedVulkanDeviceRegistry::Get();
+  const auto& owner = registration.device;
+  if (registry.lookup(registration.key) != owner ||
+      !owner->enabled_device_features().arm_data_graph_shader_module) {
+    throw std::runtime_error("Expected the original VGF registration");
+  }
+  check(registry.unregister_device(registration.key), "Remove original entry");
+  owner->with_locked_queue([&](VkQueue queue) {
+    vulkan_shared::SharedVulkanDeviceCreateInfo info;
+    info.key = registration.key;
+    info.instance = owner->instance();
+    info.physical_device = owner->physical_device();
+    info.device = owner->device();
+    info.queue = queue;
+    info.queue_family_index = owner->queue_family_index();
+    info.enabled_device_extensions = owner->enabled_device_extensions();
+    info.enabled_device_features = owner->enabled_device_features();
+    info.lifetime_anchor = owner;
+    info.enabled_device_features.arm_data_graph_shader_module = false;
+
+    auto borrowed = registry.register_external_device(std::move(info));
+    if (!borrowed.ok()) {
+      check(borrowed.error(), "Register incomplete entry");
+    }
+    Registration temporary{registration.key, borrowed.get()};
+    executorch::extension::Module module(directory + "/vgf_vulkan_vgf.pte");
+    check(module.load(backend_options), "Load with incomplete entry");
+    std::fflush(stdout);
+    const auto error = module.load_method("forward");
+    if (error != Error::DelegateInvalidCompatibility) {
+      throw std::runtime_error(
+          "Expected DelegateInvalidCompatibility, got " +
+          std::to_string(static_cast<unsigned>(error)));
+    }
+    std::printf(
+        "PASS expected rejection: DelegateInvalidCompatibility (0x%x), "
+        "forwards=0\n",
+        static_cast<unsigned>(error));
+  });
+  check(registry.register_device(owner), "Restore original entry");
+}
+
+int run(const std::string& directory, bool test_registration) {
   vulkan_shared::SharedVulkanRuntimeConfig config;
   config.device_name = "vgf-vulkan-e2e";
   config.group_id = 7;
@@ -208,6 +257,13 @@ int run(const std::string& directory) {
   check(
       backend_options.set_options("VulkanBackend", options.view()),
       "Vulkan options");
+
+  if (test_registration) {
+    std::printf("Baseline with original registration\n");
+    execute_model(directory, &backend_options);
+    check_registration(directory, registration, backend_options);
+    std::printf("Recovery with restored registration\n");
+  }
 
   // Exercise actual Adapter resolver and keep that Adapter alive.
   // The Vulkan delegate subsequently reuses this same cached Adapter.
@@ -241,7 +297,7 @@ int main(int argc, char** argv) {
   if (argc < 2 || argc > 3) {
     std::fprintf(
         stderr,
-        "Usage: %s EXPORTED_DIRECTORY [--legacy|--legacy-vulkan-first|--shared-vulkan-first]\n",
+        "Usage: %s EXPORTED_DIRECTORY [--check-registration|--legacy|--legacy-vulkan-first|--shared-vulkan-first]\n",
         argv[0]);
     return 2;
   }
@@ -249,7 +305,9 @@ int main(int argc, char** argv) {
   const bool legacy = mode == "--legacy" || mode == "--legacy-vulkan-first";
   const bool vulkan_first =
       mode == "--legacy-vulkan-first" || mode == "--shared-vulkan-first";
-  if (mode != "--shared" && !legacy && mode != "--shared-vulkan-first") {
+  const bool test_registration = mode == "--check-registration";
+  if (mode != "--shared" && !legacy && mode != "--shared-vulkan-first" &&
+      !test_registration) {
     std::fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
     return 2;
   }
@@ -261,7 +319,8 @@ int main(int argc, char** argv) {
     }
     // Each invocation repeats load/execute/destroy, including registry cleanup.
     for (int cycle = 0; cycle != 2; ++cycle) {
-      const int result = legacy ? execute_model(argv[1]) : run(argv[1]);
+      const int result =
+          legacy ? execute_model(argv[1]) : run(argv[1], test_registration);
       if (result != 0) {
         return result;
       }

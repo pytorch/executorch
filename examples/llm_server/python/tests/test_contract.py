@@ -214,6 +214,28 @@ def test_return_reasoning_rejects_non_boolean_before_generation(
     assert fake.captured_config is None
 
 
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_request_template_cannot_override_server_configuration(
+    make_client, key, stream
+):
+    client, worker = make_client(max_named_sessions=1)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": "validation",
+            "stream": stream,
+            "chat_template_kwargs": {key: None},
+        },
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_value"
+    assert f"chat_template_kwargs.{key}" in error["message"]
+    assert not worker.opened_log and worker.captured_config is None
+
+
 def test_request_params_forwarded_to_generation(make_client):
     # Contract behavior: the server must honor all supported sampling controls.
     client, fake = make_client()
@@ -442,6 +464,38 @@ def test_finish_reason_stop_when_under_max_tokens(make_client):
         },
     )
     assert resp.json()["choices"][0]["finish_reason"] == "stop"
+
+
+def test_nonstreaming_message_always_has_content(make_client):
+    client, _ = make_client(
+        tokens=["still", " thinking"],
+        reasoning_extractor=lambda text: (text, ""),
+    )
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+        },
+    )
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "length"
+    assert choice["message"] == {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "still thinking",
+    }
+
+    client, _ = make_client(tokens=["Hello"])
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.json()["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "Hello",
+    }
 
 
 # Worker-reported finish_reason: the worker may silently clamp max_new to the

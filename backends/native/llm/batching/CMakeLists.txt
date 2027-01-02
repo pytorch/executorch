@@ -12,7 +12,7 @@ if(NOT EXECUTORCH_ROOT)
   set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
 endif()
 
-add_library(native_batching native_executor.cpp)
+add_library(native_batching native_embedding_prefill.cpp native_executor.cpp)
 target_include_directories(
   native_batching PUBLIC $<BUILD_INTERFACE:${EXECUTORCH_ROOT}/..>
                          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -35,7 +35,7 @@ install(
   DESTINATION ${_common_include_directories}
 )
 install(
-  FILES native_executor.h
+  FILES native_embedding_prefill.h native_executor.h
   DESTINATION
     ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/llm/batching
 )

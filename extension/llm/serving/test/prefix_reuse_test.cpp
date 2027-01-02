@@ -974,7 +974,9 @@ TEST_F(
         retirement == 3 ? std::nullopt : std::optional<std::string>{"s"})
         .wait();
     executor.clear_feeds();
-    EXPECT_TRUE(payload.expired());
+    // The engine can still be retiring the final batch after delivery
+    // completes.
+    ASSERT_TRUE(wait_until([&] { return payload.expired(); }));
     if (retirement == 3) {
       EXPECT_TRUE(metadata.expired());
       continue;
@@ -3478,6 +3480,23 @@ TEST_F(
   ASSERT_TRUE(cold->terminal);
   EXPECT_EQ(cold->terminal->stats.reused_prompt_tokens, 0u);
   EXPECT_EQ(executor.clone_calls.load(), 1);
+}
+
+// A prefill the executor refused for lack of device memory fails as such
+// rather than as an internal error, and the next request serves.
+TEST_F(PrefixReuseTest, RefusedPrefillFailsAsDeviceMemoryExhausted) {
+  executor.refuse_batches = 1;
+  start();
+  auto refused = output();
+  submit(refused, {1, 2, 3}).wait();
+  ASSERT_TRUE(refused->terminal);
+  EXPECT_EQ(refused->terminal->finish_reason, FinishReason::Failed);
+  ASSERT_TRUE(refused->terminal->error);
+  EXPECT_EQ(refused->terminal->error->code, ErrorCode::DeviceMemoryExhausted);
+  auto served = output();
+  submit(served, {1, 2, 3}).wait();
+  ASSERT_TRUE(served->terminal);
+  EXPECT_EQ(served->terminal->finish_reason, FinishReason::Length);
 }
 
 class ReplacementCaptureBudgetTest

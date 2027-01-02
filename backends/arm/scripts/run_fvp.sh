@@ -115,11 +115,10 @@ fi
 
 log_file=$(mktemp)
 log_filter='s/\r$//'
+diagnostic_filter=(cat)
 if [[ ${target} == ethos-u55-* ]]; then
-    # Dynamic BMM can trigger this false critical datatype diagnostic.
-    known_u55_diagnostic='^\[critical\]\[u_dut\.u_npu(_simple)?\.u_npu_cc\.u_npu_cc_tsu\.proc\]'
-    known_u55_diagnostic+='\[[0-9]+ ns\] Op=4: Invalid data type, ifm=5 ofm=1$'
-    log_filter+="; /${known_u55_diagnostic}/s/^\[critical\]/[warning]/"
+    # Share pytest's narrowly scoped exceptions for cases verified on U55.
+    diagnostic_filter=(python3 -u "${script_dir}/../test/fvp_diagnostics.py")
 fi
 
 # Non-semihosting runners cannot receive the simulation mode as an argument.
@@ -142,7 +141,7 @@ run_simulation() {
     local status
 
     set +e
-    "$@" 2>&1 | sed -E "${log_filter}" | tee "${log_file}"
+    "$@" 2>&1 | "${diagnostic_filter[@]}" | sed -E "${log_filter}" | tee "${log_file}"
     pipeline_status=("${PIPESTATUS[@]}")
     set -e
 

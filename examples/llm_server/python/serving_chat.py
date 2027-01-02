@@ -9,18 +9,23 @@ template, parses tool calls, and formats OpenAI responses. It owns no model or
 session state -- generation goes through SessionRuntime, and the token-ID warm-
 resume transcript lives in OpenAITranscriptState."""
 
+import argparse
 import asyncio
 import json
 import logging
 import math
+import re
+from bisect import bisect_left
+from collections.abc import Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable, Iterable, Optional, Protocol
+from typing import AsyncIterator, Callable, Iterable, NamedTuple, Optional, Protocol
 
-from .chat_template import ChatTemplate
+from .chat_template import ChatTemplate, validate_request_template_kwargs
 from .errors import (
     APIError,
     ContextLengthExceeded,
+    DeviceMemoryExhausted,
     GenerationError,
     InvalidSessionId,
     ModelNotFound,
@@ -51,21 +56,23 @@ from .session_runtime import (
     SessionRuntime,
 )
 from .tool_parsers import HermesDetector, ToolCallItem
+from .tool_parsers.types import ToolTurnCutoff
 from .worker_client import WorkerError
 
 logger = logging.getLogger(__name__)
 
+_INVALID_TOOL_OUTPUT = "invalid_tool_output"
 _SESSION_ID_MAX_LEN = 128
 
 
 def _earliest_stop_match(
-    text: str, stops: list[str]
+    text: str, stops: list[str], start: int = 0, end: Optional[int] = None
 ) -> tuple[Optional[int], Optional[str]]:
     """Return the earliest match, breaking position ties by stop-list order."""
     best = None
     matched = None
     for stop in stops:
-        position = text.find(stop)
+        position = text.find(stop, start, end)
         if position != -1 and (best is None or position < best):
             best = position
             matched = stop
@@ -75,6 +82,28 @@ def _earliest_stop_match(
 def _earliest_stop(text: str, stops: list[str]) -> Optional[int]:
     """Index of the earliest special-token occurrence in `text`, or None."""
     return _earliest_stop_match(text, stops)[0]
+
+
+def _first_new_stop(text: str, stops: list[str], old_end: int, start: int = 0):
+    """Earliest complete match ending after old_end (including overlaps)."""
+    first = None
+    for stop in stops:
+        at = text.find(stop, max(start, old_end - len(stop) + 1))
+        if at >= 0 and (first is None or at < first):
+            first = at
+    return first
+
+
+def _occurrences(text: str, stop: str, start: int, end: int) -> Iterable[int]:
+    position = text.find(stop, start, end)
+    while position != -1:
+        yield position
+        position = text.find(stop, position + 1, end)
+
+
+# A private-use character appended to raw output: it lands in the visible
+# content exactly when the position it marks does.
+_VISIBLE_PROBE = "\ue000"
 
 
 def _safe_emit_end(text: str, stops: list[str]) -> int:
@@ -145,18 +174,78 @@ class _ChatStream:
         await SessionRuntime._finish_cleanup(self._close_task)
 
 
+class ContentStopDecision(NamedTuple):
+    cancel: bool = False
+    # Absolute raw offset of a match that may still become visible.
+    hold_from: Optional[int] = None
+
+
+ContentStopWatch = Callable[[str, int], ContentStopDecision]
+VisibleSpanUpdate = Callable[[str], tuple[Sequence[tuple[int, int]], int]]
+
+
+def _stop_in_spans(text, stops, spans, start, end):
+    # The first position may lie inside the preceding span. Never join across
+    # a removed delimiter or revisit spans from the start of the generation.
+    index = max(0, bisect_left(spans, (start,)) - 1)
+    while index < len(spans):
+        a, b = spans[index]
+        if a >= end:
+            break
+        at, stop = _earliest_stop_match(text, stops, max(start, a), min(end, b))
+        if at is not None:
+            return at, stop
+        index += 1
+    return None, None
+
+
+def _watch_visible_ranges(
+    stops: list[str], update: VisibleSpanUpdate
+) -> ContentStopWatch:
+    hold = None
+    previous_end = 0
+
+    def watch(text: str, new_from: int) -> ContentStopDecision:
+        nonlocal hold, previous_end
+        first = _first_new_stop(text, stops, new_from)
+        if hold is not None:
+            first = hold if first is None else min(first, hold)
+        if first is not None:
+            spans, stable_end = update(text)
+            if previous_end < stable_end and first < stable_end:
+                if _stop_in_spans(text, stops, spans, first, stable_end)[0] is not None:
+                    return ContentStopDecision(cancel=True)
+                # A candidate crossing the frontier might still become visible.
+                first = _first_new_stop(text, stops, stable_end, first)
+            previous_end = stable_end
+        hold = first
+        return ContentStopDecision(hold_from=hold)
+
+    return watch
+
+
 class StreamingResponseParser(Protocol):
     """Request-local, append-only content/reasoning parser; no SSE or tool state.
 
-    For parsed streams, replaces buffered reasoning extraction and content cleanup
-    (content_filter and _strip_specials). Raw stop-string handling still runs
-    before feed(). finish() runs only at successful logical EOF, including length
-    exhaustion and a drained stop, not on error, cancellation, or early close.
+    On turns without tools, the parser handles content cleanup instead of
+    content_filter and _strip_specials. finish() flushes pending deltas at
+    logical EOF, not on error, cancellation, or early close. Tool-enabled turns
+    use feed() only: buffered extraction validates calls and supplies both suffixes.
     """
 
     def feed(self, text: str) -> Iterable[DeltaMessage]: ...
 
     def finish(self) -> Iterable[DeltaMessage]: ...
+
+
+class ToolStreamingParser(StreamingResponseParser):
+    """A parser whose content deltas are safe before buffered tool validation.
+
+    Only opt in when both fields stop before a possible tool call. Emitted
+    deltas must be prefixes of the final extracted fields. Content must match
+    exactly. A spacing-only difference in reasoning disables token replay;
+    a change to the words, or to visible content, fails the stream.
+    """
 
 
 def _session_capacity_exhausted(error):
@@ -231,6 +320,8 @@ class _AdmissionRetryStream:
 class ToolContext:
     schemas: dict = field(default_factory=dict)
     incomplete: bool = False
+    skip_replay: bool = False
+    content_stopped: bool = False
 
 
 @dataclass
@@ -239,6 +330,86 @@ class _ToolResponse:
     reasoning: Optional[str] = None
     content: Optional[str] = None
     remaining_reasoning: Optional[str] = None
+    remaining_content: Optional[str] = None
+
+
+def _reasoning_prefix_end(text: str, emitted: str) -> Optional[int]:
+    """Locate the end of a streamed prefix, allowing spacing but not word changes."""
+    words = re.finditer(r"\S+", text)
+    end = 0
+    for sent in re.finditer(r"\S+", emitted):
+        word = next(words, None)
+        if word is None or not word[0].startswith(sent[0]):
+            return None
+        end = word.start() + len(sent[0])
+        # The emitted prefix can end mid-word; every earlier word must match.
+        if end != word.end() and sent.end() != len(emitted):
+            return None
+    if emitted[-1:].isspace():
+        while end < len(text) and text[end].isspace():
+            end += 1
+    return end
+
+
+def _reconcile_stream_text(field, buffered, parts, context):
+    """Return the text the client sees and the suffix still to send."""
+    emitted = "".join(parts)
+    text = buffered or ""
+    if text.startswith(emitted):
+        return buffered, text[len(emitted) :] or None
+    if field == "reasoning":
+        end = _reasoning_prefix_end(text, emitted)
+        if end is not None:
+            logger.warning(
+                "Streamed reasoning differs only in whitespace; skipping token replay"
+            )
+            context.skip_replay = True
+            suffix = text[end:]
+            return emitted + suffix, suffix or None
+    raise APIError(
+        500,
+        f"Streamed {field} differs from buffered extraction.",
+        "server_error",
+        "stream_parse_error",
+    )
+
+
+def _tool_content_prefix(
+    text: str, specials: list[str], initials: set[str]
+) -> tuple[str, Optional[str]]:
+    """Return safe text and a possible split special. None defers to extraction."""
+    if initials.isdisjoint(text):
+        return text, ""
+    cut = _earliest_stop(text, specials)
+    if cut is not None:
+        # A longer special may have started before the first complete match.
+        prefix = text[:cut]
+        return prefix[: _safe_emit_end(prefix, specials)].rstrip(), None
+    end = _safe_emit_end(text, specials)
+    if end < len(text):
+        # A confirmed special can leave this whitespace at the end of the answer.
+        end = len(text[:end].rstrip())
+    return text[:end], text[end:]
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{value!r}: expected a positive integer")
+    return number
+
+
+def add_default_max_tokens_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--default-max-tokens",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="Output token cap for requests that set neither max_tokens nor "
+        "max_completion_tokens, clamped to the context left after the prompt; "
+        "such a reply ends with finish_reason length. Unset (default): those "
+        "requests keep the worker's own limit.",
+    )
 
 
 class ServingChat:
@@ -265,11 +436,15 @@ class ServingChat:
             Callable[[], StreamingResponseParser]
         ] = None,
         reasoning_token_counter: Optional[Callable[[list[int]], Optional[int]]] = None,
+        default_max_tokens: Optional[int] = None,
     ):
+        if default_max_tokens is not None and default_max_tokens < 1:
+            raise ValueError("default_max_tokens must be positive")
         self._runtime = runtime
         self._template = template
         self._model_id = model_id
         self._max_context = max_context
+        self._default_max_tokens = default_max_tokens
         self._prompt_token_offset = prompt_token_offset
         self._content_filter = content_filter
         self._reasoning_extractor = reasoning_extractor
@@ -354,6 +529,11 @@ class ServingChat:
             return None, text
         return self._reasoning_extractor(text)
 
+    def _visible_spans(self, text: str) -> Optional[list[tuple[int, int]]]:
+        """Ordered, disjoint `[start, end)` source spans of visible content,
+        or None when the reasoning extractor cannot identify them."""
+        return None
+
     @staticmethod
     def _return_reasoning(req: ChatCompletionRequest) -> bool:
         # Response visibility only; the model still computes reasoning on opt-out.
@@ -388,10 +568,104 @@ class ServingChat:
         )
 
     def _generation_stops(self, req: ChatCompletionRequest) -> list[str]:
-        stops = self._request_stops(req)
+        stops = [] if self._content_stops_only(req) else self._request_stops(req)
         if req.ignore_eos:
             return stops
         return stops + self._visible_stops(req)
+
+    def _content_stops_only(self, req: ChatCompletionRequest) -> bool:
+        # A request stop ends the visible answer: with reasoning split out, a
+        # match inside the reasoning neither halts the worker nor cuts the turn.
+        # Cancel at a confirmed visible match. If later framing reveals an
+        # earlier match, the worker may run to its limit before the final cut.
+        # `ignore_eos` keeps raw matching.
+        return (
+            self._reasoning_extractor is not None
+            and not req.ignore_eos
+            and bool(self._request_stops(req))
+        )
+
+    def _tool_cutoff_boundary(self, text: str) -> ToolTurnCutoff:
+        """Classify the worker's original framed output, before any local stop cut."""
+        return ToolTurnCutoff()
+
+    def _content_stop_match(
+        self,
+        text: str,
+        req: ChatCompletionRequest,
+        preamble: Optional[str],
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> tuple[Optional[int], Optional[str]]:
+        """Earliest raw request stop in [start, end) within visible content.
+
+        Parse the framing the response will render, not a slice beginning at start.
+        """
+        stops = self._request_stops(req)
+        end = len(text) if end is None else end
+        if _earliest_stop_match(text, stops, start, end)[0] is None:
+            return None, None
+        prefix = self._preamble_for_parser(preamble)
+        framed = prefix + text
+        spans = self._visible_spans(framed)
+        if spans is not None:
+            at, stop = _stop_in_spans(
+                framed, stops, spans, len(prefix) + start, len(prefix) + end
+            )
+            return (at - len(prefix), stop) if at is not None else (None, None)
+
+        matches = sorted(
+            (position, order, stop)
+            for order, stop in enumerate(stops)
+            for position in _occurrences(text, stop, start, end)
+        )
+        for position, _, stop in matches:
+            _, content = self._split_reasoning(
+                prefix + text[:position] + _VISIBLE_PROBE
+            )
+            if _VISIBLE_PROBE in (content or ""):
+                return position, stop
+        return None, None
+
+    def _incremental_visible_spans(self, preamble: str) -> Optional[VisibleSpanUpdate]:
+        """Optional request-local parser for the same visibility as `_visible_spans`.
+
+        Given cumulative generated text (excluding preamble), return its ordered,
+        disjoint raw character spans and the exclusive offset through which they
+        are final. The caller may skip updates until there is a stop to classify.
+        """
+        return None
+
+    def _content_stop_watch(
+        self, req: ChatCompletionRequest, preamble: Optional[str]
+    ) -> Optional[ContentStopWatch]:
+        if not self._content_stops_only(req):
+            return None
+        stops = self._request_stops(req)
+        update = self._incremental_visible_spans(self._preamble_for_parser(preamble))
+        if update is not None:
+            return _watch_visible_ranges(stops, update)
+        hold = None
+        recheck_at = 0
+
+        def watch(text: str, new_from: int) -> ContentStopDecision:
+            nonlocal hold, recheck_at
+            start = _first_new_stop(text, stops, new_from)
+            # A generic extractor cannot certify that a hidden match is final.
+            # Hold live deltas there. Revisit old matches on geometric growth,
+            # but never charge fresh matches against the retrospective budget.
+            if hold is not None and len(text) >= recheck_at:
+                start = hold if start is None else min(hold, start)
+                recheck_at = 2 * len(text)
+            if start is not None:
+                if self._content_stop_match(text, req, preamble, start)[0] is not None:
+                    return ContentStopDecision(cancel=True)
+                if hold is None:
+                    recheck_at = 2 * len(text)
+                hold = start if hold is None else min(hold, start)
+            return ContentStopDecision(hold_from=hold)
+
+        return watch
 
     @staticmethod
     def _apply_stop(text: str, stops: list[str]) -> str:
@@ -422,13 +696,24 @@ class ServingChat:
         req: ChatCompletionRequest,
         stopped: bool = False,
         matched_stop: Optional[str] = None,
+        preamble: Optional[str] = None,
+        content_match: Optional[tuple[Optional[int], Optional[str]]] = None,
     ) -> str:
         """Cut raw model output at the earliest special token or request stop
         sequence BEFORE tool parsing, so a tool call (or any text) past the stop
-        boundary is neither parsed nor emitted."""
+        boundary is neither parsed nor emitted. `content_match` is the
+        `_content_stop_match` of `text`, when the caller has it."""
         visible_cut = _earliest_stop(text, self._visible_stops(req))
-        request_stops = self._request_stops(req)
-        request_cut, request_stop = _earliest_stop_match(text, request_stops)
+        if self._content_stops_only(req):
+            request_cut, request_stop = (
+                content_match
+                if content_match is not None
+                else self._content_stop_match(text, req, preamble)
+            )
+        else:
+            request_cut, request_stop = _earliest_stop_match(
+                text, self._request_stops(req)
+            )
         if request_cut is not None:
             matched_stop = request_stop
         cuts = [cut for cut in (visible_cut, request_cut) if cut is not None]
@@ -452,17 +737,28 @@ class ServingChat:
                 "multiplexed runtime requires request-scoped cancellation"
             )
 
-    async def _collect_until_stop(self, stream: AsyncIterator[str], stops: list[str]):
+    async def _collect_until_stop(
+        self,
+        stream: AsyncIterator[str],
+        stops: list[str],
+        content_stop: Optional[ContentStopWatch] = None,
+    ):
         """Accumulate a buffered (non-streamed) generation into one string,
         halting the runtime early once a stop string (special token or request
         stop) appears, then draining so stats finalize. Returns (text, stopped):
         `stopped` lets the caller force finish_reason="stop" even when tokens
-        queued before the runtime observed stop() pushed the count to max_tokens."""
+        queued before the runtime observed stop() pushed the count to max_tokens.
+        `content_stop` also halts at a request stop in the visible content."""
         text = ""
         stopped = False
+        overlap = max((len(stop) - 1 for stop in stops if stop), default=0)
         async for tok in stream:
+            new_from = len(text)
+            start = max(0, new_from - overlap)
             text += tok
-            if stops and _earliest_stop(text, stops) is not None:
+            if (stops and _earliest_stop(text[start:], stops) is not None) or (
+                content_stop is not None and content_stop(text, new_from).cancel
+            ):
                 stopped = True
                 self._cancel_generation(stream)
                 async for _ in stream:  # drain so stats_cb fires
@@ -470,10 +766,19 @@ class ServingChat:
                 break
         return text, stopped
 
-    def _parse_tools(
-        self, req, text, finish_reason, raw_text, context, request_stopped
+    def _parse_tool_turn(
+        self, req, finish_reason, raw_text, context, request_stopped, boundary
     ):
-        return self._tool_detector_cls().detect_and_parse(text, self._tool_schemas(req))
+        """Return (reasoning, ParseResult); raw_text already includes the parser preamble."""
+        reasoning, text = self._split_reasoning(raw_text)
+        return reasoning, self._tool_detector_cls().detect_and_parse(
+            text, self._tool_schemas(req)
+        )
+
+    def _preamble_for_parser(self, preamble: Optional[str]) -> str:
+        """Return any prompt-prefilled channel framing that response parsers
+        should consume before newly generated text."""
+        return ""
 
     def _extract_response(
         self,
@@ -484,37 +789,75 @@ class ServingChat:
         context=None,
         stopped=False,
         matched_stop=None,
+        preamble: Optional[str] = None,
     ):
         """Return tool calls, optional reasoning, and user-visible content."""
         # Generic detectors see visible text; recipient-aware adapters also need
         # raw framing to distinguish tool messages from quoted examples.
         context = context if context is not None else ToolContext()
-        request_cut = _earliest_stop(text, self._request_stops(req))
-        visible_cut = _earliest_stop(text, self._visible_stops(req))
         request_stops = self._request_stops(req)
-        request_stopped = (
-            any(
-                matched_stop and matched_stop.startswith(stop) for stop in request_stops
-            )
-            or (
-                matched_stop is None and finish_reason == "stop" and bool(request_stops)
-            )
-            or (
-                request_cut is not None
-                and (visible_cut is None or request_cut <= visible_cut)
-            )
+        worker_request_stop = any(
+            matched_stop and matched_stop.startswith(stop) for stop in request_stops
+        ) or (matched_stop is None and finish_reason == "stop" and bool(request_stops))
+        tools_active = self._tools_active(req)
+        prefix = self._preamble_for_parser(preamble)
+        boundary = (
+            self._tool_cutoff_boundary(prefix + text)
+            if tools_active and (finish_reason == "length" or worker_request_stop)
+            else ToolTurnCutoff()
         )
-        raw_text = self._truncate_raw(text, req, stopped, matched_stop)
-        reasoning, text = self._split_reasoning(raw_text)
-        tool_calls = None
-        if self._tools_active(req):
-            parsed = self._parse_tools(
-                req, text, finish_reason, raw_text, context, request_stopped
+        content_match = (
+            self._content_stop_match(
+                text,
+                req,
+                preamble,
+                end=(
+                    max(0, boundary.start - len(prefix))
+                    if boundary.start is not None
+                    else None
+                ),
             )
+            if self._content_stops_only(req)
+            else None
+        )
+        if content_match is not None and content_match[0] is not None:
+            # The final parse can confirm a stop the live watch never saw. The
+            # worker may have finished normally, with replay IDs past the cut.
+            context.content_stopped = True
+            finish_reason = "stop"
+        request_cut = (
+            content_match[0]
+            if content_match is not None
+            else _earliest_stop(text, request_stops)
+        )
+        visible_cut = _earliest_stop(text, self._visible_stops(req))
+        request_stopped = worker_request_stop or (
+            request_cut is not None
+            and (visible_cut is None or request_cut <= visible_cut)
+        )
+        raw_text = self._truncate_raw(
+            text, req, stopped, matched_stop, preamble, content_match
+        )
+        raw_text = prefix + raw_text
+        if boundary.start is not None and len(raw_text) <= boundary.start:
+            # A real, earlier stop won. Its cut must not introduce a new header.
+            boundary = ToolTurnCutoff()
+        tool_calls = None
+        if tools_active:
+            try:
+                reasoning, parsed = self._parse_tool_turn(
+                    req, finish_reason, raw_text, context, request_stopped, boundary
+                )
+            except APIError as error:
+                if error.code == _INVALID_TOOL_OUTPUT:
+                    self._log_tool_rejection(req, error, raw_text)
+                raise
             context.incomplete = parsed.incomplete
             if parsed.calls:
                 tool_calls = [self._to_openai_tool_call(c) for c in parsed.calls]
             text = parsed.normal_text
+        else:
+            reasoning, text = self._split_reasoning(raw_text)
         if not self._return_reasoning(req):
             reasoning = None
         return (
@@ -543,6 +886,32 @@ class ServingChat:
                 if reasoning_tokens is not None
                 else None
             ),
+        )
+
+    @staticmethod
+    def _log_tool_rejection(
+        req: ChatCompletionRequest, error: APIError, raw_text: str
+    ) -> None:
+        # The parser builds its message from model output, so default logs get
+        # only the code and sizes; the message and text stay at DEBUG, escaped.
+        logger.warning(
+            "Rejected tool output (code=%s tools_declared=%d output_chars=%d "
+            "message_chars=%d)",
+            error.code,
+            len(req.tools),
+            len(raw_text),
+            len(error.message),
+        )
+        logger.debug(
+            "Rejected tool output: message=%r text=%r", error.message, raw_text
+        )
+
+    def _log_turn_error(self, session_id: Optional[str], error: Exception) -> None:
+        api_error = self._generation_error(error)
+        logger.info(
+            "llm_turn_error session_id=%s error=%s",
+            session_id or "<scratch>",
+            api_error.code or api_error.err_type,
         )
 
     @staticmethod
@@ -600,11 +969,34 @@ class ServingChat:
         if buf:
             yield buf
 
+    def _uses_default_max_tokens(self, req: ChatCompletionRequest) -> bool:
+        return (
+            req.max_tokens is None
+            and req.max_completion_tokens is None
+            and self._default_max_tokens is not None
+        )
+
+    def _max_tokens(
+        self, req: ChatCompletionRequest, prompt_tokens: Optional[int] = None
+    ) -> int:
+        """The request's output cap: its own, else the server default clamped
+        to the context left after the prompt, else -1 (the worker's limit)."""
+        if not self._uses_default_max_tokens(req):
+            return req.resolved_max_tokens()
+        if self._max_context and prompt_tokens is not None:
+            return max(
+                1, min(self._default_max_tokens, self._max_context - prompt_tokens)
+            )
+        return self._default_max_tokens
+
     def _options(
-        self, req: ChatCompletionRequest, stops: list[str]
+        self,
+        req: ChatCompletionRequest,
+        stops: list[str],
+        prompt_tokens: Optional[int] = None,
     ) -> GenerationOptions:
         return GenerationOptions(
-            max_new_tokens=req.resolved_max_tokens(),
+            max_new_tokens=self._max_tokens(req, prompt_tokens),
             temperature=req.temperature if req.temperature is not None else 0.0,
             top_p=req.top_p if req.top_p is not None else 1.0,
             top_k=req.top_k if req.top_k is not None else 0,
@@ -613,6 +1005,9 @@ class ServingChat:
             # two sets); the server re-applies it in _clean/_collect_until_stop.
             stop=stops,
             ignore_eos=req.ignore_eos,
+            # The worker clamps a default the prompt count could not, such as
+            # an image prompt's, instead of refusing it as too long.
+            max_new_tokens_is_default=self._uses_default_max_tokens(req),
         )
 
     @staticmethod
@@ -644,6 +1039,8 @@ class ServingChat:
                 "unsupported_session",
             ):
                 return SessionCapacity(error.code)
+            if error.code == "device_memory_exhausted":
+                return DeviceMemoryExhausted()
             if error.code is not None:
                 status = {
                     "session_not_found": 404,
@@ -658,6 +1055,7 @@ class ServingChat:
                     f"Generation failed: {error}",
                     "invalid_request_error" if status < 500 else "server_error",
                     error.code,
+                    reason=error.reason,
                 )
         return GenerationError(str(error))
 
@@ -737,8 +1135,35 @@ class ServingChat:
         # heuristic, which can't see a silent clamp.
         if worker_finish in ("stop", "length"):
             return worker_finish
-        mt = req.resolved_max_tokens()
+        mt = self._max_tokens(req)
         return "length" if mt and mt > 0 and completion_tokens >= mt else "stop"
+
+    def _replay_ids(
+        self, req, stats, tool_context, preamble, content, tool_calls, stopped
+    ) -> Optional[list[int]]:
+        """This turn's generated ids, to splice into the session's later
+        prompts, or None to render the turn from its text instead. Hidden
+        post-EOS tokens and an unverified generation prefix must not be
+        spliced, nor a turn that ran out of tokens before answering: its ids
+        are all reasoning, which every later prompt would carry."""
+        if (
+            req.ignore_eos
+            or tool_context.incomplete
+            or tool_context.skip_replay
+            or tool_context.content_stopped
+            or preamble is None
+        ):
+            return None
+        if (
+            not content
+            and not tool_calls
+            and self._finish_reason(
+                req, stats.completion_tokens, tool_calls, stopped, stats.finish_reason
+            )
+            == "length"
+        ):
+            return None
+        return stats.generated_token_ids
 
     @staticmethod
     def _reject_invalid_visibility(req: ChatCompletionRequest) -> None:
@@ -777,6 +1202,7 @@ class ServingChat:
     def _reject_invalid_values(req: ChatCompletionRequest) -> None:
         """Reject invalid types/ranges (invalid_value); these take precedence over
         the unsupported-parameter error."""
+        validate_request_template_kwargs(req.chat_template_kwargs)
         ServingChat._reject_invalid_visibility(req)
         if req.temperature is not None and (
             not math.isfinite(req.temperature)
@@ -904,12 +1330,15 @@ class ServingChat:
 
     def _count_prompt_tokens(self, prompt: PromptInput) -> Optional[int]:
         """Token count of what the worker will actually assemble: the rendered
-        text, or for token-ID segments sum(len(ids)) for {ids} runs + the
-        tokenized length of {text} chunks. None when no tokenizer is available to
-        count text (the worker still enforces the real context limit)."""
+        text, or for segments sum(len(ids)) for {ids} runs + the tokenized
+        length of {text} chunks. None when no tokenizer is available to count
+        text or when any segment carries media (the worker expands media
+        and enforces the real context limit)."""
         if prompt.text is not None:
             count = self._template.count_tokens(prompt.text)
             return None if count is None else count + self._prompt_token_offset
+        if any("image" in seg or "video" in seg for seg in prompt.segments):
+            return None
         total = self._prompt_token_offset
         for seg in prompt.segments:
             if "ids" in seg:
@@ -1017,6 +1446,25 @@ class ServingChat:
             if entered:
                 await lease.__aexit__(None, None, None)
 
+    def _reject_unsupported_images(self, req: ChatCompletionRequest) -> None:
+        # False means unsupported; an older worker may omit the capability.
+        # Checked on the request: a template that cannot render an image drops
+        # it, leaving a text-only prompt.
+        if getattr(self._runtime, "supports_image", None) is not False:
+            return
+        for message in req.messages:
+            if isinstance(message.content, list) and any(
+                isinstance(part, dict)
+                and (part.get("type") == "image_url" or "image_url" in part)
+                for part in message.content
+            ):
+                raise APIError(
+                    400,
+                    "The worker does not support image inputs.",
+                    "invalid_request_error",
+                    "unsupported_parameter",
+                )
+
     async def _create(
         self,
         req: ChatCompletionRequest,
@@ -1025,6 +1473,7 @@ class ServingChat:
         observer: Optional[Turn] = None,
     ):
         self._reject_unsupported_params(req)
+        self._reject_unsupported_images(req)
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
         # tool_choice="none" must hide tools from the model: if we still render
@@ -1051,6 +1500,7 @@ class ServingChat:
         # assemble: for segments that is sum(len(ids)) + tokenized text, not the
         # rendered string, so a near-limit prompt agrees with the worker rather
         # than false-400ing or failing mid-decode. Only when a tokenizer exists.
+        count = None
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:
@@ -1065,14 +1515,12 @@ class ServingChat:
         # Per-path worker stop set (see __init__ for the two sets and why): tool
         # turns use the narrow set; plain chat adds the broad content specials.
         gen_stops = self._generation_stops(req)
-        options = self._options(req, gen_stops)
+        options = self._options(req, gen_stops, count)
         # The generation scaffold the worker will prefill ahead of this turn's
-        # tokens (e.g. Qwen3 <think> block), resolved with the same per-request
-        # mode AND tools as the render; recorded per turn so warm-resume splicing
-        # reproduces the exact resident scaffold even if the mode changes between
-        # requests.
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        # tokens (e.g. Qwen3 <think> block), verified against the actual rendered
+        # prompt; None disables ID replay for this turn so history falls back to text.
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             req,
@@ -1084,6 +1532,26 @@ class ServingChat:
             admission,
             observer=observer,
         )
+
+    def _resolve_preamble(
+        self,
+        rendered_prompt: str,
+        messages: list,
+        template_kwargs: dict,
+        template_tools,
+    ) -> Optional[str]:
+        probe = self._template.generation_preamble(
+            template_kwargs, tools=template_tools
+        )
+        if isinstance(self._template, ChatTemplate):
+            return self._template.generation_preamble_for_prompt(
+                rendered_prompt,
+                messages,
+                tools=template_tools,
+                template_kwargs=template_kwargs,
+                probe=probe,
+            )
+        return probe
 
     async def _retry_admission(
         self, error, admission, *, generation=None, started=False
@@ -1137,6 +1605,7 @@ class ServingChat:
                 )
             except (WorkerError, APIError) as error:
                 if not await self._retry_admission(error, admission):
+                    self._log_turn_error(req.session_id, error)
                     raise
 
     async def _start_response(
@@ -1212,7 +1681,9 @@ class ServingChat:
             # Collect raw text (markers intact for tool parsing), halting early
             # at a stop boundary (special token or request stop).
             async with aclosing(generation):
-                text, stopped = await self._collect_until_stop(generation, stops)
+                text, stopped = await self._collect_until_stop(
+                    generation, stops, self._content_stop_watch(req, preamble)
+                )
         except (WorkerError, APIError):
             raise
         except Exception as e:  # noqa: BLE001 - surface as a structured API error
@@ -1231,7 +1702,9 @@ class ServingChat:
                 stopped=stopped,
                 worker_finish=stats.finish_reason,
             ),
+            preamble=preamble,
         )
+        stopped = stopped or tool_context.content_stopped
         # Compare future echoes against the finalized client-visible response.
         self._transcript.record_assistant_turn(
             session_id=req.session_id,
@@ -1239,14 +1712,11 @@ class ServingChat:
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
-            generated_token_ids=(
-                None
-                if req.ignore_eos or tool_context.incomplete
-                else stats.generated_token_ids
+            generated_token_ids=self._replay_ids(
+                req, stats, tool_context, preamble, content, tool_calls, stopped
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
         finish = self._finish_reason(
             req, stats.completion_tokens, tool_calls, stopped, stats.finish_reason
@@ -1340,6 +1810,7 @@ class ServingChat:
         stops: list[str],
         stop_hit: list[bool],
         stats: GenStats,
+        preamble: Optional[str] = None,
     ) -> AsyncIterator[DeltaMessage]:
         if req.ignore_eos:
             generation = self._clean_ignored_eos(req, generation, stop_hit, stats)
@@ -1349,6 +1820,9 @@ class ServingChat:
                 yield DeltaMessage(content=text)
             return
         parser = self._streaming_parser_factory()
+        prefix = self._preamble_for_parser(preamble)
+        if prefix:
+            parser.feed(prefix)
         return_reasoning = self._return_reasoning(req)
 
         def on_stop():
@@ -1363,7 +1837,7 @@ class ServingChat:
             for delta in parser.finish():
                 yield delta
 
-        async for delta in parsed():
+        async for delta in self._cut_content_at_stops(parsed(), req, on_stop):
             visible = DeltaMessage(
                 content=delta.content,
                 reasoning_content=delta.reasoning_content if return_reasoning else None,
@@ -1371,80 +1845,178 @@ class ServingChat:
             if visible.content or visible.reasoning_content:
                 yield visible
 
+    async def _cut_content_at_stops(
+        self, deltas: AsyncIterator[DeltaMessage], req: ChatCompletionRequest, on_stop
+    ) -> AsyncIterator[DeltaMessage]:
+        """With reasoning split out, end the parsed content at the first request
+        stop, holding back text that may begin one; reasoning is never matched.
+        After a stop, drain."""
+        stops = self._request_stops(req) if self._content_stops_only(req) else []
+        held = ""
+        stopped = False
+        async for delta in deltas:
+            if stopped:
+                continue
+            if delta.content and stops:
+                held += delta.content
+                cut = _earliest_stop(held, stops)
+                if cut is not None:
+                    stopped = True
+                    on_stop()
+                    content, held = held[:cut], ""
+                else:
+                    split = _safe_emit_end(held, stops)
+                    content, held = held[:split], held[split:]
+                delta = DeltaMessage(
+                    content=content, reasoning_content=delta.reasoning_content
+                )
+            yield delta
+        if held:
+            yield DeltaMessage(content=held)
+
     async def _stream_final_chunks(
         self,
         req: ChatCompletionRequest,
         stats: GenStats,
-        use_tools: bool,
-        tool_calls,
-        reasoning: Optional[str],
-        content: Optional[str],
+        response: Optional[_ToolResponse],
         stopped: bool,
         chunk,
     ) -> AsyncIterator[str]:
-        if use_tools:
-            if reasoning:
-                yield chunk(DeltaMessage(reasoning_content=reasoning))
-            if content:
-                yield chunk(DeltaMessage(content=content))
-            for tool_call in tool_calls or []:
+        if response is not None:
+            if response.remaining_reasoning:
+                yield chunk(
+                    DeltaMessage(reasoning_content=response.remaining_reasoning)
+                )
+            if response.remaining_content:
+                yield chunk(DeltaMessage(content=response.remaining_content))
+            for tool_call in response.tool_calls or []:
                 yield chunk(DeltaMessage(tool_calls=[tool_call]))
-            finish = self._finish_reason(
-                req,
-                stats.completion_tokens,
-                tool_calls,
-                stopped,
-                stats.finish_reason,
-            )
-        else:
-            finish = self._finish_reason(
-                req,
-                stats.completion_tokens,
-                stopped=stopped,
-                worker_finish=stats.finish_reason,
-            )
+        finish = self._finish_reason(
+            req,
+            stats.completion_tokens,
+            tool_calls=response.tool_calls if response is not None else None,
+            stopped=stopped,
+            worker_finish=stats.finish_reason,
+        )
 
         self._log_generation_stats(req.session_id, stats, finish)
         yield chunk(DeltaMessage(), finish=finish)
 
-    async def _stream_tool_output(self, generation, stops, stop_hit, parts, parser):
+    async def _stream_tool_output(
+        self, req, generation, stops, stop_hit, parts, parser, content_stop=None
+    ):
         if parser is None:
-            text, stopped = await self._collect_until_stop(generation, stops)
+            text, stopped = await self._collect_until_stop(
+                generation, stops, content_stop
+            )
             parts.append(text)
             stop_hit[0] = stop_hit[0] or stopped
             return
 
-        async def capture():
-            async for token in generation:
-                parts.append(token)
-                yield token
+        # Raw generation stops cancel. Ignore-EOS boundaries only end live
+        # parsing; a provisional content stop instead pauses it at a raw offset.
+        boundaries = self._visible_stops(req) if req.ignore_eos else []
+        prefixes = stops + boundaries
+        if content_stop is not None:
+            prefixes += self._request_stops(req)
+        text = ""
+        fed = 0
+        async for token in generation:
+            parts.append(token)
+            new_from = len(text)
+            text += token
+            decision = (
+                content_stop(text, new_from) if content_stop is not None else None
+            )
+            if _first_new_stop(text, stops, new_from) is not None or (
+                decision is not None and decision.cancel
+            ):
+                stop_hit[0] = True
+                self._cancel_generation(generation)
+                async for _ in generation:
+                    pass
+                return
 
-        def stop():
-            stop_hit[0] = True
-            self._cancel_generation(generation)
+            if parser is not None:
+                cut = _earliest_stop_match(text, boundaries, fed)[0]
+                limit = decision.hold_from if decision is not None else None
+                fragment = text[fed : cut if cut is not None else limit]
+                # Even an incomplete, longer stop can start before the boundary.
+                end = _safe_emit_end(fragment, prefixes)
+                if end:
+                    for delta in parser.feed(fragment[:end]):
+                        yield delta
+                    fed += end
+                if cut is not None:
+                    parser = None
+            if content_stop is None:
+                # No content watch needs framing history: retain only a prefix
+                # of a split marker, including while draining past an EOS.
+                text = text[
+                    fed if parser is not None else _safe_emit_end(text, stops) :
+                ]
+                fed = 0
 
-        async for part in self._clean(capture(), stops, stop):
-            for delta in parser.feed(part):
-                yield delta
-        for delta in parser.finish():
-            yield delta
+        # Don't flush pending raw text or parser-held framing. At EOF both
+        # fields come from extraction, including any worker-stripped stop trim.
 
     async def _stream_tool_response(
-        self, req, generation, stops, stop_hit, stats, response, tool_context
+        self,
+        req,
+        generation,
+        stops,
+        stop_hit,
+        stats,
+        response,
+        tool_context,
+        preamble: Optional[str] = None,
     ):
-        parts, reasoning_parts = [], []
+        parts, reasoning_parts, content_parts = [], [], []
+        return_reasoning = self._return_reasoning(req)
         parser = (
             self._tool_reasoning_parser_factory()
-            if self._tool_reasoning_parser_factory and self._return_reasoning(req)
+            if self._tool_reasoning_parser_factory
             else None
         )
+        if req.ignore_eos and not isinstance(parser, ToolStreamingParser):
+            # Legacy parsers have not opted in to emitting safe tool-turn prefixes.
+            parser = None
+        # User stops are resolved against visible spans during extraction. Until then
+        # keep the answer buffered, but don't delay reasoning on an unmatched stop.
+        stream_content = (
+            isinstance(parser, ToolStreamingParser)
+            and not req.ignore_eos
+            and self._content_filter is None
+            and not self._request_stops(req)
+        )
+        if not return_reasoning and not stream_content:
+            parser = None
+        if parser is not None:
+            prefix = self._preamble_for_parser(preamble)
+            if prefix:
+                parser.feed(prefix)
 
+        pending = "" if stream_content else None
+        initials = {s[0] for s in self._content_specials if s}
         async for delta in self._stream_tool_output(
-            generation, stops, stop_hit, parts, parser
+            req,
+            generation,
+            stops,
+            stop_hit,
+            parts,
+            parser,
+            self._content_stop_watch(req, preamble),
         ):
-            if delta.reasoning_content:
+            if return_reasoning and delta.reasoning_content:
                 reasoning_parts.append(delta.reasoning_content)
                 yield DeltaMessage(reasoning_content=delta.reasoning_content)
+            if pending is not None and delta.content:
+                content, pending = _tool_content_prefix(
+                    pending + delta.content, self._content_specials, initials
+                )
+                if content:
+                    content_parts.append(content)
+                    yield DeltaMessage(content=content)
         response.tool_calls, response.reasoning, response.content = (
             self._extract_response(
                 req,
@@ -1458,19 +2030,15 @@ class ServingChat:
                     stopped=stop_hit[0],
                     worker_finish=stats.finish_reason,
                 ),
+                preamble=preamble,
             )
         )
-        response.remaining_reasoning = response.reasoning
-        if parser is not None:
-            emitted = "".join(reasoning_parts)
-            response.remaining_reasoning = None
-            if response.reasoning and response.reasoning.startswith(emitted):
-                response.remaining_reasoning = (
-                    response.reasoning[len(emitted) :] or None
-                )
-            if emitted and not (response.reasoning or "").startswith(emitted):
-                logger.warning("Streamed reasoning differs from buffered extraction")
-                response.reasoning = emitted
+        response.reasoning, response.remaining_reasoning = _reconcile_stream_text(
+            "reasoning", response.reasoning, reasoning_parts, tool_context
+        )
+        response.content, response.remaining_content = _reconcile_stream_text(
+            "content", response.content, content_parts, tool_context
+        )
 
     async def _stream(  # noqa: C901 - response paths share one cancellation boundary
         self,
@@ -1502,28 +2070,33 @@ class ServingChat:
 
         yield chunk(DeltaMessage(role="assistant"))
         error: Optional[Exception] = None
-        use_tools = self._tools_active(req)
         tool_calls = None
         reasoning = None
         content = None
-        remaining_tool_reasoning = None
+        response = None
 
         stop_hit = [False]  # set when a stop boundary is reached (forces finish="stop")
         # Per-path stop set from create(): for plain chat this includes the broad
         # content specials, so _clean cuts a leaked special out of the stream (and
         # the worker, given the same set, halts + omits ids -> non-resumable turn).
         try:
-            if use_tools:
-                # Stream safe reasoning, then validate complete tool calls.
+            if self._tools_active(req):
+                # Stream only safe prefixes, then validate complete tool calls.
                 response = _ToolResponse()
                 async for delta in self._stream_tool_response(
-                    req, generation, stops, stop_hit, stats, response, tool_context
+                    req,
+                    generation,
+                    stops,
+                    stop_hit,
+                    stats,
+                    response,
+                    tool_context,
+                    preamble=preamble,
                 ):
                     yield chunk(delta)
                 tool_calls = response.tool_calls
                 reasoning = response.reasoning
                 content = response.content
-                remaining_tool_reasoning = response.remaining_reasoning
             elif (
                 self._reasoning_extractor is not None
                 and self._streaming_parser_factory is None
@@ -1531,6 +2104,7 @@ class ServingChat:
                 raw, stop_hit[0] = await self._collect_until_stop(
                     generation,
                     stops,
+                    self._content_stop_watch(req, preamble),
                 )
                 tool_calls, reasoning, content = self._extract_response(
                     req,
@@ -1538,6 +2112,7 @@ class ServingChat:
                     context=tool_context,
                     matched_stop=stats.matched_stop,
                     stopped=stop_hit[0] or stats.finish_reason == "stop",
+                    preamble=preamble,
                 )
                 if reasoning:
                     yield chunk(DeltaMessage(reasoning_content=reasoning))
@@ -1546,7 +2121,7 @@ class ServingChat:
             else:
                 content_parts, reasoning_parts = [], []
                 async for delta in self._stream_content_deltas(
-                    req, generation, stops, stop_hit, stats
+                    req, generation, stops, stop_hit, stats, preamble=preamble
                 ):
                     content_parts.append(delta.content or "")
                     reasoning_parts.append(delta.reasoning_content or "")
@@ -1556,42 +2131,40 @@ class ServingChat:
         except (
             Exception
         ) as e:  # noqa: BLE001 - emit a structured error event, never drop the socket
+            # A rejected tool call was already logged at WARNING, without
+            # generated text.
+            if not (isinstance(e, APIError) and e.code == _INVALID_TOOL_OUTPUT):
+                logger.exception(
+                    "Chat completion stream failed; sending an error event"
+                )
             error = e
         finally:
             await generation.aclose()
 
         if error is not None:
             api_error = self._generation_error(error)
+            self._log_turn_error(req.session_id, api_error)
             record_error(observer, api_error.code or api_error.err_type)
             err = self.error_body(api_error)
             yield f"data: {json.dumps(err)}\n\n"
             yield "data: [DONE]\n\n"
             return
+        stop_hit[0] = stop_hit[0] or tool_context.content_stopped
         self._transcript.record_assistant_turn(
             session_id=req.session_id,
             request_messages=req.messages,
             content=content,
             tool_calls=tool_calls,
             reasoning_content=reasoning or None,
-            # Hidden post-EOS tokens must not be spliced into a later echo.
-            generated_token_ids=(
-                None
-                if req.ignore_eos or tool_context.incomplete
-                else stats.generated_token_ids
+            generated_token_ids=self._replay_ids(
+                req, stats, tool_context, preamble, content, tool_calls, stop_hit[0]
             ),
             prior_turns=sum(1 for m in req.messages if m.role == "assistant"),
-            preamble=preamble,
+            preamble=preamble or "",
         )
 
         async for final_chunk in self._stream_final_chunks(
-            req,
-            stats,
-            use_tools,
-            tool_calls,
-            remaining_tool_reasoning if use_tools else reasoning,
-            content,
-            stop_hit[0],
-            chunk,
+            req, stats, response, stop_hit[0], chunk
         ):
             yield final_chunk
         if (

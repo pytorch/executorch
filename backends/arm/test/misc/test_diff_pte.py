@@ -424,6 +424,26 @@ def test_diff_pte_fails_on_structural_diff_even_with_tolerance():
         pipeline._stages[pipeline.find_pos("_compare_pte.diff_pte")]()
 
 
+def test_read_tosa_ops_from_serialized_regions():
+    from tosa_tools import tosa_serializer as ts
+
+    graph = ts.TosaSerializer()
+    graph.addConst([1], ts.DType.INT32, [1], name="first")
+    graph.currRegion.currBasicBlock.addTensor("output", [1], ts.DType.INT32)
+    attr = ts.TosaSerializerAttribute()
+    attr.IdentityAttribute()
+    graph.addOperator(ts.Op.IDENTITY, ["first"], ["output"], attr)
+    graph.startRegion("other")
+    graph.currRegion.addBasicBlock("main")
+    graph.addConst([1], ts.DType.INT32, [2], name="second")
+
+    assert test_pipeline._read_tosa_ops(bytes(graph.serialize())) == [
+        "CONST",
+        "IDENTITY",
+        "CONST",
+    ]
+
+
 def test_tosa_delegate_diff_prints_operator_type_mismatch():
     with mock.patch.object(
         test_pipeline,

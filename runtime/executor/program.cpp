@@ -87,32 +87,69 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
         /*offset=*/0,
         ExtendedHeader::kNumHeadBytes,
         DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+    // Asked after the first read, since some loaders learn their size on it.
+    // A loader that cannot report its size still loads a program whose header
+    // does not need it.
+    const Result<size_t> data_size = loader->size();
     if (!header.ok()) {
+      if (data_size.ok() && data_size.get() < ExtendedHeader::kNumHeadBytes) {
+        ET_LOG(
+            Error,
+            "Program data is %zu bytes, shorter than the %zu bytes read for its header",
+            data_size.get(),
+            ExtendedHeader::kNumHeadBytes);
+        return Error::InvalidProgram;
+      }
       return header.error();
     }
     Result<ExtendedHeader> eh =
         ExtendedHeader::Parse(header->data(), header->size());
     if (eh.ok()) {
+      // Compared before program_size narrows it on 32-bit platforms.
+      ET_CHECK_OR_RETURN_ERROR(
+          !data_size.ok() || eh->program_size <= data_size.get(),
+          InvalidProgram,
+          "Program size %" PRIu64
+          " from the header is larger than the %zu bytes of data",
+          eh->program_size,
+          data_size.get());
+#if SIZE_MAX < UINT64_MAX
+      // Narrowed to size_t below. Only program_size is compared with the data
+      // size above, and only when the loader reports it.
+      ET_CHECK_OR_RETURN_ERROR(
+          eh->program_size <= SIZE_MAX && eh->segment_base_offset <= SIZE_MAX &&
+              eh->segment_data_size <= SIZE_MAX,
+          InvalidProgram,
+          "Header program_size %" PRIu64 ", segment_base_offset %" PRIu64
+          " or segment_data_size %" PRIu64 " does not fit in size_t",
+          eh->program_size,
+          eh->segment_base_offset,
+          eh->segment_data_size);
+#endif
       // The header has the program size.
       program_size = eh->program_size;
       segment_base_offset = eh->segment_base_offset;
       segment_data_size = eh->segment_data_size;
 
-      // segment_data_size was added in ET 1.0 release. For BC, only check the
-      // expected file size when there are no segments or when segment_data_size
-      // is positive (0-value may indicate no segments)
-      if ((segment_data_size == 0 && segment_base_offset == 0) ||
-          segment_data_size > 0) {
+      // Headers written before segment_data_size existed read it as 0, so the
+      // end of the segments is only checked when it is set. Without segments,
+      // the program size check above covers the data when the loader reports
+      // its size.
+      if (segment_base_offset != 0 && segment_data_size > 0) {
         ET_CHECK_OR_RETURN_ERROR(
             segment_base_offset <= SIZE_MAX - segment_data_size,
             InvalidProgram,
             "segment_base_offset %zu + segment_data_size %zu overflows",
             segment_base_offset,
             segment_data_size);
-        size_t expected = segment_base_offset == 0
-            ? program_size
-            : segment_base_offset + segment_data_size;
-        size_t actual = loader->size().get();
+        size_t expected = segment_base_offset + segment_data_size;
+        if (!data_size.ok()) {
+          ET_LOG(
+              Error,
+              "Checking the end of the segments needs the data size, which the loader cannot report");
+          return data_size.error();
+        }
+        size_t actual = data_size.get();
         ET_CHECK_OR_RETURN_ERROR(
             expected <= actual,
             InvalidProgram,
@@ -123,11 +160,13 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
     } else if (eh.error() == Error::NotFound) {
       // No header; the program consumes the whole file, and there are no
       // segments.
-      auto result = loader->size();
-      if (!result.ok()) {
-        return result.error();
+      if (!data_size.ok()) {
+        ET_LOG(
+            Error,
+            "A program without a header needs the data size, which the loader cannot report");
+        return data_size.error();
       }
-      program_size = result.get();
+      program_size = data_size.get();
     } else {
       ET_LOG(Error, "Extended header may be corrupt");
       return eh.error();

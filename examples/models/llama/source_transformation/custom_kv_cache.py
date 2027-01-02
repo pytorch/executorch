@@ -535,15 +535,22 @@ def replace_kv_cache_with_quantized_kv_cache(module):
 def _replace_kv_cache_with_quantized_kv_cache(module):
     for name, child in module.named_children():
         if isinstance(child, KVCache) or isinstance(child, CustomKVCache):
-            setattr(
-                module,
-                name,
-                QuantizedKVCache.from_float(
-                    child,
-                    QuantizedCacheType.AffineAsymmetric,
-                    use_custom_update_cache_op=True,
-                ),
+            ring = type(child) in (RingKVCache, CustomRingKVCache)
+            if not ring and type(child) not in (KVCache, CustomKVCache):
+                raise ValueError(
+                    "Quantized KV cache does not support specialized "
+                    f"cache type {type(child).__name__}"
+                )
+            cache = QuantizedKVCache.from_float(
+                child,
+                QuantizedCacheType.AffineAsymmetric,
+                use_custom_update_cache_op=True,
             )
+            if ring:
+                cache = QuantizedRingKVCache.from_quantized_kv_cache(
+                    cache, child.window_size
+                )
+            setattr(module, name, cache)
         else:
             _replace_kv_cache_with_quantized_kv_cache(child)
     return module

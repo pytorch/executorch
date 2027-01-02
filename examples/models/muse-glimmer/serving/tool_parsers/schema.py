@@ -10,6 +10,7 @@ import math
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from fractions import Fraction
 from itertools import chain
 from time import perf_counter
 
@@ -138,6 +139,18 @@ def _const(validator, expected, instance, schema):
         yield ValidationError("Value does not match const")
 
 
+def _multiple_of(validator, step, instance, schema):
+    # jsonschema divides in binary floating point, where 0.29 / 0.01 is not an
+    # integer. Compare the decimal values as written instead.
+    if validator.is_type(instance, "number") and _exact(instance) % _exact(step):
+        yield ValidationError(f"{instance!r} is not a multiple of {step}")
+
+
+def _exact(number):
+    # str() of a float is the shortest decimal that parses back to it.
+    return Fraction(str(number) if isinstance(number, float) else number)
+
+
 def _pattern_properties(validator, patterns, instance, schema):
     if validator.is_type(instance, "object"):
         for pattern, child in patterns.items():
@@ -241,6 +254,7 @@ def _bounded_validator(cls):
         uniqueItems=_unique_items,
         enum=_enum,
         const=_const,
+        multipleOf=_multiple_of,
     )
     if "unevaluatedProperties" in keywords:
         keywords["unevaluatedProperties"] = unevaluated

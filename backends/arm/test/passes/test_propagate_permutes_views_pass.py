@@ -1141,6 +1141,221 @@ def test_up_pass_keeps_scatter_input_view_after_slice() -> None:
     assert scatter.args[0] is view
 
 
+@pytest.mark.parametrize(
+    "width, shared, metadata, hoist",
+    [
+        (2, True, "static", False),
+        (6, True, "static", False),
+        (7, True, "static", True),
+        (4, False, "static", True),
+        (4, True, "symbolic", False),
+        (7, True, "int48", False),
+    ],
+)
+def test_up_pass_permute_across_slice(
+    width: int, shared: bool, metadata: str, hoist: bool
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    part = graph.call_function(SLICE, args=(x, 2, 0, width))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    graph.output((permute, x) if shared else (permute,))
+
+    dtype = torch.int32 if metadata == "int48" else torch.float32
+    shape_env = ShapeEnv()
+    batch = (
+        shape_env.create_symintnode(sympy.Symbol("batch"), hint=2)
+        if metadata == "symbolic"
+        else 2
+    )
+    if isinstance(batch, torch.SymInt):
+        shape_env.constrain_symbol_range(
+            batch.node.expr, compiler_min=2, compiler_max=8
+        )
+    with FakeTensorMode(shape_env=shape_env):
+        x.meta["val"] = torch.empty((batch, 5, 12), dtype=dtype)
+        part.meta["val"] = torch.empty((batch, 5, width), dtype=dtype)
+        permute.meta["val"] = torch.empty((batch, width, 5), dtype=dtype)
+    if metadata == "int48":
+        x.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    (moved,) = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    (source,) = moved.all_input_nodes
+    assert source.target == ("x" if hoist else SLICE)
+    for size in (2, 3) if metadata == "symbolic" else (2,):
+        data = torch.arange(size * 5 * 12, dtype=dtype).reshape(size, 5, 12)
+        expected = data[:, :, :width].transpose(1, 2)
+        torch.testing.assert_close(
+            gm(data), (expected, data) if shared else (expected,)
+        )
+
+
+def test_up_pass_does_not_block_slice_with_missing_metadata() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    part = graph.call_function(SLICE, args=(x, 2, 0, 4))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    graph.output((permute, x))
+
+    # Canonicalization needs complete metadata before propagation starts.
+    assert not PropagateViewCopyPermuteUpPass().blocks_moving(permute, permute, [part])
+
+
+@pytest.mark.parametrize(
+    "layouts, full, local",
+    [
+        ((None, (0, 2, 1), None), 0, 1),
+        (((0, 2, 1), (2, 0, 1), None), 0, 2),
+        # A shared transpose plus a local one costs 160 elements, versus 120.
+        (((0, 2, 1), (2, 0, 1), (0, 2, 1)), 0, 3),
+        (((0, 2, 1),) * 3, 1, 0),
+    ],
+)
+def test_up_pass_shares_only_matching_slice_permutations(
+    layouts: tuple[tuple[int, ...] | None, ...], full: int, local: int
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(120, dtype=torch.float32).reshape(2, 5, 12)
+    x.meta["val"] = data
+    outputs = []
+    expected = []
+    for i, layout in enumerate(layouts):
+        start = 4 * i
+        node = graph.call_function(SLICE, args=(x, 2, start, start + 4))
+        value = data[:, :, start : start + 4].contiguous()
+        node.meta["val"] = value
+        if layout is not None:
+            node = graph.call_function(PERMUTE, args=(node, list(layout)))
+            value = value.permute(layout).contiguous()
+            node.meta["val"] = value
+        outputs.append(node)
+        expected.append(value)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == full + local
+    assert sum(n.meta["val"].numel() for n in permutes) == sum(
+        value.numel() for layout, value in zip(layouts, expected) if layout is not None
+    )
+    assert sum(n.all_input_nodes[0].target == SLICE for n in permutes) == local
+    if full:
+        (shared,) = [n for n in permutes if n.all_input_nodes[0].op == "placeholder"]
+        assert len(shared.users) == layouts.count((0, 2, 1))
+
+
+@pytest.mark.parametrize(
+    "widths, hoist",
+    [
+        ((1, 1), False),  # Two 1% slices would cost 50x as much if hoisted.
+        ((60, 39), False),
+        ((39, 60), False),
+        ((40, 60), True),  # Equal volume, one fewer transpose.
+        ((45, 60), True),  # Overlapping slices count once per local transpose.
+    ],
+)
+def test_up_pass_compares_matching_slice_volume(
+    widths: tuple[int, int], hoist: bool
+) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(1000, dtype=torch.float32).reshape(2, 5, 100)
+    x.meta["val"] = data
+    outputs = []
+    expected = []
+    for start, end in ((0, widths[0]), (100 - widths[1], 100)):
+        part = graph.call_function(SLICE, args=(x, 2, start, end))
+        part.meta["val"] = data[:, :, start:end].contiguous()
+        permute = graph.call_function(PERMUTE, args=(part, [1, 0, 2]))
+        value = data[:, :, start:end].transpose(0, 1).contiguous()
+        permute.meta["val"] = value
+        outputs.append(permute)
+        expected.append(value)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == (1 if hoist else 2)
+    target = "x" if hoist else SLICE
+    assert all(n.all_input_nodes[0].target == target for n in permutes)
+    assert sum(n.meta["val"].numel() for n in permutes) == min(
+        data.numel(), sum(value.numel() for value in expected)
+    )
+
+
+@pytest.mark.parametrize("sibling", ["full", "multiple_users", "int48", "missing"])
+def test_up_pass_counts_only_reusable_slice_permutations(sibling: str) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty((2, 5, 12))
+    part = graph.call_function(SLICE, args=(x, 2, 0, 4))
+    part.meta["val"] = torch.empty((2, 5, 4))
+    permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+    other = x
+    if sibling != "full":
+        other = graph.call_function(SLICE, args=(x, 2, 4, 12))
+        if sibling != "missing":
+            other.meta["val"] = torch.empty((2, 5, 8))
+        if sibling == "int48":
+            other.meta[TosaSpecialDtype.meta_key()] = TosaSpecialDtype.INT48
+    peer = graph.call_function(PERMUTE, args=(other, [0, 2, 1]))
+    graph.output(
+        (permute, peer, other) if sibling == "multiple_users" else (permute, peer)
+    )
+
+    blocked = PropagateViewCopyPermuteUpPass().blocks_moving(permute, permute, [part])
+    assert blocked == (sibling != "full")
+
+
+@pytest.mark.parametrize(
+    "width, extra_user, hoist",
+    [
+        (6, False, True),  # Both slices feed multiple users in the same layout.
+        (8, False, False),  # A full transpose would double the volume.
+        (6, True, False),  # Another consumer needs the original layout.
+    ],
+)
+def test_up_pass_shares_matching_slice_fanouts(
+    width: int, extra_user: bool, hoist: bool
+) -> None:
+    """Check placement and values when both slice permutations fan out."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    data = torch.arange(10 * width, dtype=torch.float32).reshape(2, 5, width)
+    x.meta["val"] = data
+    outputs: list[torch.fx.Node] = []
+    expected: list[torch.Tensor] = []
+    for start in (0, 2):
+        part = graph.call_function(SLICE, args=(x, 2, start, start + 2))
+        part.meta["val"] = data[:, :, start : start + 2].contiguous()
+        permute = graph.call_function(PERMUTE, args=(part, [0, 2, 1]))
+        value = part.meta["val"].transpose(1, 2).contiguous()
+        permute.meta["val"] = value
+        neg = graph.call_function(NEG, args=(permute,))
+        neg.meta["val"] = -value
+        outputs.extend((permute, neg))
+        expected.extend((value, -value))
+    if extra_user:
+        outputs.append(x)
+        expected.append(data)
+    graph.output(tuple(outputs))
+
+    gm = _run_pass_on_graph_module(graph)
+    gm.graph.lint()
+    torch.testing.assert_close(gm(data), tuple(expected))
+    permutes = [n for n in gm.graph.nodes if n.target == PERMUTE]
+    assert len(permutes) == (1 if hoist else 2)
+    target = "x" if hoist else SLICE
+    assert all(n.all_input_nodes[0].target == target for n in permutes)
+
+
 def test_up_pass_hoists_matching_transform_chain_across_slice_fanout() -> None:
     graph = torch.fx.Graph()
     x = graph.placeholder("x")

@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 
 #include <executorch/extension/llm/cache/cache.h>
@@ -127,6 +128,86 @@ decode_q4_gs32_zpf16_row(const uint8_t* in, float* y, int head_dim) {
   }
 }
 
+// NVFP4 row at a unit global scale: head_dim / 2 bytes of E2M1 codes (value 2m
+// in the low nibble of byte m), then one E4M3 scale byte per group of 16
+// values. Per group, in FP32: scale = e4m3(clamp(amax * fl32(1/6), 0, 448))
+// rounded to nearest even (amax / 6 as PyTorch computes it on CUDA), code =
+// e2m1(x * (1 / scale)) rounded to nearest even and saturating at 6, the
+// reciprocal IEEE-rounded; a negative value keeps its sign bit, and a group
+// whose scale is 0 stores +0 codes. Decoding is e2m1(code) * scale, exact in
+// FP32 (and in BF16).
+inline uint8_t encode_e4m3_nonneg(float v) {
+  if (!(v == v)) {
+    return 0x7F;
+  }
+  if (v < 0x1p-6f) {
+    return static_cast<uint8_t>(std::nearbyint(v * 512.0f));
+  }
+  uint32_t u;
+  std::memcpy(&u, &v, sizeof(u));
+  const int code =
+      static_cast<int>((u + 0x7FFFF + ((u >> 20) & 1)) >> 20) - (120 << 3);
+  return static_cast<uint8_t>(std::min(code, 0x7E));
+}
+
+inline float decode_e4m3(uint8_t b) {
+  const int e = (b >> 3) & 15;
+  const int m = b & 7;
+  const float mag = e == 0
+      ? static_cast<float>(m) * 0x1p-9f
+      : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+  return (b & 0x80) ? -mag : mag;
+}
+
+inline uint8_t encode_e2m1(float v) {
+  const float a = std::fabs(v);
+  uint8_t c = a > 0.25f;
+  c = a >= 0.75f ? 2 : c;
+  c = a > 1.25f ? 3 : c;
+  c = a >= 1.75f ? 4 : c;
+  c = a > 2.5f ? 5 : c;
+  c = a >= 3.5f ? 6 : c;
+  c = a > 5.0f ? 7 : c;
+  return static_cast<uint8_t>(c | (std::signbit(v) ? 8 : 0));
+}
+
+inline float decode_e2m1(uint8_t c) {
+  constexpr float kValues[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float mag = kValues[c & 7];
+  return (c & 8) ? -mag : mag;
+}
+
+inline void encode_nvfp4_row(const float* x, uint8_t* out, int head_dim) {
+  constexpr float kSixth = 1.0f / 6.0f; // fl32(1 / 6)
+  uint8_t* scales = out + head_dim / 2;
+  for (int g = 0; g < head_dim / 16; ++g) {
+    const float* v = x + g * 16;
+    float amax = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+      amax = std::max(amax, std::fabs(v[j]));
+    }
+    const uint8_t scale_byte =
+        encode_e4m3_nonneg(std::min(std::max(amax * kSixth, 0.0f), 448.0f));
+    const float scale = decode_e4m3(scale_byte);
+    const float rcp = scale > 0.0f ? 1.0f / scale : 0.0f;
+    for (int j = 0; j < 16; j += 2) {
+      const uint8_t lo = scale > 0.0f ? encode_e2m1(v[j] * rcp) : 0;
+      const uint8_t hi = scale > 0.0f ? encode_e2m1(v[j + 1] * rcp) : 0;
+      out[(g * 16 + j) / 2] = static_cast<uint8_t>(lo | (hi << 4));
+    }
+    scales[g] = scale_byte;
+  }
+}
+
+inline void decode_nvfp4_row(const uint8_t* in, float* y, int head_dim) {
+  const uint8_t* scales = in + head_dim / 2;
+  for (int d = 0; d < head_dim; ++d) {
+    const uint8_t byte = in[d / 2];
+    const uint8_t code = d % 2 == 0 ? byte & 0xF : byte >> 4;
+    y[d] = decode_e2m1(code) * decode_e4m3(scales[d / 16]);
+  }
+}
+
 // ggml's block_q4_1, byte for byte: FP16 d, FP16 m, then 16 bytes whose low
 // nibbles hold values 0-15 and high nibbles values 16-31. Quantization is
 // ggml's quantize_row_q4_1_ref: FP32 min and range pick the codes, rounded
@@ -180,6 +261,10 @@ encode_row(KVStorage storage, const float* values, uint8_t* out, int head_dim) {
     detail::encode_q4_gs32_zpf16_row(values, out, head_dim);
     return true;
   }
+  if (storage == KVStorage::NVFP4) {
+    detail::encode_nvfp4_row(values, out, head_dim);
+    return true;
+  }
   const KVStorageTraits traits = *kv_storage_traits(storage);
   for (int b = 0; b < head_dim / traits.group_size; ++b) {
     detail::encode_q4_1_block(
@@ -197,6 +282,10 @@ decode_row(KVStorage storage, const uint8_t* in, float* values, int head_dim) {
   }
   if (storage == KVStorage::Q4_GS32_ZPF16) {
     detail::decode_q4_gs32_zpf16_row(in, values, head_dim);
+    return true;
+  }
+  if (storage == KVStorage::NVFP4) {
+    detail::decode_nvfp4_row(in, values, head_dim);
     return true;
   }
   const KVStorageTraits traits = *kv_storage_traits(storage);

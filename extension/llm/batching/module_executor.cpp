@@ -117,6 +117,7 @@ Result<std::unique_ptr<ModuleExecutor>> ModuleExecutor::create(
     return Error::InvalidArgument;
   }
   cache::CacheConfig cfg{max_sessions * max_session_tokens, kv_dtype};
+  cfg.max_sequence_tokens = max_session_tokens;
   if (initial_capacity >= 0) {
     cfg.initial_capacity = initial_capacity;
   }

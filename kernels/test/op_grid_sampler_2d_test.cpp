@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -14,6 +15,11 @@
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
 #include <gtest/gtest.h>
+
+#if defined(__aarch64__) && defined(ET_USE_THREADPOOL)
+#include <executorch/extension/threadpool/threadpool.h>
+#include <iterator>
+#endif
 
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
@@ -401,6 +407,93 @@ TEST_F(OpGridSampler2dTest, MultiBatch) {
   const auto expected = tf.make({2, 1, 1, 1}, {2.5, 6.5});
   EXPECT_TENSOR_CLOSE(out, expected);
 }
+
+#if defined(__aarch64__) && defined(ET_USE_THREADPOOL)
+class ParallelGridSampler2dTest : public OpGridSampler2dTest,
+                                  public ::testing::WithParamInterface<int> {
+ protected:
+  void SetUp() override {
+    OpGridSampler2dTest::SetUp();
+    auto* pool = executorch::extension::threadpool::get_threadpool();
+    previous_threads_ = pool->get_thread_count();
+    ASSERT_TRUE(pool->_unsafe_reset_threadpool(2));
+    ASSERT_EQ(pool->get_thread_count(), 2u);
+  }
+
+  void TearDown() override {
+    auto* pool = executorch::extension::threadpool::get_threadpool();
+    EXPECT_TRUE(pool->_unsafe_reset_threadpool(previous_threads_));
+    OpGridSampler2dTest::TearDown();
+  }
+
+  template <ScalarType dtype>
+  void check_parallel_rows() {
+    TensorFactory<dtype> tf;
+    using T = typename TensorFactory<dtype>::true_ctype;
+    const int batches = GetParam();
+    constexpr int channels = 5; // Four NEON lanes and a scalar tail.
+    constexpr int rows = 64;
+    constexpr int width = 128;
+    auto input = tf.zeros({batches, channels, 2, 2});
+    auto grid = tf.zeros({batches, rows, width, 2});
+    auto expected = tf.zeros({batches, channels, rows, width});
+    auto out = tf.zeros_like(expected);
+
+    // Normalized (x, y) and the bilinear result for [[1, 2], [3, 4]]
+    // with align_corners=false and zero padding.
+    constexpr struct {
+      float x, y, value;
+    } samples[] = {
+        {-0.5f, -0.5f, 1.0f},
+        {0.0f, 0.0f, 2.5f},
+        {-0.25f, 0.25f, 2.75f},
+        {0.5f, 0.5f, 4.0f},
+        {-1.25f, -0.5f, 0.25f}};
+
+    T* pixels = input.template mutable_data_ptr<T>();
+    T* xy = grid.template mutable_data_ptr<T>();
+    T* values = expected.template mutable_data_ptr<T>();
+    for (int n = 0; n < batches; ++n) {
+      for (int c = 0; c < channels; ++c) {
+        const int scale = 1 + n * channels + c;
+        for (int i = 1; i <= 4; ++i) {
+          *pixels++ = i * scale;
+        }
+      }
+      for (int i = 0; i < rows * width; ++i) {
+        const auto& sample = samples[(n + i) % std::size(samples)];
+        *xy++ = sample.x;
+        *xy++ = sample.y;
+        for (int c = 0; c < channels; ++c) {
+          const int plane = n * channels + c;
+          values[plane * rows * width + i] = (plane + 1) * sample.value;
+        }
+      }
+    }
+
+    op_grid_sampler_2d_out(input, grid, 0, 0, false, out);
+    EXPECT_TENSOR_EQ(out, expected);
+  }
+
+ private:
+  uint32_t previous_threads_ = 0;
+};
+
+TEST_P(ParallelGridSampler2dTest, Float) {
+  check_parallel_rows<ScalarType::Float>();
+}
+
+TEST_P(ParallelGridSampler2dTest, Half) {
+  check_parallel_rows<ScalarType::Half>();
+}
+
+// With two threads, N=1 splits one image at row 51. For N=3, both 96-row
+// tasks cross a 64-row image boundary.
+INSTANTIATE_TEST_SUITE_P(
+    Batches,
+    ParallelGridSampler2dTest,
+    ::testing::Values(1, 3));
+#endif
 
 //
 // Dtype tests

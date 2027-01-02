@@ -163,8 +163,7 @@ jobs:
           bash .ci/scripts/test_espressif_idf_nightly.sh wheel "${RUNNER_ARTIFACT_DIR}" \
             "${expected}" "$(git rev-parse HEAD)"
         fi
-        source .ci/scripts/utils.sh
-        install_executorch --use-pt-pinned-commit --minimal
+        bash .ci/scripts/install_executorch_espressif.sh --use-pt-pinned-commit --minimal
         if [[ "${{ needs.plan.outputs.rehearsal }}" == true ]]; then
           # A pull request rehearses the release stamp at a throwaway local tag.
           git tag -f "v$(cat version.txt)"

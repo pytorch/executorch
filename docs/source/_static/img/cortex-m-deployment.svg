@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="420" viewBox="0 0 660 420"
+     role="img" aria-labelledby="title desc">
+  <title id="title">ExecuTorch AI layer generation for Cortex-M</title>
+  <desc id="desc">A PyTorch model or prebuilt program and target settings from CMSIS-Toolbox MLOps
+    produce an AI layer for a CMSIS or Zephyr application.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7Z" fill="#2782a1"/>
+    </marker>
+  </defs>
+  <g fill="none" stroke="#2782a1" stroke-width="1.6" marker-end="url(#arrow)">
+    <path d="M110 86 V112 L234 153"/>
+    <path d="M330 86 V138"/>
+    <path d="M550 86 V112 L426 153"/>
+    <path d="M330 196 V242"/>
+    <path d="M280 300 L220 328 V352"/>
+    <path d="M380 300 L440 328 V352"/>
+  </g>
+  <g fill="#E8F1FF" stroke="#42699C">
+    <rect x="10" y="10" width="200" height="76" rx="6"/>
+    <rect x="230" y="10" width="200" height="76" rx="6"/>
+    <rect x="450" y="10" width="200" height="76" rx="6"/>
+  </g>
+  <g fill="#D5F5EF" stroke="#147769">
+    <rect x="235" y="139" width="190" height="57" rx="6"/>
+    <rect x="235" y="243" width="190" height="57" rx="6"/>
+  </g>
+  <g fill="#FFF0D5" stroke="#AD7020">
+    <rect x="120" y="353" width="200" height="57" rx="6"/>
+    <rect x="340" y="353" width="200" height="57" rx="6"/>
+  </g>
+  <g font-family="Arial, sans-serif" font-size="16" text-anchor="middle">
+    <g fill="#142F52">
+      <text x="110" y="43">PyTorch Model<tspan x="110" dy="22">.py or .pt2</tspan></text>
+      <text x="330" y="43">Prebuilt Program<tspan x="330" dy="22">.pte</tspan></text>
+      <text x="550" y="43">CMSIS-Toolbox MLOps<tspan x="550" dy="22">Device or Board</tspan></text>
+    </g>
+    <g fill="#084C43">
+      <text x="330" y="173">AI Layer Generation</text>
+      <text x="330" y="277">Generated AI Layer</text>
+    </g>
+    <g fill="#563709">
+      <text x="220" y="387">CMSIS Application</text>
+      <text x="440" y="387">Zephyr Application</text>
+    </g>
+  </g>
+</svg>

@@ -7,6 +7,7 @@
 """Tiny reference and real lowering regressions for the MLX off-graph ABI."""
 
 import copy
+import math
 import tempfile
 import unittest
 from dataclasses import replace
@@ -176,6 +177,7 @@ class MLXOffgraphTest(unittest.TestCase):
                 torch.testing.assert_close(actual, torch.cat(expected, dim=1))
 
     def test_rope_large_positions_fp32(self):
+        q_scale = 43.7840518911 / math.sqrt(CONFIG.head_dim)
         for dtype in (torch.float16, torch.bfloat16):
             with self.subTest(dtype=dtype):
                 model = _model().to(dtype)
@@ -200,6 +202,7 @@ class MLXOffgraphTest(unittest.TestCase):
                             1, 4, attn.n_heads, attn.head_dim
                         )
                     ).transpose(1, 2)
+                    q = (q.float() * q_scale).to(q.dtype)
                     k = attn.k_norm(
                         qkv[..., attn.q_dim : attn.q_dim + attn.kv_dim].reshape(
                             1, 4, attn.n_kv_heads, attn.head_dim

@@ -173,6 +173,8 @@ class Module {
    * temporary data.
    * @param[in] event_tracer A EventTracer used for tracking and logging events.
    * @param[in] data_map_loader A DataLoader used for loading external weights.
+   * load() loads its data map, so if that fails, load() and every call that
+   * runs it fail, while is_loaded() stays true.
    * @param[in] share_memory_arenas When true, all methods loaded by this Module
    * share a single set of memory-planned buffers.
    */
@@ -190,7 +192,10 @@ class Module {
   Module& operator=(Module&&) = delete;
   virtual ~Module() = default;
   /**
-   * Loads the program if needed.
+   * Loads the program if needed, and the data maps of the .ptd files or the
+   * data map loader. A data map that cannot be loaded fails load(), for
+   * example a missing or bad .ptd, or keys that clash between .ptd files.
+   * The weights in these data maps are read later, by load_method().
    *
    * @param[in] verification The type of verification to do before returning
    * success.
@@ -202,7 +207,8 @@ class Module {
           Program::Verification::Minimal);
 
   /**
-   * Loads the program with per-delegate runtime options.
+   * Loads the program with per-delegate runtime options. Like load(), it
+   * also loads the data maps, and a data map that cannot be loaded fails it.
    *
    * The Module deep-copies `backend_options` into internal storage, so the
    * caller may release the input (and any backing BackendOption arrays its
@@ -242,7 +248,9 @@ class Module {
   }
 
   /**
-   * Checks if the program is loaded.
+   * Checks if the program is loaded. The data maps are not covered:
+   * for a Module made from a shared program this is true even when load()
+   * fails on a bad .ptd.
    *
    * @returns true if the program is loaded, false otherwise.
    */
@@ -255,7 +263,10 @@ class Module {
 
   /**
    * Get the program. The data loader used by the program is guaranteed to be
-   * valid for the lifetime of the program.
+   * valid for the lifetime of the program. If that loader only borrows memory
+   * owned by the caller, such as a BufferDataLoader, the caller must keep that
+   * memory alive until the program is destroyed. This Module, and any Module
+   * made from the same program, keep the program alive too.
    *
    * @returns Shared pointer to the PTE program, or nullptr if the Module is not
    *          loaded or contains a different format.
@@ -728,7 +739,7 @@ class Module {
 
  private:
   struct PlannedMemory {
-    std::vector<std::vector<uint8_t>> planned_buffers;
+    std::vector<std::unique_ptr<uint8_t[]>> planned_buffers;
     std::vector<runtime::Span<uint8_t>> planned_spans;
     std::vector<runtime::DeviceMemoryBuffer> device_buffers;
     /// Per-buffer Device (type + index) metadata used by
@@ -736,12 +747,12 @@ class Module {
     /// allocator references, so it must outlive `planned_memory`.
     std::vector<runtime::etensor::Device> planned_devices;
     std::unique_ptr<runtime::HierarchicalAllocator> planned_memory;
+
+    ET_NODISCARD runtime::Error add_host_buffer(size_t size);
   };
-  std::unique_ptr<PlannedMemory> make_planned_memory(
-      const std::vector<size_t>& buffer_sizes);
-  std::unique_ptr<PlannedMemory> make_planned_memory_with_shared_arenas(
+  runtime::Result<std::unique_ptr<PlannedMemory>> make_planned_memory(
       const std::vector<size_t>& buffer_sizes,
-      std::vector<std::vector<uint8_t>>& shared_arenas);
+      const std::vector<runtime::Span<uint8_t>>& shared_arenas = {});
   runtime::Result<std::unique_ptr<PlannedMemory>>
   make_planned_memory_with_devices(
       const ET_RUNTIME_NAMESPACE::MethodMeta& method_meta);
@@ -768,7 +779,7 @@ class Module {
   std::vector<std::unique_ptr<runtime::DataLoader>> data_map_loaders_;
   std::vector<std::unique_ptr<NamedDataMap>> named_data_maps_;
   std::unique_ptr<NamedDataMap> merged_data_map_;
-  std::vector<std::vector<uint8_t>> shared_arenas_;
+  std::unique_ptr<PlannedMemory> shared_arenas_;
   ET_DEPRECATED std::vector<uint8_t> debug_buffer_;
   // Module-owned deep-copy of the backend options most recently installed
   // via load(LoadBackendOptionsMap, ...). `backend_options_storage_` owns
@@ -779,6 +790,16 @@ class Module {
   std::vector<std::vector<runtime::BackendOption>> backend_options_storage_;
   LoadBackendOptionsMap backend_options_map_;
   bool share_memory_arenas_;
+
+  /**
+   * Loads the data maps of the .ptd files and data map loaders, and merges
+   * them. Does nothing once they are loaded. A failed call keeps nothing it
+   * opened, so the next call opens the .ptd files again. Data map loaders
+   * given to a constructor are reused as they are.
+   *
+   * @returns An Error to indicate success or failure.
+   */
+  ET_NODISCARD runtime::Error load_data_maps();
 
   ET_NODISCARD runtime::Error load_internal(
       const Program::Verification verification,

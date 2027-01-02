@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import operator
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ import torch.ao.quantization.fx._decomposed  # noqa: F401
 from executorch.backends.arm.quantizer.arm_quantizer_utils import mark_node_as_annotated
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
+from executorch.backends.arm.tosa.reference_model import run_tosa_reference_model
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 
 
@@ -92,7 +94,8 @@ def test_a16_conv_rescale_boundary_matches_native_tosa(
     expected: int,
 ) -> None:
     """Compare saturation and rounding with the native TOSA model."""
-    reference_model = pytest.importorskip("tosa_reference_model")
+    if find_spec("tosa_tools.tosa_reference_model") is None:
+        pytest.skip("TOSA reference model unavailable")
     model = QuantizedConvAdd(path, weight, conv_scale)
     inputs = (
         torch.full((1, 1, 2, 3), image, dtype=torch.float32),
@@ -135,13 +138,12 @@ def test_a16_conv_rescale_boundary_matches_native_tosa(
     ]
     assert fallback == []
     (tosa_path,) = tuple(tmp_path.glob("*.tosa"))
-    outputs, status = reference_model.run(
+    outputs = run_tosa_reference_model(
         tosa_path.read_bytes(),
         [value.numpy().astype(np.int16) for value in inputs],
         initialize_variable_tensor_from_numpy=True,
         verbosity="NONE",
     )
-    assert status == reference_model.GraphStatus.TOSA_VALID
     assert len(outputs) == len(cpu)
     for index, (expected_output, actual_output) in enumerate(zip(cpu, outputs)):
         output_scale = conv_scale if path == "multiple" and index == 1 else 1.0

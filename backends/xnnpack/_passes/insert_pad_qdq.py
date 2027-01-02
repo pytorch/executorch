@@ -11,6 +11,7 @@ from executorch.backends.xnnpack._passes.xnnpack_pass import XNNPACKPass
 from executorch.backends.xnnpack.utils.quant_utils import (
     is_dequant,
     is_quant,
+    is_tagged_as_implicit_q_dq,
     tag_as_implicit_q_dq,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -20,14 +21,17 @@ from executorch.exir.pass_base import PassResult
 class InsertPadQDQPass(XNNPACKPass):
     """
     Inserts implicit quantize/dequantize pairs after constant_pad_nd nodes
-    that sit in a quantized context (input is a dequantize node), so the pad
-    can be serialized as a quantized static pad op.
+    that sit in a quantized context (input is an implicit dequantize node),
+    so the pad can be serialized as a quantized static pad op.
 
-    Skips pads whose output is already quantized (idempotent).
+    Skips pads whose input dequantize is explicit (not tagged implicit) so
+    that fp32 pads following an explicit dequantize keep matching fp32 input
+    and output types, and skips pads whose output is already quantized
+    (idempotent).
 
-    Without this pass, a zero-valued constant_pad_nd between a dequantize and
-    a convolution would serialize as fp32 while the conv expects quantized
-    activation, causing a mismatch.
+    Without this pass, a zero-valued constant_pad_nd between an implicit
+    dequantize and a convolution would serialize as fp32 while the conv
+    expects quantized activation, causing a mismatch.
     """
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
@@ -44,6 +48,7 @@ class InsertPadQDQPass(XNNPACKPass):
             if not (
                 isinstance(pad_input, torch.fx.Node)
                 and is_dequant(pad_input)
+                and is_tagged_as_implicit_q_dq(pad_input)
                 and pad_input.target
                 == exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
             ):

@@ -13,9 +13,16 @@ Short-convolution layers carry their rolling state as graph IO after the V cache
 `ConvStateManager` keeps the last `conv_L_cache - 1` valid rows between steps. Lookahead decoding,
 attention sink and sharding are not supported for these models.
 
+Follow the [Qualcomm setup instructions](../llama/README.md#step-1-setup) first.
+For offline `--calib_tasks wikitext`, populate the Hugging Face caches while
+online: cache the GPT-2 config, tokenizer and weights used by `lm_eval`, and
+cache the WikiText dataset and its processed data. Point `HF_HOME` (and
+`HF_DATASETS_CACHE` if set separately) at those caches before enabling
+`HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1`.
+
 ## Text
-```
-python examples/qualcomm/oss_scripts/llama/llama.py -b build-android -s ${SERIAL_NUM} -m SM8750 \
+```bash
+python examples/qualcomm/oss_scripts/llama/llama.py --build_folder build-android --device "$SERIAL_NUM" --soc_model SM8750 \
   --decoder_model lfm3-1_7b --model_mode hybrid --prefill_ar_len 128 --max_seq_len 1024 \
   --temperature 0 --calib_tasks wikitext --calib_limit 1 \
   --prompt "What is the capital of France? Answer in one sentence."
@@ -30,8 +37,8 @@ resized to 448x448. Calibration samples must use the model's image markup,
   {"role": "user", "content": "<|vision_start|><|image|><|vision_end|>Describe this image."},
   {"role": "assistant", "content": "..."}]}]
 ```
-```
-python examples/qualcomm/oss_scripts/llama/llama.py -b build-android -s ${SERIAL_NUM} -m SM8750 \
+```bash
+python examples/qualcomm/oss_scripts/llama/llama.py --build_folder build-android --device "$SERIAL_NUM" --soc_model SM8750 \
   --decoder_model lfm3-2b_vl --model_mode hybrid --prefill_ar_len 128 --max_seq_len 1024 \
   --temperature 0 --calib_tasks wikitext --calib_limit 1 --calib_samples calib.json \
   --image_path image.png --prompt "<image>What shapes and colors are in this image?"
@@ -42,15 +49,22 @@ python examples/qualcomm/oss_scripts/llama/llama.py -b build-android -s ${SERIAL
 (right after the logits) for speech output. The speech encoder uses fp16 and a fixed 10.24 s window
 of 1024 mel frames; the input's
 last row marks the valid frames and the runner keeps `ceil(frames / 8)` audio tokens. Speech output
-also needs the depth decoder, the speech-frame embedding and the codec (fp16):
-```
+also needs the depth decoder, the speech-frame embedding and the codec (FP16).
+For `capture_speech_calibration.py --audio`, install `transformers==5.26.0`,
+`soundfile`, and `soxr` in the host environment (the tested setup). The script
+runs the checkpoint's Hugging Face modeling code on the host and is not part
+of CI. The compile-only
+CLI still requires `--prompt`; it does not use that prompt for calibration.
+
+```bash
 python examples/qualcomm/oss_scripts/lfm3/capture_speech_calibration.py \
   --audio question.wav -o calib_embeds.pt   # HF remote code, see the script
-python examples/qualcomm/oss_scripts/llama/llama.py -b build-android -s ${SERIAL_NUM} -m SM8750 \
+python examples/qualcomm/oss_scripts/llama/llama.py --build_folder build-android --soc_model SM8750 \
   --decoder_model lfm3-2b_omni --model_mode hybrid --prefill_ar_len 128 --max_seq_len 1024 \
   --temperature 0 --calib_tasks wikitext --calib_limit 1 --calib_samples calib_omni.json \
-  --calib_embeddings calib_embeds.pt --audio_path question.wav --compile_only -a artifacts
-python examples/qualcomm/oss_scripts/lfm3/export_speech_components.py -a artifacts
+  --calib_embeddings calib_embeds.pt --audio_path question.wav --prompt '<audio>' \
+  --compile_only -a artifacts
+python examples/qualcomm/oss_scripts/lfm3/export_speech_components.py --soc_model SM8750 -a artifacts
 ```
 `--calib_embeddings` is required for a fresh quantized speech-output decoder export. It adds the decoder
 input sequences HF feeds while speaking (summed codebook embeddings of generated frames), which
@@ -65,17 +79,26 @@ Omit the key for an unused modality.
   {"role": "assistant", "content": "..."}]}]
 ```
 
-For text output, reuse the bundle with `llama.py --decoder_model lfm3-2b_omni --pre_gen_pte artifacts`
-and supply `--image_path`, `--audio_path`, or both. A mixed prompt can use
-`--prompt '<image>Look at this. <audio>Answer the spoken question.'`.
+For text output, reuse the bundle with the same SoC, mode, context length and
+prefill length as the export. The Python wrapper takes media files directly:
+
+```bash
+python examples/qualcomm/oss_scripts/llama/llama.py \
+  --build_folder build-android --device "$SERIAL_NUM" --soc_model SM8750 \
+  --decoder_model lfm3-2b_omni --model_mode hybrid --prefill_ar_len 128 --max_seq_len 1024 \
+  --temperature 0 --pre_gen_pte artifacts --audio_path question.wav --prompt '<audio>'
+```
 
 For the C++ CLI, select the same bundle with `--decoder_model_version lfm3_omni`,
 `--vision_encoder_path vision_encoder_qnn.pte`, and `--audio_encoder_path audio_encoder_qnn.pte`.
-`--image_path` and `--audio_path` are lists of preprocessed raw input filenames; omit either list
-when that modality is absent. To enable speech output, also pass `--depth_path depth.pte`,
+Unlike the Python wrapper, `--image_path` and `--audio_path` each take a text
+file listing preprocessed raw tensor filenames, not a PNG or WAV. Omit the list
+for an absent modality. To enable speech output, also pass `--depth_path depth.pte`,
 `--embed_frame_path embed_frame.pte`, `--codec_path codec.pte`, and `--speech_output_path answer.wav`.
 `--generation_mode audio` opens the answer with speech (text to speech); otherwise the model
-picks text, speech, or interleaved text and speech.
+picks text, speech, or interleaved text and speech. If an older export aborts with
+`Depth logits contain non-finite values` on HTP, re-export only `depth.pte`.
+The other `.pte` files stay the same.
 Speech text slots, including the first prefill slot, use the policy exported in `depth.pte` from
 `generation_config.json`: `do_sample`, `temperature`, `top_k`, `top_p`, `min_p`,
 `repetition_penalty`, and `text_repetition_window`. An explicit
@@ -100,7 +123,6 @@ codec decoding without an explicit segment boundary.
 
 The codec replays overlapping windows with enough left context for all temporal layers and right context for iSTFT synthesis. Its valid-frame input excludes final padding from both synthesis and normalization. Re-export `depth.pte`, `embed_frame.pte` and `codec.pte` together; older component contracts are rejected at load.
 
-`capture_speech_calibration.py` runs Hugging Face remote modeling code on the host only and is not part of CI.
 
 Known limitations: LFM3 multimodal generation is single-turn and accepts one iteration per
 invocation. Speech text sampling does not report sampling-time/logits statistics. The supported

@@ -20,7 +20,6 @@
 #include <executorch/backends/native/runtime/graph/utils/Aliases.h>
 
 namespace ptn::vulkan {
-namespace {
 
 bool materialize_view_copy(Graph& graph, Node& node) {
   constexpr std::array<std::pair<std::string_view, std::string_view>, 8>
@@ -104,25 +103,6 @@ bool materialize_view_copy(Graph& graph, Node& node) {
   node.target = std::string(copy->second);
   graph.value(output_id).alias_id = kInvalid;
   return true;
-}
-
-} // namespace
-
-// cppcheck-suppress unusedFunction
-size_t materialize_view_copies(
-    Graph& graph,
-    const std::vector<ValueId>& value_ids) {
-  size_t count = 0;
-  for (const NodeId node_id : graph.schedule) {
-    Node& node = graph.node(node_id);
-    if (node.outputs.size() == 1 &&
-        std::ranges::find(value_ids, node.outputs[0].value_id) !=
-            value_ids.end() &&
-        materialize_view_copy(graph, node)) {
-      ++count;
-    }
-  }
-  return count;
 }
 
 // cppcheck-suppress unusedFunction

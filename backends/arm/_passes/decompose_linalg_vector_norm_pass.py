@@ -9,28 +9,15 @@ import torch
 from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.decompose_sqrt_pass import DecomposeSqrtPass
 from executorch.backends.arm._passes.decompose_sum_pass import DecomposeSumPass
+from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.exir.pass_base import ExportPass
 
 
 class DecomposeLinalgVectorNormPass(ArmOpTargetedPass):
-    """This pass decomposes aten.linalg_vector_norm.default into more primitive
-    ops. We need to add this pass before quantization for graph annotation. By
-    default, aten.linalg_vector_norm op is decomposed during legalization to
-    Edge IR.
+    """Decompose L1 and L2 vector norms before quantization annotation.
 
-    The decomposition is as follows:
-
-      For p == 1:
-          out = REDUCE_SUM(ABS(x), dims, keepdim)
-
-      For p == 2:
-          out = SQRT(REDUCE_SUM(MUL(x, x), dims, keepdim))
-
-      For arbitrary p:
-          We dont support arbitrary p, because our decomposition looks like
-          out = POW(REDUCE_SUM(POW(ABS(x), p), dims, keepdim), 1/p)
-          In this case we need to wrap p into Tensor and we need to know
-          dtype prior, but we dont know this from FX graph.
+    Edge legalization normally decomposes the norm later. Cast to the requested
+    dtype before the first operation so intermediate results use that precision.
 
     """
 
@@ -57,12 +44,29 @@ class DecomposeLinalgVectorNormPass(ArmOpTargetedPass):
         norm_order = args[1] if len(args) > 1 else 2.0
         norm_dim = args[2] if len(args) > 2 else None
         keepdim = args[3] if len(args) > 3 else False
+        dtype = kwargs.get("dtype")
 
         if norm_order not in (1, 2):
             raise ValueError(
                 f"The order of {norm_order}\n"
                 f"is not supported for linalg_vector_norm operator"
             )
+
+        if dtype is not None:
+            if dtype not in (torch.float16, torch.float32) and not (
+                dtype == torch.bfloat16 and get_context_spec().support_extension("bf16")
+            ):
+                raise ValueError(
+                    f"Unsupported dtype {dtype} for TOSA linalg_vector_norm"
+                )
+            if dtype != input_tensor.data.dtype:
+                input_tensor = super().call_operator(
+                    torch.ops.aten.to.dtype,
+                    (input_tensor, dtype),
+                    {},
+                    meta,
+                    updated=True,
+                )
 
         # Sum over all dimensions if dim is None
         if norm_dim is None:

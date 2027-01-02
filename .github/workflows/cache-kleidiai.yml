@@ -46,8 +46,8 @@ jobs:
       - name: Download KleidiAI from gitlab.arm.com (with retries)
         run: |
           set -euo pipefail
-          curl -fL --retry 5 --retry-all-errors "${KLEIDIAI_URL}" \
-            -o "kleidiai-${KLEIDIAI_VERSION}.zip"
+          source .ci/scripts/utils.sh
+          download_url "${KLEIDIAI_URL}" "kleidiai-${KLEIDIAI_VERSION}.zip" 5
           echo "${KLEIDIAI_SHA256}  kleidiai-${KLEIDIAI_VERSION}.zip" | sha256sum -c -
 
       - name: configure aws credentials

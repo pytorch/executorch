@@ -57,6 +57,7 @@ from .conv_bn import annotate_conv_bn_partitions
 from .qconfig import (
     get_16a16w_qnn_ptq_config,
     get_16a2w_qnn_ptq_config,
+    get_16a2w_qnn_qat_config,
     get_16a4w_qnn_ptq_config,
     get_16a4w_qnn_qat_config,
     get_16a8w_qnn_ptq_config,
@@ -83,6 +84,7 @@ __all__ = [
     "QnnQuantizer",
     "QuantDtype",
     "get_16a2w_qnn_ptq_config",
+    "get_16a2w_qnn_qat_config",
     "get_16a4w_qnn_ptq_config",
     "get_16a8w_qnn_ptq_config",
     "get_16a8w_qnn_qat_config",
@@ -193,6 +195,15 @@ QUANT_CONFIG_DICT = {
             get_qat_per_channel_quant_config,
             act_dtype=torch.uint16,
             weight_dtype=torch.int4,
+        ),
+        None,
+    ),
+    (QuantDtype.use_16a2w, True): (
+        get_16a2w_qnn_qat_config,
+        partial(
+            get_qat_per_channel_quant_config,
+            act_dtype=torch.uint16,
+            weight_dtype=torch.int2,
         ),
         None,
     ),

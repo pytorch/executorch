@@ -51,6 +51,7 @@ if __name__ == "__main__":
             print("⚠ VulkanBackend not registered (expected for the default wheel)")
 
         test_base.test_cmsis_nn_install()
+        test_base.test_esp_nn_scratch_install()
 
         # Registration above proves the delegate loaded, not that it computes. This runs a
         # model through it where the OpenVINO runtime is available and says why when it is not.

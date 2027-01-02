@@ -129,7 +129,7 @@ def _ceil_mode_adds_output(
     floor_post_pad = adjust_pooling_pad_if_needed(
         input_size, kernel_size, stride, pad, False
     )
-    return bool(ceil_post_pad != floor_post_pad)
+    return bool(ceil_post_pad > floor_post_pad)
 
 
 def has_dynamic_pooling_padding(pooling_node: torch.fx.Node) -> bool:

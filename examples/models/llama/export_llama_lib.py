@@ -13,7 +13,6 @@ import argparse
 import copy
 import json
 import logging
-import math
 import os
 import re
 import shlex
@@ -23,7 +22,7 @@ from functools import partial
 from importlib import resources as _resources
 from json import JSONDecodeError
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, cast, Dict, List, Optional, Union
 
 import torch
 from executorch.devtools.backend_debug import print_delegation_info
@@ -33,14 +32,9 @@ from executorch.examples.models.llama.hf_download import (
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
-from executorch.extension.llm.export.builder import DType, LLMEdgeManager
-from executorch.extension.llm.export.config.llm_config import LlmConfig
-from executorch.extension.llm.export.config.model_identity import (
-    LEGACY_MODEL_CLASS_TO_FAMILY,
-    MODEL_SPECS,
-    ModelFamily,
-)
-from executorch.extension.llm.export.partitioner_lib import (
+from executorch.extension.export_util.cuda_partitioner import get_cuda_partitioner
+from executorch.extension.export_util.mlx_partitioner import get_mlx_lowering_factories
+from executorch.extension.export_util.partitioner import (  # noqa: F401
     get_coreml_partitioner,
     get_openvino_partitioner,
     get_qnn_partitioner,
@@ -48,7 +42,15 @@ from executorch.extension.llm.export.partitioner_lib import (
     get_tosa_partitioner,
     get_vgf_partitioner,
     get_vulkan_partitioner,
-    get_xnnpack_partitioner,
+    get_xnnpack_partitioner as get_xnnpack_partitioner,
+    get_xnnpack_partitioners,
+)
+from executorch.extension.llm.export.builder import DType, LLMEdgeManager
+from executorch.extension.llm.export.config.llm_config import LlmConfig
+from executorch.extension.llm.export.config.model_identity import (
+    LEGACY_MODEL_CLASS_TO_FAMILY,
+    MODEL_SPECS,
+    ModelFamily,
 )
 from executorch.extension.llm.export.quantizer_lib import (
     get_coreml_quantizer,
@@ -263,12 +265,15 @@ def build_args_parser() -> argparse.ArgumentParser:
             "coreml_baseline_8a_c4w",
             "vulkan_8w",
             "tosa_8a8w",
-            "ethosu_8a8w",
-            "ethosu_16a8w",
             "vgf_8a8w",
             "vgf_16a8w",
         ],
-        help="Use PT2E quantization. Comma separated options. e.g. xnnpack_dynamic (for per channel 8 bit weight), xnnpack_dynamic_qc4 (for per channel 4 bit weight), embedding.",
+        help=(
+            "Use PT2E quantization. Comma separated options. e.g. "
+            "xnnpack_dynamic (for per channel 8 bit weight), "
+            "xnnpack_dynamic_qc4 (for per channel 4 bit weight), embedding. "
+            "Ethos-U export is configured through Hydra, not this legacy CLI."
+        ),
     )
 
     parser.add_argument(
@@ -367,6 +372,18 @@ def build_args_parser() -> argparse.ArgumentParser:
         help="Whether or not to export a model using static-qparams int8 KV cache storage",
     )
     parser.add_argument(
+        "--static_quantize_kv_cache_per_channel",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use channel-wise cache scales; disable for per-tensor storage",
+    )
+    parser.add_argument(
+        "--quantize_scope",
+        choices=("full", "linear"),
+        default=None,
+        help="PT2E quantization scope for TOSA/VGF export",
+    )
+    parser.add_argument(
         "--static_quantize_kv_cache_scale",
         type=float,
         default=1.0 / 127.0,
@@ -458,7 +475,7 @@ def build_args_parser() -> argparse.ArgumentParser:
         "--max_seq_length",
         type=int,
         default=128,
-        help="maximum length sequence to evaluate",
+        help="maximum number of tokens in one call",
     )
 
     parser.add_argument(
@@ -856,10 +873,15 @@ def _calibrate_static_kv_cache(
 ) -> None:
     tasks = llm_config.quantization.calibration_tasks
     if not tasks:
+        configured_scale = (
+            llm_config.model.int16_kv_cache_scale
+            if llm_config.model.int16_kv_cache
+            else llm_config.model.static_quantize_kv_cache_scale
+        )
         logging.warning(
-            "No calibration task provided for static KV cache; using the configured "
+            "No calibration task provided for quantized KV cache; using the configured "
             "fixed scale %s",
-            llm_config.model.static_quantize_kv_cache_scale,
+            configured_scale,
         )
         return
     if llm_config.quantization.calibration_seq_length is None:
@@ -909,6 +931,60 @@ def _calibrate_static_kv_cache(
         v_scales.min().item(),
         v_scales.max().item(),
     )
+
+
+def _check_ring_kv_cache_tokens_per_call(
+    model: torch.nn.Module, max_seq_length: int, max_context_length: int
+) -> None:
+    """Refuse a max_seq_length that would make a ring KV cache overwrite context.
+
+    A ring cache of window w holds 2 * w entries (plus the sink, with attention
+    sink), so one call can take at most w + 1 tokens without overwriting tokens
+    still in the window. Longer calls are still safe when max_context_length is
+    at most 2 * w and the model also has a full-attention cache: the C++
+    runner's generate() then keeps every position below max_context_length, so
+    each position has its own slot. A ring-only model gets no exemption,
+    because the runner does not check its positions.
+    """
+    windows = [
+        cast(int, module.window_size)
+        for module in model.modules()
+        if getattr(module, "is_ring_buffer", False)
+    ]
+    if not windows:
+        return
+    window = min(windows)
+    if max_seq_length <= window + 1:
+        return
+    ring_only = _is_ring_only(model)
+    if not ring_only and max_context_length <= 2 * window:
+        return
+    exemption = (
+        ""
+        if ring_only
+        else f", or both it and export.max_context_length ({max_context_length}) "
+        f"must be at most {2 * window}"
+    )
+    raise ValueError(
+        f"export.max_seq_length ({max_seq_length}) must be at most the smallest "
+        f"sliding window + 1 ({window + 1}){exemption}. The runner sends up to "
+        "max_seq_length tokens per call, and a longer call would overwrite "
+        "context the window still attends to."
+    )
+
+
+def _check_export_tokens_per_call(
+    manager: LLMEdgeManager, llm_config: LlmConfig
+) -> None:
+    # Exports only. The lm-eval wrapper calls the model once from position 0,
+    # which is safe for up to 2 * window tokens. The eager runner prefills each
+    # prompt and chat turn in one call, and this check does not cover it.
+    if llm_config.model.use_kv_cache and llm_config.model.enable_dynamic_shape:
+        _check_ring_kv_cache_tokens_per_call(
+            manager.model,
+            llm_config.export.max_seq_length,
+            llm_config.export.max_context_length,
+        )
 
 
 def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
@@ -1004,7 +1080,10 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
             use_sdpa_with_kv_cache=llm_config.model.use_sdpa_with_kv_cache,
             quantize_kv_cache=llm_config.model.quantize_kv_cache,
             static_quantize_kv_cache=llm_config.model.static_quantize_kv_cache,
+            static_quantize_kv_cache_per_channel=llm_config.model.static_quantize_kv_cache_per_channel,
             static_quantize_kv_cache_scale=llm_config.model.static_quantize_kv_cache_scale,
+            int16_kv_cache=llm_config.model.int16_kv_cache,
+            int16_kv_cache_scale=llm_config.model.int16_kv_cache_scale,
             use_kv_cache=llm_config.model.use_kv_cache,
             qnn=llm_config.backend.qnn.enabled,
             vgf=llm_config.backend.vgf.enabled,
@@ -1092,6 +1171,7 @@ def get_quantizer_and_quant_params(llm_config):
             llm_config.backend.ethosu.extra_flags,
             llm_config.quantization.pt2e_quantize.value,
             arm_quantize_scope,
+            attention_activation_bits=llm_config.quantization.attention_activation_bits,
         )
         quantizers.append(ethosu_quantizer)
     if llm_config.backend.vgf.enabled and llm_config.quantization.pt2e_quantize:
@@ -1131,34 +1211,81 @@ def _qmode_type(value):
     )
 
 
-def _validate_static_kv_cache_args(llm_config):
-    # from_args mutates ModelConfig after __post_init__, so validate again here.
-    if not llm_config.model.static_quantize_kv_cache:
-        return
-    if not llm_config.model.use_kv_cache:
-        raise ValueError("static_quantize_kv_cache requires model.use_kv_cache=True")
-    if llm_config.model.quantize_kv_cache:
-        raise ValueError(
-            "Cannot enable both quantize_kv_cache and static_quantize_kv_cache"
-        )
-    if llm_config.model.enable_dynamic_shape:
-        raise ValueError(
-            "static_quantize_kv_cache requires model.enable_dynamic_shape=False"
-        )
-    if llm_config.model.local_global_attention:
-        raise ValueError(
-            "static_quantize_kv_cache does not support model.local_global_attention"
-        )
-    if llm_config.model.use_attention_sink:
-        raise ValueError(
-            "static_quantize_kv_cache does not support model.use_attention_sink"
-        )
+def _validate_quantized_kv_cache_args(llm_config):  # noqa: C901
     if (
-        not math.isfinite(llm_config.model.static_quantize_kv_cache_scale)
-        or llm_config.model.static_quantize_kv_cache_scale <= 0
+        llm_config.model.quantize_kv_cache or llm_config.model.static_quantize_kv_cache
+    ) and llm_config.model_identity.family == ModelFamily.gemma4:
+        raise ValueError("KV-cache quantization is not supported for Gemma 4 export.")
+
+    # CLI conversion updates ModelConfig after construction.
+    sink = llm_config.model.use_attention_sink
+    if llm_config.model.quantize_kv_cache and sink and int(sink.split(",")[0]) > 0:
+        raise ValueError("quantize_kv_cache needs an attention sink size of 0")
+    llm_config.model.validate_kv_cache()
+    quantizer = llm_config.quantization.pt2e_quantize
+    recipe = (
+        quantizer.value if quantizer is not None else None,
+        llm_config.quantization.quantize_scope.value,
+    )
+    attention_bits = llm_config.quantization.attention_activation_bits
+    if attention_bits is not None:
+        if (
+            type(attention_bits) is not int
+            or attention_bits not in (8, 16)
+            or not llm_config.backend.ethosu.enabled
+            or recipe != ("ethosu_16a8w", "linear_attention")
+        ):
+            raise ValueError(
+                "attention_activation_bits requires native Ethos-U "
+                "ethosu_16a8w with linear_attention scope"
+            )
+        if attention_bits == 8 and llm_config.model.int16_kv_cache:
+            raise ValueError(
+                "Native A8 attention currently requires INT8 or FP32 KV storage"
+            )
+    if not llm_config.backend.ethosu.enabled:
+        if (
+            recipe[0] in ("ethosu_8a8w", "ethosu_16a8w")
+            or recipe[1] == "linear_attention"
+        ):
+            raise ValueError(
+                "Native Ethos-U quantization requires backend.ethosu.enabled=True"
+            )
+        if llm_config.backend.ethosu.delegate_mutable_buffers:
+            raise ValueError(
+                "delegate_mutable_buffers requires backend.ethosu.enabled=True"
+            )
+    if llm_config.backend.ethosu.delegate_mutable_buffers and not (
+        llm_config.model.use_kv_cache
+        and (
+            llm_config.model.static_quantize_kv_cache or llm_config.model.int16_kv_cache
+        )
     ):
         raise ValueError(
-            "model.static_quantize_kv_cache_scale must be finite and positive"
+            "Ethos-U delegate-owned state requires a static INT8 or INT16 KV cache"
+        )
+    if (
+        llm_config.model.static_quantize_kv_cache
+        and llm_config.backend.ethosu.enabled
+        and llm_config.backend.ethosu.delegate_mutable_buffers
+        and llm_config.quantization.quantize_scope == "linear_attention"
+        and llm_config.model.static_quantize_kv_cache_per_channel
+    ):
+        raise ValueError(
+            "Native Ethos-U delegate-owned attention requires "
+            "model.static_quantize_kv_cache_per_channel=False; "
+            "per-channel cache arithmetic does not preserve delegated state "
+            "ownership with linear_attention scope"
+        )
+    if not llm_config.model.int16_kv_cache:
+        return
+    if not llm_config.backend.ethosu.enabled:
+        raise ValueError("int16_kv_cache requires the Ethos-U backend")
+    if not llm_config.backend.ethosu.delegate_mutable_buffers:
+        raise ValueError("int16_kv_cache requires delegate_mutable_buffers=True")
+    if recipe != ("ethosu_16a8w", "linear_attention"):
+        raise ValueError(
+            "INT16 KV/attention requires ethosu_16a8w with linear_attention scope"
         )
 
 
@@ -1209,11 +1336,18 @@ def _validate_cuda_args(llm_config: LlmConfig) -> None:
 def _validate_args(llm_config):
     if llm_config.backend.cuda.enabled:
         _validate_cuda_args(llm_config)
-    _validate_static_kv_cache_args(llm_config)
+
+    _validate_quantized_kv_cache_args(llm_config)
+
+    if (
+        llm_config.quantization.pt2e_quantize is not None
+        and llm_config.model_identity.family == ModelFamily.gemma4
+    ):
+        raise ValueError("PT2E quantization is not supported for Gemma 4 export.")
 
     if llm_config.export.max_context_length < llm_config.export.max_seq_length:
         raise ValueError(
-            f"max_context_length {llm_config.export.max_context_length} must be >= max_seq_len {llm_config.export.max_seq_length}. max_context_length impacts kv cache size that is used to remember history, while max_seq_length refers to user prompt length. Please use --max_context_length to specify context length."
+            f"max_context_length {llm_config.export.max_context_length} must be >= max_seq_len {llm_config.export.max_seq_length}. max_context_length impacts kv cache size that is used to remember history, while max_seq_length bounds the tokens in one call. Please use --max_context_length to specify context length."
         )
     if llm_config.model.enable_dynamic_shape and (
         llm_config.backend.coreml.enabled or llm_config.backend.qnn.enabled
@@ -1270,21 +1404,9 @@ def _to_edge_and_lower_llama_xnnpack(
     gen_tag_fn: Optional[Callable[[torch.fx.Node], Optional[str]]] = None,
     enable_bf16: bool = False,
 ) -> LLMEdgeManager:  # noqa: C901
-    partitioners = []
-
-    # Order matters here, dynamic quantization should be applied first when both xnnpack and xnnpack_extended_ops are enabled
-    partitioners.append(
-        get_xnnpack_partitioner(
-            dynamic_quant_only_partitioner=True, enable_bf16=enable_bf16
-        )
+    partitioners = get_xnnpack_partitioners(
+        extended_ops=xnnpack_extended_ops, enable_bf16=enable_bf16
     )
-
-    if xnnpack_extended_ops:
-        partitioners.append(
-            get_xnnpack_partitioner(
-                dynamic_quant_only_partitioner=False, enable_bf16=enable_bf16
-            )
-        )
 
     modelname = (
         f"xnnpack_{modelname}" if xnnpack_extended_ops else f"xnnpack_dq_{modelname}"
@@ -1377,22 +1499,12 @@ def _to_edge_and_lower_llama_cuda(
     cuda_graph_autotune_timing: Optional[bool],
     generate_etrecord: bool,
 ) -> LLMEdgeManager:
-    from executorch.backends.cuda.cuda_backend import (
-        CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC,
-        CudaBackend,
+    partitioner = get_cuda_partitioner(
+        "forward",
+        max_autotune=max_autotune,
+        autotune_at_compile_time=autotune_at_compile_time,
+        cuda_graph_autotune_timing=cuda_graph_autotune_timing,
     )
-    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-    from executorch.exir.backend.compile_spec_schema import CompileSpec
-
-    specs = [CudaBackend.generate_method_name_compile_spec("forward")]
-    for key, enabled in (
-        ("max_autotune", max_autotune),
-        ("autotune_at_compile_time", autotune_at_compile_time),
-        (CUDA_GRAPH_AUTOTUNE_TIMING_COMPILE_SPEC, cuda_graph_autotune_timing),
-    ):
-        if enabled is not None:
-            specs.append(CompileSpec(key, b"ON" if enabled else b"OFF"))
-    partitioner = CudaPartitioner(specs)
     builder_exported.generate_etrecord = generate_etrecord
     # CudaBackend moves the captured CPU graph and its state to the target GPU.
     return builder_exported.to_edge_transform_and_lower([partitioner]).to_executorch(
@@ -1506,11 +1618,14 @@ def _to_edge_and_lower_llama_arm(
             ),
             extra_flags=llm_config.backend.ethosu.extra_flags,
         )
+        if llm_config.backend.ethosu.delegate_mutable_buffers:
+            compile_spec.set_delegate_mutable_buffers()
 
         additional_checks = []
         if (
             llm_config.model.use_kv_cache
             and not llm_config.model.static_quantize_kv_cache
+            and not llm_config.model.int16_kv_cache
         ):
             from torch.fx.passes.operator_support import OperatorSupportBase
 
@@ -1565,14 +1680,9 @@ def _to_edge_and_lower_llama_mlx(
     """
     logging.info("Lowering model using MLX partitioner")
 
-    from executorch.backends.mlx.partitioner import MLXPartitioner
-    from executorch.backends.mlx.passes import get_default_passes
-
-    partitioners = [MLXPartitioner()]
-
+    make_partitioner, make_passes = get_mlx_lowering_factories()
     builder = builder_exported.pt2e_quantize(quantizers).to_edge_transform_and_lower(
-        partitioners,
-        transform_passes=get_default_passes(),
+        [make_partitioner()], transform_passes=make_passes()
     )
 
     if verbose:
@@ -1728,6 +1838,7 @@ def _to_edge_and_lower_llama(  # noqa: C901
         # pyre-ignore: Undefined import [21]: Could not find a module corresponding to import `executorch.backends.qualcomm._passes.qnn_pass_manager`
         from executorch.backends.qualcomm._passes.qnn_pass_manager import (
             get_qnn_pass_manager_cls,
+            LiftConstantTensors,
         )
 
         # pyre-ignore
@@ -1774,14 +1885,17 @@ def _to_edge_and_lower_llama(  # noqa: C901
             passes_job[SplitGraph] = setting
             dep_table[SplitGraph] = [FoldQDQ]
             dep_table[TagQuantIO] = [SplitGraph]
-        pass_manager_cls().transform_for_to_edge_pipeline(
-            builder_exported_to_edge.edge_manager.exported_program(),
+        edge_manager = builder_exported_to_edge.edge_manager
+        edge_passes = pass_manager_cls().get_to_edge_transform_passes(
+            edge_manager.exported_program(),
             dep_table=dep_table,
             passes_job=passes_job,
             compiler_specs=qnn_partitioner.compiler_specs_snapshot,
             skip_node_id_set=qnn_partitioner.skip_node_id_set,
             skip_node_op_set=qnn_partitioner.skip_node_op_set,
         )
+        edge_passes.append(LiftConstantTensors())
+        builder_exported_to_edge.edge_manager = edge_manager.transform(edge_passes)
 
     logging.info("Lowering model using following partitioner(s): ")
     for partitioner in partitioners:
@@ -1821,26 +1935,12 @@ def _to_edge_and_lower_llama(  # noqa: C901
 
 def _get_xnnpack_partitioners(llm_config: LlmConfig) -> Optional[List[Partitioner]]:
     """Get XNNPACK partitioners for multimethod export."""
-    partitioners = []
-
-    # Order matters here, dynamic quantization should be applied first when
-    # both xnnpack and xnnpack_extended_ops are enabled.
-    if llm_config.backend.xnnpack.enabled:
-        partitioners.append(
-            get_xnnpack_partitioner(
-                dynamic_quant_only_partitioner=True,
-                enable_bf16=llm_config.backend.xnnpack.enable_bf16,
-            )
-        )
-        if llm_config.backend.xnnpack.extended_ops:
-            partitioners.append(
-                get_xnnpack_partitioner(
-                    dynamic_quant_only_partitioner=False,
-                    enable_bf16=llm_config.backend.xnnpack.enable_bf16,
-                )
-            )
-
-    return partitioners if partitioners else None
+    xnnpack = llm_config.backend.xnnpack
+    if not xnnpack.enabled:
+        return None
+    return get_xnnpack_partitioners(
+        extended_ops=xnnpack.extended_ops, enable_bf16=xnnpack.enable_bf16
+    )
 
 
 def _get_output_filename(
@@ -1908,6 +2008,7 @@ def _export_llama_multimethod(llm_config: LlmConfig) -> LLMEdgeManager:
 
         # Load and prepare model for this method
         builder = _prepare_for_llama_export(method_config)
+        _check_export_tokens_per_call(builder, method_config)
         builder = builder.export()
         builder.run_canonical_optimizations()
 
@@ -1954,7 +2055,7 @@ def _export_llama_multimethod(llm_config: LlmConfig) -> LLMEdgeManager:
 
 def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
     _validate_args(llm_config)
-    if llm_config.model.static_quantize_kv_cache:
+    if llm_config.model.static_quantize_kv_cache or llm_config.model.int16_kv_cache:
         _ensure_static_kvq_out_variants(llm_config)
 
     # Check for multimethod export
@@ -1985,7 +2086,8 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
 
     # export_to_edge
     builder_manager = _prepare_for_llama_export(llm_config)
-    if llm_config.model.static_quantize_kv_cache:
+    _check_export_tokens_per_call(builder_manager, llm_config)
+    if llm_config.model.static_quantize_kv_cache or llm_config.model.int16_kv_cache:
         _calibrate_static_kv_cache(builder_manager, llm_config)
     if (
         llm_config.backend.tosa.enabled
@@ -2197,6 +2299,16 @@ def _load_llama_model_metadata(
     return metadata
 
 
+def _get_eager_model_class(model_family: ModelFamily) -> tuple[str, str]:
+    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
+        return "llama", "Llama2Model"
+    if model_family == ModelFamily.gemma4:
+        return "gemma4", "Gemma4Model"
+    if model_family == ModelFamily.llama3_2_vision:
+        return "llama3_2_vision", "Llama3_2Decoder"
+    raise ValueError(f"{model_family.value} is not a valid Llama model.")
+
+
 def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     """
     A helper util that builds a Llama2 model. It returns a LLMEdgeManager that
@@ -2208,17 +2320,7 @@ def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     model_identity = llm_config.model_identity
     model_family = model_identity.family
     modelname = model_identity.model_id or model_family.value
-    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
-        module_name = "llama"
-        model_class_name = "Llama2Model"  # TODO: Change to "LlamaModel" in examples/models/llama/model.py.
-    elif model_family in TORCHTUNE_DEFINED_MODEL_FAMILIES:
-        if model_family == ModelFamily.llama3_2_vision:
-            module_name = "llama3_2_vision"
-            model_class_name = "Llama3_2Decoder"
-        else:
-            raise ValueError(f"{model_family.value} is not a valid Llama model.")
-    else:
-        raise ValueError(f"{model_family.value} is not a valid Llama model.")
+    module_name, model_class_name = _get_eager_model_class(model_family)
 
     (
         model,
@@ -2295,6 +2397,9 @@ def _get_source_transforms(  # noqa
     quantize_kv_cache: bool = False,
     static_quantize_kv_cache: bool = False,
     static_quantize_kv_cache_scale: float = 1.0 / 127.0,
+    static_quantize_kv_cache_per_channel: bool = True,
+    int16_kv_cache: bool = False,
+    int16_kv_cache_scale: float = 1.0 / 32767.0,
     use_kv_cache: bool = False,
     qnn: bool = False,
     vgf: bool = False,
@@ -2337,6 +2442,8 @@ def _get_source_transforms(  # noqa
         use_sdpa_with_kv_cache: Whether to use SDPA with KV cache.
         quantize_kv_cache: Whether to quantize KV cache.
         static_quantize_kv_cache: Whether to use static-qparams int8 KV cache storage.
+        static_quantize_kv_cache_per_channel: Whether static cache scales vary
+            by channel instead of using one scale per cache tensor.
         use_kv_cache: Whether to use KV cache.
         qnn: Whether to use QNN.
         vgf: Whether to use VGF.
@@ -2476,6 +2583,19 @@ def _get_source_transforms(  # noqa
                 replace_kv_cache_with_static_quantized_kv_cache,
                 scale=static_quantize_kv_cache_scale,
                 use_custom_update_cache_op=not (vgf or tosa or ethosu),
+                use_per_channel=static_quantize_kv_cache_per_channel,
+            )
+        )
+
+    if int16_kv_cache:
+        assert use_kv_cache, "int16_kv_cache requires use_kv_cache=True"
+        transforms.append(
+            partial(
+                replace_kv_cache_with_static_quantized_kv_cache,
+                scale=int16_kv_cache_scale,
+                use_custom_update_cache_op=False,
+                use_per_channel=False,
+                quantized_cache_dtype=torch.int16,
             )
         )
 
