@@ -178,7 +178,7 @@ snippet="$(
     return 1
   fi
 
-  if diff -u <(printf '%s\n' "${snippet}") "${manifest_path}"; then
+  if diff -u <(printf '%s\n' "${snippet}") <(awk '{ sub(/\r$/, ""); print }' "${manifest_path}"); then
     echo "zephyr/README.md executorch.yaml snippet is in sync with zephyr/executorch.yaml" >&2
     return 0
   fi

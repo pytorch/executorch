@@ -1,7 +1,7 @@
 # Copyright (c) 2025 Petri Oksanen
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # SPDX-License-Identifier: Apache-2.0
 
@@ -48,5 +48,12 @@ config EXECUTORCH_BUILD_PORTABLE_OPS
 	  available operators. When disabled, you should use selective
 	  operator building to include only needed operators, but the
 	  underlying kernel implementations will still be available.
+
+config EXECUTORCH_USE_PINNED_CMSIS_NN
+	bool "Use the ExecuTorch revision of CMSIS-NN"
+	depends on CPU_CORTEX_M
+	help
+	  Use the same CMSIS-NN revision as the Cortex-M exporter, including
+	  support for packed convolution weights.
 
 endif # EXECUTORCH

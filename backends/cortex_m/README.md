@@ -20,7 +20,11 @@ After the legacy AOT compatibility period, the legacy support table, pass list, 
 For a detailed example of the full lowering flow, see `examples/arm/cortex_m_mv2_example.ipynb`.
 
 ## Testing
-Tests are available in `backends/cortex_m/test/` using the `backends/test` harness. The python implementations of the operators are tested in tests named `test_dialect_*`, while actual accelerated implementations are tested on simulated hardware in the tests named `test_implementation_*`.
+The `test_dialect_*` cases exercise the Python implementations.
+The `test_implementation_*` cases run the compiled kernels on the target.
+See the [Zephyr BundleIO pytest guide](../test/ZEPHYR.md#cortex-m55) to run
+implementation and flow tests on Cortex-M55 with Corstone-300 FVP or an
+Ensemble E8 DevKit.
 
 To run tests:
 ```

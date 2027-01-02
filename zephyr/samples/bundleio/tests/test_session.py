@@ -5,6 +5,7 @@
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,22 @@ spec = importlib.util.spec_from_file_location(
 runner = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = runner
 spec.loader.exec_module(runner)
+
+
+@pytest.fixture(autouse=True)
+def resolved_workspace(tmp_path, monkeypatch):
+    env = {
+        "ET_WORKSPACE": str(tmp_path),
+        "ZEPHYR_BASE": str(tmp_path / "zephyr"),
+        "ZEPHYR_EXTRA_MODULES": f"/extra/module;{runner.REPO_ROOT}",
+    }
+    setup = {
+        "Environment": SimpleNamespace(
+            for_board=lambda board: SimpleNamespace(prepare=lambda: env)
+        )
+    }
+    monkeypatch.setattr(runner.runpy, "run_path", lambda path: setup)
+    return env
 
 
 @pytest.mark.parametrize(
@@ -119,7 +136,7 @@ def test_reject_incompatible_target_before_build(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("etdump", [False, True])
 def test_unchanged_cache_skips_cmake_but_profile_changes_reconfigure(
-    tmp_path, monkeypatch, etdump
+    tmp_path, monkeypatch, resolved_workspace, etdump
 ):
     session = runner.Session(
         "ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp", build_root=tmp_path, etdump=etdump
@@ -129,7 +146,12 @@ def test_unchanged_cache_skips_cmake_but_profile_changes_reconfigure(
     (build / "zephyr").mkdir(parents=True)
     (build / "zephyr/zephyr.elf").touch()
     (build / "zephyr/.config").write_text(f'CONFIG_ARM_ETHOS_U_NPU_NAME="{target}"\n')
-    cache = f"ZEPHYR_EXTRA_MODULES:STRING={runner.REPO_ROOT}\nEXTRA_CONF_FILE:STRING=\nEXTRA_DTC_OVERLAY_FILE:STRING=\nUSER_CACHE_DIR:PATH={session.build_root / 'cache'}\n"
+    modules = resolved_workspace["ZEPHYR_EXTRA_MODULES"]
+    cache = (
+        f"ZEPHYR_EXTRA_MODULES:STRING={modules}\n"
+        "EXTRA_CONF_FILE:STRING=\nEXTRA_DTC_OVERLAY_FILE:STRING=\n"
+        f"USER_CACHE_DIR:PATH={session.build_root / 'cache'}\n"
+    )
     if etdump:
         cache += "CLI_CONFIG_SAMPLE_BUNDLE_ETDUMP:INTERNAL=y\n"
     (build / "CMakeCache.txt").write_text(cache)
@@ -140,3 +162,31 @@ def test_unchanged_cache_skips_cmake_but_profile_changes_reconfigure(
     session.profile["targets"][target]["conf"] = "changed.conf"
     session.build(target)
     assert "-DEXTRA_CONF_FILE=changed.conf" in calls[-1]
+    assert f"-DZEPHYR_EXTRA_MODULES={modules}" in calls[-1]
+
+
+def test_west_runs_in_selected_workspace(tmp_path, monkeypatch):
+    session = runner.Session("mps3/corstone300/fvp", build_root=tmp_path)
+    selected = tmp_path / "selected"
+    session.environment = {"ET_WORKSPACE": str(selected)}
+    calls = []
+
+    def run(args, *, cwd=None, **kwargs):
+        calls.append(cwd)
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    session.command(["west", "build"], "build", 60)
+    assert calls == [str(selected)]
+
+
+def test_rejects_cached_firmware_for_different_workspace(tmp_path, monkeypatch):
+    session = runner.Session("mps3/corstone300/fvp", build_root=tmp_path)
+    target = "ethos-u55-128"
+    build = tmp_path / "mps3_corstone300_fvp" / target
+    build.mkdir(parents=True)
+    (build / "CMakeCache.txt").write_text("ZEPHYR_BASE:PATH=/old/workspace/zephyr\n")
+    monkeypatch.setattr(
+        session, "command", lambda *args: pytest.fail("Unexpected build")
+    )
+    with pytest.raises(ValueError, match="another build root"):
+        session.build(target)

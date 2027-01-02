@@ -20,8 +20,14 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     VgfPipeline,
 )
 from executorch.backends.arm.tosa import TosaSpecification
-from executorch.extension.llm.custom_ops import custom_ops  # noqa: F401
 from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
+
+
+@pytest.fixture(scope="module", autouse=True)
+def register_custom_ops():
+    """Register native LLM operators when this module's tests run."""
+    from executorch.extension.llm.custom_ops import custom_ops  # noqa: F401
+
 
 aten_op_fused = "torch.ops.llama.gated_delta_rule.default"
 aten_op_bmm = "torch.ops.aten.bmm.default"

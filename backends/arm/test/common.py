@@ -32,6 +32,7 @@ from executorch.backends.arm.vgf.model_converter import (
     get_model_converter_version_text,
     parse_model_converter_version,
 )
+from executorch.backends.test import zephyr_bundleio
 from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
@@ -115,8 +116,17 @@ def get_tosa_compile_spec(
     return compile_spec
 
 
+def _default_macs(npu):
+    """Use the selected sample profile or the existing simulator default."""
+    runner = zephyr_bundleio.runner
+    target = (
+        runner.session.default_target(f"ethos-{npu}") if runner is not None else None
+    )
+    return int(target.rsplit("-", 1)[1]) if target is not None else 128
+
+
 def get_u55_compile_spec(
-    macs: int = 128,
+    macs: int | None = None,
     system_config: str = "Ethos_U55_High_End_Embedded",
     memory_mode: str = "Shared_Sram",
     extra_flags: str = "--arena-cache-size=2097152",
@@ -124,6 +134,8 @@ def get_u55_compile_spec(
     config: Optional[str] = None,
 ) -> EthosUCompileSpec:
     """Default compile spec for Ethos-U55 tests."""
+    if macs is None:
+        macs = _default_macs("u55")
     if not custom_path:
         custom_path = maybe_get_tosa_artifact_path(allow_unresolved=True)
     if custom_path is not None:
@@ -155,7 +167,7 @@ def get_u55_compile_spec(
 
 
 def get_u85_compile_spec(
-    macs: int = 128,
+    macs: int | None = None,
     system_config="Ethos_U85_SYS_DRAM_Mid",
     memory_mode="Shared_Sram",
     extra_flags="--output-format=raw --arena-cache-size=2097152",
@@ -163,6 +175,8 @@ def get_u85_compile_spec(
     config: Optional[str] = None,
 ) -> EthosUCompileSpec:
     """Default compile spec for Ethos-U85 tests."""
+    if macs is None:
+        macs = _default_macs("u85")
     if not custom_path:
         custom_path = maybe_get_tosa_artifact_path(allow_unresolved=True)
     if custom_path is not None:

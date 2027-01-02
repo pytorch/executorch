@@ -13,6 +13,8 @@ mps3/corstone300/fvp:
   targets:
     ethos-u55-128:
       conf: semihost.conf
+    cortex-m55:
+      conf: semihost.conf;cortex-m55.conf
 
 mps4/corstone320/fvp:
   transport: fvp
@@ -33,3 +35,5 @@ ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp:
     ethos-u85-256:
       conf: u85.conf
       overlay: u85.overlay
+    cortex-m55:
+      conf: cortex-m55.conf

@@ -1,21 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 """Cortex-M flow for the backend test suite.
 
-Every case is serialized and executed on the Corstone-300 FVP with the
-semihosting runner from backends/cortex_m/test/build_test_runner.sh. That runner
-registers the cortex_m kernels along with the portable fallbacks listed in its
-ops_list, so an operator the backend does not lower still runs when the list
-happens to carry one.
-
-The kernels are CMSIS-NN compiled for the device and cannot run on a host CPU,
-so the simulator is the only place to execute them. The Arm Ethos-U flows reach
-the Corstone FVP the same way. flow.py leaves the flow unregistered when the FVP
-is not on PATH.
+Cases execute on the Corstone-300 FVP by default. With --zephyr-bundleio,
+they use the Cortex-M55 firmware for the selected board.
 
 Comparison uses the suite's fixed atol of 1e-1, which is not tuned for int8, so
 a mismatch is not by itself evidence of a lowering bug.
@@ -58,11 +51,8 @@ class _ChannelsLastTester(CortexMTester):
 
 def _create_cortex_m_tester(model, inputs, **kwargs) -> CortexMTester:
     inputs = _to_channels_last(inputs)
-    # The Serialize stage is also the stage that invokes the ELF, so its timeout
-    # is the FVP's --timelimit rather than a serialization budget, and 120s is
-    # not enough for an ImageNet-sized model on an M55 with no NPU. The suite
-    # conftest wraps each case in a pytest timeout of its own -- 1200s for
-    # models, 120s for operators -- so this only bounds a single FVP run.
+    # The Serialize timeout bounds one target execution. ImageNet-sized models
+    # on a simulated M55 may need longer than the default 120 seconds.
     return _ChannelsLastTester(model, inputs, timeout=900, **kwargs)
 
 
@@ -110,6 +100,7 @@ def _create_cortex_m_flow() -> TestFlow:
         "cortex_m",
         backend="cortex_m",
         tester_factory=_create_cortex_m_tester,
+        zephyr_target="cortex-m55",
         quantize=True,
         quantize_stage_factory=CortexMQuantize,
         is_delegated=False,

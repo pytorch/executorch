@@ -91,7 +91,32 @@ def _has_rife_vgf_quant_tests(items) -> bool:
     )
 
 
+def _remove_unused_fvp_marks(items):
+    from executorch.backends.test import zephyr_bundleio
+
+    runner = zephyr_bundleio.runner
+    if runner is None:
+        return
+    from executorch.backends.arm.test import common
+
+    markers = [
+        mark.mark
+        for family, mark in (
+            ("ethos-u55", common.XfailIfNoCorstone300),
+            ("ethos-u85", common.XfailIfNoCorstone320),
+        )
+        if runner.session.default_target(family) is not None
+    ]
+    # These marks may be created before pytest_configure selects the board.
+    for item in items:
+        for node in item.listchain():
+            node.own_markers[:] = [
+                mark for mark in node.own_markers if mark not in markers
+            ]
+
+
 def pytest_collection_modifyitems(config, items):
+    _remove_unused_fvp_marks(items)
     if not _has_rife_vgf_quant_tests(items):
         return
 
@@ -123,7 +148,9 @@ def pytest_collection_modifyitems(config, items):
     _mark_rife_vgf_xfails_for_model_converter_below_minimum_version(items, reason)
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser, pluginmanager):
+    pluginmanager.import_plugin("executorch.backends.test.zephyr_bundleio")
+
     def try_addoption(*args, **kwargs):
         try:
             parser.addoption(*args, **kwargs)

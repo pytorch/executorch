@@ -3,6 +3,18 @@
 This document contains build and run instructions for the examples under
 `zephyr/samples/`.
 
+First follow the [workspace setup](../../README.md), activate its environment,
+and set these paths before running the commands below:
+
+```sh
+export ET=/absolute/path/to/executorch
+export ET_WORKSPACE=/absolute/path/to/zephyr-workspace
+cd "$ET_WORKSPACE"
+```
+
+If you used the [development setup helper](../../DEVELOPMENT.md), load its
+shell exports as described there and run `cd "$ET_WORKSPACE"`.
+
 ## Running a sample application
 
 To run you need to point to the path to the installed Corstone&trade; FVP for Ethos&trade;-U55/U85 and you can then use west to build and run. You point out the model PTE file you want to run with `-DET_PTE_FILE_PATH=` (see below).
@@ -19,7 +31,7 @@ Set up FVP paths and macs used, this will also set `shutdown_on_eot` so the FVP 
 Config Zephyr Corstone300 FVP
 <!-- RUN setup_corstone300 -->
 ```
-export FVP_ROOT=$PWD/modules/lib/executorch/examples/arm/arm-scratch/FVP-corstone300
+export FVP_ROOT="${ET}/examples/arm/arm-scratch/FVP-corstone300"
 export ARMFVP_BIN_PATH=${FVP_ROOT}/models/Linux64_GCC-9.3
 export LD_LIBRARY_PATH=${FVP_ROOT}/python/lib:${ARMFVP_BIN_PATH}:${LD_LIBRARY_PATH:-}
 export ARMFVP_EXTRA_FLAGS="-C mps3_board.uart0.shutdown_on_eot=1 -C ethosu.num_macs=128"
@@ -32,7 +44,7 @@ export ARMFVP_EXTRA_FLAGS="-C mps3_board.uart0.shutdown_on_eot=1 -C ethosu.num_m
 Prepare the Ethos-U55 PTE model
 <!-- RUN test_ethos-u55_generate_pte -->
 ```
-python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_name=modules/lib/executorch/zephyr/samples/hello-executorch/models/add.py --quantize --delegate --target=ethos-u55-128 --output=add_u55_128.pte
+python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name="${ET}/zephyr/samples/hello-executorch/models/add.py" --quantize --delegate --target=ethos-u55-128 --output=add_u55_128.pte
 ```
 
 `--delegate` tells the `aot_arm_compiler` to use Ethos-U backend and `-t ethos-u55-128` specifies the used Ethos-U variant and numbers of macs used, this must match your hardware or FVP config.
@@ -42,7 +54,7 @@ python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_n
 Run the Ethos-U55 PTE model
 <!-- RUN test_ethos-u55_build_and_run -->
 ```
-west build -b mps3/corstone300/fvp modules/lib/executorch/zephyr/samples/hello-executorch -t run -- -DET_PTE_FILE_PATH=add_u55_128.pte
+west build -p always -d "${ET_WORKSPACE}/build/hello-executorch/u55" -b mps3/corstone300/fvp "${ET}/zephyr/samples/hello-executorch" -t run -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/add_u55_128.pte"
 ```
 
 ### Cortex-M55
@@ -52,7 +64,7 @@ west build -b mps3/corstone300/fvp modules/lib/executorch/zephyr/samples/hello-e
 Prepare the Cortex-M55 PTE model
 <!-- RUN test_cortex-m55_generate_pte -->
 ```
-python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_name=modules/lib/executorch/zephyr/samples/hello-executorch/models/add.py --quantize --target=cortex-m55 --output=add_m55.pte
+python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name="${ET}/zephyr/samples/hello-executorch/models/add.py" --quantize --target=cortex-m55 --output=add_m55.pte
 ```
 
 `--target=cortex-m55` plus `--quantize` selects the Cortex-M/CMSIS-NN portable kernel path (no NPU delegation). This produces a `.pte` optimized for Cortex-M55 with INT8 quantization.
@@ -63,7 +75,7 @@ python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_n
 Run the Cortex-M55 PTE model
 <!-- RUN test_cortex-m55_build_and_run -->
 ```
-west build -b mps3/corstone300/fvp modules/lib/executorch/zephyr/samples/hello-executorch -t run -- -DET_PTE_FILE_PATH=add_m55.pte
+west build -p always -d "${ET_WORKSPACE}/build/hello-executorch/m55" -b mps3/corstone300/fvp "${ET}/zephyr/samples/hello-executorch" -t run -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/add_m55.pte"
 ```
 
 ## Corstone 320 FVP (Ethos-U85)
@@ -75,7 +87,7 @@ Set up FVP paths, libs and macs used, this will also set `shutdown_on_eot` so th
 Config Zephyr Corstone320 FVP
 <!-- RUN setup_corstone320 -->
 ```
-export FVP_ROOT=$PWD/modules/lib/executorch/examples/arm/arm-scratch/FVP-corstone320
+export FVP_ROOT="${ET}/examples/arm/arm-scratch/FVP-corstone320"
 export ARMFVP_BIN_PATH=${FVP_ROOT}/models/Linux64_GCC-9.3
 export LD_LIBRARY_PATH=${FVP_ROOT}/python/lib:${ARMFVP_BIN_PATH}:${LD_LIBRARY_PATH:-}
 export ARMFVP_EXTRA_FLAGS="-C mps4_board.uart0.shutdown_on_eot=1 -C mps4_board.subsystem.ethosu.num_macs=256"
@@ -88,7 +100,7 @@ export ARMFVP_EXTRA_FLAGS="-C mps4_board.uart0.shutdown_on_eot=1 -C mps4_board.s
 Prepare the Ethos-U85 PTE model
 <!-- RUN test_ethos-u85_generate_pte -->
 ```
-python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_name=modules/lib/executorch/zephyr/samples/hello-executorch/models/add.py --quantize --delegate --target=ethos-u85-256 --output=add_u85_256.pte
+python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name="${ET}/zephyr/samples/hello-executorch/models/add.py" --quantize --delegate --target=ethos-u85-256 --output=add_u85_256.pte
 ```
 
 `--delegate` tells the `aot_arm_compiler` to use Ethos-U backend and `-t ethos-u85-256` specifies the used Ethos-U variant and numbers of macs used, this must match your hardware or FVP config.
@@ -98,7 +110,7 @@ python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_n
 Run the Ethos-U85 PTE model
 <!-- RUN test_ethos-u85_build_and_run -->
 ```
-west build -b mps4/corstone320/fvp modules/lib/executorch/zephyr/samples/hello-executorch -t run -- -DET_PTE_FILE_PATH=add_u85_256.pte
+west build -p always -d "${ET_WORKSPACE}/build/hello-executorch/u85" -b mps4/corstone320/fvp "${ET}/zephyr/samples/hello-executorch" -t run -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/add_u85_256.pte"
 ```
 
 ## STM Nucleo n657x0_q
@@ -130,7 +142,7 @@ export PATH=$PATH:~/STMicroelectronics/STM32Cube/STM32CubeProgrammer/bin
 
 Prepare the Cortex-M55 PTE model
 ```
-python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_name=modules/lib/executorch/zephyr/samples/hello-executorch/models/add.py --quantize --target=cortex-m55 --output=add_m55.pte
+python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name="${ET}/zephyr/samples/hello-executorch/models/add.py" --quantize --target=cortex-m55 --output=add_m55.pte
 ```
 
 `--target=cortex-m55` plus `--quantize` selects the Cortex-M/CMSIS-NN portable kernel path (no NPU delegation). This produces a `.pte` optimized for Cortex-M55 with INT8 quantization.
@@ -139,8 +151,8 @@ python -m modules.lib.executorch.backends.arm.scripts.aot_arm_compiler --model_n
 
 Run the Cortex-M55 PTE model
 ```
-west build -b nucleo_n657x0_q modules/lib/executorch/zephyr/samples/hello-executorch -- -DET_PTE_FILE_PATH=add_m55.pte
-west flash
+west build -p always -d "${ET_WORKSPACE}/build/hello-executorch/nucleo" -b nucleo_n657x0_q "${ET}/zephyr/samples/hello-executorch" -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/add_m55.pte"
+west flash -d "${ET_WORKSPACE}/build/hello-executorch/nucleo"
 ```
 
 This will run the simple add model on your hardware one and print the output on the serial console.

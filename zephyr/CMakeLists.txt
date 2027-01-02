@@ -14,8 +14,20 @@ if(CONFIG_EXECUTORCH)
   include(${EXECUTORCH_DIR}/tools/cmake/common/preset.cmake)
   include(${EXECUTORCH_DIR}/tools/cmake/preset/zephyr.cmake)
 
-  # Prefer a local CMSIS-NN checkout from the Zephyr workspace if available.
-  if(NOT DEFINED CMSIS_NN_LOCAL_PATH OR CMSIS_NN_LOCAL_PATH STREQUAL "")
+  if(CONFIG_EXECUTORCH_USE_PINNED_CMSIS_NN)
+    if(CMSIS_NN_LOCAL_PATH)
+      message(
+        STATUS
+          "Ignoring CMSIS_NN_LOCAL_PATH because CONFIG_EXECUTORCH_USE_PINNED_CMSIS_NN=y"
+      )
+    endif()
+    # Keep an untyped -D option from replacing the normal variable in the
+    # Cortex-M subdirectory, which declares this cache entry as PATH.
+    if(DEFINED CACHE{CMSIS_NN_LOCAL_PATH})
+      set_property(CACHE CMSIS_NN_LOCAL_PATH PROPERTY TYPE PATH)
+    endif()
+    set(CMSIS_NN_LOCAL_PATH "")
+  elseif(NOT DEFINED CMSIS_NN_LOCAL_PATH OR CMSIS_NN_LOCAL_PATH STREQUAL "")
     set(_cmsis_nn_default "${ZEPHYR_BASE}/../modules/lib/cmsis-nn")
     if(EXISTS "${_cmsis_nn_default}")
       set(CMSIS_NN_LOCAL_PATH

@@ -23,12 +23,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - { readme: zephyr/samples/hello-executorch/README.md, target: ethos-u55 }
-          - { readme: zephyr/samples/hello-executorch/README.md, target: cortex-m55 }
-          - { readme: zephyr/samples/hello-executorch/README.md, target: ethos-u85 }
-          - { readme: zephyr/samples/mv2-ethosu/README.md, target: ethos-u55 }
-          - { readme: zephyr/samples/mv2-ethosu/README.md, target: ethos-u85 }
-          - { readme: zephyr/samples/bundleio/README.md, target: ethos-u85 }
+          - { readme: zephyr/samples/hello-executorch/README.md, target: ethos-u55, setup_from: zephyr }
+          - { readme: zephyr/samples/hello-executorch/README.md, target: cortex-m55, setup_from: zephyr }
+          - { readme: zephyr/samples/hello-executorch/README.md, target: ethos-u85, setup_from: zephyr }
+          - { readme: zephyr/samples/mv2-ethosu/README.md, target: ethos-u55, setup_from: zephyr }
+          - { readme: zephyr/samples/mv2-ethosu/README.md, target: ethos-u85, setup_from: zephyr }
+          - { readme: .ci/scripts/zephyr-bundleio-smoke.md, target: ethos-u85, setup_from: zephyr }
+          - { readme: .ci/scripts/zephyr-bundleio-smoke.md, target: ethos-u85, setup_from: executorch }
       fail-fast: false
     with:
       runner: mt-l-x86iavx512-8-64
@@ -54,7 +55,12 @@ jobs:
         # Test zephyr backend
         .ci/scripts/test_zephyr.sh \
           --targets "${TARGET_LIST:-${{ matrix.target }}}" \
+          --setup-from "${{ matrix.setup_from }}" \
           --zephyr-samples-readme-path "${{ matrix.readme }}"
+
+        if [[ "${{ matrix.setup_from }}" == executorch ]]; then
+          python -m pytest -q zephyr/tests/test_setup_workspace.py
+        fi
 
   test-arm-backend-ethos-u:
     needs: docker-image

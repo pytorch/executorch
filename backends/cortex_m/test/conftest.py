@@ -14,7 +14,8 @@ from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 _DEFAULT_TARGET = "cortex-m55"
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser, pluginmanager):
+    pluginmanager.import_plugin("executorch.backends.test.zephyr_bundleio")
     parser.addoption(
         "--cortex-m-target",
         action="append",
@@ -22,8 +23,9 @@ def pytest_addoption(parser):
         metavar="cortex-mXX",
         help=(
             "Cortex-M target to run the op tests against (repeatable; defaults "
-            "to cortex-m55). Implementation tests additionally require a matching "
-            "runner built via backends/cortex_m/test/build_test_runner.sh --target=<target>."
+            "to cortex-m55). For implementation tests, select --zephyr-bundleio "
+            "or build a matching FVP runner with "
+            "backends/cortex_m/test/build_test_runner.sh --target=<target>."
         ),
     )
 
@@ -50,8 +52,7 @@ def pytest_generate_tests(metafunc):
 def cortex_m_target(request) -> CortexMTargetConfig:
     """The Cortex-M target an op test runs against. Parametrized from
     ``--cortex-m-target`` so the target is explicit in the test id and selects
-    the AoT target config (and, for implementation tests, the matching prebuilt
-    FVP runner)."""
+    the AoT target config and the runtime variant for implementation tests."""
     return CortexMTargetConfig.from_target_string(request.param)
 
 

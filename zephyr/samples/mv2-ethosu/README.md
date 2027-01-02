@@ -41,6 +41,18 @@ transform the model expects (`MobileNet_V2_Weights.DEFAULT.transforms()`).
 ImageNet has no "person" class, so portraits return an unrelated label with low
 confidence. Photographs of animals, objects, food and vehicles work well.
 
+First follow the [workspace setup](../../README.md), activate its environment,
+and set these paths before running the commands below:
+
+```sh
+export ET=/absolute/path/to/executorch
+export ET_WORKSPACE=/absolute/path/to/zephyr-workspace
+cd "$ET_WORKSPACE"
+```
+
+If you used the [development setup helper](../../DEVELOPMENT.md), load its
+shell exports as described there and run `cd "$ET_WORKSPACE"`.
+
 ## Prerequisites
 
 - Zephyr SDK with ExecuTorch module enabled
@@ -61,7 +73,7 @@ count before configuring the build.
 Config Zephyr Corstone300 FVP
 <!-- RUN setup_corstone300 -->
 ```
-source modules/lib/executorch/examples/arm/arm-scratch/setup_path.sh
+source "${ET}/examples/arm/arm-scratch/setup_path.sh"
 export ARMFVP_EXTRA_FLAGS="-C ethosu.num_macs=128"
 ```
 
@@ -78,7 +90,7 @@ python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name=mv2_untr
 
 <!-- RUN test_ethos-u55_build -->
 ```
-west build -b mps3/corstone300/fvp modules/lib/executorch/zephyr/samples/mv2-ethosu -- -DET_PTE_FILE_PATH=mv2_u55_128.pte
+west build -p always -d "${ET_WORKSPACE}/build/mv2-ethosu/u55" -b mps3/corstone300/fvp "${ET}/zephyr/samples/mv2-ethosu" -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/mv2_u55_128.pte"
 ```
 
 ## Corstone-320 FVP (Ethos-U85)
@@ -97,7 +109,7 @@ them, use `west build -c` to reconfigure.
 Config Zephyr Corstone320 FVP
 <!-- RUN setup_corstone320 -->
 ```
-source modules/lib/executorch/examples/arm/arm-scratch/setup_path.sh
+source "${ET}/examples/arm/arm-scratch/setup_path.sh"
 export ARMFVP_EXTRA_FLAGS="--simlimit 10 -C mps4_board.subsystem.ethosu.num_macs=256"
 ```
 
@@ -114,14 +126,14 @@ python -m executorch.backends.arm.scripts.aot_arm_compiler --model_name=mv2_untr
 
 <!-- RUN test_ethos-u85_build -->
 ```
-west build -b mps4/corstone320/fvp modules/lib/executorch/zephyr/samples/mv2-ethosu -- -DET_PTE_FILE_PATH=mv2_u85_256.pte
+west build -p always -d "${ET_WORKSPACE}/build/mv2-ethosu/u85" -b mps4/corstone320/fvp "${ET}/zephyr/samples/mv2-ethosu" -- -DET_PTE_FILE_PATH="${ET_WORKSPACE}/mv2_u85_256.pte"
 ```
 
 ### Run on FVP
 
 <!-- RUN test_ethos-u85_run -->
 ```
-west build -t run | tee mv2_u85_run.log
+west build -d "${ET_WORKSPACE}/build/mv2-ethosu/u85" -t run | tee mv2_u85_run.log
 grep -q "MobileNetV2 Demo Complete" mv2_u85_run.log
 ```
 
@@ -134,7 +146,7 @@ measure deployment latency.
 
 ## Alif Ensemble E8 DevKit
 
-For boards with Ethos-U55-256 (e.g., Alif E8 HP core), use `--target=ethos-u55-256`:
+For boards with Ethos-U55-256 (e.g., the Alif Ensemble E8 HP core), use `--target=ethos-u55-256`:
 
 ```bash
 python -m executorch.backends.arm.scripts.aot_arm_compiler \
@@ -147,7 +159,7 @@ python -m executorch.backends.arm.scripts.aot_arm_compiler \
 
 ```bash
 west build -d build -b ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp \
-    modules/lib/executorch/zephyr/samples/mv2-ethosu -- \
+    "${ET}/zephyr/samples/mv2-ethosu" -- \
     -DET_PTE_FILE_PATH=mv2_ethosu.pte
 ```
 

@@ -84,6 +84,7 @@ def define_arm_tests():
     test_files += [
         "quantizer/test_generic_annotater.py",
         "quantizer/test_quantization_config.py",
+        "quantizer/test_quantized_registration.py",
         "quantizer/test_sdpa_quantization.py",
         "quantizer/test_uint8_io_quantization.py",
         "quantizer/test_vgf_snorm_quantization.py",
@@ -93,6 +94,7 @@ def define_arm_tests():
     test_files += [
         "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
+        "misc/test_zephyr_bundleio.py",
         "misc/test_compile_spec.py",
         "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",

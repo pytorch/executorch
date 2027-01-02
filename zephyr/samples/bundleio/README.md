@@ -36,9 +36,9 @@ For an external checkout, set `ET` to its absolute path instead and add
 
 | Target | Board name for helpers | Model target |
 |---|---|---|
-| Corstone-300 FVP | `mps3/corstone300/fvp` | `ethos-u55-128` |
+| Corstone-300 FVP | `mps3/corstone300/fvp` | `ethos-u55-128`, `cortex-m55` |
 | Corstone-320 FVP | `mps4/corstone320/fvp` | `ethos-u85-256` |
-| Ensemble E8 DevKit (DK-E8) | `ensemble_e8_dk` | `ethos-u55-256` or `ethos-u85-256` |
+| Ensemble E8 DevKit (DK-E8) | `ensemble_e8_dk` | `ethos-u55-256`, `ethos-u85-256`, `cortex-m55` |
 
 FVP runs without a board. For the Ensemble E8 DevKit, see the
 [Alif Ensemble E8 workspace instructions](../../README.md#alif-ensemble-e8-workspace).
@@ -121,31 +121,6 @@ run command with a new file after `--data`. The firmware ELF stays the same.
 For a direct FVP launch, use `--data /path/model.bpte@0x71000000` with the
 normal board options and `-a "$BUILD/zephyr/zephyr.elf"`.
 The model must fit the 16 MiB staging region.
-
-### Corstone-320 smoke test
-
-These CI commands use the checked-in test bundle. Run them from the west
-workspace with the ExecuTorch development environment active.
-
-<!-- RUN setup_corstone320 -->
-```sh
-ET="${ET:-$(realpath "$(west list executorch -f '{abspath}')")}"
-source "$ET/examples/arm/arm-scratch/setup_path.sh"
-```
-
-<!-- RUN test_ethos-u85_smoke -->
-```sh
-SMOKE_DIR="$ET/out/zephyr/smoke/corstone320"
-SMOKE_MODEL="$ET/extension/module/test/resources/bundled_program.bpte"
-CAPTURE="$SMOKE_DIR/capture-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$SMOKE_DIR"
-ARMFVP_EXTRA_FLAGS="-C mps4_board.subsystem.ethosu.num_macs=256 --simlimit 10" west build -p always -d "$SMOKE_DIR/embedded" -b mps4/corstone320/fvp "$ET/zephyr/samples/bundleio" -t run -- -DET_PTE_FILE_PATH="$SMOKE_MODEL" -DZEPHYR_EXTRA_MODULES="$ET" | tee "$SMOKE_DIR/embedded.log"
-grep -q 'BundleIO verification PASS' "$SMOKE_DIR/embedded.log"
-grep -q 'Model run PASS' "$SMOKE_DIR/embedded.log"
-python "$ET/zephyr/samples/bundleio/run.py" --board mps4/corstone320/fvp --target ethos-u85-256 --build-root "$SMOKE_DIR/builds" --model "$SMOKE_MODEL" --etdump --output "$CAPTURE"
-test -s "$CAPTURE/run.etdump"
-python -m pytest -q "$ET/zephyr/samples/bundleio/tests"
-```
 
 ### Board preparation
 
@@ -243,8 +218,9 @@ python zephyr/samples/bundleio/run.py \
   --output "$ET/out/zephyr/captures/fvp-ds-cnn-$(date +%Y%m%d-%H%M%S)"
 ```
 
-For the Ensemble E8 DevKit, use `--board ensemble_e8_dk` with `--target ethos-u55-256` or
-`--target ethos-u85-256` and a matching bundle.
+For the Ensemble E8 DevKit, use `--board ensemble_e8_dk` and a matching bundle.
+For a bundle exported for the Cortex-M backend, use `--target cortex-m55`.
+With a direct `west build`, add `cortex-m55.conf` to `EXTRA_CONF_FILE`.
 
 Choose another board/target pair from the setup table. Builds are cached under
 `out/zephyr/builds/bundleio/BOARD/TARGET`, with `/` in board names replaced by `_`.
@@ -261,8 +237,7 @@ select the executable for both flashing and model transfer.
 Useful options: `--testset N` selects a bundled case, `--no-verify` captures
 without reference comparison, `--timeout 120` allows longer transfers, and
 `--dry-run` with `--build-dir` checks the file and ELF without board access.
-The helper exits
-nonzero on failure. It has no pytest dependency.
+The helper exits nonzero on failure.
 
 ## Using another model
 
