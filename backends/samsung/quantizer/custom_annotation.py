@@ -8,15 +8,18 @@ from typing import Optional
 
 import torch
 from executorch.backends.samsung.quantizer.annotator import (
-    _get_quantization_annotation,
     _is_annotated,
     _is_float_tensor,
     OP_ANNOTATOR,
 )
 
 from executorch.backends.samsung.quantizer.qconfig import (
+    get_a16w2_enn_quant_config,
+    get_a16w4_enn_quant_config,
     get_a16w8_enn_quant_config,
+    get_a8w4_enn_quant_config,
     get_a8w8_enn_quant_config,
+    get_eps,
     QuantizationConfig,
 )
 
@@ -94,7 +97,26 @@ def annotate_2in1out_wo_SharedQuant(
     annotate_2_binary_inputs(node, quant_config)
 
 
-def annotate_cat(node: Node, quant_config: QuantizationConfig) -> None:
+def annotate_embedding(node: Node, quant_config: QuantizationConfig) -> None:
+    input_qspec_map = {}
+    weight = node.args[0]
+
+    input_qspec_map[weight] = quant_config.weight
+
+    output_act_qspec = (
+        quant_config.output_activation if _is_float_tensor(node) else None
+    )
+
+    node.meta["quantization_annotation"] = QuantizationAnnotation(
+        input_qspec_map=input_qspec_map,
+        output_qspec=output_act_qspec,
+        _annotated=True,
+    )
+
+
+def annotate_cat(
+    node: Node, quant_config: QuantizationConfig, requantize_new_kv: bool = False
+) -> None:
     inputs = node.args[0]
     assert isinstance(inputs, (list, tuple)), "cat inputs must be a list/tuple"
     inputs = list(inputs)
@@ -125,6 +147,17 @@ def annotate_cat(node: Node, quant_config: QuantizationConfig) -> None:
         output_qspec=shared_qspec,
         _annotated=True,
     )
+
+    # Gemma 4 appends the new K/V as the second input and quantizes it with
+    # the cache's config, overriding the producer's own output spec.
+    if (
+        requantize_new_kv
+        and len(inputs) > 1
+        and "quantization_annotation" in inputs[1].meta
+    ):
+        inputs[1].meta[
+            "quantization_annotation"
+        ].output_qspec = quant_config.input_activation
 
 
 def annotate_index_put(node: Node, quant_config: QuantizationConfig) -> None:
@@ -158,32 +191,6 @@ def annotate_1in1out(node: Node, quant_config: QuantizationConfig) -> None:
     node.meta["quantization_annotation"]._annotated = True
 
 
-def annotate_from_index_put_to_matmul_input(
-    node: Node, quant_config: QuantizationConfig
-):
-    if node.target in [
-        torch.ops.aten.index_put.default,
-        torch.ops.aten.index_put_.default,
-    ]:
-        annotate_index_put(node, quant_config)
-    elif node.target in [
-        torch.ops.aten.cat.default,
-    ]:
-        annotate_cat(node, quant_config)
-    else:
-        # The path of matmul's 2nd input in Llama model has
-        #    transpose.int, repeat_interleave.self_int and index_put_.default
-        # Even though repeat_interleave.self_int has 3 args,
-        #    only args[0] needs quantization.
-        # So, annotate_1in1out can cover all ops in the path
-        annotate_1in1out(node, quant_config)
-        arg0 = node.args[0]
-        # Stop the walk at the leaf (e.g. a matmul whose 2nd input is an
-        # activation rather than a KV-cache index_put path).
-        if isinstance(arg0, Node) and arg0.op == "call_function":
-            annotate_from_index_put_to_matmul_input(arg0, quant_config)
-
-
 def annotate_conv2d(node: Node, quant_config: QuantizationConfig) -> None:
     # skipping quantization if weights are not float
     if _is_annotated([node]) or not _is_float_tensor(node.args[1]):
@@ -197,13 +204,7 @@ def annotate_conv2d(node: Node, quant_config: QuantizationConfig) -> None:
     if quantization_annotation.input_qspec_map is None:
         quantization_annotation.input_qspec_map = {}
 
-    shared_quant_node = _get_quantization_annotation(input)
-    if shared_quant_node:
-        quantization_annotation.input_qspec_map[input] = SharedQuantizationSpec(
-            shared_quant_node
-        )
-    else:
-        quantization_annotation.input_qspec_map[input] = quant_config.input_activation
+    quantization_annotation.input_qspec_map[input] = quant_config.input_activation
     quantization_annotation.input_qspec_map[node.args[1]] = quant_config.weight
     if len(node.args) > 2 and quant_config.bias is not None:
         quantization_annotation.input_qspec_map[node.args[2]] = quant_config.bias
@@ -211,6 +212,34 @@ def annotate_conv2d(node: Node, quant_config: QuantizationConfig) -> None:
 
     node.meta["quantization_annotation"] = quantization_annotation
     node.meta["quantization_annotation"]._annotated = True
+
+
+def annotate_from_index_put_to_matmul_input(
+    node: Node, quant_config: QuantizationConfig, requantize_new_kv: bool = False
+):
+    if node.target in [
+        torch.ops.aten.index_put.default,
+        torch.ops.aten.index_put_.default,
+    ]:
+        annotate_index_put(node, quant_config)
+    elif node.target in [
+        torch.ops.aten.cat.default,
+    ]:
+        annotate_cat(node, quant_config, requantize_new_kv)
+    else:
+        # The path of matmul's 2nd input in Llama model has
+        #    transpose.int, repeat_interleave.self_int and index_put_.default
+        # Even though repeat_interleave.self_int has 3 args,
+        #    only args[0] needs quantization.
+        # So, annotate_1in1out can cover all ops in the path
+        annotate_1in1out(node, quant_config)
+        arg0 = node.args[0]
+        # Stop the walk at the leaf (e.g. a matmul whose 2nd input is an
+        # activation rather than a KV-cache index_put path).
+        if isinstance(arg0, Node) and arg0.op == "call_function":
+            annotate_from_index_put_to_matmul_input(
+                arg0, quant_config, requantize_new_kv
+            )
 
 
 def _is_matmul_with_call_function_inputs(node: Node) -> bool:
@@ -234,6 +263,120 @@ def _find_lm_head(gm: torch.fx.GraphModule) -> Optional[Node]:
         if n.op == "call_function" and n.target == torch.ops.aten.linear.default
     ]
     return linears[-1] if linears else None
+
+
+def annotate_linear_with_config(node: Node, quant_config: QuantizationConfig) -> None:
+    annotate_conv2d(node, quant_config)
+    ifm = node.args[0]
+    if "quantization_annotation" in ifm.meta:
+        ifm.meta["quantization_annotation"].output_qspec = quant_config.input_activation
+
+    for user in node.users:
+        if "quantization_annotation" not in user.meta:
+            continue
+        qa = user.meta["quantization_annotation"]
+        if qa.input_qspec_map is None:
+            qa.input_qspec_map = {}
+        qa.input_qspec_map[node] = quant_config.output_activation
+
+
+def custom_annotate_gemma4_text_decoder(gm: torch.fx.GraphModule) -> None:
+    # Annotate 16a8w for matmul op to get better performance
+    quant_config_a16w8 = get_a16w8_enn_quant_config(
+        is_per_channel=False,
+        is_qat=False,
+        act_symmetric=False,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+    # Annotate 8a8w for second input of matmul until past_kv_cache
+    quant_config_a8w8 = get_a8w8_enn_quant_config(
+        is_per_channel=False,
+        is_qat=False,
+        act_symmetric=True,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+    # Annotate 16a8w for lm_head op to get better performance
+    quant_config_a16w8_linear = get_a16w8_enn_quant_config(
+        is_per_channel=True,
+        is_qat=False,
+        act_symmetric=False,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+
+    # Annotate 8a8w for the per-layer-embedding (PLE) projections
+    quant_config_a8w8_ple = get_a8w8_enn_quant_config(
+        is_per_channel=True,
+        is_qat=False,
+        act_symmetric=True,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+
+    # Annotate 8a4w for the remaining linears
+    quant_config_a8w4_linear = get_a8w4_enn_quant_config(
+        is_per_channel=True,
+        is_qat=False,
+        act_symmetric=True,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+    # Annotate 16a4w for embedding
+    quant_config_a16w4_embedding = get_a16w4_enn_quant_config(
+        is_per_channel=True,
+        is_qat=False,
+        act_symmetric=False,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+
+    # Annotate 16a2w for the token embedding
+    quant_config_a16w2_embedding = get_a16w2_enn_quant_config(
+        is_per_channel=True,
+        is_qat=False,
+        act_symmetric=False,
+        wei_symmetric=True,
+        eps=get_eps,
+    )
+
+    # KV cache
+    for node in gm.graph.nodes:
+        # Changing Quant from index_put to input of Matmul to support Mixed precision.
+        if _is_matmul_with_call_function_inputs(node):
+            annotate_2in1out_for_mul(node, quant_config_a16w8)  # for matmul op
+            annotate_from_index_put_to_matmul_input(
+                node.args[1], quant_config_a8w8, requantize_new_kv=True
+            )
+
+        # Linears: PLE A8W8, lm_head and the PLE model projection A16W8, the
+        # rest A8W4. Weights are matched by their placeholder names.
+        if node.op == "call_function" and node.target == torch.ops.aten.linear.default:
+            if "quantization_annotation" in node.meta:
+                del node.meta["quantization_annotation"]
+            if "per_layer_projection_weight" in str(
+                node.args[1]
+            ) or "per_layer_input_gate_weight" in str(node.args[1]):
+                annotate_linear_with_config(node, quant_config_a8w8_ple)
+            elif "lm_head_weight" in str(
+                node.args[1]
+            ) or "per_layer_model_projection_weight" in str(node.args[1]):
+                OP_ANNOTATOR[node.target](node, quant_config_a16w8_linear)
+            else:
+                annotate_linear_with_config(node, quant_config_a8w4_linear)
+
+        # Per-channel embeddings: 2 bits for the token table, 4 bits otherwise
+        if (
+            node.op == "call_function"
+            and node.target == torch.ops.aten.embedding.default
+        ):
+            if "quantization_annotation" in node.meta:
+                del node.meta["quantization_annotation"]
+            if "self_decoder_embed_tokens_weight" in node.args[0].name:
+                annotate_embedding(node, quant_config_a16w2_embedding)
+            else:
+                annotate_embedding(node, quant_config_a16w4_embedding)
 
 
 def custom_annotate_llama_a16w4(gm: torch.fx.GraphModule) -> None:

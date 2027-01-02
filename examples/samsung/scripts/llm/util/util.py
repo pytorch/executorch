@@ -4,19 +4,75 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import gc
+import itertools
+import os
+import random
 import typing
 
+import numpy as np
 import torch
 
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
+
+try:
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4RMSNorm,
+        Gemma4VisionAttention,
+    )
+except ImportError:
+    # transformers version without gemma4 support
+    Gemma4RMSNorm = None
+    Gemma4VisionAttention = None
+
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
+
+
+def seed_everything(seed: int = 42):
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def free_memory():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _get_rms_dim(
+    name: str,
+    child: Gemma4RMSNorm,
+    parent: torch.nn.Module,
+) -> int:
+    """Get the normalization dimension for Gemma4RMSNorm."""
+    if hasattr(child, "weight"):
+        return child.weight.shape[-1]
+    elif "embedding_pre_projection_norm" in name:
+        dim = parent.multimodal_hidden_size
+    elif "v_norm" in name and (
+        Gemma4VisionAttention is not None and isinstance(parent, Gemma4VisionAttention)
+    ):
+        dim = parent.head_dim
+    else:
+        raise ValueError(f"Unsupported norm layer {name}")
+    return dim
 
 
 # ----------------------------------------------------------------------
 # Replace
 #     Modified from executorch.examples.models.llama.source_transformation.rms_norm.py
 # ----------------------------------------------------------------------
-def replace_rms_norm_with_native_rms_norm(module: torch.nn.Module):
+def replace_rms_norm_with_native_rms_norm(
+    module: torch.nn.Module,
+):
+    """Recursively replace Llama, Gemma 3 and Gemma 4 RMSNorms with torch.nn.RMSNorm."""
     for name, child in module.named_children():
         if isinstance(child, LlamaRMSNorm):
             rms_norm = torch.nn.RMSNorm(
@@ -27,6 +83,20 @@ def replace_rms_norm_with_native_rms_norm(module: torch.nn.Module):
         elif isinstance(child, Gemma3RMSNorm):
             rms_norm = torch.nn.RMSNorm(child.weight.shape[-1], eps=child.eps)
             rms_norm.weight = torch.nn.Parameter(child.weight + 1.0)
+            setattr(module, name, rms_norm)
+        elif Gemma4RMSNorm is not None and isinstance(child, Gemma4RMSNorm):
+            # Match the dtype and device of the surrounding weights, if any.
+            ref = next(itertools.chain(child.parameters(), module.parameters()), None)
+            dim = _get_rms_dim(name, child, module)
+            rms_norm = torch.nn.RMSNorm(
+                dim, eps=child.eps, elementwise_affine=child.with_scale
+            )
+            if child.with_scale:
+                rms_norm.weight = torch.nn.Parameter(child.weight.data)
+            else:
+                rms_norm.weight = torch.nn.Parameter(torch.ones(dim))
+            if ref is not None:
+                rms_norm = rms_norm.to(ref)
             setattr(module, name, rms_norm)
         else:
             replace_rms_norm_with_native_rms_norm(child)
@@ -292,8 +362,6 @@ def rotate_ov_proj(layer, head_dim, R2=None):
 
 def cleanup_memory() -> None:
     """Run GC and clear GPU memory."""
-    import gc
-
     # gc.collect and empty cache are necessary to clean up GPU memory if the model was distributed
     gc.collect()
 

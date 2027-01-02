@@ -26,6 +26,7 @@ from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import export as torch_export
 from torch.fx import GraphModule, Node
+from torch.fx.passes.utils.source_matcher_utils import SourcePartition
 
 Q_OP = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
 DQ_OP = exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
@@ -431,3 +432,33 @@ class TestIsPropagatable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSplitBmmPartitions(unittest.TestCase):
+    def test_bmm_sharing_a_view_get_one_partition_each(self):
+        graph = torch.fx.Graph()
+        a = graph.placeholder("a")
+        b1 = graph.placeholder("b1")
+        b2 = graph.placeholder("b2")
+        view = graph.call_function(exir_ops.edge.aten.view_copy.default, (a, [1, 4, 4]))
+        bmm1 = graph.call_function(exir_ops.edge.aten.bmm.default, (view, b1))
+        out1 = graph.call_function(exir_ops.edge.aten.view_copy.default, (bmm1, [4, 4]))
+        bmm2 = graph.call_function(exir_ops.edge.aten.bmm.default, (view, b2))
+        out2 = graph.call_function(exir_ops.edge.aten.view_copy.default, (bmm2, [4, 4]))
+        graph.output((out1, out2))
+        partition = SourcePartition(
+            nodes=[view, bmm1, out1, bmm2, out2],
+            source=torch.matmul,
+            input_nodes=[a, b1, b2],
+            output_nodes=[out1, out2],
+            params=[],
+        )
+
+        split = AnnotateQparamsPass.split_bmm_partitions(
+            AnnotateQparamsPass(_dummy_exported_program()), {"matmul": [partition]}
+        )["matmul"]
+
+        self.assertEqual(
+            [(p.nodes, p.output_nodes) for p in split],
+            [([view, bmm1, out1], [out1]), ([view, bmm2, out2], [out2])],
+        )

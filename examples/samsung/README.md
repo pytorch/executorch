@@ -42,6 +42,42 @@ Examples use "PerformanceMode.HIGH_PERFORMANCE" mode, this mode is experimental.
 If you want to use this mode on your model, verify your model on devicefarm which can use samsung developer society site
 firstly for checking stability. (https://soc-developer.semiconductor.samsung.com/)
 
+### LLMs
+
+`scripts/llm/llm.py` exports Llama 3.2 and Gemma 3, and `scripts/llm/export_gemma4.py`
+exports Gemma 4 E2B to a single PTE. Without `--checkpoint_path`, the Gemma 4 script
+downloads `google/gemma-4-E2B-it-qat-mobile-transformers` (a gated model: accept its
+license and run `hf auth login` first).
+```bash
+python -m executorch.examples.samsung.scripts.llm.export_gemma4 -c E9965 \
+    --quantize A16W4 --vision_quantize A16W8 --audio_quantize A16W8 \
+    --output_path gemma4_e2b/gemma4_e2b_a16w4.pte
+```
+
+Both scripts also write `pos_embedding.bin` next to the PTE: the RoPE tables, float32
+and headerless, one row per position from 0 to the max sequence length, written back to back.
+Llama holds `cos, sin` of `[max_seq_len, head_dim]`; Gemma 3 holds global `cos, sin`
+then local `cos, sin`, all `head_dim` wide; Gemma 4 holds the same four tables, the global
+ones `global_head_dim` wide and the local ones `head_dim` wide. The Exynos LLM runner reads
+it with `--pos_embedding_path` and slices the rows of the current positions.
+
+The Gemma 4 PTE has these methods; the caller keeps the KV caches and builds the masks:
+
+- `speech_transform(waveform[N]) -> log_mel[frames, 128]` (runs on XNNPACK).
+- `audio_encoder(features[1, frames, 128], mask[1, frames]) -> (embeddings, valid_mask)`.
+- `vision_encoder(pixel_values[1, patches, 768], pixel_position_ids[1, patches, 2])
+  -> (embeddings, valid_mask)`; patches are 16x16x3 in [0, 1], position -1 marks padding.
+- `text_decoder_prefill_forward` (`--prefill_len` tokens) and
+  `text_decoder_decode_forward` (one token) take `input_ids`, `inputs_embeds`, `mm_mask`,
+  the additive full-attention and sliding-window masks `[1, 1, T, max_seq_len]`, the
+  global and local RoPE `cos, sin` rows of the T positions, and one K and one V cache of
+  `max_seq_len - T` past positions per self-decoder layer (the first
+  `num_hidden_layers - num_kv_shared_layers` layers).
+  They return the logits followed by the K and V of the T new positions for each of
+  those layers, which the caller writes into its caches. Image and audio positions carry
+  `pad_token_id` in `input_ids`, their encoder embeddings in `inputs_embeds` and 1 in
+  `mm_mask`.
+
 ## Building Executable
 ### Prerequisites
 Please set up the backend before building the executable, See the [backend README](../../backends/samsung/README.md) for details.
