@@ -141,11 +141,35 @@ install(
   DESTINATION lib
 )
 
+# Runs two programs in one process for tests/test_modules.py. Only built on
+# request, by tests/run_metal_test.sh --build.
+if(EXECUTORCH_BUILD_EXECUTOR_RUNNER AND EXECUTORCH_BUILD_EXTENSION_MODULE)
+  add_executable(
+    metal_multi_delegate_runner EXCLUDE_FROM_ALL
+    runtime/test/multi_delegate_runner.cpp
+  )
+  target_link_libraries(
+    metal_multi_delegate_runner
+    PRIVATE extension_module_static extension_tensor portable_ops_lib
+            metal_backend
+  )
+endif()
+
 if(BUILD_TESTING)
   include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
   et_cxx_test(
     test_metal_memory SOURCES runtime/test/test_memory.cpp EXTRA_LIBS
     metal_backend
+  )
+
+  # Stands in for a compiled model whose weights fail to load. The shims it
+  # calls are those of the test that loads it.
+  add_library(metal_failing_model MODULE runtime/test/failing_model.cpp)
+  target_link_options(metal_failing_model PRIVATE -Wl,-undefined,dynamic_lookup)
+  add_dependencies(test_metal_memory metal_failing_model)
+  target_compile_definitions(
+    test_metal_memory
+    PRIVATE METAL_FAILING_MODEL="$<TARGET_FILE:metal_failing_model>"
   )
 endif()

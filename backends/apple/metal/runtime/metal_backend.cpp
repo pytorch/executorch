@@ -317,6 +317,21 @@ class ET_EXPERIMENTAL MetalBackend final
     filesystem::path so_path =
         temp_dir / (so_blob_key + to_string(getpid()) + ".so");
 
+    AOTIDelegateHandle* handle = new AOTIDelegateHandle();
+    handle->so_path = so_path.string();
+
+    // The shims record what this delegate creates while it loads, so that
+    // destroy() frees only this delegate's memory. The runtime does not call
+    // destroy() if init fails, so it is called here.
+    metal_begin_delegate(handle);
+    MetalDelegateScope delegate_scope(handle, /*loading=*/true);
+    bool initialized = false;
+    executorch::backends::aoti::ScopeGuard destroy_on_failure([&]() noexcept {
+      if (!initialized) {
+        destroy(handle);
+      }
+    });
+
     // Create a temporary file
     ET_LOG(
         Info, "MetalBackend::init - Creating temp file: %s", so_path.c_str());
@@ -350,6 +365,7 @@ class ET_EXPERIMENTAL MetalBackend final
         AccessFailed,
         "Failed to load shared library: %s",
         dlerror());
+    handle->so_handle = so_handle;
 
     ET_LOG(
         Info,
@@ -357,11 +373,6 @@ class ET_EXPERIMENTAL MetalBackend final
         so_path.c_str());
 
     processed->Free();
-
-    // Create handle and load function pointers into it
-    AOTIDelegateHandle* handle = new AOTIDelegateHandle();
-    handle->so_handle = so_handle;
-    handle->so_path = so_path.string();
 
     // Load function pointers specific to this handle's shared library
     ET_CHECK_OK_OR_RETURN_ERROR(
@@ -393,6 +404,7 @@ class ET_EXPERIMENTAL MetalBackend final
     }
 
     ET_LOG(Info, "MetalBackend::init - Initialization completed successfully");
+    initialized = true;
 
 #ifdef EXECUTORCH_METAL_COLLECT_STATS
     // Accumulate init timing statistics
@@ -447,6 +459,9 @@ class ET_EXPERIMENTAL MetalBackend final
     });
 
     AOTIDelegateHandle* handle = (AOTIDelegateHandle*)handle_;
+    // Handles created by this run, e.g. folded constants that outlive it,
+    // belong to this delegate.
+    MetalDelegateScope delegate_scope(handle, /*loading=*/false);
 
     ET_LOG(Debug, "MetalBackend Handle generated");
 
@@ -679,9 +694,14 @@ class ET_EXPERIMENTAL MetalBackend final
       }
     }
 
+    // Free this delegate's handles and constants. The shim state, including
+    // the buffer pool its recycled buffers went to, is shared by every
+    // delegate in the process, so it is only reset once none is left.
+    if (metal_release_delegate(handle)) {
+      cleanup_memory();
+      executorch::backends::aoti::cleanup_tensor_metadata();
+    }
     delete handle;
-    cleanup_memory();
-    executorch::backends::aoti::cleanup_tensor_metadata();
     ET_LOG(Debug, "MetalBackend handle %p destroy", handle_);
   }
 };
