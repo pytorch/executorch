@@ -1,5 +1,6 @@
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbcode_macros//build_defs:python_pytest.bzl", "python_pytest")
 
 oncall("executorch")
 
@@ -21,17 +22,29 @@ fbcode_target(_kind = runtime.python_library,
         "server.py",
         "serving_chat.py",
         "session_runtime.py",
+        "stop_matcher.py",
         "tool_parsers/__init__.py",
         "tool_parsers/gemma.py",
         "tool_parsers/hermes.py",
         "tool_parsers/qwen.py",
         "tool_parsers/types.py",
         "worker_client.py",
+        "worker_extension.py",
     ],
     base_module = "executorch.examples.llm_server.python",
     visibility = ["PUBLIC"],
     deps = [
         "fbsource//third-party/pypi/fastapi:fastapi",
         "fbsource//third-party/pypi/pydantic:pydantic",
+    ],
+)
+
+fbcode_target(
+    _kind = python_pytest,
+    name = "stop_matcher_test",
+    srcs = ["tests/test_stop_matcher.py"],
+    deps = [
+        ":lib",
+        "fbsource//third-party/pypi/pytest:pytest",
     ],
 )

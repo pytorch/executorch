@@ -22,6 +22,8 @@ def define_common_targets():
             "prefix_cache_retention.h",
             "runner.h",
             "scheduler.h",
+            "token_constraint.h",
+            "token_mask.h",
             "types.h",
         ],
         visibility = ["PUBLIC"],

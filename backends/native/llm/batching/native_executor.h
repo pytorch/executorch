@@ -168,6 +168,12 @@ class NativeExecutor final
       NativeExecutorConfig config);
   ~NativeExecutor() override;
 
+  bool supports_token_constraints() const override {
+    return true;
+  }
+  bool samples_masked_verify_rows() const override {
+    return true;
+  }
   int32_t vocab_size() const override;
   executorch::extension::llm::batching::Position max_session_tokens()
       const override;
@@ -188,6 +194,9 @@ class NativeExecutor final
       executorch::extension::llm::batching::SessionId session,
       const executorch::extension::llm::batching::SamplingParams& params,
       std::optional<uint64_t> seed) override;
+  // Sampling follows the shared forward. On Output::constraint_error the
+  // input's cache rows may already be committed: Runner retires that session.
+  // Direct callers must close it rather than continuing or cloning it.
   bool execute(
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out) override;

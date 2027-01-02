@@ -236,6 +236,19 @@ def test_request_template_cannot_override_server_configuration(
     assert not worker.opened_log and worker.captured_config is None
 
 
+def test_public_request_cannot_set_model_extension_payload(make_client):
+    client, fake = make_client()
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_request": "untrusted",
+        },
+    )
+    assert response.status_code == 200
+    assert fake.captured_config.model_request is None
+
+
 def test_request_params_forwarded_to_generation(make_client):
     # Contract behavior: the server must honor all supported sampling controls.
     client, fake = make_client()

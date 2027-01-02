@@ -77,6 +77,7 @@ class WorkerStats:
     # True when an out-of-band cancellation ended this request. Older workers
     # omit the field and therefore report False.
     cancelled: bool = False
+    model_result: object | None = None
 
     @classmethod
     def from_message(cls, msg: dict) -> "WorkerStats":
@@ -132,10 +133,10 @@ class WorkerError(RuntimeError):
 def _decode_worker_json(line: str) -> dict:
     try:
         msg = json.loads(line)
-    except json.JSONDecodeError as error:
-        raise WorkerError(f"invalid worker JSON: {line.rstrip()!r}") from error
+    except json.JSONDecodeError:
+        raise WorkerError("invalid worker JSON") from None
     if not isinstance(msg, dict):
-        raise WorkerError(f"invalid worker message: expected object, got {msg!r}")
+        raise WorkerError("invalid worker message: expected object")
     return msg
 
 
@@ -459,9 +460,7 @@ class WorkerClient:
                     code=msg.get("code"),
                     admitted=msg.get("admitted"),
                 )
-            raise self._record_failure(
-                WorkerError(f"unexpected worker response: {msg}")
-            )
+            raise self._record_failure(WorkerError("unexpected worker response"))
 
     @staticmethod
     def _on_done(msg: dict, stats_callback) -> None:
@@ -500,9 +499,7 @@ class WorkerClient:
                     admitted=msg.get("admitted"),
                 )
             else:
-                raise self._record_failure(
-                    WorkerError(f"unexpected worker response: {msg}")
-                )
+                raise self._record_failure(WorkerError("unexpected worker response"))
 
     def generate(
         self,
@@ -512,6 +509,11 @@ class WorkerClient:
         stats_callback=None,
         request_id: Optional[int] = None,
     ):
+        if getattr(config, "model_request", None) is not None:
+            raise WorkerError(
+                "model request extensions require a multiplexed worker",
+                code="unsupported_parameter",
+            )
         if getattr(config, "ignore_eos", False):
             raise WorkerError(
                 "ignore_eos requires a multiplexed batching worker",
@@ -674,7 +676,7 @@ def spawn_worker(
             raise WorkerError("worker failed to start (no output; check its stderr).")
         msg = _decode_worker_json(line)
         if not msg.get("ready"):
-            raise WorkerError(f"worker did not report ready: {msg}")
+            raise WorkerError("worker did not report ready")
         if msg.get("multiplexed") is True:
             raise WorkerError(
                 "multiplexed workers require await spawn_multiplexed_worker(...)"

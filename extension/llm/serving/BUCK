@@ -12,6 +12,22 @@ fbcode_target(_kind = runtime.cxx_library,
     visibility = ["PUBLIC"],
 )
 
+# Exercise the actual detokenizer in integration tests without making its
+# private implementation part of serving_runtime's public header interface.
+fbcode_target(_kind = runtime.cxx_library,
+    name = "text_output_test_support",
+    exported_headers = ["detail/text_output.h"],
+    header_namespace = "executorch/extension/llm/serving",
+    exported_deps = [
+        "//executorch/extension/llm/batching:batching",
+        "//executorch/extension/llm/runner:stats",
+    ],
+    visibility = [
+        "//executorch/examples/models/muse-glimmer/tests:atem_provider_test",
+        "//executorch/examples/models/muse-glimmer/tests:atem_reference_gate",
+    ],
+)
+
 fbcode_target(_kind = runtime.cxx_library,
     name = "serving_runtime",
     srcs = ["serving_runtime.cpp"],

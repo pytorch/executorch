@@ -7,6 +7,7 @@
  */
 
 #include <executorch/extension/llm/batching/runner.h>
+#include <executorch/extension/llm/batching/token_constraint.h>
 
 #include <algorithm>
 #include <atomic>
@@ -332,6 +333,7 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
   struct Generation {
     std::int32_t remaining_tokens = 0;
     std::vector<Token> stop_tokens;
+    std::shared_ptr<TokenConstraint> constraint;
     GenerationCallback on_update;
     std::function<void(Position)> on_prefill;
     std::vector<Position> prefill_breakpoints;
@@ -496,7 +498,7 @@ class RunnerImpl : public std::enable_shared_from_this<RunnerImpl> {
       bool is_continuation,
       bool produce_output = true,
       const std::vector<Position>& breakpoints = {});
-  InterpretedOutput interpret_output_(
+  std::optional<InterpretedOutput> interpret_output_(
       const Generation& generation,
       const Output& output) const;
   // Prepare callback-visible state from an output-producing task. The caller
@@ -1197,27 +1199,52 @@ bool RunnerImpl::execute_one_batch_() {
   // A completion below can publish its outcome before this function returns,
   // so drop the batch's backing now. A slow backing destructor then delays
   // every output of this step, first tokens included.
-  for (Input& input : batch.inputs) {
+  const bool answered = batch_answered(ok, batch, out);
+  std::unordered_set<SessionId> malformed_sessions;
+  for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+    Input& input = batch.inputs[i];
     std::visit([](auto& owner) { owner.reset(); }, input.payload);
+    if (!answered) {
+      continue;
+    }
+    const auto& output = out.outputs[i];
+    if (output && output->constraint_failed) {
+      // Earlier slices of this owner may be interleaved with healthy peers.
+      // Mark the input's owner (never an unvalidated output.sid) before any
+      // slice is accounted or a cancellation can publish completion.
+      auto session = sessions_.find(input.sid);
+      if (session != sessions_.end()) {
+        session->second.poisoned = true;
+      }
+      if (output->sid != input.sid || !output->tokens.empty()) {
+        malformed_sessions.insert(input.sid);
+      }
+    }
+    if (input.produce_output != output.has_value()) {
+      malformed_sessions.insert(input.sid);
+    }
   }
 
   const std::int64_t latency = us_between(exec_start, step_end);
   ++metrics_.steps;
   metrics_.decode_sessions_total += decode_sessions;
   metrics_.prefill_sessions_total += prefill_sessions;
-  // Only what the model is known to have taken in. A failed execute leaves
-  // what it processed unknown -- that is why the batch is condemned and its
-  // sessions poisoned -- so counting the attempt as throughput would credit
-  // work that may never have happened. The time is still counted below,
-  // because it was really spent, and steps_failed records the attempt.
+  // Only what this owner is known to have consumed counts as throughput.
+  auto executed_decode_tokens = decode_tokens;
+  auto executed_prefill_tokens = prefill_tokens;
   if (ok) {
-    metrics_.decode_tokens_total += decode_tokens;
-    metrics_.prefill_tokens_total += prefill_tokens;
     // Account the whole batch before any completion or shutdown can discard
     // results. Initial input ends at the generation's first output, not at a
     // scheduler-specific prefill/decode classification.
-    for (const auto& input : batch.inputs) {
+    for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+      const auto& input = batch.inputs[i];
       auto session = sessions_.find(input.sid);
+      if (session != sessions_.end() && session->second.poisoned) {
+        auto& consumed = tasks[i].is_decode ? executed_decode_tokens
+                                            : executed_prefill_tokens;
+        consumed -= input.size;
+        continue;
+      }
       if (session != sessions_.end() && session->second.active_generation) {
         auto& m = session->second.active_generation->m;
         if (m.n_generated_tokens == 0) {
@@ -1225,6 +1252,8 @@ bool RunnerImpl::execute_one_batch_() {
         }
       }
     }
+    metrics_.decode_tokens_total += executed_decode_tokens;
+    metrics_.prefill_tokens_total += executed_prefill_tokens;
   }
   metrics_.step_latency_sum_us += latency;
   metrics_.step_latency_max_us =
@@ -1257,7 +1286,7 @@ bool RunnerImpl::execute_one_batch_() {
     // model consumed unknown. The latency above is still counted, since it was
     // really spent and the three buckets have to partition the total.
     if (ok) {
-      metrics_.decode_only_tokens += decode_tokens;
+      metrics_.decode_only_tokens += executed_decode_tokens;
     }
   } else {
     metrics_.prefill_only_latency_sum_us += latency;
@@ -1282,7 +1311,6 @@ bool RunnerImpl::execute_one_batch_() {
     }
     return true;
   }
-  const bool answered = batch_answered(ok, batch, out);
   // Succeeding without answering every input is a broken executor rather than
   // a failed forward, so trip in debug instead of quietly ending generations.
   assert(
@@ -1310,17 +1338,10 @@ bool RunnerImpl::execute_one_batch_() {
     return true;
   }
 
-  std::unordered_set<SessionId> malformed_sessions;
-  for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
-    const Input& input = batch.inputs[i];
-    if (input.produce_output != out.outputs[i].has_value()) {
-      malformed_sessions.insert(input.sid);
-    }
-
+  for (const Input& input : batch.inputs) {
     auto session = sessions_.find(input.sid);
-    if (session != sessions_.end()) {
-      // Account the whole settled batch before any callback can publish
-      // completion. A session may own several prefill chunks in this batch.
+    if (session != sessions_.end() && !session->second.poisoned) {
+      // Account healthy owners before any callback can publish completion.
       session->second.advance(input.size);
     }
   }
@@ -1354,6 +1375,12 @@ bool RunnerImpl::execute_one_batch_() {
       // Nothing this step produced is kept; all consumed slices were accounted
       // above before completion became observable.
       complete_active_generation_(input.sid, TerminalOutcome::cancelled());
+      continue;
+    }
+    if (session->second.poisoned) {
+      complete_active_generation_(
+          input.sid,
+          TerminalOutcome::failed("executor token constraint failed"));
       continue;
     }
     auto& generation = *session->second.active_generation;
@@ -1566,6 +1593,10 @@ std::optional<TerminalOutcome> RunnerImpl::validate_generation_start_(
     return TerminalOutcome::failed(
         "session cannot continue after an executor failure");
   }
+  if (request.sampling.constraint && !executor_.supports_token_constraints()) {
+    return TerminalOutcome::failed(
+        "executor does not support token constraints");
+  }
   if (record.active_generation) {
     return TerminalOutcome::failed("session already has an active generation");
   }
@@ -1644,6 +1675,17 @@ void RunnerImpl::start_generation_(GenerationRequest request) {
         TerminalOutcome::cancelled(),
         /*on_engine_thread=*/true);
     return;
+  }
+  if (request.sampling.constraint) {
+    request.sampling.constraint = request.sampling.constraint->fork();
+    if (!request.sampling.constraint) {
+      complete_request_(
+          std::move(request),
+          TerminalOutcome::failed("could not initialize token constraint"),
+          /*on_engine_thread=*/true);
+      return;
+    }
+    request.generation.constraint = request.sampling.constraint;
   }
   executor_.set_sampling(request.session, request.sampling, request.seed);
 
@@ -1789,7 +1831,7 @@ void RunnerImpl::submit_(SessionId session, std::vector<Task> tasks) {
   }
 }
 
-RunnerImpl::InterpretedOutput RunnerImpl::interpret_output_(
+std::optional<RunnerImpl::InterpretedOutput> RunnerImpl::interpret_output_(
     const Generation& generation,
     const Output& output) const {
   std::vector<Token> emitted_tokens;
@@ -1797,9 +1839,13 @@ RunnerImpl::InterpretedOutput RunnerImpl::interpret_output_(
   std::optional<FinishReason> terminal_reason;
 
   for (const auto token : output.tokens) {
+    if (generation.constraint && !generation.constraint->accept(token)) {
+      return std::nullopt;
+    }
     emitted_tokens.push_back(token);
     --remaining_tokens;
-    if (std::find(
+    if ((generation.constraint && generation.constraint->terminated()) ||
+        std::find(
             generation.stop_tokens.begin(),
             generation.stop_tokens.end(),
             token) != generation.stop_tokens.end()) {
@@ -1859,7 +1905,21 @@ std::optional<RunnerImpl::PreparedOutput> RunnerImpl::prepare_output_(
         TerminalOutcome::failed("executor returned an invalid output")};
   }
 
-  auto interpreted = interpret_output_(generation, *output);
+  auto result = interpret_output_(generation, *output);
+  if (!result) {
+    record.poisoned = true;
+    return PreparedCompletion{TerminalOutcome::failed(
+        "executor produced a token outside the generation constraint")};
+  }
+  auto& interpreted = *result;
+  if (generation.constraint &&
+      !generation.constraint->on_retained(
+          interpreted.emitted_tokens,
+          std::holds_alternative<CompleteGeneration>(interpreted.next))) {
+    record.poisoned = true;
+    return PreparedCompletion{
+        TerminalOutcome::failed("could not commit retained output")};
+  }
   generation.remaining_tokens = interpreted.remaining_tokens;
 
   // Counted here rather than at delivery: this is the one place that sees the

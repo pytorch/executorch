@@ -474,6 +474,12 @@ install(
   DESTINATION lib
 )
 
+if(EXECUTORCH_BUILD_CUDA AND EXECUTORCH_BUILD_EXTENSION_LLM)
+  # The archive consuming the kernel object must inherit the CUDA language and
+  # architecture settings too (notably for Visual Studio's native target).
+  add_subdirectory(batching)
+endif()
+
 if(BUILD_TESTING)
   include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 

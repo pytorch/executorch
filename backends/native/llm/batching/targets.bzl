@@ -2,6 +2,16 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets():
     runtime.cxx_library(
+        name = "sampling",
+        exported_headers = ["sampling.h"],
+        visibility = [
+            ":native_executor",
+            "//executorch/backends/native/test/llm/batching:native_sampling_test",
+        ],
+        exported_deps = ["//executorch/extension/llm/batching:batching"],
+    )
+
+    runtime.cxx_library(
         name = "native_executor",
         srcs = [
             "native_embedding_prefill.cpp",
@@ -22,6 +32,7 @@ def define_common_targets():
             "//executorch/runtime/core:core",
         ],
         deps = [
+            ":sampling",
             "//executorch/backends/native/runtime:annotations",
             "//executorch/backends/native/runtime:offgraph_cache",
             "//executorch/backends/native/runtime:runtime",

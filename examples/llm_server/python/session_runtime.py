@@ -112,6 +112,8 @@ class GenerationOptions:
     # max_new_tokens is the server's default cap rather than the client's: a
     # worker that refuses a cap past the context left clamps this one.
     max_new_tokens_is_default: bool = False
+    # Opaque, bounded request value from a trusted model adapter, never an HTTP field.
+    model_request: str | None = None
 
 
 @dataclass
@@ -141,6 +143,7 @@ class GenStats:
     generated_token_ids: Optional[list[int]] = None
     cancelled: bool = False
     terminal_received: bool = False
+    model_result: object | None = None
 
 
 class GenerationObserver(Protocol):
@@ -174,6 +177,7 @@ class _WorkerRequest:
     prompt_segments: Optional[list]
     ignore_eos: bool = False
     max_new_tokens_is_default: bool = False
+    model_request: str | None = None
 
 
 def _copy_stats(stats: GenStats, s) -> None:
@@ -192,6 +196,7 @@ def _copy_stats(stats: GenStats, s) -> None:
     stats.vision_encoder_ms = getattr(s, "vision_encoder_ms", None)
     stats.cancelled = getattr(s, "cancelled", False)
     stats.generated_token_ids = getattr(s, "generated_token_ids", None)
+    stats.model_result = getattr(s, "model_result", None)
     stats.terminal_received = True
 
 
@@ -568,6 +573,9 @@ class SessionRuntime:
         self._worker = worker
         self._native = isinstance(worker, MultiplexedWorkerClient)
         self.supports_ignore_eos = getattr(worker, "supports_ignore_eos", False) is True
+        self.model_extension = (
+            getattr(worker, "model_extension", None) if self._native else None
+        )
         self.supports_image = getattr(worker, "supports_image", None)
         self.default_stop_strings = getattr(worker, "default_stop_strings", None)
         self.supports_multiplexing = (
@@ -865,7 +873,13 @@ class SessionRuntime:
 
     async def _generate_stream(self, session_id, prompt, options, generation):
         out_stats = generation.stats
+        if options.model_request is not None and self.model_extension is None:
+            raise WorkerError(
+                "worker does not support request extensions",
+                code="unsupported_parameter",
+            )
         request = _WorkerRequest(
+            model_request=options.model_request,
             max_new_tokens=options.max_new_tokens,
             temperature=options.temperature,
             top_p=options.top_p,

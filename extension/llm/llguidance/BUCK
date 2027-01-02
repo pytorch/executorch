@@ -1,0 +1,23 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+# Register only with an explicit native SDK dependency. OSS Buck has no
+# vendored LLGuidance dependency and must not select an unpinned fallback.
+_LLGUIDANCE_DEP = read_config("executorch", "llguidance_v1_11_0_dep", "")
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_library,
+        name = "constraint",
+        srcs = ["constraint.cpp"],
+        exported_headers = ["constraint.h"],
+        deps = [dep],
+        exported_deps = ["//executorch/extension/llm/batching:batching"],
+        header_namespace = "executorch/extension/llm/llguidance",
+        visibility = ["PUBLIC"],
+    )
+    for dep in [_LLGUIDANCE_DEP]
+    if dep
+]

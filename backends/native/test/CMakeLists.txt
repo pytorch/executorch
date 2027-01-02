@@ -30,6 +30,16 @@ target_compile_options(
                               $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
 )
 
+# The native row adapter has no engine or model dependency.
+add_executable(native_sampling_test llm/batching/test_sampling.cpp)
+target_include_directories(native_sampling_test PRIVATE ${EXECUTORCH_ROOT}/..)
+target_link_libraries(native_sampling_test PRIVATE GTest::gtest_main)
+target_compile_options(
+  native_sampling_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+                               $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+)
+add_test(NAME native_sampling_test COMMAND native_sampling_test)
+
 # Judges an engine's outputs against a package's golden and precise samples.
 add_library(native_output_check STATIC samples/OutputCheck.cpp)
 target_link_libraries(native_output_check PUBLIC native_package)
@@ -290,6 +300,23 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
               $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
     )
+  endif()
+
+  if(TARGET native_dflash_executor)
+    # ET_NATIVE_DFLASH_FIXTURES names the output of export_dflash_fixtures.py.
+    add_executable(
+      native_dflash_test llm/dflash/test_native_dflash_executor.cpp
+                         llm/dflash/test_native_dflash_drafter.cpp
+    )
+    target_link_libraries(
+      native_dflash_test PRIVATE native_dflash_executor native_ggml_engine
+                                 GTest::gtest_main
+    )
+    target_compile_options(
+      native_dflash_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+                                 $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+    add_test(NAME native_dflash_test COMMAND native_dflash_test)
   endif()
 
   # The engine's tests of default behavior on ggml's GPU backend, when one is

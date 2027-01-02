@@ -80,6 +80,25 @@ The [retention interface and default LRU policy](../../../extension/llm/batching
 also work with `PrefixCache` directly. Runner users can request exact boundaries
 through `GenConfig::prefill_breakpoints` and `on_prefill`; see [runner.h](../../../extension/llm/batching/runner.h).
 
+## Optional constrained generation
+
+A batching worker can install a `GenerationConstraintProvider` on its
+`MultiplexedWorkerConfig`. The provider declares its request field and readiness
+capabilities. A trusted serving adapter negotiates that extension and may attach
+one bounded descriptor to a generation; ordinary requests omit it entirely.
+This is an internal worker extension, not an OpenAI API for arbitrary grammars.
+
+A factory returns a fresh `TokenConstraint` for each operation. The Runner
+maintains the committed cursor; speculative decoding works on private forks.
+The executor applies restricted rows to logits **before** sampling. A provider
+that also projects output can attach per-operation evidence to text frames and
+to successful completion. It cannot replace reserved transport fields. The mux
+owns ordering, admission, frame limits and cancellation, not the meaning of a
+model's grammar or output fields.
+
+See the [LLGuidance adapter](../../../extension/llm/llguidance/README.md) for
+using a tokenizer and grammar directly.
+
 ## Select the Worker Explicitly
 
 Use `await spawn_multiplexed_worker(...)` with a worker advertising multiplexing

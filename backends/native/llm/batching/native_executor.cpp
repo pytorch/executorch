@@ -23,10 +23,12 @@
 #include <utility>
 #include <vector>
 
+#include <executorch/backends/native/llm/batching/sampling.h>
 #include <executorch/backends/native/runtime/Annotations.h>
 #include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/extension/llm/batching/token_mask.h>
 #include <executorch/extension/llm/batching/util/session_table.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/runner/constants.h>
@@ -86,6 +88,7 @@ struct NativeExecutor::State {
   // Decode logits, sampled in place. Grown, never shrunk: resizing a fresh
   // vector each step cleared megabytes the engine then overwrote.
   std::vector<float> decode_logits;
+  batching::TokenMask token_mask;
 
   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
   bool prepare_text_decoder(const Annotations& annotations);
@@ -1099,12 +1102,20 @@ bool NativeExecutor::run_impl(
         const batching::SessionId session = batch.inputs[input].sid;
         const auto position = static_cast<batching::Position>(
             step->positions[step->logit_indices[input]] + 1);
-        const auto token = state_->sessions->sample(
-            session, *selected, static_cast<int>(row), position);
-        if (!token) {
+        auto& output = out.outputs[input];
+        output = detail::sample_output(
+            session,
+            state_->sessions->constraint(session),
+            state_->token_mask,
+            logits.data() + row * state_->vocab_size,
+            state_->vocab_size,
+            [&] {
+              return state_->sessions->sample(
+                  session, *selected, static_cast<int>(row), position);
+            });
+        if (!output) {
           return false;
         }
-        out.outputs[input] = batching::Output{session, {*token}};
       }
     }
     if (lease) {

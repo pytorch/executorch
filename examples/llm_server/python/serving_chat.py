@@ -322,6 +322,7 @@ class ToolContext:
     incomplete: bool = False
     skip_replay: bool = False
     content_stopped: bool = False
+    terminal_stats: Optional[GenStats] = None
 
 
 @dataclass
@@ -523,6 +524,9 @@ class ServingChat:
         if self._content_filter is not None:
             text = self._content_filter(text)
         return self._strip_specials(text)
+
+    def _response_content(self, req: ChatCompletionRequest, text: str) -> str:
+        return self._visible_content(text)
 
     def _split_reasoning(self, text: str) -> tuple[Optional[str], str]:
         if self._reasoning_extractor is None:
@@ -863,7 +867,7 @@ class ServingChat:
         return (
             tool_calls,
             reasoning,
-            self._visible_content(text) or None,
+            self._response_content(req, text) or None,
         )
 
     def _usage(self, stats: GenStats, *, ignore_eos=False) -> Usage:
@@ -1631,6 +1635,7 @@ class ServingChat:
         ):
             admission.pending = True
         stats = GenStats()
+        tool_context.terminal_stats = stats
         generation = self._runtime.generate_stream(
             req.session_id,
             prompt_input,
@@ -1960,6 +1965,13 @@ class ServingChat:
         # Don't flush pending raw text or parser-held framing. At EOF both
         # fields come from extraction, including any worker-stripped stop trim.
 
+    def _tool_stream_parser(self, req):
+        return (
+            self._tool_reasoning_parser_factory()
+            if self._tool_reasoning_parser_factory
+            else None
+        )
+
     async def _stream_tool_response(
         self,
         req,
@@ -1973,11 +1985,7 @@ class ServingChat:
     ):
         parts, reasoning_parts, content_parts = [], [], []
         return_reasoning = self._return_reasoning(req)
-        parser = (
-            self._tool_reasoning_parser_factory()
-            if self._tool_reasoning_parser_factory
-            else None
-        )
+        parser = self._tool_stream_parser(req)
         if req.ignore_eos and not isinstance(parser, ToolStreamingParser):
             # Legacy parsers have not opted in to emitting safe tool-turn prefixes.
             parser = None

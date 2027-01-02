@@ -14,6 +14,8 @@
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/batching/test/script_constraint.h>
+#include <executorch/extension/llm/batching/token_mask.h>
 #include <executorch/extension/llm/sampler/sampler.h>
 #include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
@@ -289,7 +291,28 @@ class ToyTarget : public speculative::SpeculativeTarget {
       }
       out.outputs.emplace_back(std::nullopt);
       if (input.produce_output) {
-        out.outputs.back() = batching::Output{input.sid, {produce(sequence)}};
+        if (const auto& cursor = sequence.params.constraint) {
+          auto logits = shaped_logits(sequence.history);
+          batching::TokenMask mask;
+          const auto status = mask.fill(*cursor, kVocab)
+              ? mask.apply_checked(logits.data(), kVocab)
+              : batching::TokenMask::ApplyResult::NoCandidate;
+          if (status == batching::TokenMask::ApplyResult::InvalidLogits) {
+            return false;
+          }
+          if (status == batching::TokenMask::ApplyResult::NoCandidate) {
+            out.outputs.back() = batching::Output::constraint_error(input.sid);
+            continue;
+          }
+          out.outputs.back() = batching::Output{
+              input.sid,
+              {draw(
+                  sequence,
+                  logits.data(),
+                  to_position(sequence.history.size()))}};
+        } else {
+          out.outputs.back() = batching::Output{input.sid, {produce(sequence)}};
+        }
       }
     }
     if (untapped || tapped_inputs == size_t{0}) {
@@ -407,7 +430,8 @@ class ToyTarget : public speculative::SpeculativeTarget {
     std::vector<int32_t> chain(path.size());
     std::iota(chain.begin(), chain.end(), 0);
     if (path != chain || path.size() > sequence.verified.size() ||
-        (fail_commit && *fail_commit == sid && !path.empty())) {
+        (fail_commit && *fail_commit == sid && !path.empty()) ||
+        (fail_abandon && *fail_abandon == sid && path.empty())) {
       ++refused_commits;
       return false;
     }
@@ -444,6 +468,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
 
   int32_t vocab_size() const override {
     return kVocab;
+  }
+
+  bool samples_masked_verify_rows() const override {
+    return !eager_draws;
   }
 
   bool samples_by_position() const override {
@@ -504,6 +532,7 @@ class ToyTarget : public speculative::SpeculativeTarget {
   int idle_calls = 0;
   // Refuses this session's non-empty commits.
   std::optional<batching::SessionId> fail_commit;
+  std::optional<batching::SessionId> fail_abandon;
   std::optional<batching::SessionId> throw_commit;
   // Throws from every draw of this session's rows.
   std::optional<batching::SessionId> throw_sample;
@@ -578,6 +607,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
   class Sessions : public batching::Executor {
    public:
     explicit Sessions(ToyTarget& target) : target_(target) {}
+
+    bool supports_token_constraints() const override {
+      return !target_.shape.empty();
+    }
 
     batching::IdleMaintenanceResult on_idle() override {
       ++target_.idle_calls;
@@ -962,6 +995,275 @@ Stream open(batching::Executor& executor, float temperature = 0.0f) {
   stream.sid = *executor.open_session();
   executor.set_sampling(stream.sid, {temperature}, 7);
   return stream;
+}
+
+using batching::testing::ScriptConstraint;
+
+TEST(SpeculativeExecutorTest, ConstraintsMaskCorrectionsBonusAndTerminalDraft) {
+  Spec spec([](ToyTarget& target, ToyDrafter&) {
+    target.shape.resize(kVocab, -10.0f);
+    target.shape[0] = 10.0f;
+  });
+  ASSERT_TRUE(spec.executor->supports_token_constraints());
+  const auto prompt = tokens(4);
+  // A greedy owner accepts one draft then needs a masked correction. A
+  // sampled owner hits the entire block then needs a masked bonus.
+  std::vector<Stream> streams;
+  std::vector<std::vector<batching::Token>> scripts;
+  std::vector<std::shared_ptr<ScriptConstraint>> cursors;
+  batching::BatchInput prefill, decode;
+  for (const size_t hits : {1u, 4u}) {
+    const batching::Token anchor = hits == 1 ? 31 : 63;
+    auto natural = greedy(concat(prompt, {anchor}), hits + 1);
+    natural.back() = (natural.back() + 1) % kVocab;
+    scripts.push_back(concat({anchor}, natural));
+    cursors.push_back(std::make_shared<ScriptConstraint>(scripts.back()));
+    auto& stream = streams.emplace_back(open(*spec.executor));
+    batching::SamplingParams params;
+    params.temperature = hits == 1 ? 0.0f : 0.75f;
+    params.top_k = 1;
+    params.constraint = cursors.back();
+    spec.executor->set_sampling(stream.sid, params, 17);
+    prefill.inputs.push_back(input_for(stream, prompt));
+    stream.position = to_position(prompt.size());
+    decode.inputs.push_back(input_for(stream, {anchor}));
+  }
+  batching::BatchOutput out;
+  ASSERT_TRUE(spec.executor->execute(prefill, out));
+  for (size_t i = 0; i < streams.size(); ++i) {
+    ASSERT_EQ(
+        out.outputs.at(i)->tokens,
+        std::vector<batching::Token>{scripts[i].front()});
+    ASSERT_EQ(cursors[i]->position, 0u);
+    ASSERT_TRUE(cursors[i]->accept(scripts[i].front())); // Runner retains it.
+  }
+  ASSERT_TRUE(spec.executor->execute(decode, out));
+  for (size_t i = 0; i < streams.size(); ++i) {
+    ASSERT_EQ(
+        out.outputs.at(i)->tokens,
+        (std::vector<batching::Token>{
+            scripts[i].begin() + 1, scripts[i].end()}));
+    ASSERT_EQ(cursors[i]->position, 1u);
+    EXPECT_EQ(spec.target->verifies[streams[i].sid], 1);
+  }
+
+  // Reusing the pending anchor in a new generation does not advance its
+  // fresh cursor. Its first legal token is a draft hit *and* terminal: return
+  // just that token, without committing it or asking for another mask.
+  auto& stream = streams.front();
+  stream.position = spec.target->frontier(stream.sid);
+  const auto pending = scripts.front().back();
+  const auto terminal = next_token(
+      concat(spec.target->sequences.at(stream.sid).history, {pending}));
+  auto fresh = std::make_shared<ScriptConstraint>(
+      std::vector<batching::Token>{terminal});
+  batching::SamplingParams params;
+  params.constraint = fresh;
+  spec.executor->set_sampling(stream.sid, params, 17);
+  ASSERT_TRUE(spec.executor->execute({{input_for(stream, {pending})}}, out));
+  EXPECT_EQ(out.outputs.at(0)->tokens, std::vector<batching::Token>{terminal});
+  EXPECT_EQ(fresh->position, 0u);
+  EXPECT_EQ(spec.target->frontier(stream.sid), stream.position + 1);
+  EXPECT_EQ(spec.target->verifies[stream.sid], 2);
+}
+
+TEST(
+    SpeculativeExecutorTest,
+    InvalidMaskAbandonsVerifyRatherThanDrawingUnmasked) {
+  for (const bool failed_fill : {false, true}) {
+    Spec spec([](ToyTarget& t, ToyDrafter&) { t.shape.assign(kVocab, 0.f); });
+    Stream stream = open(*spec.executor);
+    const auto prompt = tokens(4);
+    ASSERT_TRUE(turn(*spec.executor, {&stream}, {prompt}, 1));
+    // An out-of-vocabulary script token gives a valid, all-zero mask.
+    auto cursor = std::make_shared<ScriptConstraint>(
+        std::vector<batching::Token>{kVocab});
+    cursor->fail_fill = failed_fill;
+    batching::SamplingParams params;
+    params.constraint = cursor;
+    spec.executor->set_sampling(stream.sid, params, 17);
+    batching::BatchOutput out;
+    ASSERT_TRUE(
+        spec.executor->execute({{input_for(stream, {*stream.pending})}}, out));
+    EXPECT_EQ(cursor->position, 0u);
+    EXPECT_EQ(spec.target->frontier(stream.sid), stream.position);
+    ASSERT_TRUE(out.outputs.at(0));
+    EXPECT_TRUE(out.outputs[0]->constraint_failed);
+    EXPECT_TRUE(out.outputs[0]->tokens.empty());
+    ASSERT_EQ(spec.target->verifies[stream.sid], 1);
+    EXPECT_TRUE(spec.target->sequences.at(stream.sid).verified.empty());
+  }
+}
+
+// A regular provider refusal after some successful accepts on a verify fork.
+// The live cursor is never advanced by this executor.
+class UnavailableCursor final : public batching::TokenConstraint {
+ public:
+  enum class At { PrefillMask, VerifyMask, Fork, Accept };
+  explicit UnavailableCursor(At at) : at_(at) {}
+  std::unique_ptr<TokenConstraint> fork() const override {
+    return at_ == At::Fork ? nullptr
+                           : std::make_unique<UnavailableCursor>(*this);
+  }
+  bool terminated() const override {
+    return false;
+  }
+  bool accept(batching::Token) override {
+    if (at_ == At::Accept && position == 1)
+      return false;
+    ++position;
+    return true;
+  }
+  bool fill_mask(int32_t* words, size_t n) const override {
+    if (at_ == At::PrefillMask || (at_ == At::VerifyMask && position == 1)) {
+      return false;
+    }
+    std::fill_n(words, n, -1);
+    return true;
+  }
+  size_t position = 0;
+
+ private:
+  At at_;
+};
+
+TEST(SpeculativeExecutorTest, ConstraintUnavailableSettlesOnlyItsOwner) {
+  const auto prompt = tokens(4);
+  const auto natural = greedy(prompt, 12);
+  using At = UnavailableCursor::At;
+  for (auto at : {At::PrefillMask, At::VerifyMask, At::Fork, At::Accept}) {
+    const bool verify = at != At::PrefillMask;
+    for (bool bad_first : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "refusal=" << static_cast<int>(at) << " bad_first=" << bad_first);
+      Spec spec([](ToyTarget& t, ToyDrafter&) {
+        t.shape.assign(kVocab, -10.0f);
+        t.shape[0] = 10.0f;
+      });
+      Stream bad = open(*spec.executor), good = open(*spec.executor);
+      batching::SamplingParams sample;
+      sample.temperature = .75f;
+      sample.top_k = 1;
+      spec.executor->set_sampling(good.sid, sample, 17);
+      if (verify) {
+        ASSERT_TRUE(turn(*spec.executor, {&good, &bad}, {prompt, prompt}, 1));
+        ASSERT_EQ(good.pending, natural[0]);
+      }
+      auto cursor = std::make_shared<UnavailableCursor>(at);
+      sample.constraint = cursor;
+      spec.executor->set_sampling(bad.sid, sample, 17);
+      const auto rows =
+          verify ? std::vector<batching::Token>{natural[0]} : prompt;
+      const auto bad_input = input_for(bad, rows),
+                 good_input = input_for(good, rows);
+      batching::BatchOutput out;
+      ASSERT_TRUE(spec.executor->execute(
+          {bad_first ? std::vector<batching::Input>{bad_input, good_input}
+                     : std::vector<batching::Input>{good_input, bad_input}},
+          out));
+      const auto& error = out.outputs.at(bad_first ? 0 : 1);
+      const auto& peer = out.outputs.at(bad_first ? 1 : 0);
+      ASSERT_TRUE(error && peer);
+      EXPECT_EQ(error->sid, bad.sid);
+      EXPECT_TRUE(error->constraint_failed);
+      EXPECT_TRUE(error->tokens.empty());
+      EXPECT_EQ(cursor->position, 0u);
+      EXPECT_FALSE(spec.executor->clone(bad.sid, 1));
+      EXPECT_EQ(spec.target->frontier(bad.sid), to_position(prompt.size()));
+      EXPECT_TRUE(spec.target->sequences.at(bad.sid).verified.empty());
+      if (verify) {
+        EXPECT_EQ(
+            std::count(
+                spec.target->commits.begin(),
+                spec.target->commits.end(),
+                std::make_pair(bad.sid, std::vector<int32_t>{})),
+            1);
+      }
+      ASSERT_EQ(peer->sid, good.sid);
+      ASSERT_FALSE(peer->constraint_failed);
+      const size_t first = verify ? 1 : 0;
+      const size_t end = verify ? 6 : 1;
+      ASSERT_EQ(
+          peer->tokens,
+          (std::vector<batching::Token>(
+              natural.begin() + first, natural.begin() + end)));
+      EXPECT_EQ(spec.drafter->open_count(), 1);
+      spec.executor->close_session(bad.sid);
+      good.position = spec.target->frontier(good.sid);
+      ASSERT_EQ(good.position, to_position(prompt.size() + end - 1));
+      ASSERT_TRUE(
+          spec.executor->execute({{input_for(good, {natural[end - 1]})}}, out));
+      ASSERT_TRUE(out.outputs.at(0));
+      EXPECT_EQ(
+          out.outputs[0]->tokens,
+          (std::vector<batching::Token>(
+              natural.begin() + end, natural.begin() + end + 5)));
+      EXPECT_TRUE(spec.drafter->errors.empty());
+    }
+  }
+}
+
+// A local provider outcome is safe only after its target verify has really
+// been abandoned. A cache that cannot settle it is still a failed batch.
+TEST(SpeculativeExecutorTest, FailedConstraintRollbackRemainsABatchFailure) {
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.shape.assign(kVocab, 0.f); });
+  auto bad = open(*spec.executor), healthy = open(*spec.executor);
+  const auto prompt = tokens(4);
+  ASSERT_TRUE(turn(*spec.executor, {&bad, &healthy}, {prompt, prompt}, 1));
+  batching::SamplingParams params;
+  params.constraint =
+      std::make_shared<UnavailableCursor>(UnavailableCursor::At::Fork);
+  spec.executor->set_sampling(bad.sid, params, 17);
+  spec.target->fail_abandon = bad.sid;
+  batching::BatchOutput out;
+  EXPECT_FALSE(spec.executor->execute(
+      {{input_for(bad, {*bad.pending}),
+        input_for(healthy, {*healthy.pending})}},
+      out));
+  EXPECT_FALSE(out.refused);
+  EXPECT_FALSE(out.outputs.at(0));
+  EXPECT_FALSE(out.outputs.at(1));
+  EXPECT_TRUE(spec.target->sequences.at(healthy.sid).verified.empty());
+}
+
+TEST(SpeculativeExecutorTest, MaskClassificationRequiresValidRawLogits) {
+  using Result = batching::TokenMask::ApplyResult;
+  const float inf = std::numeric_limits<float>::infinity();
+  batching::TokenMask mask;
+  ScriptConstraint cursor({0});
+  ASSERT_TRUE(mask.fill(cursor, 2));
+  float legal_has_no_mass[] = {-inf, 1.f};
+  EXPECT_EQ(mask.apply_checked(legal_has_no_mass, 2), Result::NoCandidate);
+  for (float invalid : {-inf, inf, std::numeric_limits<float>::quiet_NaN()}) {
+    float invalid_target[] = {-inf, invalid};
+    EXPECT_EQ(mask.apply_checked(invalid_target, 2), Result::InvalidLogits);
+  }
+}
+
+TEST(
+    SpeculativeExecutorTest,
+    ConstraintCapabilityRequiresPlainAndMaskedVerifyDraws) {
+  Spec plain_unsupported;
+  EXPECT_FALSE(plain_unsupported.executor->supports_token_constraints());
+  Spec eager([](ToyTarget& t, ToyDrafter&) {
+    t.shape.assign(kVocab, 0.0f);
+    t.eager_draws = true;
+  });
+  EXPECT_FALSE(eager.executor->supports_token_constraints());
+  for (Spec* spec : {&plain_unsupported, &eager}) {
+    auto stream = open(*spec->executor);
+    batching::SamplingParams params;
+    params.constraint =
+        std::make_shared<ScriptConstraint>(std::vector<batching::Token>{7});
+    spec->executor->set_sampling(stream.sid, params, 17);
+    batching::BatchOutput out;
+    EXPECT_FALSE(
+        spec->executor->execute({{input_for(stream, tokens(2))}}, out));
+    EXPECT_EQ(spec->target->runs, 0);
+    EXPECT_EQ(spec->target->verify_calls(), 0);
+    EXPECT_EQ(spec->target->frontier(stream.sid), 0);
+  }
 }
 
 TEST(SpeculativeExecutorTest, IdleMaintenanceReachesTheBase) {

@@ -81,6 +81,9 @@ class NativeDFlashExecutor final
   // the base fails to load or compile, and logs why. Later calls return the
   // first call's result, or throw what it threw.
   bool initialize() override;
+  bool supports_token_constraints() const override {
+    return true;
+  }
   // The base's widest call, from its package before initialize(), as a
   // NativeExecutor on the same base reports it; initialize() refuses a base
   // that serves other limits.

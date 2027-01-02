@@ -19,9 +19,7 @@ include(${EXECUTORCH_ROOT}/tools/cmake/Utils.cmake)
 
 set(_common_include_directories ${EXECUTORCH_ROOT}/..)
 # Vendored single-include nlohmann/json for the worker protocol (no new dep).
-set(_json_include
-    ${EXECUTORCH_ROOT}/extension/llm/tokenizers/third-party/json/single_include
-)
+set(_json_include ${EXECUTORCH_ROOT}/third-party/json/single_include)
 
 # executorch
 list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_CURRENT_BINARY_DIR}/../../..)
@@ -76,7 +74,8 @@ target_include_directories(
   multiplexed_worker PUBLIC ${_common_include_directories} ${_json_include}
 )
 target_link_libraries(
-  multiplexed_worker PUBLIC extension_llm_serving Threads::Threads
+  multiplexed_worker PUBLIC extension_llm_serving extension_llm_batching
+                            Threads::Threads
 )
 
 if(NOT TARGET GTest::gtest)
@@ -88,7 +87,10 @@ if(NOT TARGET GTest::gtest)
     )
   endif()
 endif()
-add_executable(test_multiplexed_worker test/test_multiplexed_worker.cpp)
+add_executable(
+  test_multiplexed_worker test/test_multiplexed_worker.cpp
+                          test/test_labeled_text.cpp
+)
 target_include_directories(test_multiplexed_worker PRIVATE ${_json_include})
 target_link_libraries(
   test_multiplexed_worker PRIVATE multiplexed_worker GTest::gtest
