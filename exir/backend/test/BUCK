@@ -486,3 +486,14 @@ fbcode_target(_kind = runtime.python_test,
         "//pytorch/ao:torchao",
     ],
 )
+
+fbcode_target(_kind = runtime.python_test,
+    name = "test_operator_support",
+    srcs = [
+        "test_operator_support.py",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/exir/backend:operator_support",
+    ],
+)
