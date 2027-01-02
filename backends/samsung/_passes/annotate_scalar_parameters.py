@@ -26,23 +26,46 @@ class AnnotateScalarParametersPass(ExportPass):
         exir_ops.edge.aten.div.Tensor,
         exir_ops.edge.aten.sub.Tensor,
         exir_ops.edge.aten.pow.Tensor_Tensor,
+        exir_ops.edge.aten.where.self,
     }
 
     def __init__(self, edge_program: ExportedProgram):
         super().__init__()
         self.edge_program = edge_program
 
+    def _is_param(self, node: torch.fx.Node) -> bool:
+        return node.op in ("placeholder", "get_attr") and is_param_node(
+            self.edge_program, node
+        )
+
+    @staticmethod
+    def _fits_qparams(value: torch.Tensor, qparams) -> bool:
+        """True if per-tensor qparams can represent the finite ``value``."""
+        key = QuantConstants.QUANT_KEY
+        scale = torch.as_tensor(qparams[key.scale], dtype=torch.float64).reshape(-1)
+        zero_point = torch.as_tensor(
+            qparams[key.zero_point], dtype=torch.float64
+        ).reshape(-1)
+        if scale.numel() != 1 or not torch.isfinite(value).all():
+            return False
+        q_dtype = qparams[key.quant_dtype]
+        quant_min = qparams.get(key.quant_min, torch.iinfo(q_dtype).min)
+        quant_max = qparams.get(key.quant_max, torch.iinfo(q_dtype).max)
+        q = torch.round(value.to(torch.float64) / scale) + zero_point
+        return bool(quant_min <= q.min() and q.max() <= quant_max)
+
     def annotate(self, graph_module: torch.fx.GraphModule):
         for node in graph_module.graph.nodes:
             if node.target not in self.TARGET_OPS or "quantize_attrs" not in node.meta:
                 continue
-            input0, input1 = node.all_input_nodes[0], node.all_input_nodes[1]
-            if input0.op not in ("placeholder", "get_attr") or not is_param_node(
-                self.edge_program, input0
-            ):
-                if input1.op not in ("placeholder", "get_attr") or not is_param_node(
-                    self.edge_program, input1
-                ):
+            if node.target == exir_ops.edge.aten.where.self:
+                # where.self(condition, self, other): the condition is a bool
+                # mask, so the scalar sits in one of the two value inputs.
+                input0, input1 = node.args[1], node.args[2]
+            else:
+                input0, input1 = node.all_input_nodes[0], node.all_input_nodes[1]
+            if not self._is_param(input0):
+                if not self._is_param(input1):
                     continue
                 ifm_node, param_tensor_node = input0, input1
             else:
@@ -53,6 +76,13 @@ class AnnotateScalarParametersPass(ExportPass):
             if not param_tensor.shape:
                 if param_tensor_node.meta.get("quantize_attrs"):
                     # Already has complete qparams of its own, dtype range included.
+                    continue
+                if node.target == exir_ops.edge.aten.where.self:
+                    # Where needs both value inputs on one scale, so the
+                    # constant takes the other branch's qparams if they can
+                    # represent it; -inf or float32 min mask values cannot.
+                    if self._fits_qparams(param_tensor, quantize_attrs):
+                        param_tensor_node.meta["quantize_attrs"] = dict(quantize_attrs)
                     continue
                 zero_point = 0
                 scale = abs(float(param_tensor))

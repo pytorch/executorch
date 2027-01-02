@@ -26,6 +26,11 @@ class ConstantPadND(torch.nn.Module):
         return torch.nn.functional.pad(x, pad, mode="constant", value=0)
 
 
+class ConstantPadNDDefaultValue(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.ops.aten.constant_pad_nd.default(x, [0, 0, 1, 1])
+
+
 class TestConstantPadND(unittest.TestCase):
     def _test(self, module: torch.nn.Module, inputs):
         tester = SamsungTester(
@@ -45,3 +50,7 @@ class TestConstantPadND(unittest.TestCase):
     def test_fp32_constant_pad_nd(self):
         inputs = (torch.randn(1, 6, 8, 16),)
         self._test(ConstantPadND(), inputs)
+
+    def test_fp32_constant_pad_nd_default_value(self):
+        inputs = (torch.randn(1, 6, 8, 16),)
+        self._test(ConstantPadNDDefaultValue(), inputs)
