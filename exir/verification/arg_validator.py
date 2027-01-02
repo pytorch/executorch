@@ -105,8 +105,15 @@ class EdgeOpArgValidator(torch.fx.Interpreter):
 
         ret_index = 0
         kernel_rets = self.node.meta["val"]
+        # A single Tensor[] return is one schema return, not multiple returns.
+        returns = target._schema.returns
+        single_tensor_list = (
+            len(returns) == 1 and returns[0].type == torch.ListType.ofTensors()
+        )
         ret_iter = iter(
-            kernel_rets if isinstance(kernel_rets, Sequence) else [kernel_rets]
+            kernel_rets
+            if isinstance(kernel_rets, Sequence) and not single_tensor_list
+            else [kernel_rets]
         )
         for schema_ret in target._schema.returns:
             name = schema_ret.name if schema_ret.name else f"__ret_{ret_index}"
