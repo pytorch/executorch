@@ -26,6 +26,7 @@ from .framing import (
     FenceTracker,
     HEADER_RE,
     IDENT,
+    MESSAGE_CONTROL,
     RECIPIENT,
     recipient_headers,
     TERMINATORS,
@@ -623,6 +624,42 @@ class _RangeStream:
             # signature to the framing cursor as lookahead. It stays visible.
             self._stable = max(self._stable, end)
         return self.spans, self._stable
+
+
+class SelectiveInitialParser(ToolStreamingParser):
+    """Stream only the authenticated initial reserved channel's plain prefix.
+
+    The v1 worker masks the initial header, or the frontend supplies an exact
+    verified prefill. Subsequent controls in free text are not authenticated
+    by the text stream. Stop feeding before any '<' in the body.
+    """
+
+    def __init__(self, parser):
+        self._parser = parser
+        self._header = ""
+        self._frozen = False
+
+    def feed(self, text):
+        if self._frozen:
+            return []
+        prefix = ""
+        if self._header is not None:
+            text = self._header + text
+            for name in ("self", "commentary", "user"):
+                header = f" to={name}{MESSAGE_CONTROL}"
+                if text.startswith(header):
+                    prefix, text = header, text[len(header) :]
+                    self._header = None
+                    break
+                if header.startswith(text):
+                    self._header = text
+                    return []
+            else:
+                self._frozen = True
+                return []
+        safe, marker, _ = text.partition("<")
+        self._frozen = bool(marker)
+        return self._parser.feed(prefix + safe)
 
 
 class MuseGlimmerToolReasoningParser(ToolStreamingParser):

@@ -5,6 +5,7 @@
 
 """Muse's template, tool-name translation, and tool-result ordering."""
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -144,6 +145,30 @@ class MuseGlimmerChatTemplate(ChatTemplate):
         if "chat_template" not in kwargs and hf_tokenizer_path:
             kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
+
+    @cached_property
+    def supports_atem_grammar(self):
+        text = self.chat_template_str()
+        if not isinstance(text, str):
+            return False
+        if text == Path(__file__).with_suffix(".jinja").read_text():
+            return True
+        # Stock tokenizers/glimmer_{1_0,1_5}/chat_template.jinja from
+        # meta-models/muse-inference v0.1.0rc8 (df73495d). A similar-looking
+        # Jinja template can transform or omit tools despite the same preamble.
+        return hashlib.sha256(text.encode()).hexdigest() in {
+            "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678",
+            "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+        }
+
+    def atem_grammar(self, names, preamble):
+        from .selective_atem import build_descriptor
+
+        if not self.supports_atem_grammar:
+            raise ValueError(
+                "Unsupported chat template for constrained ATEM generation"
+            )
+        return build_descriptor(self._hf, names, preamble)
 
     @cached_property
     def _reasoning_markers(self):

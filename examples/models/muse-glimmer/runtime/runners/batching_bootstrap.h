@@ -7,13 +7,17 @@
  */
 #pragma once
 
+#include <executorch/examples/llm_server/cpp/multiplexed_worker.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/extension/llm/serving/serving_runtime.h>
 #include <gflags/gflags.h>
 #include <pytorch/tokenizers/tokenizer.h>
 
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <string>
 
 DECLARE_string(backend);
 DECLARE_string(backend_dir);
@@ -32,10 +36,13 @@ struct MuseGlimmerBatchingRuntime {
   std::unique_ptr<tokenizers::Tokenizer> tokenizer;
   MuseGlimmerBackend backend;
   std::unique_ptr<serving::ServingRuntime> runtime;
+  std::optional<executorch::examples::llm_server::GenerationConstraintProvider>
+      constraint_provider;
 };
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime(
     std::optional<int> offgraph_initial_capacity = std::nullopt,
-    bool reject_truncated_completion = false);
+    bool reject_truncated_completion = false,
+    bool enable_atem_grammar = false);
 
 } // namespace executorch::extension::llm

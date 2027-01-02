@@ -179,10 +179,60 @@ Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
 or newer; with transformers 4 the launcher refuses at startup.
 Install it with `pip install 'transformers>=5'` after the serving requirements.
 
-Send `"stream": true` for streaming responses. With `--tool-parser atem` and
-active tools (`tool_choice` unset or `"auto"`), ordinary answer text streams as
-soon as it cannot be tool markup or a partial control token. An explicit `stop`
-or `ignore_eos: true` keeps visible text buffered until final extraction.
+### Constrain ATEM tool-call framing (opt-in)
+
+Build the worker with `-DEXECUTORCH_BUILD_LLGUIDANCE=ON` and a pinned native SDK
+(see [the LLGuidance build instructions](../../../extension/llm/llguidance/README.md)).
+See [Glimmer's ATEM adapter](serving/SELECTIVE_ATEM.md)
+for the model protocol and the streaming contract.
+Add `--tool-parser atem --constrain-atem` to `serve_batching`; keep `--dflash`
+when serving a DFlash export. No model re-export is required just to add the
+constraint. The grammar is not applied unless the feature is enabled. A worker that cannot enforce it is rejected at startup.
+
+For requests with tools and `tool_choice` omitted or `auto`, the model can
+still reason, write commentary, and answer normally. If it selects a tool
+recipient it must produce a complete ATEM invocation naming the same tool.
+A second call starts a new recipient message. `--preserve-tool-names` affects
+both the prompt and the grammar. The template and worker must use the same
+local tokenizer; custom templates and `ignore_eos` are not supported in this
+mode. Active constrained tool names must use nonempty dot-separated segments
+of ASCII letters, digits, `_` or `-`. If any name cannot be represented or two
+names collide after formatting, the request returns 400 identifying the tool
+in the input list; rename or remove it to use the remaining tools. No tools
+are silently omitted. Requests without active tools do not use the grammar.
+
+This constrains framing, **not** every JSON Schema rule. For example, correctly
+framed calls can still contain a duplicate parameter or a value rejected by
+the schema. The final parser still validates the entire call set, and a hard
+cutoff or cancellation never makes an incomplete call executable. A token
+budget ending partway through a valid multibyte character in a tool argument
+returns `length` with no calls. Malformed argument bytes are an
+`invalid_tool_output` error, not a repaired string. This option
+does not add support for required or named `tool_choice` or JSON answer formats.
+
+Send `"stream": true` for streaming responses. With selective constraints, the
+worker labels committed text by channel; reasoning, commentary and answers can
+stream before completion, and a visible stop suppresses further output without
+publishing partial calls. If a model stop leaves an unresolved reply or tool
+transition in private reasoning, earlier commentary is not a successful result:
+clients must handle `invalid_tool_output` even after receiving content deltas.
+A later well-formed call is not returned if the worker observed a possible
+missing earlier tool call in private fenced reasoning. Run matching worker and
+server versions: selective mode requires `supports_atem_atomic_tool_sets`.
+An explicit stop string inside a verified tool argument is data in this mode;
+only user-visible text or commentary triggers it. The ordinary raw-text stop
+can truncate that same call instead. A stray dedicated MESSAGE or START in
+public prose is omitted from display, not treated as a new channel. At an
+eligible line start it also takes up no Markdown indentation, so a properly
+closed code example does not swallow the next independently framed tool call.
+If such a spelling appears, SSE can defer the ambiguous suffix until it receives the
+original IDs; already-sent text is not repeated.
+
+The following describes **unconstrained** ATEM
+parsing. With `--tool-parser atem` and active tools (`tool_choice` unset or
+`"auto"`), ordinary answer text streams as soon as it cannot be tool markup or
+a partial control token. An explicit `stop` or `ignore_eos: true` keeps visible
+text buffered until final extraction.
 Enabled reasoning can still stream across a request-stop string inside an established
 `to=self` body: only visible answer text can trigger a request stop. A match inside
 an unfinished recipient header is provisional; it does not cancel generation.

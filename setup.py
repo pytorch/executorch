@@ -342,6 +342,7 @@ _CI_ENTRY_POINTS = (
     "executorch.backends.mlx.test.test_slot_recycling",
     "executorch.backends.samsung.test.utils.run_tests",
     "executorch.backends.test.suite.generate_markdown_summary_json",
+    "executorch.examples.models.muse_glimmer.tests.atem_reference_gate",
     "executorch.examples.models.muse_glimmer.tests.gen_prompt_golden",
     "executorch.examples.models.muse_glimmer.tests.test_mlx_pipeline",
     "executorch.examples.models.muse_glimmer.tests.test_prompt_tokens",

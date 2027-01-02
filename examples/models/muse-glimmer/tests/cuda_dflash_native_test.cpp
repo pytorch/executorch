@@ -6,12 +6,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 #include <cuda_runtime.h>
+#include <executorch/backends/cuda/batching/token_mask_rows.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
+#include <executorch/extension/llm/batching/token_constraint.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -143,6 +145,21 @@ struct CudaDFlashTestPeer {
         96,
         128,
         0));
+  }
+  // Deliberately fail raw validation before the first target callback. Any
+  // borrowed speculative cursor must be finished when verify returns.
+  static bool invalid_target_step(
+      DFlash& executor,
+      b::SessionId owner,
+      const b::TokenConstraint& initial) {
+    DFlash::RawStep step;
+    step.tokens.assign(
+        executor.proposals_ + 1, 7); // Positions intentionally absent.
+    std::vector<Tokens> proposals(1, Tokens(executor.proposals_, 7));
+    DFlash::Cursors cursors;
+    cursors.push_back(initial.fork());
+    std::vector<cuda_dflash_detail::Burst> bursts;
+    return executor.verify(step, {owner}, proposals, cursors, bursts);
   }
   static int frontier(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).frontier;
@@ -1573,6 +1590,459 @@ TEST(CudaDFlash2Native, SequencePackedGreedyMatchesTargetOnly) {
 TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
   SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
   check_owners_commit_different_accepted_prefixes(dir);
+}
+
+class ScriptConstraint final : public b::TokenConstraint {
+ public:
+  bool supports_background_preparation() const override {
+    return true;
+  }
+  std::thread::id origin = std::this_thread::get_id();
+  std::shared_ptr<std::atomic<size_t>> background_fills =
+      std::make_shared<std::atomic<size_t>>(0);
+  explicit ScriptConstraint(Tokens tokens) : tokens_(std::move(tokens)) {}
+  std::unique_ptr<TokenConstraint> fork() const override {
+    return std::make_unique<ScriptConstraint>(*this);
+  }
+  bool accept(b::Token token) override {
+    if (terminated() || token != tokens_[position_]) {
+      return false;
+    }
+    ++position_;
+    return true;
+  }
+  bool terminated() const override {
+    return position_ == tokens_.size();
+  }
+  bool fill_mask(int32_t* words, size_t n) const override {
+    if (origin != std::this_thread::get_id())
+      ++*background_fills;
+    if (terminated() || tokens_[position_] >= n * 32) {
+      return false;
+    }
+    std::fill_n(words, n, 0);
+    words[tokens_[position_] / 32] = uint32_t{1} << (tokens_[position_] % 32);
+    return true;
+  }
+
+ private:
+  Tokens tokens_;
+  size_t position_ = 0;
+};
+
+template <typename T>
+void check_packed_mask(aten::ScalarType type) {
+  // Two selected owners and a padded forward row. The constrained request
+  // crosses both the sign bit and the last (partial) mask word.
+  constexpr int vocab = 37;
+  constexpr int rows = 2;
+  std::vector<T> source(3 * vocab, T(3.0f));
+  const auto stream = executorch::extension::cuda::getCallerStream().value_or(
+      cudaStreamPerThread);
+  for (bool device : {false, true}) {
+    SCOPED_TRACE(device ? "device" : "host");
+    TensorPtr inputs;
+    if (device) {
+      void* buf = nullptr;
+      const auto bytes = source.size() * sizeof(T);
+      ASSERT_EQ(cudaMalloc(&buf, bytes), cudaSuccess);
+      inputs = executorch::extension::from_blob(
+          buf,
+          {1, 3, vocab},
+          type,
+          aten::Device(aten::DeviceType::CUDA, 0),
+          [](void* p) { cudaFree(p); });
+      ASSERT_EQ(
+          cudaMemcpyAsync(
+              buf, source.data(), bytes, cudaMemcpyHostToDevice, stream),
+          cudaSuccess);
+    } else {
+      inputs = executorch::extension::make_tensor_ptr({1, 3, vocab}, source);
+    }
+    for (b::Token legal : {31, 36}) {
+      cb::TokenMaskRows current(rows, vocab);
+      ScriptConstraint state({legal});
+      ASSERT_TRUE(current.fill(1, &state));
+      TensorPtr result;
+      ASSERT_TRUE(current.apply(*inputs, result));
+      ASSERT_TRUE(result);
+      ASSERT_EQ(result->numel(), rows * vocab);
+      std::vector<T> actual(result->numel());
+      ASSERT_EQ(
+          cudaMemcpyAsync(
+              actual.data(),
+              result->const_data_ptr(),
+              result->nbytes(),
+              cudaMemcpyDefault,
+              stream),
+          cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      for (int i = 0; i < rows * vocab; ++i) {
+        EXPECT_EQ(
+            float(actual[i]),
+            i < vocab || i % vocab == static_cast<int>(legal)
+                ? 3.0f
+                : -std::numeric_limits<float>::infinity());
+      }
+    }
+    cb::TokenMaskRows unrestricted(rows, vocab);
+    TensorPtr unchanged;
+    ASSERT_TRUE(unrestricted.apply(*inputs, unchanged));
+    EXPECT_FALSE(unchanged);
+
+    // The first constrained row has legal mass. The only allowed logit in
+    // the second row is invalid (or leaves no mass at all).
+    cb::TokenMaskRows checked(rows, vocab);
+    ScriptConstraint state({31});
+    ASSERT_TRUE(checked.fill(0, &state));
+    ASSERT_TRUE(checked.fill(1, &state));
+    for (float x :
+         {-std::numeric_limits<float>::infinity(),
+          std::numeric_limits<float>::infinity(),
+          std::numeric_limits<float>::quiet_NaN()}) {
+      T invalid(x);
+      ASSERT_EQ(
+          cudaMemcpyAsync(
+              inputs->template mutable_data_ptr<T>() + vocab + 31,
+              &invalid,
+              sizeof(T),
+              cudaMemcpyDefault,
+              stream),
+          cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      TensorPtr ignored;
+      EXPECT_FALSE(checked.apply(*inputs, ignored));
+      // A verifier rejecting the first proposal has a valid correction;
+      // accepting it would reach the undefined next distribution.
+      ASSERT_TRUE(checked.apply(*inputs, ignored, /*tentative=*/true));
+      EXPECT_TRUE(checked.valid_prefix(0, 1));
+      EXPECT_FALSE(checked.valid_prefix(0, 2));
+    }
+    checked.discard(1);
+    TensorPtr safe;
+    ASSERT_TRUE(checked.apply(*inputs, safe));
+    T ignored_logit;
+    ASSERT_EQ(
+        cudaMemcpyAsync(
+            &ignored_logit,
+            safe->template const_data_ptr<T>() + vocab + 31,
+            sizeof(T),
+            cudaMemcpyDefault,
+            stream),
+        cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(float(ignored_logit), 0.0f);
+  }
+  cb::TokenMaskRows mask(rows, vocab);
+  ScriptConstraint padding_only({63});
+  EXPECT_FALSE(mask.fill(1, &padding_only));
+}
+
+TEST(CudaTokenMask, DenseHostAndDeviceRowsAtWordAndVocabularyBoundaries) {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+    GTEST_SKIP() << "CUDA device required";
+  }
+  cudaStream_t stream;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  {
+    executorch::extension::cuda::CallerStreamGuard guard(stream);
+    check_packed_mask<float>(aten::ScalarType::Float);
+    check_packed_mask<aten::Half>(aten::ScalarType::Half);
+    check_packed_mask<aten::BFloat16>(aten::ScalarType::BFloat16);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaDFlash2Native, TargetFailureJoinsPendingMaskPreparation) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend->executor);
+  ASSERT_TRUE(executor.initialize());
+  auto sid = executor.open_session();
+  ASSERT_TRUE(sid);
+  b::SamplingParams policy{0.8f, 1.0f, 0};
+  auto cursor = std::make_shared<ScriptConstraint>(Tokens{7, 7, 7, 7});
+  policy.constraint = cursor;
+  executor.set_sampling(*sid, policy, 123);
+  EXPECT_FALSE(Peer::invalid_target_step(executor, *sid, *cursor));
+  const char* setting = std::getenv("ET_CUDA_DFLASH_OVERLAP_MASKS");
+  // No callback was entered; only a properly joined, independent lane can
+  // have completed all four mask fills after the raw target refused the step.
+  EXPECT_EQ(
+      cursor->background_fills->load(),
+      ET_HAS_EXCEPTIONS && setting && std::string_view(setting) == "1" ? 4u
+                                                                       : 0u);
+  EXPECT_FALSE(cursor->terminated());
+  Peer::check(executor, *sid, 0);
+}
+
+TEST(CudaDFlash2Native, PerRequestGrammarAcrossVerifyPoliciesAndPendingDecode) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  rt::runtime_init();
+  const auto fixture = std::string(dir) + "/controlled";
+  for (const bool speculate : {false, true}) {
+    auto backend = create_dflash2_fixture(
+        fixture, speculate ? std::optional{3} : std::nullopt);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = *backend->executor;
+    ASSERT_TRUE(executor.supports_token_constraints());
+    ASSERT_TRUE(executor.initialize());
+    for (auto sampling :
+         {b::SamplingParams{},
+          b::SamplingParams{0.8f, 1.0f, 2},
+          b::SamplingParams{0.8f, 0.95f, 64},
+          b::SamplingParams{0.8f, 1.0f, 0}}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "speculate=" << speculate
+                               << " temperature=" << sampling.temperature
+                               << " top_k=" << sampling.top_k);
+      // Forces anchor 8 against prompt 7, then three accepted 8s, a bonus
+      // switched to 7, a forbidden proposal after the pending 7, and a
+      // terminal 8 accepted inside a speculative block (no spurious bonus).
+      const Tokens script{8, 8, 8, 8, 7, 8, 8};
+      auto matcher = std::make_shared<ScriptConstraint>(script);
+      sampling.constraint = matcher;
+      const auto constrained = executor.open_session();
+      const auto plain = executor.open_session();
+      ASSERT_TRUE(constrained && plain);
+      executor.set_sampling(*constrained, sampling, 123);
+      // Sampled rounds mix rejection and Gumbel in the same preamble and
+      // verification batch. With this prompt these unmasked policies pick 8.
+      const auto other = sampling.temperature == 0.0f
+          ? b::SamplingParams{}
+          : b::SamplingParams{0.01f, 1.0f, sampling.top_k == 0 ? 1 : 0};
+      executor.set_sampling(*plain, other, 123);
+      b::BatchInput batch{
+          {input(*plain, 0, {2, 8}), input(*constrained, 0, {1, 7})}};
+      size_t generated = 0;
+      int next_plain = 2;
+      size_t rounds = 0;
+      while (!matcher->terminated()) {
+        b::BatchOutput out;
+        ASSERT_TRUE(executor.execute(batch, out));
+        ASSERT_EQ(out.outputs.size(), 2u);
+        const auto& normal = out.outputs[rounds == 0 ? 0 : 1];
+        const auto& masked = out.outputs[rounds == 0 ? 1 : 0];
+        ASSERT_TRUE(normal && masked);
+        EXPECT_EQ(
+            normal->tokens, Tokens(speculate ? (rounds == 0 ? 5 : 4) : 1, 8));
+        if (speculate) {
+          const size_t expected_widths[] = {5, 1, 1};
+          ASSERT_LT(rounds, std::size(expected_widths));
+          EXPECT_EQ(masked->tokens.size(), expected_widths[rounds]);
+        }
+        ASSERT_FALSE(masked->tokens.empty());
+        for (auto t : masked->tokens) {
+          ASSERT_LT(generated, script.size());
+          EXPECT_EQ(t, script[generated++]);
+          ASSERT_TRUE(matcher->accept(t)); // As Runner retains the output.
+        }
+        if (speculate) {
+          Peer::check(
+              static_cast<DFlash&>(executor), *constrained, 1 + generated);
+        }
+        next_plain += normal->tokens.size();
+        batch = {
+            {input(*constrained, 1 + generated, {masked->tokens.back()}),
+             input(*plain, next_plain - 1, {8})}};
+        ++rounds;
+      }
+      const char* overlap = std::getenv("ET_CUDA_DFLASH_OVERLAP_MASKS");
+      EXPECT_EQ(
+          matcher->background_fills->load() != 0,
+          ET_HAS_EXCEPTIONS && speculate && sampling.temperature > 0.0f &&
+              overlap && std::string_view(overlap) == "1");
+      EXPECT_EQ(generated, script.size());
+      executor.close_session(*plain);
+      executor.close_session(*constrained);
+    }
+  }
+}
+
+// The controlled draft at anchor 7 proposes [7, 8, 8]. Both 7 and 8 are
+// grammar-legal; only the target knows that it will reject the second token.
+class BadPrefixConstraint final : public b::TokenConstraint {
+ public:
+  bool supports_background_preparation() const override {
+    return true;
+  }
+  BadPrefixConstraint(b::Token bad, bool failed_fill)
+      : bad_(bad), failed_fill_(failed_fill) {}
+  std::unique_ptr<TokenConstraint> fork() const override {
+    return std::make_unique<BadPrefixConstraint>(*this);
+  }
+  bool terminated() const override {
+    return false;
+  }
+  bool accept(b::Token t) override {
+    if (t != 7 && t != 8)
+      return false;
+    ++position_;
+    last_ = t;
+    return true;
+  }
+  bool fill_mask(int32_t* words, size_t n) const override {
+    std::fill_n(words, n, 0);
+    if (position_ >= 2 && last_ == bad_)
+      return !failed_fill_;
+    words[0] = (1 << 7) | (position_ ? (1 << 8) : 0);
+    return true;
+  }
+
+ private:
+  b::Token bad_, last_ = 0;
+  bool failed_fill_;
+  int position_ = 0;
+};
+
+TEST(CudaDFlash2Native, OnlyReachedVerifierRowsNeedAValidDistribution) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  rt::runtime_init();
+  const auto fixture = std::string(dir) + "/controlled";
+  for (auto policy :
+       {b::SamplingParams{},
+        b::SamplingParams{0.05f, 1.0f, 1},
+        b::SamplingParams{0.05f, 1.0f, 0}}) {
+    auto backend = create_dflash2_fixture(fixture, 3);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = static_cast<DFlash&>(*backend->executor);
+    ASSERT_TRUE(executor.initialize());
+    for (bool failed_fill : {false, true}) {
+      auto sid = executor.open_session();
+      ASSERT_TRUE(sid);
+      policy.constraint = std::make_shared<BadPrefixConstraint>(8, failed_fill);
+      executor.set_sampling(*sid, policy, 123);
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute({{input(*sid, 0, {1, 7})}}, out));
+      ASSERT_TRUE(out.outputs.at(0));
+      EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7, 7}));
+      Peer::check(executor, *sid, 4);
+      executor.close_session(*sid);
+    }
+    auto sid = executor.open_session();
+    ASSERT_TRUE(sid);
+    policy.constraint = std::make_shared<BadPrefixConstraint>(7, false);
+    executor.set_sampling(*sid, policy, 123);
+    b::BatchOutput out;
+    EXPECT_TRUE(executor.execute({{input(*sid, 0, {1, 7})}}, out));
+    ASSERT_TRUE(out.outputs.at(0));
+    EXPECT_TRUE(out.outputs[0]->constraint_failed);
+    EXPECT_TRUE(out.outputs[0]->tokens.empty());
+    EXPECT_TRUE(Peer::poisoned(executor, *sid));
+    executor.close_session(*sid);
+  }
+}
+
+// A routine unavailable provider result, selected by prefix length rather
+// than by any property of the user's input or the target logits.
+class MaskUnavailableAt final : public b::TokenConstraint {
+ public:
+  explicit MaskUnavailableAt(size_t at) : at_(at) {}
+  bool supports_background_preparation() const override {
+    return true;
+  }
+  std::unique_ptr<TokenConstraint> fork() const override {
+    return std::make_unique<MaskUnavailableAt>(*this);
+  }
+  bool terminated() const override {
+    return false;
+  }
+  bool accept(b::Token) override {
+    ++count_;
+    return true;
+  }
+  bool fill_mask(int32_t* words, size_t n) const override {
+    if (count_ == at_)
+      return false;
+    std::fill_n(words, n, -1);
+    return true;
+  }
+
+ private:
+  size_t at_, count_ = 0;
+};
+
+TEST(CudaDFlash2Native, ConstraintUnavailableDoesNotAbortHealthyOwner) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3, 4);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend->executor);
+  ASSERT_TRUE(executor.initialize());
+  // Fail during the target preamble, the first verification, or the next
+  // pending-decode verification. Neighbor tokens and both cache frontiers
+  // continue to match the ordinary controlled greedy/sampled fixture.
+  for (auto policy :
+       {b::SamplingParams{},
+        b::SamplingParams{0.05f, 1.0f, 1},
+        b::SamplingParams{0.05f, 1.0f, 0}}) {
+    for (const size_t at : {0u, 1u, 5u}) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "at=" << at << " temperature=" << policy.temperature
+          << " top_k=" << policy.top_k);
+      auto bad = executor.open_session();
+      auto good = executor.open_session();
+      ASSERT_TRUE(bad && good);
+      executor.set_sampling(*good, policy, 123);
+      auto source = std::make_shared<MaskUnavailableAt>(at);
+      auto constrained = policy;
+      constrained.constraint = source;
+      executor.set_sampling(*bad, constrained, 123);
+      int pos = 0;
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(
+          {{input(*bad, 0, {1, 8}), input(*good, 0, {2, 8})}}, out));
+      ASSERT_TRUE(out.outputs.at(0) && out.outputs.at(1));
+      EXPECT_EQ(out.outputs[1]->tokens, Tokens(5, 8));
+      pos = 6;
+      if (at == 5) {
+        ASSERT_EQ(out.outputs[0]->tokens, Tokens(5, 8));
+        for (auto token : out.outputs[0]->tokens)
+          ASSERT_TRUE(source->accept(token));
+        ASSERT_TRUE(executor.execute(
+            {{input(*bad, pos, {8}), input(*good, pos, {8})}}, out));
+        ASSERT_TRUE(out.outputs.at(0) && out.outputs.at(1));
+        EXPECT_EQ(out.outputs[1]->tokens, Tokens(4, 8));
+        pos += 4;
+      }
+      EXPECT_TRUE(out.outputs[0]->constraint_failed);
+      EXPECT_TRUE(out.outputs[0]->tokens.empty());
+      EXPECT_TRUE(Peer::poisoned(executor, *bad));
+      EXPECT_FALSE(Peer::poisoned(executor, *good));
+      Peer::check(executor, *good, pos);
+      executor.close_session(*bad);
+      ASSERT_TRUE(executor.execute({{input(*good, pos, {8})}}, out));
+      ASSERT_TRUE(out.outputs.at(0));
+      EXPECT_EQ(out.outputs[0]->tokens, Tokens(4, 8));
+      Peer::check(executor, *good, pos + 4);
+      executor.close_session(*good);
+    }
+  }
+}
+
+TEST(CudaDFlash2Native, TerminalPreambleHasNoDraftOrBonus) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend->executor);
+  ASSERT_TRUE(executor.initialize());
+  auto sid = executor.open_session();
+  ASSERT_TRUE(sid);
+  b::SamplingParams policy;
+  policy.constraint = std::make_shared<ScriptConstraint>(Tokens{31});
+  executor.set_sampling(*sid, policy, 123);
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute({{input(*sid, 0, {1, 7})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{31}));
+  EXPECT_EQ(executor.stats().cycles, 0u);
+  Peer::check(executor, *sid, 2);
 }
 
 TEST(CudaDFlash2Native, SequencePackedOwnersCommitDifferentAcceptedPrefixes) {

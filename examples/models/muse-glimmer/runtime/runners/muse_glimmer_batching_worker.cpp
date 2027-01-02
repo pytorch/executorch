@@ -14,6 +14,11 @@
 #include <optional>
 #include <stdexcept>
 
+DEFINE_bool(
+    enable_atem_grammar,
+    false,
+    "Enable selective Glimmer ATEM constraints and output provenance (requires LLGuidance)");
+
 DEFINE_int32(
     offgraph_initial_capacity,
     -1,
@@ -70,9 +75,13 @@ int main(int argc, char** argv) {
       initial_capacity = FLAGS_offgraph_initial_capacity;
     }
     auto batching_runtime = llm::create_muse_glimmer_batching_runtime(
-        initial_capacity, /*reject_truncated_completion=*/true);
+        initial_capacity,
+        /*reject_truncated_completion=*/true,
+        FLAGS_enable_atem_grammar);
     executorch::examples::llm_server::MultiplexedWorkerConfig transport;
     transport.max_inflight_requests = FLAGS_max_inflight_requests;
+    transport.constraint_provider =
+        std::move(batching_runtime->constraint_provider);
     // The readiness field belongs to the ET_EXPERIMENTAL worker config.
     // @lint-ignore CLANGTIDY facebook-hte-Deprecated
     transport.supports_image =

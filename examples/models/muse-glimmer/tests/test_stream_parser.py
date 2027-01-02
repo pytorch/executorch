@@ -56,6 +56,34 @@ def test_atem_body_text_blocks_channel_switch(recipient, syntax):
     _check_chunks(trace, (reasoning or "", content))
 
 
+@pytest.mark.parametrize("recipient", ["self", "user"])
+def test_code_sample_after_doubled_message_at_every_chunk_boundary(recipient):
+    from executorch.examples.models.muse_glimmer.serving.framing import (
+        ASSISTANT_HEADER,
+        EOM,
+        MESSAGE_CONTROL,
+    )
+
+    example = "```text\nHello " + MESSAGE_CONTROL + " world\n```"
+    trace = (
+        f" to={recipient}"
+        + MESSAGE_CONTROL
+        + MESSAGE_CONTROL
+        + example
+        + EOM
+        + ASSISTANT_HEADER
+        + " to=user"
+        + MESSAGE_CONTROL
+        + "Done."
+    )
+    expected = (
+        (example, "Done.") if recipient == "self" else ("", example + "\n\nDone.")
+    )
+    reasoning, content = _extract_muse_glimmer_reasoning(trace)
+    assert (reasoning or "", content) == expected
+    _check_chunks(trace, expected)
+
+
 def test_composed_framing_is_independent_of_chunk_boundaries():
     from itertools import product
 

@@ -94,7 +94,15 @@ class CudaDFlashNativeTest(unittest.TestCase):
         self.run_cases([GREEDY, GROW_COMPACT], near_tie_gap(), "q4_gs32_zpf16")
 
     def test_packed_decode(self):
-        case = "CudaDFlash2Native.PackedOwnersCommitDifferentAcceptedPrefixes"
+        # Reuse the export for the constrained sampled paths as well as the
+        # unconstrained packed baseline. Exercise the default synchronous mask
+        # path regardless of the GPU worker's inherited environment.
+        cases = [
+            "CudaDFlash2Native.PackedOwnersCommitDifferentAcceptedPrefixes",
+            "CudaDFlash2Native.PerRequestGrammarAcrossVerifyPoliciesAndPendingDecode",
+            "CudaDFlash2Native.ConstraintUnavailableDoesNotAbortHealthyOwner",
+            "CudaDFlash2Native.OnlyReachedVerifierRowsNeedAValidDistribution",
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(
                 [
@@ -107,21 +115,25 @@ class CudaDFlashNativeTest(unittest.TestCase):
                 check=True,
             )
             report = Path(tmp) / "gtest.xml"
+            env = {**os.environ, "ET_MUSE_DFLASH2_TINY_DIR": tmp}
+            env.pop("ET_CUDA_DFLASH_OVERLAP_MASKS", None)
             subprocess.run(
                 [
                     os.environ["ET_MUSE_DFLASH_NATIVE_RUNNER"],
-                    f"--gtest_filter={case}",
+                    f"--gtest_filter={':'.join(cases)}",
                     f"--gtest_output=xml:{report}",
                 ],
-                env={**os.environ, "ET_MUSE_DFLASH2_TINY_DIR": tmp},
+                env=env,
                 check=True,
             )
-            cases = ET.parse(report).findall(".//testcase")
+            ran = ET.parse(report).findall(".//testcase")
             self.assertEqual(
-                [f"{c.get('classname')}.{c.get('name')}" for c in cases], [case]
+                sorted(f"{c.get('classname')}.{c.get('name')}" for c in ran),
+                sorted(cases),
             )
-            self.assertEqual(cases[0].get("status"), "run")
-            self.assertIsNone(cases[0].find("skipped"))
+            for case in ran:
+                self.assertEqual(case.get("status"), "run")
+                self.assertIsNone(case.find("skipped"))
 
 
 class NearTieEnvironmentTest(unittest.TestCase):

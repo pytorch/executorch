@@ -20,6 +20,21 @@ namespace aten = executorch::aten;
 namespace df = executorch::extension::llm::cuda_dflash_detail;
 using executorch::extension::llm::batching::Token;
 
+#if ET_HAS_EXCEPTIONS
+TEST(CudaDFlash, MaskLaneResourceFailureKeepsSerialPreparation) {
+  std::optional<std::unique_ptr<int>> slot;
+  int attempts = 0;
+  auto unavailable = [&]() -> std::unique_ptr<int> {
+    ++attempts;
+    throw std::system_error(
+        std::make_error_code(std::errc::resource_unavailable_try_again));
+  };
+  EXPECT_EQ(df::try_start_mask_lane(slot, unavailable), nullptr);
+  EXPECT_EQ(df::try_start_mask_lane(slot, unavailable), nullptr);
+  EXPECT_EQ(attempts, 1);
+}
+#endif
+
 TEST(CudaDFlash, IdleCompactionKeepsPollingTheLaterCache) {
   using executorch::extension::llm::batching::IdleMaintenanceResult;
   for (const bool target_fails_first : {false, true}) {

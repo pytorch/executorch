@@ -19,6 +19,7 @@ The legacy launcher and runners remain separate.
 
 import argparse
 import asyncio
+import filecmp
 import json
 import logging
 import math
@@ -53,6 +54,10 @@ from executorch.examples.models.muse_glimmer.serving.chat_template import (
 from executorch.examples.models.muse_glimmer.serving.stream_parser import (
     MuseGlimmerStreamParser,
     MuseGlimmerToolReasoningParser,
+)
+
+from executorch.examples.models.muse_glimmer.serving.worker_extension import (
+    GlimmerWireExtension,
 )
 
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -240,6 +245,12 @@ def _parse_args(argv=None):
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
+    parser.add_argument(
+        "--constrain-atem",
+        action="store_true",
+        help="Constrain Glimmer auto-tool turns with the native selective grammar worker. "
+        "Requires --tool-parser atem and a stock ATEM template.",
+    )
     legacy._add_template_arguments(parser)
     add_template_config_arguments(parser)
     parser.add_argument(
@@ -260,6 +271,8 @@ def _parse_args(argv=None):
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
+    if args.constrain_atem and args.tool_parser != "atem":
+        parser.error("--constrain-atem requires --tool-parser atem")
     _validate_limits(
         parser,
         args,
@@ -292,8 +305,25 @@ def _parse_args(argv=None):
     _validate_vision_flags(parser, args)
     _validate_backend(parser, args)
     _validate_paths(parser, args)
+    _validate_atem_tokenizer(parser, args)
     _check_vision_provenance(parser, args)
     return args
+
+
+def _validate_atem_tokenizer(parser, args):
+    if not args.constrain_atem:
+        return
+    worker_tokenizer = Path(args.tokenizer_path)
+    if worker_tokenizer.is_dir():
+        worker_tokenizer /= "tokenizer.json"
+    hf_tokenizer = Path(args.hf_tokenizer).expanduser() / "tokenizer.json"
+    if not hf_tokenizer.is_file() or not (
+        worker_tokenizer.samefile(hf_tokenizer)
+        or filecmp.cmp(worker_tokenizer, hf_tokenizer, shallow=False)
+    ):
+        parser.error(
+            "--constrain-atem requires the same local tokenizer.json for the worker and HF template"
+        )
 
 
 def _validate_image_byte_limits(parser, args):
@@ -493,6 +523,7 @@ def _worker_command(args):
         ("pte", args.model_path),
         ("tokenizer", args.tokenizer_path),
         ("backend", args.backend),
+        ("enable_atem_grammar", "true" if args.constrain_atem else None),
         ("dflash", str(args.dflash).lower()),
         ("dflash_n_draft", args.dflash_n_draft),
         ("max_sessions", args.max_sessions),
@@ -551,6 +582,7 @@ def build_app_from_args(args):
         async with capture_worker_logs() as stderr:
             worker = await spawn_multiplexed_worker(
                 _worker_command(args),
+                negotiate_extension=GlimmerWireExtension.from_ready,
                 stderr=stderr,
                 max_request_bytes=args.max_request_bytes,
                 max_message_bytes=_MAX_MESSAGE_BYTES,
@@ -570,6 +602,7 @@ def build_app_from_args(args):
                     max_image_bytes=args.max_image_bytes,
                     max_images=1 if getattr(args, "native_vision_ptn", None) else 8,
                     allow_video=worker.supports_video,
+                    constrain_atem=args.constrain_atem,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

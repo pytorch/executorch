@@ -45,3 +45,41 @@ def test_pending_recipient_header_at_every_cut(started, name, constraint):
 @pytest.mark.parametrize("name", [".edit", "edit..v2", "edit. ", "edit.é"])
 def test_invalid_dotted_recipient_is_not_pending(name):
     assert framing.pending_recipient_header("to=" + name, ()) is None
+
+
+@pytest.mark.parametrize("marker", [framing.MESSAGE_CONTROL, framing.START_CONTROL])
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_layout_control_preserves_only_eligible_indentation(marker, fence):
+    # Complete controls can consume no column, but cannot start a fresh line
+    # or turn two short runs into a fence. Both byte and character offsets are
+    # accounted for upstream; these positions are Python string offsets.
+    for prefix, indent, opens in [
+        ("", "", True),
+        (" ", "  ", True),
+        ("   ", " ", False),
+        ("\t", "", False),
+        ("Guide: ", "", False),
+    ]:
+        text = prefix + marker + indent + fence + "text\n"
+        for positions, expected in [
+            (None, opens),
+            ({len(prefix)}, opens),
+            (set(), False),
+        ]:
+            tracker = framing.FenceTracker(positions)
+            tracker.scan(text, 0, len(text))
+            assert tracker.in_fence == expected, (prefix, indent, positions)
+    split_run = fence[0] * 2 + marker + fence[0] + "\n"
+    tracker = framing.FenceTracker()
+    tracker.scan(split_run, 0, len(split_run))
+    assert not tracker.in_fence
+
+
+@pytest.mark.parametrize("marker", [framing.MESSAGE_CONTROL, framing.START_CONTROL])
+def test_control_inside_open_fence_keeps_closing_run_literal(marker):
+    tracker = framing.FenceTracker()
+    for line in ("```text\n", marker + "```\n"):
+        tracker.scan(line, 0, len(line))
+        assert tracker.in_fence
+    tracker.scan("```\n", 0, 4)
+    assert not tracker.in_fence

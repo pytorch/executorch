@@ -14,6 +14,7 @@ import base64
 import logging
 import os
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from executorch.examples.llm_server.python.chat_template import (
@@ -49,6 +50,10 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     recipient_bodies,
     wire_tool_name,
 )
+from executorch.examples.models.muse_glimmer.serving.selective_atem import (
+    checked_recipients,
+    extract_selective,
+)
 from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
     AtemToolCallDetector,
 )
@@ -57,7 +62,13 @@ from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
     ToolOutputBudget,
+    ToolOutputError,
     ToolSchema,
+)
+
+from executorch.examples.models.muse_glimmer.serving.worker_extension import (
+    AtemResult,
+    GlimmerWireExtension,
 )
 
 logger = logging.getLogger(__name__)
@@ -335,9 +346,31 @@ class MuseGlimmerServingChat(ServingChat):
         max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
         max_images: int = 1,
         allow_video: bool = False,
+        constrain_atem: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self._constrain_atem = constrain_atem
+        if constrain_atem:
+            if self._tool_detector_cls is not AtemToolCallDetector:
+                raise ValueError("--constrain-atem requires --tool-parser atem")
+            if (
+                not isinstance(self._template, ChatTemplate)
+                or not self._template.supports_atem_grammar
+            ):
+                raise ValueError(
+                    "--constrain-atem requires a stock Glimmer ATEM template"
+                )
+            wire = getattr(self._runtime, "model_extension", None)
+            if not isinstance(wire, GlimmerWireExtension) or not wire.selective:
+                raise ValueError(
+                    "--constrain-atem requires a selective ATEM worker advertising "
+                    "supports_atem_atomic_tool_sets; update the worker and server together"
+                )
+            if not wire.live:
+                logger.info(
+                    "Selective ATEM worker lacks live receipts: using conservative v5 streaming"
+                )
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
         self._allow_video = allow_video
@@ -376,14 +409,29 @@ class MuseGlimmerServingChat(ServingChat):
 
         return MuseGlimmerStreamParser.visible_ranges(preamble)
 
+    def _visible_stops(self, req):
+        if self._constrain_atem and self._tools_active(req):
+            # Native TextOutput removes stop IDs before decoding. A decoded
+            # spelling made from ordinary IDs is data, not a second raw stop.
+            return []
+        return super()._visible_stops(req)
+
+    def _response_content(self, req, text):
+        if self._constrain_atem and self._tools_active(req):
+            return self._visible_body(text, keep=self._stops)
+        return super()._response_content(req, text)
+
     def _visible_content(self, text: str) -> str:
+        return self._visible_body(text)
+
+    def _visible_body(self, text, keep=()):
         # The recipient-aware extractor already removed framing. Parsing the
         # resulting bodies again would reinterpret a quoted header at offset 0.
         cut = min(
             (
                 text.find(token)
                 for token in self._content_specials
-                if token not in CONTROLS and token in text
+                if token not in CONTROLS and token not in keep and token in text
             ),
             default=len(text),
         )
@@ -402,6 +450,156 @@ class MuseGlimmerServingChat(ServingChat):
         ):
             return self._tool_detector_cls.cutoff_boundary(text)
         return super()._tool_cutoff_boundary(text)
+
+    def _live_atem(self, req):
+        return (
+            self._constrain_atem
+            and self._tools_active(req)
+            and isinstance(
+                getattr(self._runtime, "model_extension", None), GlimmerWireExtension
+            )
+            and self._runtime.model_extension.live
+        )
+
+    async def _stream_tool_response(
+        self,
+        req,
+        generation,
+        stops,
+        stop_hit,
+        stats,
+        response,
+        tool_context,
+        preamble=None,
+    ):
+        if not self._live_atem(req):
+            async for delta in super()._stream_tool_response(
+                req,
+                generation,
+                stops,
+                stop_hit,
+                stats,
+                response,
+                tool_context,
+                preamble,
+            ):
+                yield delta
+            return
+        from .selective_stream import LiveProjection
+
+        projection = LiveProjection(
+            self._request_stops(req), self._return_reasoning(req)
+        )
+        raw, visible, reasoning = [], [], []
+        async for frame in generation:
+            raw.append(str(frame))
+            for delta in projection.feed(frame):
+                if delta.content:
+                    visible.append(delta.content)
+                if delta.reasoning_content:
+                    reasoning.append(delta.reasoning_content)
+                yield delta
+        # A cancelled worker cannot provide the terminal proof needed to
+        # authorize earlier tools. On a visible stop, drain without emitting.
+        # Actual disconnects still close the generation through _stream.
+        if (
+            not isinstance(stats.model_result, AtemResult)
+            or projection.seq != stats.model_result.stream_frames
+        ):
+            raise ToolOutputError("Incomplete live ATEM frame stream")
+        response.tool_calls, response.reasoning, response.content = (
+            self._extract_response(
+                req, "".join(raw), preamble=preamble, context=tool_context
+            )
+        )
+        last = self._finish_live_projection(
+            projection, response, tool_context, visible, reasoning
+        )
+        if last:
+            yield last
+
+    @staticmethod
+    def _finish_live_projection(projection, response, tool_context, visible, reasoning):
+        if projection.deferred:
+            # A public marker spelling can require terminal token IDs. Do not
+            # re-emit its already-streamed prefix (or any prior private deltas).
+            def remainder(value, emitted):
+                prefix = "".join(emitted)
+                value = value or ""
+                if not value.startswith(prefix):
+                    raise ToolOutputError(
+                        "Live ATEM prefix differs from terminal response"
+                    )
+                return value[len(prefix) :] or None
+
+            response.remaining_content = remainder(response.content, visible)
+            response.remaining_reasoning = remainder(response.reasoning, reasoning)
+            return
+        last = projection.finish()
+        if last:
+            if last.content:
+                visible.append(last.content)
+            if last.reasoning_content:
+                reasoning.append(last.reasoning_content)
+        if (
+            "".join(visible) != (response.content or "")
+            or "".join(reasoning) != (response.reasoning or "")
+            or projection.stopped != tool_context.content_stopped
+        ):
+            raise ToolOutputError(
+                "Live ATEM projection differs from committed terminal response"
+            )
+        return last
+
+    def _tool_stream_parser(self, req):
+        parser = super()._tool_stream_parser(req)
+        if self._constrain_atem and self._tools_active(req) and parser is not None:
+            from .stream_parser import SelectiveInitialParser
+
+            return SelectiveInitialParser(parser)
+        return parser
+
+    def _content_stop_watch(self, req, preamble):
+        if self._constrain_atem and self._tools_active(req):
+            return None  # Apply explicit stops to committed visible channels, never provisional bytes.
+        return super()._content_stop_watch(req, preamble)
+
+    def _generation_stops(self, req):
+        if self._constrain_atem and self._tools_active(req):
+            return (
+                []
+            )  # Native terminal IDs only. User strings are applied after receipt validation.
+        return super()._generation_stops(req)
+
+    def _extract_response(self, req, text, *, preamble=None, context=None, **kwargs):
+        if self._constrain_atem and self._tools_active(req):
+            if context is None or preamble is None:
+                raise ToolOutputError("Missing selective ATEM request context")
+            if self._live_atem(req) and (
+                context.terminal_stats is None
+                or not isinstance(context.terminal_stats.model_result, AtemResult)
+                or context.terminal_stats.model_result.stream_ranges is None
+                or context.terminal_stats.model_result.stream_frames is None
+            ):
+                raise ToolOutputError("Missing live ATEM terminal receipt")
+            names = {self._format_tool_name(name) for name in context.schemas}
+            calls, reasoning, content = extract_selective(
+                getattr(self._template, "_hf", None),
+                names,
+                preamble,
+                text,
+                context.terminal_stats,
+                context,
+                self._request_stops(req),
+            )
+            return (
+                [self._to_openai_tool_call(c) for c in calls] or None,
+                reasoning if self._return_reasoning(req) else None,
+                content,
+            )
+        return super()._extract_response(
+            req, text, preamble=preamble, context=context, **kwargs
+        )
 
     def _parse_tool_turn(
         self, req, finish_reason, raw_text, context, request_stopped, boundary
@@ -501,6 +699,25 @@ class MuseGlimmerServingChat(ServingChat):
             }
         )
 
+    def _prepare_tool_context(self, req):
+        tool_context = ToolContext()
+        recipients = None
+        if self._tools_active(req):
+            schemas = self._tool_schemas(req)
+            if self._constrain_atem:
+                try:
+                    recipients = checked_recipients(schemas, self._format_tool_name)
+                except ValueError as error:
+                    raise APIError(
+                        400, str(error), "invalid_request_error", "invalid_value"
+                    ) from error
+            budget = ToolOutputBudget()
+            tool_context.schemas = {
+                name: ToolSchema(schema, budget=budget)
+                for name, schema in schemas.items()
+            }
+        return tool_context, recipients
+
     async def _create(
         self, req: ChatCompletionRequest, lease, admission, observer: Turn | None = None
     ):
@@ -509,13 +726,7 @@ class MuseGlimmerServingChat(ServingChat):
         req = self._normalize_reasoning(req)
         self._reject_unsupported_params(req)
         self._reject_unsupported_images(req)
-        tool_context = ToolContext()
-        if self._tools_active(req):
-            budget = ToolOutputBudget()
-            tool_context.schemas = {
-                name: ToolSchema(schema, budget=budget)
-                for name, schema in self._tool_schemas(req).items()
-            }
+        tool_context, recipients = self._prepare_tool_context(req)
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
 
@@ -560,6 +771,21 @@ class MuseGlimmerServingChat(ServingChat):
         preamble = self._resolve_preamble(
             prompt, req.messages, template_kwargs, template_tools
         )
+        if recipients is not None:
+            if req.ignore_eos:
+                raise APIError(
+                    400,
+                    "ignore_eos is incompatible with constrained ATEM generation",
+                    "invalid_request_error",
+                    "unsupported_parameter",
+                )
+            try:
+                grammar = self._template.atem_grammar(recipients, preamble)
+            except ValueError as error:
+                raise APIError(
+                    400, str(error), "invalid_request_error", "invalid_value"
+                ) from error
+            options = replace(options, model_request=grammar)
         return await self._create_response(
             history_req,
             prompt_input,
