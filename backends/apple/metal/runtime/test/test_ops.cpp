@@ -116,8 +116,7 @@ TEST_F(MetalOpsTest, BmmReadsEachOperandInItsOwnLayout) {
     for (AOTITensorHandle mat2 : layouts) {
       ASSERT_EQ(aoti_torch_mps_bmm_out(out, self, mat2), Error::Ok);
       EXPECT_EQ(
-          read(out, 8),
-          std::vector<float>({7, 10, 15, 22, 67, 78, 91, 106}));
+          read(out, 8), std::vector<float>({7, 10, 15, 22, 67, 78, 91, 106}));
     }
   }
 }
