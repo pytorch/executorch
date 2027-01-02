@@ -291,15 +291,20 @@ def _do_annotate_conv(
     annotated_partitions = []
     is_conv_node = _is_conv_transpose_node if is_conv_transpose else _is_conv_node
 
+    is_dynamic = (
+        quantization_config
+        and quantization_config.input_activation
+        and quantization_config.input_activation.is_dynamic
+    )
+
     for n in gm.graph.nodes:
         if not is_conv_node(n):
             continue
         conv_node = n
 
-        # This is hacky!
-        # We do not want to annotate conv node independently if there is a conv + relu pattern
-        # So we skip if the conv node is consumed by a single relu node
-        if len(conv_node.users) == 1:
+        # Skip a sole ReLU consumer only when static quantization can annotate
+        # the fused conv + relu pattern. Dynamic quantization annotates conv alone.
+        if not is_dynamic and len(conv_node.users) == 1:
             user = list(conv_node.users.keys())[0]
             if is_relu_node(user) and (
                 not isinstance(filter_fn, AnnotationFilter) or filter_fn.includes(user)
@@ -329,11 +334,6 @@ def _do_annotate_conv(
             weight_qspec = change_quantization_config(weight_qspec, ch_axis=1)
 
         input_qspec_map[weight] = weight_qspec
-        is_dynamic = (
-            quantization_config
-            and quantization_config.input_activation
-            and quantization_config.input_activation.is_dynamic
-        )
 
         # Only annotate dynamically quantized conv if it's 2D and not depthwise
         if is_dynamic:
